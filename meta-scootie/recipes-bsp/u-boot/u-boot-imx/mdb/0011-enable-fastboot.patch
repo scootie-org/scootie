@@ -1,0 +1,55 @@
+From ab8012fab39c19b516ecb15d99e709672e449d3e Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Tue, 1 Dec 2026 16:43:50 +0100
+Subject: [PATCH] mdb: enable USB Fastboot flashing on eMMC
+
+Enable USB Fastboot on the MDB (i.MX6UL, 512 MiB DDR at 0x80000000,
+eMMC on MMC device 1):
+
+  * CONFIG_FASTBOOT_BUF_ADDR=0x82000000, CONFIG_FASTBOOT_BUF_SIZE=0x10000000
+    (256 MiB download buffer well below U-Boot relocation).
+  * CONFIG_FASTBOOT_FLASH_MMC_DEV=1 matching CONFIG_SYS_MMC_ENV_DEV.
+  * CONFIG_SERIAL_TAG + PRODUCT_NAME/VARIANT_NAME='scootie-mdb' so
+    fastboot devices / getvar product identify the board cleanly.
+
+Upstream-Status: Inappropriate [board policy]
+---
+ configs/mx6ul_14x14_evk_defconfig | 8 ++++++++
+ include/configs/mx6ul_14x14_evk.h | 4 ++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/configs/mx6ul_14x14_evk_defconfig b/configs/mx6ul_14x14_evk_defconfig
+index 4791677..ab28ee7 100644
+--- a/configs/mx6ul_14x14_evk_defconfig
++++ b/configs/mx6ul_14x14_evk_defconfig
+@@ -47,4 +47,12 @@ CONFIG_USB_GADGET_DOWNLOAD=y
+ CONFIG_G_DNL_MANUFACTURER="FSL"
+ CONFIG_G_DNL_VENDOR_NUM=0x0525
+ CONFIG_G_DNL_PRODUCT_NUM=0xa4a5
++CONFIG_FASTBOOT=y
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_CMD_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x82000000
++CONFIG_FASTBOOT_BUF_SIZE=0x10000000
++CONFIG_FASTBOOT_USB_DEV=0
++CONFIG_FASTBOOT_FLASH=y
++CONFIG_FASTBOOT_FLASH_MMC_DEV=1
+ CONFIG_OF_LIBFDT=y
+diff --git a/include/configs/mx6ul_14x14_evk.h b/include/configs/mx6ul_14x14_evk.h
+index e9dfad8..51f8f86 100644
+--- a/include/configs/mx6ul_14x14_evk.h
++++ b/include/configs/mx6ul_14x14_evk.h
+@@ -361,6 +361,10 @@
+ 
+ #define CONFIG_USB_FUNCTION_MASS_STORAGE
+ 
++#define CONFIG_SERIAL_TAG
++#define PRODUCT_NAME "scootie-mdb"
++#define VARIANT_NAME "scootie-mdb"
++
+ #define CONFIG_MX6UL_14X14_EVK_EMMC_REWORK
+ 
+ #define CONFIG_IMX_THERMAL
+-- 
+2.56.1
+

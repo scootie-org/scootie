@@ -140,7 +140,7 @@ SCOOTIE_VERSION='$VERSION' KAS_BUILD_DIR=build-$b ./kas-src/kas-container --runt
 	# success. Gate on the build log's own summary before touching artifacts.
 	# A dry run must not contact the host or examine an old build log.
 	if ((DRY)); then
-		printf 'ssh %s %s bash -s <<'"'"'EOF'"'"'\ncd %s\ncp $dir/<newest>-$stamp.{sdimg,sdimg.bmap,ext4} artifacts/\npython3 sources/tools/release-publish.py --board %s --tag %s --channel %s --slot $dir/<newest>-$stamp.ext4 --out artifacts/ota/%s\ncat artifacts/ota/%s/SHA256SUMS\nEOF\n' \
+		printf 'ssh %s %s bash -s <<'"'"'EOF'"'"'\ncd %s\ncp $dir/<newest>-$stamp.{sdimg,sdimg.bmap,sdimg.sparse,ext4} artifacts/\npython3 sources/tools/release-publish.py --board %s --tag %s --channel %s --slot $dir/<newest>-$stamp.ext4 --out artifacts/ota/%s\ncat artifacts/ota/%s/SHA256SUMS\nEOF\n' \
 			"${SSH_OPTS[*]}" "$REMOTE" "$RROOT" "$b" "$VERSION" "$CHANNEL" "$b" "$b"
 		continue
 	fi
@@ -159,7 +159,7 @@ newest=\$(ls -t $dir/*.sdimg 2>/dev/null | grep -E -- '-[0-9]{14}\\.sdimg\$' | h
 [[ -n \$newest ]] || { echo 'no artifacts for $b' >&2; exit 1; }
 stamp=\$(basename \"\$newest\" | sed -E 's/.*-([0-9]{14})\\.sdimg\$/\\1/')
 shopt -s nullglob
-for f in $dir/*\"\$stamp\".sdimg $dir/*\"\$stamp\".sdimg.bmap $dir/*\"\$stamp\".ext4; do
+for f in $dir/*\"\$stamp\".sdimg $dir/*\"\$stamp\".sdimg.bmap $dir/*\"\$stamp\".sdimg.sparse $dir/*\"\$stamp\".ext4; do
 	cp -p \"\$f\" artifacts/
 done
 slot=\$(ls -t $dir/*\"\$stamp\".ext4 2>/dev/null | head -1)

@@ -34,7 +34,7 @@ IMAGE_FSTYPES = "cpio"
 # /boot/ramdisk.cpio *inside their A/B slot*, via scootie-slot-payload.inc, so
 # the slot artefact mender writes is what carries it). The only form this image
 # ships in is the cpio the kernel unpacks.
-IMAGE_FSTYPES:remove = "sdimg sdimg.bmap"
+IMAGE_FSTYPES:remove = "sdimg sdimg.bmap sdimg.sparse"
 
 # No init on this root; /init is the entry point.
 IMAGE_FEATURES = ""

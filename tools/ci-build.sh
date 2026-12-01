@@ -159,6 +159,7 @@ publish_board_assets() {
     local slot_file=$2
     local sdimg_file=$3
     local bmap_file=$4
+    local sparse_file=$5
     local board_ota="$OUT_DIR/ota/$board"
     mkdir -p "$board_ota"
 
@@ -191,6 +192,9 @@ publish_board_assets() {
     if [[ -f "$bmap_file" ]]; then
         cp -p "$bmap_file" "$OUT_DIR/scootie-${board}-${VERSION}.sdimg.bmap"
     fi
+    if [[ -f "$sparse_file" ]]; then
+        cp -p "$sparse_file" "$OUT_DIR/scootie-${board}-${VERSION}.sdimg.sparse"
+    fi
 }
 
 declare -A SLOT_SIZES=()
@@ -220,10 +224,12 @@ for b in "${BOARDS[@]}"; do
     slot="$deploy_dir/scootie-${b}-image-scootie-${b}-${stamp}.ext4"
     [[ -f "$slot" ]] || die "$b: expected slot ext4 not found: $slot"
     bmap="${newest}.bmap"
+    sparse="${newest}.sparse"
+    [[ -f "$sparse" ]] || die "$b: expected fastboot sparse image not found: $sparse"
 
     SLOT_SIZES[$b]=$(stat -Lc%s "$slot")
     say "$b: publishing artifacts (slot=${SLOT_SIZES[$b]} B, stamp=$stamp)"
-    publish_board_assets "$b" "$slot" "$newest" "$bmap"
+    publish_board_assets "$b" "$slot" "$newest" "$bmap" "$sparse"
 done
 
 # Record exact software versions built from this branch into BUILD-INFO.txt.
@@ -257,7 +263,7 @@ say "writing BUILD-INFO.txt and SHA256SUMS"
 (
     cd "$OUT_DIR"
     shopt -s nullglob
-    files=(scootie-*.swu scootie-*.img.zck scootie-*.img.zhr scootie-*.sdimg.zst scootie-*.sdimg.bmap)
+    files=(scootie-*.swu scootie-*.img.zck scootie-*.img.zhr scootie-*.sdimg.zst scootie-*.sdimg.bmap scootie-*.sdimg.sparse)
     ((${#files[@]})) || die "no release files produced in $OUT_DIR"
     sha256sum "${files[@]}" | sort -k2 > SHA256SUMS
     sha256sum -c SHA256SUMS

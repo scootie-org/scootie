@@ -1,0 +1,208 @@
+From 596d7413e8abdfc75368519849b554b14b46b55f Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Tue, 1 Dec 2026 16:42:41 +0100
+Subject: [PATCH] usb: gadget: add MS OS 1.0 WinUSB descriptors for Fastboot
+
+Expose Microsoft OS 1.0 (WCID) descriptors when the USB download gadget
+is running in Fastboot mode ('usb_dnl_fastboot') so Windows binds the
+inbox WinUSB driver automatically without manual INF/Zadig installation:
+
+  * String descriptor 0xEE ('MSFT100', bMS_VendorCode = 0x01).
+  * Extended Compat ID feature descriptor (wIndex = 0x0004) declaring
+    compatibleID = 'WINUSB' for interface 0.
+  * Extended Properties feature descriptor (wIndex = 0x0005) setting
+    REG_MULTI_SZ DeviceInterfaceGUIDs to the standard Android Fastboot
+    interface GUID '{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}'.
+  * Handle vendor feature requests before SET_CONFIGURATION (when
+    cdev->config is still NULL) and guard cdev->config in the fallback
+    path against NULL dereference.
+  * Give Fastboot its own VID:PID (18d1:d00d) in g_dnl_bind() so
+    Windows' usbflags registry cache never collides with UMS/DFU
+    (0525:a4a5), which keep standard OS class drivers.
+
+Upstream-Status: Inappropriate [scootie-specific u-boot-imx 2017.03 integration]
+---
+ drivers/usb/gadget/composite.c | 109 ++++++++++++++++++++++++++++++++-
+ drivers/usb/gadget/g_dnl.c     |  15 +++++
+ 2 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index d0ee784..b16f24b 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -689,6 +689,92 @@ static void composite_setup_complete(struct usb_ep *ep, struct usb_request *req)
+ 				req->status, req->actual, req->length);
+ }
+ 
++#ifdef CONFIG_USB_FUNCTION_FASTBOOT
++/*
++ * Microsoft OS 1.0 (WCID) descriptors for driverless WinUSB binding on
++ * Windows. Active only when the gadget is running in Fastboot mode so UMS/DFU
++ * keep their standard OS class drivers.
++ */
++#define MS_OS_VENDOR_CODE	0x01
++
++static bool is_fastboot_gadget(const struct usb_composite_dev *cdev)
++{
++	return cdev->driver && cdev->driver->name &&
++	       !strcmp(cdev->driver->name, "usb_dnl_fastboot");
++}
++
++/* OS String Descriptor (index 0xEE): signature "MSFT100" + vendor code */
++static const u8 ms_os_string_desc[18] = {
++	0x12, USB_DT_STRING,
++	'M', 0x00, 'S', 0x00, 'F', 0x00, 'T', 0x00,
++	'1', 0x00, '0', 0x00, '0', 0x00,
++	MS_OS_VENDOR_CODE, 0x00,
++};
++
++/* Extended Compat ID OS Feature Descriptor (wIndex = 0x0004): WINUSB */
++static const u8 ms_os_compat_id_desc[40] = {
++	0x28, 0x00, 0x00, 0x00,			/* dwLength = 40 */
++	0x00, 0x01,				/* bcdVersion = 1.00 */
++	0x04, 0x00,				/* wIndex = Extended Compat ID */
++	0x01,					/* bCount = 1 function */
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00,					/* bFirstInterfaceNumber = 0 */
++	0x01,					/* Reserved = 1 */
++	'W', 'I', 'N', 'U', 'S', 'B', 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++/*
++ * Extended Properties OS Feature Descriptor (wIndex = 0x0005):
++ * REG_MULTI_SZ DeviceInterfaceGUIDs = "{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}"
++ * (standard Android Fastboot / WinUSB device interface GUID).
++ */
++static const u8 ms_os_ext_prop_desc[146] = {
++	0x92, 0x00, 0x00, 0x00, 0x00, 0x01, 0x05, 0x00, 0x01, 0x00, 0x88, 0x00,
++	0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x44, 0x00, 0x65, 0x00,
++	0x76, 0x00, 0x69, 0x00, 0x63, 0x00, 0x65, 0x00, 0x49, 0x00, 0x6e, 0x00,
++	0x74, 0x00, 0x65, 0x00, 0x72, 0x00, 0x66, 0x00, 0x61, 0x00, 0x63, 0x00,
++	0x65, 0x00, 0x47, 0x00, 0x55, 0x00, 0x49, 0x00, 0x44, 0x00, 0x73, 0x00,
++	0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x7b, 0x00, 0x46, 0x00, 0x37, 0x00,
++	0x32, 0x00, 0x46, 0x00, 0x45, 0x00, 0x30, 0x00, 0x44, 0x00, 0x34, 0x00,
++	0x2d, 0x00, 0x43, 0x00, 0x42, 0x00, 0x43, 0x00, 0x42, 0x00, 0x2d, 0x00,
++	0x34, 0x00, 0x30, 0x00, 0x37, 0x00, 0x44, 0x00, 0x2d, 0x00, 0x38, 0x00,
++	0x38, 0x00, 0x31, 0x00, 0x34, 0x00, 0x2d, 0x00, 0x39, 0x00, 0x45, 0x00,
++	0x44, 0x00, 0x36, 0x00, 0x37, 0x00, 0x33, 0x00, 0x44, 0x00, 0x30, 0x00,
++	0x44, 0x00, 0x44, 0x00, 0x36, 0x00, 0x42, 0x00, 0x7d, 0x00, 0x00, 0x00,
++	0x00, 0x00,
++};
++
++static int composite_ms_os_setup(struct usb_composite_dev *cdev,
++				 const struct usb_ctrlrequest *ctrl)
++{
++	u16 w_index = le16_to_cpu(ctrl->wIndex);
++	u16 w_length = le16_to_cpu(ctrl->wLength);
++	u8 recip = ctrl->bRequestType & USB_RECIP_MASK;
++	int value = -EOPNOTSUPP;
++
++	if (!is_fastboot_gadget(cdev))
++		return -EOPNOTSUPP;
++
++	if ((ctrl->bRequestType & (USB_DIR_IN | USB_TYPE_MASK)) !=
++	    (USB_DIR_IN | USB_TYPE_VENDOR) ||
++	    ctrl->bRequest != MS_OS_VENDOR_CODE)
++		return -EOPNOTSUPP;
++
++	if (w_index == 0x0004 && recip == USB_RECIP_DEVICE) {
++		value = min_t(int, w_length, sizeof(ms_os_compat_id_desc));
++		memcpy(cdev->req->buf, ms_os_compat_id_desc, value);
++	} else if (w_index == 0x0005 &&
++		   (recip == USB_RECIP_INTERFACE || recip == USB_RECIP_DEVICE)) {
++		value = min_t(int, w_length, sizeof(ms_os_ext_prop_desc));
++		memcpy(cdev->req->buf, ms_os_ext_prop_desc, value);
++	}
++
++	return value;
++}
++#endif
++
+ /*
+  * The setup() callback implements all the ep0 functionality that's
+  * not handled lower down, in hardware or the hardware driver(like
+@@ -722,8 +808,14 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 	gadget->ep0->driver_data = cdev;
+ 	standard = (ctrl->bRequestType & USB_TYPE_MASK)
+ 						== USB_TYPE_STANDARD;
+-	if (!standard)
++	if (!standard) {
++#ifdef CONFIG_USB_FUNCTION_FASTBOOT
++		value = composite_ms_os_setup(cdev, ctrl);
++		if (value >= 0)
++			goto respond;
++#endif
+ 		goto unknown;
++	}
+ 
+ 	switch (ctrl->bRequest) {
+ 
+@@ -758,6 +850,15 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 				value = min(w_length, (u16) value);
+ 			break;
+ 		case USB_DT_STRING:
++#ifdef CONFIG_USB_FUNCTION_FASTBOOT
++			if ((w_value & 0xff) == 0xee &&
++			    is_fastboot_gadget(cdev)) {
++				value = min_t(int, w_length,
++					      sizeof(ms_os_string_desc));
++				memcpy(req->buf, ms_os_string_desc, value);
++				break;
++			}
++#endif
+ 			value = get_string(cdev, req->buf,
+ 					w_index, w_value & 0xff);
+ 			if (value >= 0)
+@@ -843,6 +944,9 @@ unknown:
+ 		 * punt other recipients (other, WUSB, ...) to the current
+ 		 * configuration code.
+ 		 */
++		if (!cdev->config)
++			goto done;
++
+ 		switch (ctrl->bRequestType & USB_RECIP_MASK) {
+ 		case USB_RECIP_INTERFACE:
+ 			f = cdev->config->interface[intf];
+@@ -889,6 +993,9 @@ unknown:
+ 		goto done;
+ 	}
+ 
++#ifdef CONFIG_USB_FUNCTION_FASTBOOT
++respond:
++#endif
+ 	/* respond with data transfer before status phase? */
+ 	if (value >= 0) {
+ 		req->length = value;
+diff --git a/drivers/usb/gadget/g_dnl.c b/drivers/usb/gadget/g_dnl.c
+index 9e8d76e..ea615bd 100644
+--- a/drivers/usb/gadget/g_dnl.c
++++ b/drivers/usb/gadget/g_dnl.c
+@@ -231,8 +231,23 @@ static int g_dnl_bind(struct usb_composite_dev *cdev)
+ 
+ 		g_dnl_string_defs[2].id = id;
+ 		device_desc.iSerialNumber = id;
++	} else {
++		device_desc.iSerialNumber = 0;
+ 	}
+ 
++	device_desc.idVendor = __constant_cpu_to_le16(CONFIG_G_DNL_VENDOR_NUM);
++	device_desc.idProduct = __constant_cpu_to_le16(CONFIG_G_DNL_PRODUCT_NUM);
++#ifdef CONFIG_USB_FUNCTION_FASTBOOT
++	/*
++	 * Give Fastboot its own VID/PID (standard Android Fastboot 18d1:d00d)
++	 * so Windows' usbflags OS-descriptor cache never collides with UMS/DFU.
++	 */
++	if (cdev->driver->name && !strcmp(cdev->driver->name, "usb_dnl_fastboot")) {
++		device_desc.idVendor = __constant_cpu_to_le16(0x18d1);
++		device_desc.idProduct = __constant_cpu_to_le16(0xd00d);
++	}
++#endif
++
+ 	g_dnl_bind_fixup(&device_desc, cdev->driver->name);
+ 	ret = g_dnl_config_register(cdev);
+ 	if (ret)
+-- 
+2.56.1
+

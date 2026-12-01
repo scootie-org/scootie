@@ -259,6 +259,7 @@ jobs:
             ci-out/scootie-*.img.zhr
             ci-out/scootie-*.sdimg.zst
             ci-out/scootie-*.sdimg.bmap
+            ci-out/scootie-*.sdimg.sparse
             ci-out/SHA256SUMS
             ci-out/BUILD-INFO.txt
             ci-out/ota/
@@ -342,6 +343,7 @@ jobs:
             scootie-*.img.zhr
             scootie-*.sdimg.zst
             scootie-*.sdimg.bmap
+            scootie-*.sdimg.sparse
             SHA256SUMS
             BUILD-INFO.txt
           )

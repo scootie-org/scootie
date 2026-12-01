@@ -46,6 +46,8 @@ SRC_URI:append:mender-uboot = " file://common/0005-add-ramdisk-load-to-mender-bo
 
 SRC_URI:append = " file://common/0001-helloworld.patch"
 SRC_URI:append = " file://common/0003-sanity-check.patch"
+SRC_URI:append = " file://common/0006-fastboot-support-raw-mmc-and-non-fsl-build.patch"
+SRC_URI:append = " file://common/0007-usb-gadget-add-ms-os-1.0-winusb-descriptors-for-fastboot.patch"
 
 SRC_URI:append:scootie-dbc = " file://dbc/uboot-logo.bmp"
 
@@ -55,6 +57,7 @@ SRC_URI:append:scootie-mdb = " file://mdb/0007-mass-storage.patch"
 SRC_URI:append:scootie-mdb = " file://mdb/0008-mmc-and-usb.patch"
 SRC_URI:append:scootie-mdb = " file://mdb/0009-add-kernel_addr_r-var.patch"
 SRC_URI:append:scootie-mdb = " file://mdb/0010-remove-autoboot-delay.patch"
+SRC_URI:append:scootie-mdb = " file://mdb/0011-enable-fastboot.patch"
 
 SRC_URI:append:scootie-dbc = " file://dbc/0001-add-DBC-memory-configuration.patch"
 SRC_URI:append:scootie-dbc = " file://dbc/0001-add-kernel_addr_r.patch"
@@ -69,6 +72,7 @@ SRC_URI:append:scootie-dbc = " file://dbc/0006-hide-version-string-over-full-scr
 # U-Boot's display bring-up is compiled out entirely (0007); the kernel draws
 # the boot splash.
 SRC_URI:append:scootie-dbc = " file://dbc/0007-disable-uboot-display-init.patch"
+SRC_URI:append:scootie-dbc = " file://dbc/0008-enable-fastboot.patch"
 
 PR = "r1"
 SRCREV = "b76bb1bf9fd21e21006d79552e28855ac43ad43c"

@@ -1,0 +1,499 @@
+From 52ef371a3a5d47366f4bb364cd507d3340214da4 Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Tue, 1 Dec 2026 16:41:37 +0100
+Subject: [PATCH] fastboot: support raw whole-disk MMC flashing and non-FSL
+ builds
+
+NXP's u-boot-imx 2017.03 f_fastboot.c leaves several FSL/AVB-specific
+references unguarded and drops the fb_mmc_flash_write()/fb_mmc_erase()
+dispatch when CONFIG_FSL_FASTBOOT is not enabled. Restore the standard
+fb_mmc path so scootie can enable Fastboot without pulling in Android
+AVB/BCB/boota baggage:
+
+  * Guard FSL-only helpers/structs in f_fastboot.c and dispatch cb_flash
+    and cb_erase to fb_mmc_flash_write() / fb_mmc_erase().
+  * Add whole-disk raw MMC targets ('rawdisk' and 'all') in fb_mmc.c
+    writing from LBA 0 on MMC hwpart 0 (user area) so a single Android
+    sparse sdimg flashes the MBR, u-boot-dtb.imx, uboot.env, and all
+    partitions in one pass.
+  * Bounce unaligned sparse CHUNK_TYPE_RAW writes through an
+    ARCH_DMA_MINALIGN-aligned buffer in fb_mmc_sparse_write() (sparse
+    headers are 28+12=40 bytes, which otherwise trips fsl_esdhc DMA
+    cacheline alignment on i.MX6).
+  * Expose partition-size/partition-type for rawdisk/all and is-logical
+    for modern host fastboot clients, fix 64-bit block math and the
+    fill_buf leak in image-sparse.c, terminate fb_fs_function[] with
+    NULL, and populate the USB serial number from serial# / OCOTP fuses
+    before g_dnl_register().
+
+Upstream-Status: Inappropriate [scootie-specific u-boot-imx 2017.03 integration]
+---
+ cmd/fastboot.c                  |  20 ++++++
+ common/fb_mmc.c                 |  52 +++++++++++++-
+ common/image-sparse.c           |  18 ++---
+ drivers/usb/gadget/f_fastboot.c | 121 +++++++++++++++++++++++++++++---
+ 4 files changed, 191 insertions(+), 20 deletions(-)
+
+diff --git a/cmd/fastboot.c b/cmd/fastboot.c
+index 6503324..2c2e542 100644
+--- a/cmd/fastboot.c
++++ b/cmd/fastboot.c
+@@ -12,6 +12,10 @@
+ #include <console.h>
+ #include <g_dnl.h>
+ #include <usb.h>
++#ifdef CONFIG_SERIAL_TAG
++#include <asm/bootm.h>
++#include <asm/setup.h>
++#endif
+ 
+ static int do_fastboot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
+ {
+@@ -35,6 +39,22 @@ static int do_fastboot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
+ 	}
+ 
+ 	g_dnl_clear_detach();
++	{
++		const char *s = getenv("serial#");
++#ifdef CONFIG_SERIAL_TAG
++		struct tag_serialnr serialnr;
++		char serial[32];
++
++		if (!s) {
++			get_board_serial(&serialnr);
++			snprintf(serial, sizeof(serial), "%08x%08x",
++				 serialnr.high, serialnr.low);
++			s = serial;
++		}
++#endif
++		if (s)
++			g_dnl_set_serialnumber((char *)s);
++	}
+ 	ret = g_dnl_register("usb_dnl_fastboot");
+ 	if (ret)
+ 		return ret;
+diff --git a/common/fb_mmc.c b/common/fb_mmc.c
+index 6cc113d..c855952 100644
+--- a/common/fb_mmc.c
++++ b/common/fb_mmc.c
+@@ -10,6 +10,7 @@
+ #include <fastboot.h>
+ #include <fb_mmc.h>
+ #include <image-sparse.h>
++#include <malloc.h>
+ #include <part.h>
+ #include <mmc.h>
+ #include <div64.h>
+@@ -53,12 +54,49 @@ static int part_get_info_by_name_or_alias(struct blk_desc *dev_desc,
+ 	return ret;
+ }
+ 
++#define FB_MMC_SPARSE_BOUNCE_SIZE (512 * 1024)
++
+ static lbaint_t fb_mmc_sparse_write(struct sparse_storage *info,
+ 		lbaint_t blk, lbaint_t blkcnt, const void *buffer)
+ {
+ 	struct fb_mmc_sparse *sparse = info->priv;
+ 	struct blk_desc *dev_desc = sparse->dev_desc;
+ 
++	/*
++	 * Sparse chunk payloads sit after a 28-byte file header + 12-byte
++	 * chunk header (40 bytes), which is not ARCH_DMA_MINALIGN-aligned.
++	 * Bounce unaligned writes so fsl_esdhc DMA flushes clean cache lines.
++	 */
++	if ((unsigned long)buffer & (ARCH_DMA_MINALIGN - 1)) {
++		lbaint_t chunk_blks = FB_MMC_SPARSE_BOUNCE_SIZE / info->blksz;
++		lbaint_t written = 0;
++		void *bounce;
++
++		bounce = memalign(ARCH_DMA_MINALIGN,
++				  chunk_blks * info->blksz);
++		if (!bounce) {
++			error("failed to allocate DMA bounce buffer\n");
++			return 0;
++		}
++
++		while (blkcnt) {
++			lbaint_t cnt = blkcnt > chunk_blks ? chunk_blks : blkcnt;
++			lbaint_t blks;
++
++			memcpy(bounce, buffer, cnt * info->blksz);
++			blks = blk_dwrite(dev_desc, blk, cnt, bounce);
++			written += blks;
++			if (blks != cnt)
++				break;
++			blk += cnt;
++			blkcnt -= cnt;
++			buffer = (const char *)buffer + cnt * info->blksz;
++		}
++
++		free(bounce);
++		return written;
++	}
++
+ 	return blk_dwrite(dev_desc, blk, blkcnt, buffer);
+ }
+ 
+@@ -153,7 +191,19 @@ void fb_mmc_flash_write(const char *cmd, void *download_buffer,
+ 	}
+ #endif
+ 
+-	if (part_get_info_by_name_or_alias(dev_desc, cmd, &info)) {
++	if (strcmp(cmd, "rawdisk") == 0 || strcmp(cmd, "all") == 0) {
++		if (dev_desc->hwpart != 0 &&
++		    blk_select_hwpart_devnum(IF_TYPE_MMC,
++					     CONFIG_FASTBOOT_FLASH_MMC_DEV,
++					     0) < 0) {
++			error("failed selecting MMC user area\n");
++			fastboot_fail("failed selecting MMC user area");
++			return;
++		}
++		info.start = 0;
++		info.size = dev_desc->lba;
++		info.blksz = dev_desc->blksz;
++	} else if (part_get_info_by_name_or_alias(dev_desc, cmd, &info)) {
+ 		error("cannot find partition: '%s'\n", cmd);
+ 		fastboot_fail("cannot find partition");
+ 		return;
+diff --git a/common/image-sparse.c b/common/image-sparse.c
+index ddf5772..4a3e4a3 100644
+--- a/common/image-sparse.c
++++ b/common/image-sparse.c
+@@ -56,10 +56,10 @@ void write_sparse_image(
+ 	lbaint_t blk;
+ 	lbaint_t blkcnt;
+ 	lbaint_t blks;
+-	uint32_t bytes_written = 0;
++	uint64_t bytes_written = 0;
+ 	unsigned int chunk;
+ 	unsigned int offset;
+-	unsigned int chunk_data_sz;
++	uint64_t chunk_data_sz;
+ 	uint32_t *fill_buf = NULL;
+ 	uint32_t fill_val;
+ 	sparse_header_t *sparse_header;
+@@ -130,8 +130,9 @@ void write_sparse_image(
+ 				 sizeof(chunk_header_t));
+ 		}
+ 
+-		chunk_data_sz = sparse_header->blk_sz * chunk_header->chunk_sz;
+-		blkcnt = chunk_data_sz / info->blksz;
++		chunk_data_sz = (uint64_t)sparse_header->blk_sz * chunk_header->chunk_sz;
++		blkcnt = (lbaint_t)chunk_header->chunk_sz *
++			 (sparse_header->blk_sz / info->blksz);
+ 		switch (chunk_header->chunk_type) {
+ 		case CHUNK_TYPE_RAW:
+ 			if (chunk_header->total_sz !=
+@@ -161,7 +162,7 @@ void write_sparse_image(
+ 				return;
+ 			}
+ 			blk += blks;
+-			bytes_written += blkcnt * info->blksz;
++			bytes_written += (uint64_t)blkcnt * info->blksz;
+ 			total_blocks += chunk_header->chunk_sz;
+ 			data += chunk_data_sz;
+ 			break;
+@@ -200,6 +201,7 @@ void write_sparse_image(
+ 				    __func__);
+ 				fastboot_fail(
+ 				    "Request would exceed partition size!");
++				free(fill_buf);
+ 				return;
+ 			}
+ 
+@@ -222,8 +224,8 @@ void write_sparse_image(
+ 				blk += blks;
+ 				i += j;
+ 			}
+-			bytes_written += blkcnt * info->blksz;
+-			total_blocks += chunk_data_sz / sparse_header->blk_sz;
++			bytes_written += (uint64_t)blkcnt * info->blksz;
++			total_blocks += chunk_header->chunk_sz;
+ 			free(fill_buf);
+ 			break;
+ 
+@@ -253,7 +255,7 @@ void write_sparse_image(
+ 
+ 	debug("Wrote %d blocks, expected to write %d blocks\n",
+ 	      total_blocks, sparse_header->total_blks);
+-	printf("........ wrote %u bytes to '%s'\n", bytes_written, part_name);
++	printf("........ wrote %llu bytes to '%s'\n", bytes_written, part_name);
+ 
+ 	if (total_blocks != sparse_header->total_blks)
+ 		fastboot_fail("sparse image write failure");
+diff --git a/drivers/usb/gadget/f_fastboot.c b/drivers/usb/gadget/f_fastboot.c
+index 7a4b3d7..f52794b 100755
+--- a/drivers/usb/gadget/f_fastboot.c
++++ b/drivers/usb/gadget/f_fastboot.c
+@@ -25,9 +25,18 @@
+ #include <linux/compiler.h>
+ #include <version.h>
+ #include <g_dnl.h>
++#ifdef CONFIG_FSL_FASTBOOT
+ #include "lib/avb/fsl/utils.h"
++#endif
+ #ifdef CONFIG_FASTBOOT_FLASH_MMC_DEV
++#include <blk.h>
+ #include <fb_mmc.h>
++#include <mmc.h>
++#include <part.h>
++#endif
++#ifdef CONFIG_SERIAL_TAG
++#include <asm/bootm.h>
++#include <asm/setup.h>
+ #endif
+ 
+ #ifdef CONFIG_IMX_TRUSTY_OS
+@@ -116,6 +125,7 @@ char *fastboot_common_var[FASTBOOT_COMMON_VAR_NUM] = {
+ 	"battery-soc-ok"
+ };
+ 
++#ifdef CONFIG_FSL_FASTBOOT
+ /* Boot metric variables */
+ boot_metric metrics = {
+ 	.bll_1 = 0,
+@@ -126,6 +136,7 @@ boot_metric metrics = {
+ 	.odt   = 0,
+ 	.sw    = 0
+ };
++#endif
+ 
+ #ifdef CONFIG_USB_GADGET
+ typedef struct usb_req usb_req;
+@@ -197,6 +208,7 @@ static struct usb_descriptor_header *fb_fs_function[] = {
+ 	(struct usb_descriptor_header *)&interface_desc,
+ 	(struct usb_descriptor_header *)&fs_ep_in,
+ 	(struct usb_descriptor_header *)&fs_ep_out,
++	NULL,
+ };
+ 
+ static struct usb_descriptor_header *fb_hs_function[] = {
+@@ -2603,12 +2615,20 @@ bool is_slotvar(char *cmd)
+ 
+ static char *get_serial(void)
+ {
++	char *s = getenv("serial#");
++
++	if (s)
++		return s;
+ #ifdef CONFIG_SERIAL_TAG
+-	struct tag_serialnr serialnr;
+-	static char serial[32];
+-	get_board_serial(&serialnr);
+-	sprintf(serial, "%08x%08x", serialnr.high,      serialnr.low);
+-	return serial;
++	{
++		struct tag_serialnr serialnr;
++		static char serial[32];
++
++		get_board_serial(&serialnr);
++		snprintf(serial, sizeof(serial), "%08x%08x",
++			 serialnr.high, serialnr.low);
++		return serial;
++	}
+ #else
+ 	return NULL;
+ #endif
+@@ -2625,7 +2645,11 @@ static char *get_serial(void)
+ static int get_block_size(void) {
+ 	int mmc_no = 0;
+ 	struct blk_desc *dev_desc;
++#ifdef CONFIG_FSL_FASTBOOT
+ 	mmc_no = fastboot_devinfo.dev_id;
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++	mmc_no = CONFIG_FASTBOOT_FLASH_MMC_DEV;
++#endif
+ 	dev_desc = blk_get_dev("mmc", mmc_no);
+ 	if (NULL == dev_desc) {
+ 		printf("** Block device MMC %d not supported\n",
+@@ -2635,6 +2659,7 @@ static int get_block_size(void) {
+ 	return dev_desc->blksz;
+ }
+ 
++#ifdef CONFIG_FSL_FASTBOOT
+ static bool is_exist(char (*partition_base_name)[16], char *buffer, int count)
+ {
+ 	int n;
+@@ -2686,6 +2711,7 @@ static bool is_slot(void)
+ 	}
+ 	return false;
+ }
++#endif
+ 
+ static int get_single_var(char *cmd, char *response)
+ {
+@@ -2699,8 +2725,9 @@ static int get_single_var(char *cmd, char *response)
+ 	chars_left = FASTBOOT_RESPONSE_LEN - strlen(response) - 1;
+ 
+ 	if ((str = strstr(cmd, "partition-size:"))) {
+-		str +=strlen("partition-size:");
+-		struct fastboot_ptentry* fb_part;
++		str += strlen("partition-size:");
++#ifdef CONFIG_FSL_FASTBOOT
++		struct fastboot_ptentry *fb_part;
+ 		fb_part = fastboot_flash_find_ptn(str);
+ 		if (!fb_part) {
+ 			strncat(response, "Wrong partition name.", chars_left);
+@@ -2708,9 +2735,32 @@ static int get_single_var(char *cmd, char *response)
+ 		} else {
+ 			snprintf(response + strlen(response), chars_left, "0x%x", fb_part->length * get_block_size());
+ 		}
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++		struct blk_desc *dev_desc = blk_get_dev("mmc", CONFIG_FASTBOOT_FLASH_MMC_DEV);
++		disk_partition_t info;
++
++		if (!dev_desc || dev_desc->type == DEV_TYPE_UNKNOWN) {
++			strncat(response, "Invalid MMC device.", chars_left);
++			return -1;
++		}
++		if (!strcmp(str, "rawdisk") || !strcmp(str, "all")) {
++			snprintf(response + strlen(response), chars_left,
++				 "0x%llx", (u64)dev_desc->lba * dev_desc->blksz);
++		} else if (!part_get_info_by_name(dev_desc, str, &info)) {
++			snprintf(response + strlen(response), chars_left,
++				 "0x%llx", (u64)info.size * info.blksz);
++		} else {
++			strncat(response, "Wrong partition name.", chars_left);
++			return -1;
++		}
++#else
++		strncat(response, "No flash device.", chars_left);
++		return -1;
++#endif
+ 	} else if ((str = strstr(cmd, "partition-type:"))) {
+-		str +=strlen("partition-type:");
+-		struct fastboot_ptentry* fb_part;
++		str += strlen("partition-type:");
++#ifdef CONFIG_FSL_FASTBOOT
++		struct fastboot_ptentry *fb_part;
+ 		fb_part = fastboot_flash_find_ptn(str);
+ 		if (!fb_part) {
+ 			strncat(response, "Wrong partition name.", chars_left);
+@@ -2718,6 +2768,25 @@ static int get_single_var(char *cmd, char *response)
+ 		} else {
+ 			strncat(response, fb_part->fstype, chars_left);
+ 		}
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++		struct blk_desc *dev_desc = blk_get_dev("mmc", CONFIG_FASTBOOT_FLASH_MMC_DEV);
++		disk_partition_t info;
++
++		if (!strcmp(str, "rawdisk") || !strcmp(str, "all")) {
++			strncat(response, "raw", chars_left);
++		} else if (dev_desc && dev_desc->type != DEV_TYPE_UNKNOWN &&
++			   !part_get_info_by_name(dev_desc, str, &info)) {
++			strncat(response, "raw", chars_left);
++		} else {
++			strncat(response, "Wrong partition name.", chars_left);
++			return -1;
++		}
++#else
++		strncat(response, "No flash device.", chars_left);
++		return -1;
++#endif
++	} else if (!strcmp_l1("is-logical:", cmd)) {
++		strncat(response, FASTBOOT_VAR_NO, chars_left);
+ 	} else if (!strcmp_l1("version-baseband", cmd)) {
+ 		strncat(response, "N/A", chars_left);
+ 	} else if (!strcmp_l1("version-bootloader", cmd) ||
+@@ -2738,11 +2807,15 @@ static int get_single_var(char *cmd, char *response)
+ 
+ 		snprintf(response + strlen(response), chars_left, "0x%x", CONFIG_FASTBOOT_BUF_SIZE);
+ 	} else if (!strcmp_l1("erase-block-size", cmd)) {
++#ifdef CONFIG_FASTBOOT_FLASH_MMC_DEV
++		mmc_dev_no = CONFIG_FASTBOOT_FLASH_MMC_DEV;
++#else
+ 		mmc_dev_no = mmc_get_env_dev();
++#endif
+ 		mmc = find_mmc_device(mmc_dev_no);
+ 		blksz = get_block_size();
+ 		snprintf(response + strlen(response), chars_left, "0x%x",
+-				(blksz * mmc->erase_grp_size));
++			 mmc ? (blksz * mmc->erase_grp_size) : blksz);
+ 	} else if (!strcmp_l1("logical-block-size", cmd)) {
+ 		blksz = get_block_size();
+ 		snprintf(response + strlen(response), chars_left, "0x%x", blksz);
+@@ -2804,17 +2877,20 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	int n = 0;
+ 	int status = 0;
+-	int count = 0;
+ 	char *cmd = req->buf;
++#ifdef CONFIG_FSL_FASTBOOT
++	int count = 0;
+ 	char var_name[FASTBOOT_RESPONSE_LEN - 1];
+ 	char partition_base_name[MAX_PTN][16];
+ 	char slot_suffix[2][5] = {"a","b"};
++#endif
+ 	char response[FASTBOOT_RESPONSE_LEN - 1];
+ 
+ 	strsep(&cmd, ":");
+ 	if (!cmd) {
+ 		error("missing variable");
+ 		fastboot_tx_write_str("FAILmissing var");
++		return;
+ 	}
+ 
+ 	if (!strcmp_l1("all", cmd)) {
+@@ -2829,6 +2905,7 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
+ 			fastboot_tx_write_more(response);
+ 		}
+ 
++#ifdef CONFIG_FSL_FASTBOOT
+ 		/* get partition type */
+ 		for (n = 0; n < g_pcount; n++) {
+ 			snprintf(response, sizeof(response), "INFOpartition-type:%s:", g_ptable[n].name);
+@@ -2883,6 +2960,15 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
+ 				fastboot_tx_write_more(response);
+ 			}
+ 		}
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++		snprintf(response, sizeof(response), "INFOpartition-type:rawdisk:");
++		get_single_var("partition-type:rawdisk", response);
++		fastboot_tx_write_more(response);
++
++		snprintf(response, sizeof(response), "INFOpartition-size:rawdisk:");
++		get_single_var("partition-size:rawdisk", response);
++		fastboot_tx_write_more(response);
++#endif
+ 
+ 		strncpy(response, "OKAYDone!", 10);
+ 		fastboot_tx_write_more(response);
+@@ -2991,7 +3077,11 @@ static void cb_upload(struct usb_ep *ep, struct usb_request *req)
+ 	snprintf(response, FASTBOOT_RESPONSE_LEN, "DATA%08x", download_bytes);
+ 	fastboot_tx_write_more(response);
+ 
++#ifdef CONFIG_FSL_FASTBOOT
+ 	fastboot_tx_write((const char *)(interface.transfer_buffer), download_bytes);
++#else
++	fastboot_tx_write((const char *)CONFIG_FASTBOOT_BUF_ADDR, download_bytes);
++#endif
+ 
+ 	snprintf(response,FASTBOOT_RESPONSE_LEN, "OKAY");
+ 	fastboot_tx_write_more(response);
+@@ -3264,6 +3354,9 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
+ 	}
+ 
+ #endif
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++	fb_mmc_flash_write(cmd, (void *)CONFIG_FASTBOOT_BUF_ADDR,
++			   download_bytes);
+ #endif
+ 	fastboot_tx_write_str(response);
+ }
+@@ -3301,7 +3394,13 @@ static void cb_erase(struct usb_ep *ep, struct usb_request *req)
+ 		return;
+ 	}
+ #endif
++#ifdef CONFIG_FSL_FASTBOOT
+ 	rx_process_erase(cmd, response);
++#elif defined(CONFIG_FASTBOOT_FLASH_MMC_DEV)
++	fb_mmc_erase(cmd);
++#else
++	fastboot_fail("no flash device defined");
++#endif
+ 	fastboot_tx_write_str(response);
+ }
+ #endif
+-- 
+2.56.1
+

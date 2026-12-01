@@ -1,0 +1,56 @@
+From af5e355bc94bea39ce45b777e745ea7ffe30da51 Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Tue, 1 Dec 2026 16:44:17 +0100
+Subject: [PATCH] dbc: enable USB Fastboot flashing on eMMC
+
+Enable USB Fastboot on the DBC (i.MX6DL, eMMC on MMC device 2):
+
+  * CONFIG_FASTBOOT_BUF_ADDR=0x12000000, CONFIG_FASTBOOT_BUF_SIZE=0x10000000
+    (256 MiB download buffer well below U-Boot relocation).
+  * CONFIG_FASTBOOT_FLASH_MMC_DEV=2 matching MENDER_UBOOT_STORAGE_DEVICE.
+  * CONFIG_SERIAL_TAG + PRODUCT_NAME/VARIANT_NAME='scootie-dbc' so
+    fastboot devices / getvar product identify the board cleanly.
+
+Upstream-Status: Inappropriate [board policy]
+---
+ configs/mx6solosabresd_defconfig | 8 ++++++++
+ include/configs/mx6sabresd.h     | 4 ++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/configs/mx6solosabresd_defconfig b/configs/mx6solosabresd_defconfig
+index 1c6e66b..9564449 100644
+--- a/configs/mx6solosabresd_defconfig
++++ b/configs/mx6solosabresd_defconfig
+@@ -38,6 +38,14 @@ CONFIG_USB_GADGET_DOWNLOAD=y
+ CONFIG_G_DNL_MANUFACTURER="FSL"
+ CONFIG_G_DNL_VENDOR_NUM=0x0525
+ CONFIG_G_DNL_PRODUCT_NUM=0xa4a5
++CONFIG_FASTBOOT=y
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_CMD_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x12000000
++CONFIG_FASTBOOT_BUF_SIZE=0x10000000
++CONFIG_FASTBOOT_USB_DEV=0
++CONFIG_FASTBOOT_FLASH=y
++CONFIG_FASTBOOT_FLASH_MMC_DEV=2
+ # CONFIG_VIDEO_SW_CURSOR is not set
+ # CONFIG_OF_LIBFDT=y
+ 
+diff --git a/include/configs/mx6sabresd.h b/include/configs/mx6sabresd.h
+index f603740..b0012eb 100644
+--- a/include/configs/mx6sabresd.h
++++ b/include/configs/mx6sabresd.h
+@@ -89,6 +89,10 @@
+ #define CONFIG_USB_MAX_CONTROLLER_COUNT	1 /* Enabled USB controller number */
+ #endif
+ 
++#define CONFIG_SERIAL_TAG
++#define PRODUCT_NAME "scootie-dbc"
++#define VARIANT_NAME "scootie-dbc"
++
+ /*#define CONFIG_SPLASH_SCREEN*/
+ /*#define CONFIG_MXC_EPDC*/
+ 
+-- 
+2.56.1
+
