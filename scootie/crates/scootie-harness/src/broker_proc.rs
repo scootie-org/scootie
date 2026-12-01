@@ -139,7 +139,14 @@ impl BrokerProc {
         let end = Instant::now() + deadline;
         loop {
             match Client::connect(&self.socket) {
-                Ok(c) => return Ok(c),
+                Ok(mut c) => {
+                    // Harness scenarios run under heavy parallel `cargo test`
+                    // disk/CPU contention on CI runners, where a broker
+                    // settings `fsync()` can briefly exceed the 250 ms
+                    // production default.
+                    c.set_io_timeout(Duration::from_secs(2));
+                    return Ok(c);
+                }
                 Err(e) => {
                     if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
                         return Err(format!(
