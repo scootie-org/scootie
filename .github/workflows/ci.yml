@@ -235,14 +235,18 @@ jobs:
 
       - name: Build DBC and MDB images and package artifacts
         env:
-          SCOOTIE_CACHE_DIR: ${{ vars.SCOOTIE_CACHE_DIR || '/var/cache/scootie' }}
+          SCOOTIE_CACHE_DIR: ${{ vars.SCOOTIE_CACHE_DIR }}
         run: |
           rm -rf ci-out
+          CACHE_ARGS=()
+          if [[ -n "${SCOOTIE_CACHE_DIR:-}" ]]; then
+            CACHE_ARGS+=(--cache-dir "${SCOOTIE_CACHE_DIR}")
+          fi
           ./tools/ci-build.sh \
             --version "${{ needs.prepare.outputs.version }}" \
             --channel "${{ needs.prepare.outputs.channel }}" \
             --boards "${{ needs.prepare.outputs.boards }}" \
-            --cache-dir "${SCOOTIE_CACHE_DIR}" \
+            "${CACHE_ARGS[@]}" \
             --out ci-out
 
       - name: Upload build artifacts

@@ -7,21 +7,33 @@
 # Runs kas inside ghcr.io/siemens/kas/kas:5.5 sequentially (one board at a time
 # so a single build host never OOMs from parallel bitbake servers). Persistent
 # Yocto caches (downloads, sstate-cache, hashserve, upstream layers, and
-# per-board build dirs) live under --cache-dir (default: $SCOOTIE_CACHE_DIR or
-# /var/cache/scootie), while this checkout's `meta-scootie/` and `scootie/` are
-# bind-mounted directly into `/work/sources/` so the image always compiles the
-# exact branch/commit checked out by CI.
+# per-board build dirs) live under --cache-dir (default: $SCOOTIE_CACHE_DIR,
+# /var/cache/scootie if writable, or ${XDG_CACHE_HOME:-$HOME/.cache}/scootie),
+# while this checkout's `meta-scootie/` and `scootie/` are bind-mounted
+# directly into `/work/sources/` so the image always compiles the exact
+# branch/commit checked out by CI.
 set -euo pipefail
 
 KAS_IMAGE=${KAS_IMAGE:-ghcr.io/siemens/kas/kas:5.5}
 PUBLISH_IMAGE=${PUBLISH_IMAGE:-scootie-publish-tools:trixie}
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+resolve_default_cache_dir() {
+    if [[ -n "${SCOOTIE_CACHE_DIR:-}" ]]; then
+        printf '%s\n' "$SCOOTIE_CACHE_DIR"
+    elif [[ -d /var/cache/scootie && -w /var/cache/scootie ]] \
+        || [[ ! -e /var/cache/scootie && -w /var/cache ]]; then
+        printf '%s\n' "/var/cache/scootie"
+    else
+        printf '%s\n' "${XDG_CACHE_HOME:-${HOME}/.cache}/scootie"
+    fi
+}
+
 VERSION=""
 CHANNEL="nightly"
 OUT_DIR=""
 BOARDS_ARG="both"
-CACHE_DIR="${SCOOTIE_CACHE_DIR:-/var/cache/scootie}"
+CACHE_DIR="$(resolve_default_cache_dir)"
 DRY=0
 
 die() { echo "ci-build: error: $*" >&2; exit 1; }
@@ -67,13 +79,15 @@ fi
 
 command -v docker >/dev/null 2>&1 || die "docker is required on the self-hosted runner"
 
+say "using cache directory: $CACHE_DIR"
 mkdir -p \
     "$CACHE_DIR/downloads" \
     "$CACHE_DIR/sstate-cache" \
     "$CACHE_DIR/hashserve" \
     "$CACHE_DIR/sources/meta-scootie" \
     "$CACHE_DIR/sources/scootie" \
-    "$CACHE_DIR/logs"
+    "$CACHE_DIR/logs" \
+    || die "cannot create cache subdirectories under $CACHE_DIR (check permissions or set SCOOTIE_CACHE_DIR)"
 CACHE_DIR=$(cd "$CACHE_DIR" && pwd)
 
 # A stale sources/poky checkout breaks wrynose's split bitbake/oe-core layout
