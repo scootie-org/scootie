@@ -1,0 +1,43 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] cpp: gate the example applications behind MLN_SLINT_BUILD_EXAMPLES
+
+The device needs exactly one thing out of this tree: the `mbgl-slint` static
+library that `scootie-map` links. The example executables (`maplibre-slint-example`,
+`headless-dump`, and the zero-copy `maplibre-slint-gl`) are host demos, and the
+GL one does not even compile against the pre-ES3 pin:
+
+    cpp/src/slint_gl_backend.hpp:105: error: 'TaggedScheduler' in namespace 'mbgl' does not name a type
+    cpp/src/slint_map_gl.hpp:100: error: 'void SlintMapGL::onDidFinishRenderingFrame(
+        const mbgl::MapObserver::RenderFrameStatus&)' marked 'override', but does not override
+
+`mbgl::TaggedScheduler` is part of the newer actor/scheduler API that the
+`b50faeb9` (GL2 backport) line predates — adapting it is unnecessary for a demo
+the image never ships. Build the library, not the demos.
+
+Set `-DMLN_SLINT_BUILD_EXAMPLES=ON` to get the old behaviour back.
+
+Upstream-Status: Inappropriate [downstream packaging]
+---
+ cpp/CMakeLists.txt | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/cpp/CMakeLists.txt b/cpp/CMakeLists.txt
+--- a/cpp/CMakeLists.txt
++++ b/cpp/CMakeLists.txt
+@@ -61,6 +61,8 @@
+     endif()
+ endif()
+ 
++if(MLN_SLINT_BUILD_EXAMPLES)
++
+ # --- Reference application (headless backend) ---
+ add_executable(maplibre-slint-example main.cpp)
+ 
+@@ -152,5 +152,7 @@
+         target_link_libraries(maplibre-slint-gl PRIVATE EGL)
+     endif()
+ else()
+     message(STATUS "maplibre-slint-gl: skipped (requires MLN_WITH_OPENGL on Linux)")
+ endif()
++
++endif()

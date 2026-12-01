@@ -1,0 +1,392 @@
+// About screen — Scootie firmware hero lockup, grouped version & open-source
+// cards, smooth scroll indicator, and unified BrakeFooter.
+
+import { DesignTokens as T } from "design/tokens.slint";
+import { BrakeFooter, DesignCard, StatusPill } from "design/chrome.slint";
+
+export struct VersionRow {
+    label: string,
+    value: string,
+}
+
+export global About {
+    in property <[VersionRow]> version-rows: [];
+    in property <length> scroll-offset: 0px;
+}
+
+component LicenseRow inherits Rectangle {
+    in property <string> name: "";
+    in property <string> license: "";
+    in property <bool> divider: true;
+
+    width: 100%;
+    height: 32px;
+    background: transparent;
+
+    Text {
+        x: 14px;
+        y: 0px;
+        width: parent.width - 140px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.name;
+        color: T.text-primary;
+        font-family: "Roboto";
+        font-size: 14px;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 14px - self.width;
+        y: 6px;
+        height: 20px;
+        width: lic-txt.preferred-width + 14px;
+        border-radius: 10px;
+        background: T.panel-elevated;
+        border-width: 1px;
+        border-color: T.panel-border;
+
+        lic-txt := Text {
+            x: 7px;
+            y: 0px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.license;
+            color: T.text-secondary;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 11px;
+        }
+    }
+
+    Rectangle {
+        visible: root.divider;
+        x: 14px;
+        y: parent.height - 1px;
+        width: parent.width - 28px;
+        height: 1px;
+        background: T.divider;
+        opacity: 0.7;
+    }
+}
+
+export component AboutScreen inherits Rectangle {
+    background: T.background;
+    width: 100%;
+    height: 100%;
+
+    private property <length> viewport-h: root.height - footer.height;
+    private property <length> content-h: max(viewport-h, scroller.preferred-height + 24px);
+    private property <length> max-scroll: max(1px, content-h - viewport-h);
+    private property <float> scroll-frac: clamp(About.scroll-offset / max-scroll, 0.0, 1.0);
+    private property <length> track-h: viewport-h - 28px;
+    private property <length> thumb-h: max(36px, track-h * (viewport-h / content-h));
+
+    // Clipped scrollable viewport above the unified BrakeFooter.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.viewport-h;
+        clip: true;
+        background: transparent;
+
+        scroller := VerticalLayout {
+            x: 16px;
+            y: 14px - About.scroll-offset;
+            animate y { duration: 180ms; easing: ease-out; }
+            width: parent.width - 36px;
+            height: self.preferred-height;
+            spacing: 12px;
+
+            // Hero lockup card.
+            DesignCard {
+                width: parent.width;
+                height: hero-col.preferred-height + 34px;
+                border-radius: 16px;
+
+                // Subtle top accent bar.
+                Rectangle {
+                    x: (parent.width - 64px) / 2;
+                    y: 0px;
+                    width: 64px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: T.accent-ui;
+                }
+
+                hero-col := VerticalLayout {
+                    x: 20px;
+                    y: 18px;
+                    width: parent.width - 40px;
+                    height: self.preferred-height;
+                    spacing: 8px;
+
+                    Text {
+                        width: parent.width;
+                        horizontal-alignment: center;
+                        text: "SCOOTIE";
+                        font-family: "Roboto Light";
+                        font-size: 34px;
+                        font-weight: 300;
+                        letter-spacing: 8px;
+                        color: T.text-primary;
+                    }
+
+                    Rectangle {
+                        width: parent.width;
+                        height: 2px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: (parent.width - 44px) / 2;
+                            y: 0px;
+                            width: 44px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: T.accent-ui;
+                        }
+                    }
+
+                    Text {
+                        width: parent.width;
+                        horizontal-alignment: center;
+                        text: "Open Source Firmware for unu Scooter Pro";
+                        color: T.text-secondary;
+                        font-family: "Roboto";
+                        font-size: 13.5px;
+                    }
+
+                    Rectangle {
+                        width: parent.width;
+                        height: 24px;
+                        background: transparent;
+
+                        StatusPill {
+                            x: (parent.width - self.width) / 2;
+                            y: 0px;
+                            label: "SCOOTIE.ORG";
+                            tone: "accent";
+                            show-dot: false;
+                        }
+                    }
+
+                    Text {
+                        width: parent.width;
+                        horizontal-alignment: center;
+                        text: "MIT License  ·  © 2025–2026 Scootie contributors";
+                        color: T.text-muted;
+                        font-family: "Roboto";
+                        font-size: 11.5px;
+                    }
+                }
+            }
+
+            // Live firmware versions card.
+            if About.version-rows.length > 0: DesignCard {
+                width: parent.width;
+                height: 28px + About.version-rows.length * 30px + 4px;
+                border-radius: 14px;
+
+                HorizontalLayout {
+                    x: 14px;
+                    y: 0px;
+                    height: 27px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        y: 11px;
+                        border-radius: 2.5px;
+                        background: T.accent-ui;
+                    }
+                    Text {
+                        vertical-alignment: center;
+                        text: "FIRMWARE";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 10px;
+                        letter-spacing: 1.4px;
+                        color: T.accent-ui;
+                    }
+                }
+
+                Rectangle {
+                    x: 14px;
+                    y: 27px;
+                    width: parent.width - 28px;
+                    height: 1px;
+                    background: T.divider;
+                }
+
+                for vr[i] in About.version-rows: Rectangle {
+                    x: 0px;
+                    y: 28px + i * 30px;
+                    width: parent.width;
+                    height: 30px;
+                    background: transparent;
+
+                    Text {
+                        x: 14px;
+                        y: 0px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: vr.label;
+                        color: T.text-secondary;
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 13.5px;
+                    }
+
+                    Text {
+                        x: 110px;
+                        y: 0px;
+                        width: parent.width - 124px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        text: vr.value;
+                        color: T.text-primary;
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 13.5px;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        visible: i + 1 < About.version-rows.length;
+                        x: 14px;
+                        y: parent.height - 1px;
+                        width: parent.width - 28px;
+                        height: 1px;
+                        background: T.divider;
+                        opacity: 0.7;
+                    }
+                }
+            }
+
+            // Architecture card.
+            DesignCard {
+                width: parent.width;
+                height: info-col.preferred-height + 24px;
+                border-radius: 14px;
+
+                info-col := VerticalLayout {
+                    x: 14px;
+                    y: 12px;
+                    width: parent.width - 28px;
+                    height: self.preferred-height;
+                    spacing: 6px;
+
+                    Text {
+                        text: "ARCHITECTURE";
+                        color: T.accent-ui;
+                        font-family: "Roboto Medium";
+                        font-size: 10px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                    }
+                    Text {
+                        width: parent.width;
+                        wrap: word-wrap;
+                        text: "Built in Rust and Slint for fast boot, offline vector navigation, and local-first scooter control.";
+                        color: T.text-body;
+                        font-family: "Roboto";
+                        font-size: 13.5px;
+                        line-height-factor: 1.35;
+                    }
+                }
+            }
+
+            // Open source licenses card.
+            DesignCard {
+                width: parent.width;
+                height: 28px + 8 * 32px + 4px;
+                border-radius: 14px;
+
+                HorizontalLayout {
+                    x: 14px;
+                    y: 0px;
+                    height: 27px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        y: 11px;
+                        border-radius: 2.5px;
+                        background: T.accent-ui;
+                    }
+                    Text {
+                        vertical-alignment: center;
+                        text: "OPEN SOURCE COMPONENTS";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 10px;
+                        letter-spacing: 1.4px;
+                        color: T.accent-ui;
+                    }
+                }
+
+                Rectangle {
+                    x: 14px;
+                    y: 27px;
+                    width: parent.width - 28px;
+                    height: 1px;
+                    background: T.divider;
+                }
+
+                VerticalLayout {
+                    x: 0px;
+                    y: 28px;
+                    width: parent.width;
+                    height: 8 * 32px;
+                    spacing: 0px;
+
+                    LicenseRow { name: "Slint"; license: "GPL-3.0"; }
+                    LicenseRow { name: "MapLibre Native"; license: "BSD-2-Clause"; }
+                    LicenseRow { name: "Valhalla"; license: "MIT"; }
+                    LicenseRow { name: "Cap'n Proto"; license: "MIT"; }
+                    LicenseRow { name: "OpenStreetMap"; license: "ODbL-1.0"; }
+                    LicenseRow { name: "VersaTiles"; license: "CC0-1.0"; }
+                    LicenseRow { name: "Roboto"; license: "Apache-2.0"; }
+                    LicenseRow { name: "Material Symbols"; license: "Apache-2.0"; divider: false; }
+                }
+            }
+
+            Rectangle { height: 10px; background: transparent; }
+        }
+
+        // Smooth scroll indicator bar on the right edge.
+        Rectangle {
+            x: parent.width - 9px;
+            y: 14px;
+            width: 3px;
+            height: root.track-h;
+            border-radius: 1.5px;
+            background: T.divider;
+
+            Rectangle {
+                x: 0px;
+                y: (root.track-h - root.thumb-h) * root.scroll-frac;
+                animate y { duration: 180ms; easing: ease-out; }
+                width: 3px;
+                height: root.thumb-h;
+                border-radius: 1.5px;
+                background: T.accent-ui;
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-tap: "Scroll";
+        left-hold: "Back";
+        right-tap: "Back";
+    }
+}

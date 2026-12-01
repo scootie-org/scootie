@@ -1,0 +1,5 @@
+#!/bin/sh
+# pppd's link-up hook: the backup routes (LNK-03). All the thinking is in
+# `scootie-link link-route`; pppd passes the link's parameters in the environment
+# and positionally, and the entry point accepts either.
+exec /usr/bin/scootie-link link-route up "$@"

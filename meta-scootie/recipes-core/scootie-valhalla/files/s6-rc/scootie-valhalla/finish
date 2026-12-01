@@ -1,0 +1,34 @@
+#!/bin/sh
+# scootie-valhalla's finish — the restart policy, and the only place the two
+# failure paths are told apart.
+#
+# s6-supervise runs this after every ./run exit, with $1 = run's exit code (256
+# if it was signalled), $2 = the signal number or undefined, $3 = the service
+# directory (s6-supervise(8), s6 2.15.1.0 — the version in the image).
+#
+#   * TILES ABSENT. ./run saw no /data/valhalla/tiles.tar, wrote one log line
+#     and left /run/scootie/valhalla-gated behind. This is s6's documented
+#     "permanent failure to start": exiting 125 makes s6-supervise behave as if
+#     `s6-svc -O` had been called — it sets the service down and does not
+#     restart it, while the supervisor itself stays alive (it does not exit, so
+#     s6-svscan has nothing to respawn). No loop.
+#   * GENUINE CRASH. No marker: the daemon died on its own. Wait 5 s and exit 0, which
+#     makes s6-supervise spawn ./run again. A deliberate stop (s6-svc -d sends
+#     SIGTERM) is not a crash, so when $2 is 15 the delay is skipped and the
+#     stop completes immediately.
+#
+# The marker is removed as it is consumed, so a later `s6-rc` up transition
+# (after the tiles have been provisioned, usually on the next boot) starts from
+# a clean state.
+#
+# timeout-finish (10000, in this directory) is larger than the 5 s delay: the
+# default 5 s would race the sleep and SIGKILL finish before it exited 0.
+if [ -e /run/scootie/valhalla-gated ]; then
+    rm -f /run/scootie/valhalla-gated
+    exit 125
+fi
+if [ "$2" = 15 ]; then
+    exit 0
+fi
+sleep 5
+exit 0

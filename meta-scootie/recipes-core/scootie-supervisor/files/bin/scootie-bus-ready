@@ -1,0 +1,47 @@
+#!/bin/sh
+# scootie-bus-ready — wait until the broker is *listening*, for the s6-rc oneshot
+# `scootie-bus-ready` (whose `up` is a two-line execline wrapper; s6-rc compiles
+# `up` as execline, so the shell logic has to live in an installed helper).
+#
+# Why a barrier at all: s6-rc marks a longrun "up"
+# as soon as its `run` is spawned, but scootie-bus seeds the settings store and
+# only then binds /run/scootie/bus.sock. Every bus client depends on this
+# oneshot, not on scootie-bus alone, so a client can never start against a
+# broker that is not listening yet.
+#
+# The test is a *listening* Unix socket, not the path: a stale socket file left
+# by a crashed broker satisfies `test -S`, while /proc/net/unix only lists a
+# socket that a live process has bound. A peer connection appears there too, so
+# "a line for this path" means "the broker is listening".
+#
+# Bounded: the broker is non-fatal on a bad settings file, so a wait that never
+# ends means a real startup failure, not a slow one. After ~20 s this exits 1,
+# and s6-rc reports the client set as not started instead of hanging silently.
+#
+# SCOOTIE_BUS_SOCKET / SCOOTIE_BUS_READY_TRIES are overrides for the standalone
+# test only (tools/check-s6-fragments.sh --self-test); the board uses the
+# defaults.
+set -u
+sock=${SCOOTIE_BUS_SOCKET:-/run/scootie/bus.sock}
+tries=${SCOOTIE_BUS_READY_TRIES:-20}
+# Poll ten times a second where busybox sleep takes fractions (it does on this
+# image), so the usual wait is one or two ticks instead of a whole second; fall
+# back to one-second ticks on a busybox that only takes integers. Either way the
+# bound is `tries` seconds.
+if sleep 0.1 2>/dev/null; then
+    step=0.1
+    n=$((tries * 10))
+else
+    step=1
+    n=$tries
+fi
+i=0
+while [ "$i" -lt "$n" ]; do
+    if grep -q " $sock$" /proc/net/unix 2>/dev/null; then
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep "$step"
+done
+echo "scootie-bus-ready: $sock was not listening after $tries s; bus clients must not start" >&2
+exit 1

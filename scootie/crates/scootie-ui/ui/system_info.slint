@@ -1,0 +1,371 @@
+// System Information — 4-page automotive diagnostic telemetry summary
+// (Components, Connectivity, Batteries, Maps), unified to `design/tokens.slint`
+// and `design/chrome.slint`.
+
+import { DesignTokens as T } from "design/tokens.slint";
+import { BrakeFooter, DesignCard, StatusPill } from "design/chrome.slint";
+
+export struct InfoRow {
+    label: string,
+    value: string,
+    has-icon: bool,
+    before: string,
+    after: string,
+    // Material Symbols glyph between `before` and `after`:
+    // 0 none, 1 `autorenew`, 2 `battery_alert`.
+    icon-code: int,
+}
+
+export global SystemInfo {
+    // 0 Components, 1 Connectivity, 2 Batteries, 3 Maps.
+    in property <int> page: 0;
+
+    in property <[InfoRow]> mdb: [];
+    in property <[InfoRow]> dbc: [];
+    in property <[InfoRow]> nrf: [];
+    in property <[InfoRow]> ecu: [];
+
+    in property <[InfoRow]> bluetooth: [];
+    in property <[InfoRow]> identity: [];
+    in property <[InfoRow]> network: [];
+
+    in property <[InfoRow]> battery0: [];
+    in property <[InfoRow]> battery1: [];
+    in property <[InfoRow]> cbb: [];
+    in property <[InfoRow]> aux: [];
+
+    in property <[InfoRow]> region: [];
+    in property <[InfoRow]> display: [];
+    in property <[InfoRow]> routing: [];
+}
+
+component InfoSection inherits DesignCard {
+    in property <string> title: "";
+    in property <[InfoRow]> rows: [];
+
+    width: 100%;
+    height: 20px + rows.length * 18.5px + 3px;
+    border-radius: 11px;
+
+    // Section micro-header inside the card.
+    HorizontalLayout {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: 19px;
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            y: 7px;
+            border-radius: 2.5px;
+            background: T.accent-ui;
+        }
+        Text {
+            vertical-alignment: center;
+            text: root.title;
+            color: T.accent-ui;
+            font-family: "Roboto Medium";
+            font-size: 9.5px;
+            font-weight: 500;
+            letter-spacing: 1.3px;
+        }
+    }
+
+    Rectangle {
+        x: 12px;
+        y: 19px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: T.divider;
+    }
+
+    for r[i] in rows: Rectangle {
+        x: 0px;
+        y: 20px + i * 18.5px;
+        width: parent.width;
+        height: 18.5px;
+        background: transparent;
+
+        private property <bool> ok-val:
+            r.value == "Connected" || r.value == "connected"
+            || r.value == "home" || r.value == "present"
+            || r.value == "Installed" || r.value == "ready"
+            || r.value == "OK";
+        private property <bool> warn-val:
+            r.value == "Disconnected" || r.value == "disconnected"
+            || r.value == "Missing" || r.value == "absent"
+            || r.value == "Not installed" || r.value == "error";
+        private property <color> val-ink:
+            ok-val ? T.ok : warn-val ? T.warn : T.text-primary;
+
+        Text {
+            x: 12px;
+            y: 0px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: r.label;
+            color: T.text-secondary;
+            font-family: "Roboto";
+            font-size: 12.5px;
+        }
+
+        // Plain tabular right-aligned value (with semantic pill for status words).
+        if !r.has-icon && (ok-val || warn-val): Rectangle {
+            x: parent.width - 12px - self.width;
+            y: 2px;
+            height: 16px;
+            width: badge-txt.preferred-width + 12px;
+            border-radius: 8px;
+            background: ok-val ? T.ok-soft : T.warn-soft;
+            border-width: 1px;
+            border-color: ok-val ? T.ok-border : T.warn-border;
+
+            badge-txt := Text {
+                x: 6px;
+                y: 0px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: r.value;
+                color: val-ink;
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 11px;
+                letter-spacing: 0.3px;
+            }
+        }
+
+        if !r.has-icon && !ok-val && !warn-val: Text {
+            x: 130px;
+            y: 0px;
+            width: parent.width - 142px;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: r.value;
+            color: T.text-primary;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 12.5px;
+            overflow: elide;
+        }
+
+        // Segmented value: text runs with a Material Symbols glyph between them.
+        if r.has-icon: HorizontalLayout {
+            x: parent.width - self.preferred-width - 12px;
+            width: self.preferred-width;
+            y: 0px;
+            height: parent.height;
+            spacing: 3px;
+            alignment: start;
+
+            Text {
+                vertical-alignment: center;
+                text: r.before;
+                color: T.text-primary;
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 12.5px;
+            }
+            Text {
+                vertical-alignment: center;
+                text: r.icon-code == 1 ? "\u{e863}" : r.icon-code == 2 ? "\u{e19c}" : "";
+                color: r.icon-code == 2 ? T.warn : T.accent-ui;
+                font-family: "Material Symbols Outlined";
+                font-size: 14px;
+            }
+            Text {
+                vertical-alignment: center;
+                text: r.after;
+                color: T.text-primary;
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 12.5px;
+            }
+        }
+
+        Rectangle {
+            visible: i + 1 < root.rows.length;
+            x: 12px;
+            y: parent.height - 1px;
+            width: parent.width - 24px;
+            height: 1px;
+            background: T.divider;
+            opacity: 0.65;
+        }
+    }
+}
+
+export component SystemInfoScreen inherits Rectangle {
+    in property <int> page: SystemInfo.page;
+
+    private property <string> page-title:
+        page == 1 ? "Connectivity"
+        : page == 2 ? "Batteries"
+        : page == 3 ? "Maps"
+        : "Components";
+
+    private property <bool> has-page-content:
+        page == 0 ? (SystemInfo.mdb.length > 0 || SystemInfo.dbc.length > 0 || SystemInfo.nrf.length > 0 || SystemInfo.ecu.length > 0)
+        : page == 1 ? (SystemInfo.bluetooth.length > 0 || SystemInfo.identity.length > 0 || SystemInfo.network.length > 0)
+        : page == 2 ? (SystemInfo.battery0.length > 0 || SystemInfo.battery1.length > 0 || SystemInfo.cbb.length > 0 || SystemInfo.aux.length > 0)
+        : (SystemInfo.region.length > 0 || SystemInfo.display.length > 0 || SystemInfo.routing.length > 0);
+
+    background: T.background;
+    width: 100%;
+    height: 100%;
+
+    // Header: eyebrow + page title left, segmented 4-page indicator right.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 54px;
+        background: T.background;
+
+        Text {
+            x: 20px;
+            y: 8px;
+            height: 13px;
+            text: "SYSTEM INFO";
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 10px;
+            letter-spacing: 1.4px;
+            color: T.accent-ui;
+        }
+
+        Text {
+            x: 20px;
+            y: 22px;
+            height: 28px;
+            vertical-alignment: center;
+            text: root.page-title;
+            color: T.text-primary;
+            font-family: "Roboto Light";
+            font-size: 22px;
+            font-weight: 300;
+        }
+
+        // Segmented page dot strip + counter.
+        HorizontalLayout {
+            x: parent.width - self.preferred-width - 20px;
+            y: 20px;
+            height: 18px;
+            width: self.preferred-width;
+            spacing: 6px;
+            alignment: center;
+
+            for idx in [0, 1, 2, 3]: Rectangle {
+                width: idx == root.page ? 18px : 6px;
+                height: 6px;
+                y: 6px;
+                border-radius: 3px;
+                background: idx == root.page ? T.accent-ui : T.divider;
+            }
+
+            Rectangle { width: 4px; height: 1px; background: transparent; }
+
+            Text {
+                vertical-alignment: center;
+                text: (root.page + 1) + " / 4";
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 11px;
+                letter-spacing: 0.8px;
+                color: T.text-secondary;
+            }
+        }
+
+        Rectangle {
+            x: 18px;
+            y: 53px;
+            width: parent.width - 36px;
+            height: 1px;
+            background: T.divider;
+        }
+    }
+
+    // Content viewport: clipped above the unified BrakeFooter.
+    Rectangle {
+        x: 0px;
+        y: 54px;
+        width: parent.width;
+        height: parent.height - 54px - footer.height;
+        clip: true;
+        background: transparent;
+
+        if root.has-page-content: VerticalLayout {
+            x: 16px;
+            y: 5px;
+            width: parent.width - 32px;
+            height: self.preferred-height;
+            spacing: 5px;
+
+            if root.page == 0 && SystemInfo.mdb.length > 0: InfoSection { title: "MDB"; rows: SystemInfo.mdb; }
+            if root.page == 0 && SystemInfo.dbc.length > 0: InfoSection { title: "DBC"; rows: SystemInfo.dbc; }
+            if root.page == 0 && SystemInfo.nrf.length > 0: InfoSection { title: "nRF"; rows: SystemInfo.nrf; }
+            if root.page == 0 && SystemInfo.ecu.length > 0: InfoSection { title: "ECU"; rows: SystemInfo.ecu; }
+
+            if root.page == 1 && SystemInfo.bluetooth.length > 0: InfoSection { title: "BLUETOOTH"; rows: SystemInfo.bluetooth; }
+            if root.page == 1 && SystemInfo.identity.length > 0: InfoSection { title: "SIM / MODEM IDENTITY"; rows: SystemInfo.identity; }
+            if root.page == 1 && SystemInfo.network.length > 0: InfoSection { title: "NETWORK"; rows: SystemInfo.network; }
+
+            if root.page == 2 && SystemInfo.battery0.length > 0: InfoSection { title: "BATTERY 1"; rows: SystemInfo.battery0; }
+            if root.page == 2 && SystemInfo.battery1.length > 0: InfoSection { title: "BATTERY 2"; rows: SystemInfo.battery1; }
+            if root.page == 2 && SystemInfo.cbb.length > 0: InfoSection { title: "CONNECTIVITY BATTERY"; rows: SystemInfo.cbb; }
+            if root.page == 2 && SystemInfo.aux.length > 0: InfoSection { title: "AUX BATTERY"; rows: SystemInfo.aux; }
+
+            if root.page == 3 && SystemInfo.region.length > 0: InfoSection { title: "REGION"; rows: SystemInfo.region; }
+            if root.page == 3 && SystemInfo.display.length > 0: InfoSection { title: "DISPLAY TILES"; rows: SystemInfo.display; }
+            if root.page == 3 && SystemInfo.routing.length > 0: InfoSection { title: "ROUTING TILES"; rows: SystemInfo.routing; }
+        }
+
+        if !root.has-page-content: DesignCard {
+            x: 32px;
+            y: (parent.height - 120px) / 2;
+            width: parent.width - 64px;
+            height: 120px;
+
+            VerticalLayout {
+                x: 20px;
+                y: (parent.height - self.preferred-height) / 2;
+                width: parent.width - 40px;
+                height: self.preferred-height;
+                spacing: 10px;
+
+                Rectangle {
+                    width: parent.width;
+                    height: 24px;
+                    background: transparent;
+
+                    StatusPill {
+                        x: (parent.width - self.width) / 2;
+                        y: 0px;
+                        label: "NO DATA";
+                        tone: "neutral";
+                    }
+                }
+                Text {
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    text: "No telemetry reported for " + root.page-title;
+                    font-family: "Roboto";
+                    font-size: 14px;
+                    color: T.text-secondary;
+                }
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-tap: "Next page";
+        left-hold: "Back";
+        right-tap: "Back";
+    }
+}

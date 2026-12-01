@@ -1,0 +1,22 @@
+[package]
+name = "scootie-modem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-modem — cellular modem manager over ModemManager D-Bus and host networking"
+
+[lib]
+name = "scootie_modem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-modem"
+path = "src/bin/scootie-modem.rs"
+
+[dependencies]
+scootie-bus = { workspace = true }
+log = { workspace = true }
+scootie-log = { workspace = true }
+libc.workspace = true
+serde_json.workspace = true
+dbus = "0.9"

@@ -1,0 +1,85 @@
+scootie: load the DBC's ramdisk in mender's bootcmd, and fail loudly if a load fails
+
+mender's CONFIG_MENDER_BOOTCOMMAND boots the kernel with "-" where the initrd
+belongs, so an initramfs would never be handed to the kernel and `/init`
+would never run. The added load is derived
+from mender's own variables: the ramdisk is read from /boot inside the selected
+rootfs slot, `${mender_uboot_root}`, exactly like the kernel and the DTB, and
+mender_ramdisk_name comes from mender_setup (MENDER_UBOOT_PRE_SETUP_COMMANDS) as
+mender_kernel_name comes from MENDER_KERNEL_NAME. So the slot artefact carries
+the ramdisk and mender updates it with the rest of the slot, rollback included;
+nothing the boot needs is left outside the A/B pair. A board that leaves
+mender_ramdisk_name empty keeps mender's "-" — unchanged behaviour.
+
+The same patch guards every load in the bootcmd — the DTB, the kernel and the
+ramdisk. U-Boot's `load` does not abort a `run` script, so a missing
+/boot/zImage, DTB or ramdisk.cpio would otherwise fall through to `bootz` on
+stale memory: a hang or a garbage boot with nothing on the console to explain it,
+which is exactly the failure a hardware bring-up cannot afford to leave
+ambiguous. Each load records its failure in `mender_load_failed` (U-Boot's hush
+expansion of `$?` — common/cli_hush.c get_dollar_var('?')), and the bootcmd then
+prints one distinguishing line and skips `bootz`, so the board stops at the
+U-Boot prompt instead of booting garbage. `mender_try_to_recover` still runs, so
+a pending update still rolls back.
+
+Only the non-UBI (mmc) load macros are guarded: these boards boot from mmc, and
+with `mender_load_failed` never set the UBI path reduces to mender's default
+unconditional bootz.
+
+Upstream-Status: Inappropriate [scootie-specific boot form]
+
+--- a/include/env_mender.h
++++ b/include/env_mender.h
+@@ -138,17 +138,50 @@
+ # define MENDER_BOOTARGS                                                \
+     "setenv bootargs root=${mender_kernel_root} ${bootargs}; "
+ # define MENDER_LOAD_KERNEL_AND_FDT                                     \
++    "setenv mender_load_failed; "                                       \
+     "if test \"${fdt_addr_r}\" != \"\"; then "                          \
+     "load ${mender_uboot_root} ${fdt_addr_r} /boot/${mender_dtb_name}; " \
++    "if test $? -ne 0; then setenv mender_load_failed dtb; fi; "        \
+     "fi; "                                                              \
+-    "load ${mender_uboot_root} ${kernel_addr_r} /boot/${mender_kernel_name}; "
++    "load ${mender_uboot_root} ${kernel_addr_r} /boot/${mender_kernel_name}; " \
++    "if test $? -ne 0; then setenv mender_load_failed kernel; fi; "
+ #endif
+ 
++/* scootie: the DBC's OS and UI run from an initramfs under the selected
++ * slot's /boot (initramfs + squashfs boot), so the kernel has to be
++ * handed one. `mender_ramdisk_name` is set by mender_setup from
++ * MENDER_UBOOT_PRE_SETUP_COMMANDS and is empty on a board without a ramdisk, in
++ * which case this reduces to mender's own "-" (no initrd). The load is last so
++ * that ${filesize} is the ramdisk's size, and mender_uboot_root is the slot
++ * the kernel and DTB come from — so one slot artefact carries all three and
++ * mender updates the ramdisk with the rest of the slot, rollback included.
++ *
++ * Every load above and here also records its failure in mender_load_failed:
++ * `load` does not abort a `run` script, so without this a missing /boot/zImage,
++ * DTB or ramdisk.cpio reaches bootz on whatever the address happened to hold,
++ * and the board hangs or boots stale memory with nothing on the console to say
++ * why. The decision in CONFIG_MENDER_BOOTCOMMAND then prints one distinguishing
++ * line and does not boot, which ends bootcmd and leaves the board at the U-Boot
++ * prompt (mender_try_to_recover still runs, so a pending update still rolls
++ * back).
++ */
++#define MENDER_LOAD_RAMDISK_AND_INITRD_ARG                              \
++    "if test \"${mender_ramdisk_name}\" != \"\"; then "                 \
++    "load ${mender_uboot_root} ${ramdisk_addr_r} /boot/${mender_ramdisk_name}; " \
++    "if test $? -ne 0; then setenv mender_load_failed ramdisk; setenv mender_ramdisk_arg -; " \
++    "else setenv mender_ramdisk_arg ${ramdisk_addr_r}:${filesize}; fi; " \
++    "else "                                                             \
++    "setenv mender_ramdisk_arg -; "                                     \
++    "fi; "
+ #define CONFIG_MENDER_BOOTCOMMAND                                       \
+     "run mender_setup; "                                                \
+     MENDER_BOOTARGS                                                     \
+     MENDER_LOAD_KERNEL_AND_FDT                                          \
+-    "${mender_boot_kernel_type} ${kernel_addr_r} - ${fdt_addr_r}; "     \
++    MENDER_LOAD_RAMDISK_AND_INITRD_ARG                                  \
++    "if test \"${mender_load_failed}\" != \"\"; then "                  \
++    "echo \"scootie: NOT booting: ${mender_load_failed} did not load (slot ${mender_boot_part})\"; " \
++    "else ${mender_boot_kernel_type} ${kernel_addr_r} ${mender_ramdisk_arg} ${fdt_addr_r}; " \
++    "fi; "                                                              \
+     "run mender_try_to_recover"
+ 
+ #endif /* !MENDER_AUTO_PROBING */

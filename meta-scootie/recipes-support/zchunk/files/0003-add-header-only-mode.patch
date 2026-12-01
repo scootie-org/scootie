@@ -1,0 +1,138 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] add --header-only and zck_get_header_bytes
+
+Producing a zchunk *index* for a slot needs the header and nothing else, but
+`zck` always writes the data stream: either zstd-compressed (minutes of CPU on
+the scootie MDB for bytes that are thrown away) or, with
+`--compression-format=none`, a scratch file the size of the slot. On the device
+the difference is visible as 100 s of wall clock against 51 s of CPU - the gap
+was that write - and writing a 256 MiB scratch into a small filesystem fails
+with ENOSPC mid-scan.
+
+With ZCK_NO_WRITE the data is never buffered or written; the header is still
+built by `zck_close`. `zck_get_header_bytes` exposes that finished header, and
+`--header-only` writes just it to the output file. Verified on a 256 MiB image:
+the 197,594 bytes written this way are byte-identical to the header of a full
+`zck` run of the same file.
+
+Upstream-Status: Pending
+
+---
+diff --git a/include/zck.h.in b/include/zck.h.in
+index 54dce02..d001b0e 100644
+--- a/include/zck.h.in
++++ b/include/zck.h.in
+@@ -244,6 +244,12 @@ char ZCK_PUBLIC_API *zck_get_data_digest(zckCtx *zck)
+ /* Get whether this context is pointing to a detached header */
+ bool ZCK_PUBLIC_API zck_is_detached_header(zckCtx *zck)
+     ZCK_WARN_UNUSED;
++/* Copy the finished header (lead + header) out of a write context.
++ * With ZCK_NO_WRITE nothing is written to the file descriptor, which is how a
++ * caller that only wants the index avoids writing the whole data stream; this
++ * returns the header that `zck_close` built. Pass buf = NULL to get its size.
++ * Returns the number of bytes copied (or the header size), -1 on error. */
++ssize_t ZCK_PUBLIC_API zck_get_header_bytes(zckCtx *zck, char *buf, size_t buf_size);
+ 
+ 
+ /*******************************************************************
+diff --git a/src/lib/header.c b/src/lib/header.c
+index 22d3541..71f0048 100644
+--- a/src/lib/header.c
++++ b/src/lib/header.c
+@@ -470,6 +470,20 @@ bool header_create(zckCtx *zck) {
+     return true;
+ }
+ 
++ssize_t ZCK_PUBLIC_API zck_get_header_bytes(zckCtx *zck, char *buf, size_t buf_size) {
++    VALIDATE_INT(zck);
++
++    if (!zck->header || zck->header_size == 0) {
++        set_error(zck, "Header has not been built yet");
++        return -1;
++    }
++    if (!buf)
++        return (ssize_t) zck->header_size;
++    size_t copy = zck->header_size < buf_size ? zck->header_size : buf_size;
++    memcpy(buf, zck->header, copy);
++    return (ssize_t) copy;
++}
++
+ bool write_header(zckCtx *zck) {
+     VALIDATE_WRITE_BOOL(zck);
+ 
+diff --git a/src/zck.c b/src/zck.c
+index 6e95504..ede5fc3 100644
+--- a/src/zck.c
++++ b/src/zck.c
+@@ -61,6 +61,8 @@ static struct argp_option options[] = {
+      "Set hash type to one of sha256, sha512, sha512_128"},
+     {"uncompressed",       'u', 0,           0,
+      "Add extension in header for uncompressed data"},
++    {"header-only",        'H', 0,           0,
++     "Write only the header; the chunk data is neither written nor kept"},
+     {"version",            'V', 0,           0, "Show program version"},
+     {"compression-format", 200,   "none/zstd", 0,
+      "Set compression format for file (none/zstd) (default: zstd)", 1},
+@@ -75,6 +77,7 @@ struct arguments {
+   char *split_string;
+   bool manual_chunk;
+   char *output;
++  bool header_only;
+   char *dict;
+   char *compression_format;
+   bool exit;
+@@ -127,6 +130,9 @@ static error_t parse_opt (int key, char *arg, struct argp_state *state) {
+         case 'u':
+             arguments->uncompressed = true;
+             break;
++        case 'H':
++            arguments->header_only = true;
++            break;
+         case 200:
+             arguments->compression_format = arg;
+             break;
+@@ -240,6 +246,11 @@ int main (int argc, char *argv[]) {
+     if(zck == NULL) {
+         exit(1);
+     }
++    if(arguments.header_only &&
++       !zck_set_ioption(zck, ZCK_NO_WRITE, 1)) {
++        LOG_ERROR("Unable to disable writing data: %s", zck_get_error(zck));
++        exit(1);
++    }
+     if(!zck_init_write(zck, dst_fd)) {
+         LOG_ERROR("Unable to write to %s: %s", out_name,
+                 zck_get_error(zck));
+@@ -342,6 +353,32 @@ int main (int argc, char *argv[]) {
+         printf("%s", zck_get_error(zck));
+         exit(1);
+     }
++    if(arguments.header_only) {
++        /* The data stream was never written (ZCK_NO_WRITE): take the header the
++         * close just built and write that alone. */
++        ssize_t hdr_len = zck_get_header_bytes(zck, NULL, 0);
++        if(hdr_len <= 0) {
++            LOG_ERROR("Unable to read the header: %s", zck_get_error(zck));
++            exit(1);
++        }
++        char *hdr = malloc((size_t) hdr_len);
++        if(!hdr || zck_get_header_bytes(zck, hdr, (size_t) hdr_len) != hdr_len) {
++            LOG_ERROR("Unable to read the header");
++            free(hdr);
++            exit(1);
++        }
++        ssize_t written = 0;
++        while(written < hdr_len) {
++            ssize_t w = write(dst_fd, hdr + written, (size_t) (hdr_len - written));
++            if(w <= 0) {
++                LOG_ERROR("Unable to write the header: %s", strerror(errno));
++                free(hdr);
++                exit(1);
++            }
++            written += w;
++        }
++        free(hdr);
++    }
+     if(arguments.log_level <= ZCK_LOG_INFO) {
+         LOG_ERROR(
+             "Wrote %llu bytes in %llu chunks\n",

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Delay 5 s before restart on unexpected exits. A commanded stop
+# does not delay shutdown or a subsequent dashboard-power transition.
+if [ "$(s6-svstat -o wantedup .)" = true ]; then
+    sleep 5
+fi

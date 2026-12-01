@@ -1,0 +1,132 @@
+// Attention / notification card, unified to the bespoke cluster automotive
+// surface grammar (inset hairline card, semantic left bar, crisp daylight ink).
+
+import { DesignTokens as T } from "design/tokens.slint";
+
+export component NotificationCard inherits Rectangle {
+    in property <string> title: "Notification";
+    in property <string> body: "";
+    in property <int> priority: 4;
+    in property <string> kind: "info";
+
+    private property <bool> error-class: priority == 0 || kind == "error";
+    private property <bool> warning-class: priority == 2;
+
+    private property <color> surface: error-class
+        ? (T.dark ? #1B0E10EB : #FFF5F5F7)
+        : warning-class ? (T.dark ? #1B150BEB : #FFFBF2F7)
+        : kind == "success" ? (T.dark ? #0C1B14EB : #F2FCF6F7)
+        : kind == "debug" ? (T.dark ? #11161CEB : #F3F5F8F7)
+        : (T.dark ? #0B1520EB : #F2F8FFF7);
+
+    private property <color> accent: error-class
+        ? T.danger
+        : warning-class ? T.warn
+        : kind == "success" ? T.ok
+        : kind == "debug" ? T.text-secondary
+        : T.accent-ui;
+
+    private property <color> rim: error-class
+        ? T.danger-border
+        : warning-class ? T.warn-border
+        : kind == "success" ? T.ok-border
+        : kind == "debug" ? T.panel-border
+        : T.accent-border;
+
+    private property <string> glyph: error-class
+        ? "\u{f8b6}"
+        : warning-class ? "\u{f083}"
+        : kind == "success" ? "\u{f0be}"
+        : kind == "debug" ? "\u{e868}"
+        : "\u{e88e}";
+
+    height: max(74px, text-col.preferred-height + 24px);
+    background: transparent;
+
+    Rectangle {
+        x: 16px;
+        y: 6px;
+        width: parent.width - 32px;
+        height: parent.height - 12px;
+        border-radius: 14px;
+        background: root.surface;
+        border-width: 1px;
+        border-color: root.rim;
+
+        // Crisp 3px semantic left bar.
+        Rectangle {
+            x: 0px;
+            y: 12px;
+            width: 3px;
+            height: parent.height - 24px;
+            border-radius: 1.5px;
+            background: root.accent;
+        }
+
+        HorizontalLayout {
+            x: 14px;
+            y: 0px;
+            width: parent.width - 28px;
+            height: parent.height;
+            spacing: 12px;
+            alignment: start;
+
+            Text {
+                text: root.glyph;
+                color: root.accent;
+                font-family: "Material Symbols Outlined";
+                font-size: 24px;
+                width: 28px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            text-col := VerticalLayout {
+                width: parent.width - 40px;
+                spacing: 3px;
+                alignment: center;
+
+                Text {
+                    text: root.title;
+                    color: T.text-primary;
+                    font-family: "Roboto Medium";
+                    font-size: 16px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    horizontal-alignment: left;
+                }
+
+                if root.body != "": Text {
+                    text: root.body;
+                    color: T.text-secondary;
+                    font-family: "Roboto";
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: left;
+                }
+            }
+        }
+    }
+}
+
+export component NotificationDock inherits Rectangle {
+    in property <bool> shown: false;
+    in property <string> title: "";
+    in property <string> body: "";
+    in property <int> priority: 4;
+    in property <string> kind: "info";
+
+    visible: shown;
+    height: shown ? main.height : 0px;
+    background: transparent;
+
+    main := NotificationCard {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        title: root.title;
+        body: root.body;
+        priority: root.priority;
+        kind: root.kind;
+    }
+}

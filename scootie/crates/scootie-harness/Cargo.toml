@@ -1,0 +1,43 @@
+[package]
+name = "scootie-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-harness — integration behaviour-scenario harness: drives a real scootie-broker process through a scenario"
+
+[lib]
+name = "scootie_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-harness"
+path = "src/bin/scootie-harness.rs"
+
+[features]
+# The BOT-* scenarios drive `scootie_ui::Service` in-process. They are on by
+# default (the acceptance corpus is complete), but every crate that only
+# wants the device scenarios can opt out so a Slint/UI build break cannot
+# block the non-UI test suites.
+default = ["ui-scenarios"]
+ui-scenarios = ["dep:scootie-ui"]
+
+[dependencies]
+# The scripted phone application signs the KC-14 challenge with a real P-256
+# key; the test-side digest is computed independently of the crate under test.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+scootie-bus = { workspace = true }
+scootie-cli = { path = "../scootie-cli" }
+scootie-link = { path = "../scootie-link" }
+scootie-battery = { path = "../scootie-battery" }
+scootie-motion = { path = "../scootie-motion" }
+scootie-ecu = { path = "../scootie-ecu" }
+scootie-keycard = { path = "../scootie-keycard" }
+scootie-vehicle = { features = ["test-support"], path = "../scootie-vehicle" }
+scootie-modem = { path = "../scootie-modem" }
+scootie-uplink = { path = "../scootie-uplink" }
+scootie-ui = { features = ["test-support"], path = "../scootie-ui", optional = true }
+scootie-alarm = { features = ["test-support"], path = "../scootie-alarm" }
+scootie-update = { path = "../scootie-update" }
+scootie-bluetooth = { path = "../scootie-bluetooth" }
+scootie-pm = { features = ["test-support"], path = "../scootie-pm" }

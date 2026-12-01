@@ -1,0 +1,20 @@
+[package]
+name = "scootie-keycard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-keycard — NFC keycard and phone authentication service on the typed bus"
+
+[lib]
+name = "scootie_keycard"
+path = "src/lib.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-bus = { workspace = true }
+parking_lot = { workspace = true }
+libc.workspace = true
+scootie-pn7150 = { path = "../scootie-pn7150" }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+rand = "0.8"

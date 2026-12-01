@@ -1,0 +1,238 @@
+#!/bin/sh
+# scootie-early — the first thing that runs, before anything needs state.
+#
+# It exists to make the one ordering guarantee §7.3 names: the small early
+# persistence store (§7.5) is mounted before the services that need it. On the
+# ramdisk boards the initramfs has already mounted it; on the eMMC boards this
+# is the mount that does it. Both paths converge here, so the services never
+# have to know which rootfs form they are on.
+#
+# The order inside this script is load-bearing, and it is stated once, here:
+#
+#     mounts  ->  hostname  ->  grow  ->  /data
+#
+# `/proc` supplies the command line the hostname is read from, `/sys` supplies
+# the block geometry the grow measures, and the store is the one thing that may
+# be waited for. Nothing before the mounts may read any of the three.
+set -e
+
+# ---------------------------------------------------------------------------
+# 1. The pseudo-filesystems, before anything reads them.
+#
+# Both rootfs forms reach this point and must leave with the same mounts:
+#
+#   * the ramdisk boards mount them in the initramfs and *move* them into the
+#     real root before switch_root (scootie-ramdisk-init/files/init), so they are
+#     already mounted here and the check below is the no-op it should be;
+#   * the eMMC boards have an ordinary rootfs and nothing mounts them at all.
+#     No init system does this for us: s6-linux-init mounts /run, and /dev
+#     only if its run-image asks it to; nothing mounts /proc or /sys, and the
+#     stock /etc/fstab has no `sysfs` line to mount from in the first place.
+#
+# Idempotent by measurement, not by a flag: /proc/mounts is the test, so this is
+# safe on a root where the initramfs already did the work. For /proc itself that
+# file does not exist yet — the test fails and the mount happens, which is the
+# wanted behaviour in both directions.
+#
+# A failure is loud and non-fatal, like the grow below: a board that cannot
+# mount /proc still boots, degraded, with one line saying so — which beats the
+# silent version of the same state.
+mount_early() {
+    # $1 = mountpoint; the rest is passed to mount(8). Options must come before
+    # the device/directory pair: busybox's mount does not permute its arguments.
+    mp=$1
+    shift
+    if grep -qs " $mp " /proc/mounts; then
+        return 0
+    fi
+    mount "$@" || echo "scootie-early: could not mount $mp; the boot continues without it" >&2
+}
+
+# The mount points. OE's rootfs carries /proc, /sys and /dev as directories
+# already; creating them here means a rootfs that somehow does not still gets
+# the mounts, and mkdir -p on an existing directory (mounted or not) is not an
+# error, so it costs nothing where they exist.
+mkdir -p /proc /sys /dev /dev/pts 2>/dev/null || true
+
+mount_early /proc -t proc proc /proc
+mount_early /sys -t sysfs sysfs /sys
+mount_early /dev -t devtmpfs devtmpfs /dev
+# /dev/pts completes /dev: a devtmpfs carries the device nodes but no pty
+# slaves, and the ssh service (scootie-ssh, dropbear) needs them. The options are
+# the ones the stock fstab line carried, so nothing changes for a caller that
+# assumed them.
+mount_early /dev/pts -t devpts -o mode=0620,ptmxmode=0666,gid=5 devpts /dev/pts
+
+# s6 does not create the resource-control hierarchy. Enable controllers in
+# both ancestors before any service wrapper creates its own leaf cgroup.
+# Keep the root and /scootie as management nodes; only leaf groups gain tasks.
+mkdir -p /sys/fs/cgroup 2>/dev/null || true
+mount_early /sys/fs/cgroup -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
+if [ -f /sys/fs/cgroup/cgroup.controllers ] && mkdir -p /sys/fs/cgroup/scootie; then
+    for parent in /sys/fs/cgroup /sys/fs/cgroup/scootie; do
+        for controller in cpu memory; do
+            if grep -qw "$controller" "$parent/cgroup.controllers"; then
+                echo "+$controller" > "$parent/cgroup.subtree_control" ||
+                    echo "scootie-early: failed to enable $controller at $parent" >&2
+            else
+                echo "scootie-early: $controller cgroup controller unavailable at $parent" >&2
+            fi
+        done
+    done
+else
+    echo "scootie-early: cgroup v2 unavailable; service limits cannot be enforced" >&2
+fi
+
+# Loopback. The kernel creates `lo` down, so bring it up before services that
+# bind a localhost address start (e.g., gpsd's control socket).
+# 127.0.0.1:2947 fails with EADDRNOTAVAIL, and valhalla binds 127.0.0.1 too.
+# `ip` may be absent on a degraded root, so the failure is loud and non-fatal.
+ip link set lo up 2>/dev/null || echo "scootie-early: could not bring loopback up" >&2
+
+# On the MDB, `scootie-bus` starts in parallel with `scootie-udev-trigger` and
+# `scootie-netcfg` so core vehicle/keycard/BLE services do not wait ~3 s for
+# udev coldplug + iptables. Put the broker's stable bridge loopback address on
+# `lo` right here (`scootie-netcfg` later re-applies the same `addr replace`
+# idempotently).
+SCOOTIE_ROLE=""
+if [ -r /etc/scootie/netcfg ]; then
+    # shellcheck source=/dev/null
+    . /etc/scootie/netcfg
+fi
+if [ "$SCOOTIE_ROLE" = mdb ]; then
+    ip addr replace 192.168.7.1/32 dev lo 2>/dev/null \
+        || echo "scootie-early: could not assign 192.168.7.1/32 to lo" >&2
+fi
+
+# Volatile directories. The rootfs itself is never written: on the ramdisk
+# boards these are tmpfs mounted by the initramfs, on the eMMC boards they are
+# ordinary directories. Creating one that already exists, or that sits on a
+# read-only mount, must not fail the boot step.
+#
+# `/var/volatile/chrony` is here for the same reason /var/log is: the image
+# installs the directory's parent (scootie-volatile-paths.inc), but a tmpfs is
+# mounted over /var/volatile at boot, so anything the image put inside it is
+# hidden. /var/lib/chrony is a symlink onto it, and chronyd writes
+# its drift file through that symlink — the directory has to exist before
+# scootie-chrony starts, which is what this script running as its dependency
+# guarantees. It is created 0755 root:root, the mode chrony's own sysvinit
+# volatiles entry asks for (`d root root 0755 /var/lib/chrony none`).
+# /var/volatile/misc holds udhcpd's lease file on the MDB (the DHCP server for
+# the dashboard link): the rootfs is read-only, so the leases must not be
+# written under /var/lib.
+mkdir -p /run /tmp /var/volatile /var/log /var/volatile/chrony /var/volatile/misc \
+    2>/dev/null || true
+chmod 1777 /tmp 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# 2. The machine identity (§7.5). u-boot reads the SoC fuse (OCOTP_CFG1) and puts
+# U-Boot passes the SoC-fuse-derived hostname on the kernel command line via
+# `scootie.hostname=<name>` (MENDER_UBOOT_PRE_SETUP_COMMANDS in the machine
+# conf). This runs before the bus because the cloud/uplink identity uses it. A board that carries no such
+# argument keeps the kernel's default hostname.
+#
+# Reading the command line needs /proc, hence step 1 above. Note that a write
+# that fails is still silent (`|| true`, as it was): a board whose kernel does
+# not allow the hostname write keeps the kernel's default rather than failing
+# the boot, and that is the intended trade.
+hn=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^scootie\.hostname=//p' | head -n 1)
+if [ -n "$hn" ]; then
+    printf '%s\n' "$hn" > /proc/sys/kernel/hostname 2>/dev/null || true
+fi
+
+# On the MDB, preload the two early vehicle modules directly rather than waiting
+# for `scootie-udev-trigger` coldplug: `imx_pwm_led` drives the vehicle LEDs and
+# `g_ether` creates `usb0` (honouring /etc/modprobe.d/g_ether.conf, which reads
+# /proc/cmdline). Non-fatal so QEMU and bootstrap images without these modules
+# continue cleanly.
+if [ "$SCOOTIE_ROLE" = mdb ]; then
+    modprobe -q imx_pwm_led 2>/dev/null || true
+    modprobe -q g_ether 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# 3. The first boot of a freshly flashed device: grow the data partition and its
+# filesystem to the end of the eMMC, before the store is mounted. The partition
+# Expand `/data` to fill the eMMC on first boot so offline maps and OTA
+# staging have room.
+#
+# The script decides for itself, by measurement, whether there is anything to do,
+# and it is idempotent across reboots. It must never abort this boot: it reports
+# its own failures and the `|| true` here keeps a broken /data from taking the
+# whole board down.
+#
+# It measures /sys/class/block, hence step 1 above: run before the mounts, it
+# found no geometry and grew nothing, silently.
+/usr/bin/scootie-grow-data || true
+
+# ---------------------------------------------------------------------------
+# 4. The persistence store: settings, keycard pairing and update state. On the
+# ramdisk boards the initramfs has already mounted it, so the check is a no-op
+# there; on the eMMC boards this is the mount that does it, and it is
+# done from the per-board device fact — SCOOTIE_DATA_PART, baked by
+# scootie-supervisor.bb into /etc/default/scootie-grow-data, the same file the grow
+# reads — rather than from fstab.
+#
+# What this replaces, and why the old form was a trap: it used to be
+#
+#     if ! grep -qs ' /data ' /proc/mounts; then mount -a; fi
+#
+# — the whole stock fstab mounted *whenever /data was not already mounted*. Two
+# things were wrong with that. First, the condition is not the thing being
+# guaranteed: on the ramdisk boards the initramfs mounts /data, so the fstab was
+# never read there at all, and the pseudo-filesystems above — which no fstab
+# line names, in either image — were left to nothing. Second, on the eMMC boards
+# where it did run, the stock fstab carries `tmpfs /var/volatile`, which mounts
+# over the image's directory for it and hides the /var/volatile/log that
+# /var/log is a symlink to. (Both forms were checked host-side, on the
+# assembled fstab: /var/log dangles after that mount, and busybox's mount -a
+# skips a directory that already has a mount on it, so the fstab's `tmpfs /run`
+# line was harmless — that one was assumed to be a hazard and is not.) Mounting
+# the one thing this step is for, by name, is smaller than the list and correct
+# on both forms.
+mkdir -p /data 2>/dev/null || true
+if ! grep -qs ' /data ' /proc/mounts; then
+    if [ -r /etc/default/scootie-grow-data ]; then
+        . /etc/default/scootie-grow-data
+    fi
+    if [ -n "${SCOOTIE_DATA_PART:-}" ]; then
+        # Same call as the initramfs's try_data_mount: the type is probed rather
+        # than named, so both forms of the boot agree on what is mounted.
+        mount -o rw "$SCOOTIE_DATA_PART" /data 2>/dev/null \
+            || echo "scootie-early: could not mount $SCOOTIE_DATA_PART on /data; the boot continues without the persistence store" >&2
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Slot aliases: /dev/slot_a and /dev/slot_b.
+#
+# sw-description names the A/B slots through these two nodes, never through a
+# controller number: the eMMC enumerates as mmcblk0 on one SoC order and
+# mmcblk1 on another (the MDB's root is /dev/mmcblk1p2), so a hardcoded node
+# silently points SWUpdate at a device that does not exist and the delta dies
+# before it asks for a single range. The aliases are derived from the live root
+# instead: whatever partition we booted from names the controller, and p2/p3 are
+# the slot pair the partition layout fixes.
+#
+# Idempotent: ln -sfn replaces the link on every boot. A root that is not an
+# mmcblk partition leaves the aliases absent and says so — an install then fails
+# loudly on the missing node rather than writing to a guessed device.
+link_slots() {
+    root=$(sed -n 's/.*\broot=\([^ ]*\).*/\1/p' /proc/cmdline)
+    case "$root" in
+        /dev/mmcblk*p[0-9]*) base=${root%p*} ;;
+        *)
+            echo "scootie-early: root=$root is not an mmcblk partition; /dev/slot_a and /dev/slot_b not created" >&2
+            return 0
+            ;;
+    esac
+    ln -sfn "${base}p2" /dev/slot_a
+    ln -sfn "${base}p3" /dev/slot_b
+}
+link_slots || true
+
+mkdir -p /run/log /data/scootie 2>/dev/null || true
+
+# Seed from the image build time or a newer saved shutdown stamp, so logs,
+# gpsd week rollover resolution and TLS have plausible time before chronyd.
+/usr/bin/scootie-hwclock load || true

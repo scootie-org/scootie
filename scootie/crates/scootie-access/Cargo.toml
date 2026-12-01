@@ -1,0 +1,15 @@
+[package]
+name = "scootie-access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-access — pure RBAC policy for the BLE tunnel: one authorize entry point, a sealed local principal"
+
+[lib]
+name = "scootie_access"
+path = "src/lib.rs"
+
+# Exactly one dependency: the opaque `LocalToken` seal. No I/O, no clock, no
+# BLE/bus session types — see the module docs.
+[dependencies]
+scootie-bus = { workspace = true }

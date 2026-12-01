@@ -1,0 +1,10 @@
+#!/bin/sh
+# Called once at boot by rc.init and again by telinit for a state change.
+# It is a single call to the service manager — the same shape the upstream
+# s6-linux-init skeleton documents for an s6-rc-managed system.
+set -e
+
+test "$#" -gt 0 || { echo 'runlevel: fatal: too few arguments' 1>&2 ; exit 100 ; }
+
+# -pu: the services in the selection, and only they, are up.
+exec s6-rc -v2 -pu change "$1"

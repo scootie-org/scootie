@@ -1,0 +1,205 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] delta_handler: reuse a precomputed source index
+
+Every delta install indexes the whole source slot: 256 MiB read and hashed
+before a single chunk is copied. On the scooter that takes minutes, and it is
+repeated on every install even though the slot content only changes when an
+install writes it.
+
+The index SWUpdate computes is exactly the detached zchunk header (.zhr) of the
+image in that slot, which the device already has: it is the header of the
+release that was installed into the slot. Add a `source-index` image property:
+when the named file is a detached header whose total uncompressed length
+matches the source, it replaces the scan.
+
+Two details matter:
+ - a detached header's chunk offsets point into the *compressed* .zck body,
+   while a chunk must be copied from its *uncompressed* offset in the slot, so
+   the cumulative uncompressed offsets are tabulated when the index loads;
+ - a stale index cannot write wrong bytes: every copied chunk is verified
+   against the target header's digest, and a mismatch aborts the install.
+
+A file that cannot be used is ignored and the source is indexed as before, so
+the property is safe to set unconditionally.
+
+Upstream-Status: Inappropriate [scootie-specific slot-index cache]
+
+---
+--- a/handlers/delta_handler.c	2026-11-26 10:41:30.992391146 +0100
++++ b/handlers/delta_handler.c	2026-11-26 13:45:44.918020223 +0100
+@@ -96,6 +96,16 @@
+ 	bool detectsrcsize;		/* if set, try to compute size of filesystem in srcdev */
+ 	size_t srcsize;			/* Size of source */
+ 	unsigned long max_ranges;	/* Max allowed ranges (configured via sw-description) */
++	/*
++	 * A source index loaded from a detached header describes the *compressed*
++	 * stream: its chunk offsets point into the .zck body, not into the source
++	 * slot. The slot offset of a chunk is the cumulative uncompressed length
++	 * of the chunks before it, so that table is built when such an index is
++	 * loaded (NULL for a scanned source, whose offsets already are slot
++	 * offsets).
++	 */
++	unsigned long *src_offsets;
++	unsigned long src_offsets_len;
+ 	/* Data to be transferred to chain handler */
+ 	struct img_type img;
+ 	int fdout;
+@@ -825,6 +835,79 @@
+  * This writes a chunk from an existing copy on the source path
+  * The chunk to be copied is retrieved via zck_get_src_chunk()
+  */
++
++#define SRC_INDEX_MAX  (16 * 1024 * 1024)
++
++/*
++ * Load a precomputed source index: the detached zchunk header (.zhr) of the
++ * image that is currently in the source slot. zchunk reads that form natively
++ * (zck_is_detached_header), so the install skips reading and hashing the whole
++ * 256 MiB source, which takes minutes on the scooter.
++ *
++ * A stale index cannot write wrong bytes: the chunk digests still verify every
++ * copied chunk against the target header, and a mismatch aborts the install
++ * (the caller's fallback decides what happens next). A file that cannot be
++ * used is ignored and the source is indexed as before.
++ */
++static bool load_source_index(zckCtx **zck, const char *path,
++			      unsigned long srcsize, struct hnd_priv *priv)
++{
++	bool loaded = false;
++	zckCtx *candidate = NULL;
++	int fd = open(path, O_RDONLY);
++
++	if (fd < 0) {
++		TRACE("No precomputed source index %s (%s)", path, strerror(errno));
++		return false;
++	}
++	candidate = zck_create();
++	if (!candidate || !zck_init_read(candidate, fd)) {
++		WARN("Ignoring source index %s: %s", path, zck_get_error(candidate));
++		goto out;
++	}
++	if (!zck_is_detached_header(candidate)) {
++		WARN("Ignoring source index %s: not a detached header", path);
++		goto out;
++	}
++	unsigned long uncomp = 0;
++	for (zckChunk *c = zck_get_first_chunk(candidate); c;
++	     c = zck_get_next_chunk(c))
++		uncomp += zck_get_chunk_size(c);
++	if (uncomp == 0 || uncomp > srcsize) {
++		WARN("Ignoring source index %s: describes %lu bytes, source limit is %lu",
++		     path, uncomp, srcsize);
++		goto out;
++	}
++	unsigned long nchunks = 0;
++	for (zckChunk *c = zck_get_first_chunk(candidate); c;
++	     c = zck_get_next_chunk(c))
++		nchunks = zck_get_chunk_number(c) + 1;
++	unsigned long *offsets = calloc(nchunks, sizeof(*offsets));
++	if (!offsets) {
++		WARN("Ignoring source index %s: out of memory", path);
++		goto out;
++	}
++	unsigned long running = 0;
++	for (zckChunk *c = zck_get_first_chunk(candidate); c;
++	     c = zck_get_next_chunk(c)) {
++		offsets[zck_get_chunk_number(c)] = running;
++		running += zck_get_chunk_size(c);
++	}
++	free(priv->src_offsets);
++	priv->src_offsets = offsets;
++	priv->src_offsets_len = nchunks;
++	zck_free(zck);
++	*zck = candidate;
++	candidate = NULL;
++	loaded = true;
++	INFO("Using precomputed source index %s (%lu chunks)", path, nchunks);
++out:
++	if (candidate)
++		zck_free(&candidate);
++	close(fd);
++	return loaded;
++}
++
+ static bool copy_existing_chunks(zckChunk **dstChunk, struct hnd_priv *priv)
+ {
+ 	unsigned long offset = 0;
+@@ -835,7 +918,9 @@
+ 	while (*dstChunk && zck_get_chunk_valid(*dstChunk)) {
+ 		zckChunk *chunk	= zck_get_src_chunk(*dstChunk);
+ 		size_t len = zck_get_chunk_size(chunk);
+-		size_t start = zck_get_chunk_start(chunk);
++		size_t start = priv->src_offsets
++			? priv->src_offsets[zck_get_chunk_number(chunk)]
++			: zck_get_chunk_start(chunk);
+ 		char *sha = zck_get_chunk_digest_uncompressed(chunk);
+ 		if (!len) {
+ 			*dstChunk = zck_get_next_chunk(*dstChunk);
+@@ -996,6 +1081,12 @@
+ 		zck_clear_error(NULL);
+ 		goto cleanup;
+ 	}
++	const char *sourceindex = dict_get_value(&img->properties, "source-index");
++	bool srcindex_loaded = false;
++	if (sourceindex && strlen(sourceindex))
++		srcindex_loaded = load_source_index(&zckSrc, sourceindex,
++						    priv->srcsize, priv);
++
+ 	zckDst = zck_create();
+ 	if (!zckDst) {
+ 		ERROR("Cannot create ZCK Destination %s",  zck_get_error(NULL));
+@@ -1007,7 +1098,7 @@
+ 	 * Prepare zckSrc for writing: the ZCK header must be computed from
+ 	 * the running source
+ 	 */
+-	if(!zck_init_write(zckSrc, dst_fd)) {
++	if(!srcindex_loaded && !zck_init_write(zckSrc, dst_fd)) {
+ 		ERROR("Cannot initialize ZCK for writing (%s), aborting..",
+ 			zck_get_error(zckSrc));
+ 		goto cleanup;
+@@ -1040,27 +1131,28 @@
+ 
+ 	TRACE("ZCK Header read successfully from SWU, creating header from %s",
+ 		priv->srcdev);
+-	/*
+-	 * Now read completely source and generate the index file
+-	 * with hashes for the uncompressed data
+-	 */
+-	if (!zck_set_ioption(zckSrc, ZCK_UNCOMP_HEADER, 1)) {
++	if (!srcindex_loaded && !zck_set_ioption(zckSrc, ZCK_UNCOMP_HEADER, 1)) {
+ 		ERROR("%s\n", zck_get_error(zckSrc));
+ 		goto cleanup;
+ 	}
+-	if (!zck_set_ioption(zckSrc, ZCK_COMP_TYPE, ZCK_COMP_NONE)) {
++	if (!srcindex_loaded && !zck_set_ioption(zckSrc, ZCK_COMP_TYPE, ZCK_COMP_NONE)) {
+ 		ERROR("Error setting ZCK_COMP_NONE %s\n", zck_get_error(zckSrc));
+ 		goto cleanup;
+ 	}
+-	if (!zck_set_ioption(zckSrc, ZCK_HASH_CHUNK_TYPE, ZCK_HASH_SHA256)) {
++	if (!srcindex_loaded && !zck_set_ioption(zckSrc, ZCK_HASH_CHUNK_TYPE, ZCK_HASH_SHA256)) {
+ 		ERROR("Error setting HASH Type %s\n", zck_get_error(zckSrc));
+ 		goto cleanup;
+ 	}
+-	if (!zck_set_ioption(zckSrc, ZCK_NO_WRITE, 1)) {
++	if (!srcindex_loaded && !zck_set_ioption(zckSrc, ZCK_NO_WRITE, 1)) {
+ 		WARN("ZCK does not support NO Write, use huge amount of RAM %s\n", zck_get_error(zckSrc));
+ 	}
+ 
+-	if (!create_zckindex(zckSrc, in_fd, priv->srcsize)) {
++	if (srcindex_loaded) {
++		if (!zck_find_matching_chunks(zckSrc, zckDst)) {
++			WARN("Matching chunks against precomputed source index failed (%s), fallback to full download",
++			     zck_get_error(zckDst));
++		}
++	} else if (!create_zckindex(zckSrc, in_fd, priv->srcsize)) {
+ 		WARN("ZCK Header form %s cannot be created, fallback to full download",
+ 			priv->srcdev);
+ 	} else {
+@@ -1137,6 +1229,7 @@
+ 		unlink(FIFO);
+ 		free(FIFO);
+ 	}
++	if (priv->src_offsets) free(priv->src_offsets);
+ 	if (priv->answer) free(priv->answer);
+ 	free(priv);
+ 	return ret;

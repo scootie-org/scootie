@@ -1,0 +1,12 @@
+# PPP backup link over UART to the MDB. This board is 192.168.8.2.
+/dev/ttymxc1
+2500000
+local
+nocrtscts
+noauth
+nodefaultroute
+192.168.8.2:192.168.8.1
+persist
+holdoff 5
+maxfail 0
+lock

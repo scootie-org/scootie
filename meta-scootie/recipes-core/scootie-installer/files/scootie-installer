@@ -1,0 +1,175 @@
+#!/bin/sh
+# scootie-installer — plan (and, on a board, apply) one factory install step for
+# a Scootie image.
+#
+# Reads the board's U-Boot environment through the fw_env layout, picks the
+# inactive A/B slot, and prints/applies the install plan. Settings and channel
+# writes use the Scootie bus, DBC power uses vehicle-service/GPIO, and MDB->DBC
+# transfers use SSH.
+#
+# Board geometry:
+#   * DBC: `/dev/mmcblk3` (boot=p1, A=p2, B=p3, data=p4), fw_env at 0xE0000/0x2000.
+#   * MDB: `/dev/mmcblk1` (boot=p1, A=p2, B=p3, data=p4), fw_env at 0xE0000/0x2000.
+#   * Active slot env variable: `mender_boot_part` (`2`->A, `3`->B).
+#   * Boot-area safety margin: 6 blocks = 24 MiB before the first partition.
+#
+# SAFETY: dry-run is the DEFAULT. --apply refuses unless the target partitions
+# are real block devices (they are not on a host), and refuses outright when the
+# fw_env file names a device the board's geometry does not expect. Flashing a
+# board is a separate, destructive, board-only step.
+set -eu
+
+board=
+fw_env=
+env_file=
+image_file=
+apply=no
+
+usage() {
+    cat <<'EOF'
+usage: scootie-installer --board {mdb|dbc} [--fw-env FILE] [--env FILE]
+                       [--image FILE] [--apply | --dry-run]
+
+Plans (or with --apply --image FILE, applies) one factory install step. --env is
+the board's u-boot environment as `fw_printenv` prints it (KEY=VALUE lines);
+--fw-env is its fw_env.config. With no --apply this only prints the plan and
+writes nothing.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --board)    board=$2;      shift 2 ;;
+        --fw-env)   fw_env=$2;     shift 2 ;;
+        --env)      env_file=$2;   shift 2 ;;
+        --image)    image_file=$2; shift 2 ;;
+        --apply)    apply=yes;     shift ;;
+        --dry-run)  apply=no;      shift ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "installer: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+[ -n "$board" ] || { echo "installer: --board is required" >&2; usage >&2; exit 2; }
+
+# Per-board geometry. Values are the literals cited in the header, not read
+# back from the SUT.
+case "$board" in
+    dbc)
+        env_dev=/dev/mmcblk3; env_offset=0xE0000; env_size=0x2000
+        root_a=/dev/mmcblk3p2; root_b=/dev/mmcblk3p3
+        board_ip=192.168.7.2
+        ;;
+    mdb)
+        env_dev=/dev/mmcblk1; env_offset=0xE0000; env_size=0x2000
+        root_a=/dev/mmcblk1p2; root_b=/dev/mmcblk1p3
+        board_ip=192.168.7.1
+        ;;
+    *)
+        echo "installer: unknown board: $board (want mdb or dbc)" >&2
+        exit 2
+        ;;
+esac
+
+# --- fw_env.config: first non-comment, non-blank line is the live entry ------
+if [ -n "$fw_env" ]; then
+    [ -r "$fw_env" ] || { echo "installer: fw_env not readable: $fw_env" >&2; exit 2; }
+    fe_line=$(grep -v '^[[:space:]]*#' "$fw_env" | grep -v '^[[:space:]]*$' | head -n1)
+    set -- $fe_line
+    fe_dev=${1:-}; fe_off=${2:-}; fe_size=${3:-}
+
+    if [ "$fe_dev" != "$env_dev" ]; then
+        echo "installer: refusing: fw_env names $fe_dev, board $board expects $env_dev" >&2
+        exit 3
+    fi
+    if [ "$fe_off" != "$env_offset" ] || [ "$fe_size" != "$env_size" ]; then
+        echo "installer: refusing: fw_env layout $fe_off/$fe_size, board $board expects $env_offset/$env_size" >&2
+        exit 3
+    fi
+    echo "installer: fw-env device=$fe_dev offset=$fe_off size=$fe_size"
+else
+    echo "installer: fw-env device=$env_dev offset=$env_offset size=$env_size (from geometry)"
+fi
+
+# --- u-boot environment: mender_boot_part selects the active slot -----------
+if [ -z "$env_file" ]; then
+    echo "installer: no --env; not planning a slot write" >&2
+    exit 2
+fi
+[ -r "$env_file" ] || { echo "installer: env not readable: $env_file" >&2; exit 2; }
+part=$(sed -n 's/^mender_boot_part=//p' "$env_file" | head -n1)
+
+case "$part" in
+    2) active=A; active_dev=$root_a; inactive=B; inactive_dev=$root_b; new_part=3 ;;
+    3) active=B; active_dev=$root_b; inactive=A; inactive_dev=$root_a; new_part=2 ;;
+    "") echo "installer: refusing: env has no mender_boot_part" >&2; exit 3 ;;
+    *)  echo "installer: refusing: mender_boot_part=$part is not an A/B slot" >&2; exit 3 ;;
+esac
+
+echo "installer: active-slot=$active ($active_dev)"
+echo "installer: inactive-slot=$inactive ($inactive_dev)"
+
+# --- the plan ---------------------------------------------------------------
+echo "installer: step 1: push artefact over ssh root@$board_ip (transport=ssh, data-server=absent)"
+echo "installer: step 2: write inactive slot $inactive_dev (boot-area margin 6 blocks)"
+echo "installer: step 3: set u-boot mender_boot_part=$new_part (env $env_dev @ $env_offset)"
+echo "installer: step 4: dbc power via vehicle-service/gpio (lsc=absent)"
+echo "installer: step 5: settings via bus (lsc=absent)"
+
+if [ "$apply" != yes ]; then
+    echo "installer: plan-ok (dry-run, nothing written)"
+    exit 0
+fi
+
+# Apply is the board path. On a host the slot partition does not exist and this
+# refuses rather than guessing — the destructive flash is the operator's, run
+# once, with the board attached.
+for dev in "$inactive_dev"; do
+    if [ ! -b "$dev" ]; then
+        echo "installer: refusing: $dev is not a block device (board-only step)" >&2
+        exit 3
+    fi
+done
+
+if [ -z "$image_file" ] || [ ! -r "$image_file" ]; then
+    echo "installer: refusing: --apply requires a readable --image FILE" >&2
+    exit 2
+fi
+
+if [ -r /proc/mounts ] && grep -Eq "^${inactive_dev}[[:space:]]" /proc/mounts; then
+    echo "installer: refusing: inactive slot $inactive_dev is currently mounted" >&2
+    exit 3
+fi
+
+echo "installer: writing $image_file to $inactive_dev"
+case "$image_file" in
+    *.zst)
+        zstd -dc "$image_file" | dd of="$inactive_dev" bs=4M conv=fsync
+        ;;
+    *)
+        dd if="$image_file" of="$inactive_dev" bs=4M conv=fsync
+        ;;
+esac
+sync
+
+# Batch U-Boot env update via libubootenv's `fw_setenv -s -` (`KEY=VALUE` lines,
+# matching scootie-update/src/boot.rs) and verify readback.
+if [ -n "$fw_env" ]; then
+    printf 'mender_boot_part=%s\nmender_boot_part_hex=%s\nupgrade_available=1\nbootcount=0\n' \
+        "$new_part" "$new_part" | fw_setenv -c "$fw_env" -s -
+    actual_part=$(fw_printenv -c "$fw_env" -n mender_boot_part)
+    actual_upgrade=$(fw_printenv -c "$fw_env" -n upgrade_available)
+else
+    printf 'mender_boot_part=%s\nmender_boot_part_hex=%s\nupgrade_available=1\nbootcount=0\n' \
+        "$new_part" "$new_part" | fw_setenv -s -
+    actual_part=$(fw_printenv -n mender_boot_part)
+    actual_upgrade=$(fw_printenv -n upgrade_available)
+fi
+
+if [ "$actual_part" != "$new_part" ] || [ "$actual_upgrade" != "1" ]; then
+    echo "installer: ERROR: fw_setenv verify failed (mender_boot_part=$actual_part upgrade_available=$actual_upgrade)" >&2
+    exit 4
+fi
+
+echo "installer: applied $image_file to $inactive_dev and armed slot $inactive (mender_boot_part=$new_part)"
+exit 0

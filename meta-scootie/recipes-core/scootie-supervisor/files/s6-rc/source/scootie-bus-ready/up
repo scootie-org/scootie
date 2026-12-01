@@ -1,0 +1,6 @@
+#!/usr/bin/execlineb -P
+# s6-rc compiles `up` as an execline program (line 1 is dropped; the rest is
+# parsed as execline), so it must never hold a POSIX shell script: do that and
+# the board fails to boot with "unable to exec sock=...". The polling logic is
+# the installed helper; this file is only the wrapper.
+/usr/bin/scootie-bus-ready

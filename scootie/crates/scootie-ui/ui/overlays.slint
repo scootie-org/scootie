@@ -1,0 +1,804 @@
+// State-driven modal overlays and standalone maintenance surface, unified to
+// the bespoke cluster automotive design language (`design/tokens.slint` +
+// `design/chrome.slint`).
+
+import { DesignCluster } from "design/cluster.slint";
+import { DesignTokens as T } from "design/tokens.slint";
+import {
+    CircularProgressRing,
+    RadialArcSpinner,
+    RadialPulseHalo,
+    StatusPill,
+} from "design/chrome.slint";
+
+// --------------------------------------------------------------------- maintain
+
+export global Maintenance {
+    /// `vehicleStore.stateRaw` — the phase/state label under the spinner; empty hides it.
+    in property <string> state-raw: "";
+}
+
+export component MaintenanceScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    VerticalLayout {
+        x: 32px;
+        y: (parent.height - self.preferred-height) / 2;
+        width: parent.width - 64px;
+        height: self.preferred-height;
+        spacing: 18px;
+        alignment: center;
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: "SYSTEM MAINTENANCE";
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 11px;
+            letter-spacing: 1.8px;
+            color: T.accent-ui;
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: 148px;
+            background: transparent;
+
+            RadialArcSpinner {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                ring-size: 148px;
+                active: root.visible;
+                arc-color: T.accent-ui;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: "\u{e863}";  // autorenew
+                    font-family: "Material Symbols Outlined";
+                    font-size: 38px;
+                    color: T.accent-ui;
+                }
+            }
+        }
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: "Maintenance in Progress";
+            font-family: "Roboto Light";
+            font-weight: 300;
+            font-size: 26px;
+            color: T.text-primary;
+        }
+
+        if Maintenance.state-raw != "": Rectangle {
+            width: parent.width;
+            height: 26px;
+            background: transparent;
+
+            StatusPill {
+                x: (parent.width - self.width) / 2;
+                y: 1px;
+                label: Maintenance.state-raw;
+                tone: "accent";
+            }
+        }
+    }
+
+    // Subtle bottom safety caption.
+    Rectangle {
+        x: 36px;
+        y: parent.height - 46px;
+        width: parent.width - 72px;
+        height: 1px;
+        background: T.divider;
+    }
+    Text {
+        x: 24px;
+        y: parent.height - 36px;
+        width: parent.width - 48px;
+        height: 20px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: "VEHICLE CONTROLS PAUSED · DO NOT POWER OFF";
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 10px;
+        letter-spacing: 1.1px;
+        color: T.text-muted;
+    }
+}
+
+// ---------------------------------------------------------------------- version
+
+export global VersionInfo {
+    in property <string> mdb: "unknown";
+    in property <string> dbc: "unknown";
+    in property <string> nrf: "unknown";
+    in property <string> ecu: "unknown";
+    in property <int> aux-mv: 0;
+    in property <int> aux-charge: 0;
+    in property <int> cb-charge: 0;
+    in property <bool> serial-visible: false;
+    in property <string> serial: "";
+    in property <bool> dark: T.dark;
+}
+
+component VersionPillCell inherits Rectangle {
+    in property <string> tag: "";
+    in property <string> val: "";
+    in property <bool> dark: true;
+    in property <color> dot-color: transparent;
+
+    height: 44px;
+    border-radius: 10px;
+    background: dark ? #141B24 : #F3F5F8;
+    border-width: 1px;
+    border-color: dark ? #223042 : #D0D7E2;
+
+    HorizontalLayout {
+        x: 10px;
+        y: 6px;
+        height: 14px;
+        spacing: 5px;
+        alignment: start;
+
+        if root.dot-color != transparent: Rectangle {
+            width: 5px;
+            height: 5px;
+            y: 4.5px;
+            border-radius: 2.5px;
+            background: root.dot-color;
+        }
+        Text {
+            vertical-alignment: center;
+            text: root.tag;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 10px;
+            letter-spacing: 1px;
+            color: root.dark ? #8A95A3 : #4A5564;
+        }
+    }
+
+    Text {
+        x: 10px;
+        y: 21px;
+        width: parent.width - 20px;
+        height: 18px;
+        vertical-alignment: center;
+        text: root.val;
+        font-family: "Roboto Medium";
+        font-weight: 500;
+        font-size: 13px;
+        color: root.dark ? #FFFFFF : #0B0E14;
+        overflow: elide;
+    }
+}
+
+export component VersionOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <bool> dk: VersionInfo.dark;
+    private property <color> card-bg: dk ? #0B1016EB : #FFFFFFF5;
+    private property <color> card-rim: dk ? #263446 : #C6D0DC;
+    private property <color> accent: dk ? #038FFF : #0066DD;
+    private property <color> ok-col: dk ? #21DF82 : #0A7B48;
+    private property <color> warn-col: dk ? #FF9F1A : #B85800;
+    private property <color> rule-col: dk ? #1F2A38 : #D0D7E2;
+
+    DesignCluster {}
+
+    // Sleek floating translucent automotive diagnostic card (bottom-right).
+    card := Rectangle {
+        x: parent.width - self.width - 18px;
+        y: parent.height - self.height - 62px;
+        width: 288px;
+        height: info.preferred-height + 28px;
+        border-radius: 16px;
+        background: root.card-bg;
+        border-width: 1px;
+        border-color: root.card-rim;
+
+        info := VerticalLayout {
+            x: 14px;
+            y: 14px;
+            width: parent.width - 28px;
+            height: self.preferred-height;
+            spacing: 10px;
+
+            // Header row
+            HorizontalLayout {
+                height: 16px;
+                spacing: 6px;
+                alignment: start;
+
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    y: 5px;
+                    border-radius: 3px;
+                    background: root.accent;
+                }
+                Text {
+                    vertical-alignment: center;
+                    text: "FIRMWARE & POWER";
+                    font-family: "Roboto Medium";
+                    font-weight: 500;
+                    font-size: 10px;
+                    letter-spacing: 1.4px;
+                    color: root.accent;
+                }
+            }
+
+            // Hardware firmware 2x2 grid
+            VerticalLayout {
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    VersionPillCell { width: 127px; tag: "MDB"; val: VersionInfo.mdb; dark: root.dk; }
+                    VersionPillCell { width: 127px; tag: "DBC"; val: VersionInfo.dbc; dark: root.dk; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    VersionPillCell { width: 127px; tag: "nRF"; val: VersionInfo.nrf; dark: root.dk; }
+                    VersionPillCell { width: 127px; tag: "ECU"; val: VersionInfo.ecu; dark: root.dk; }
+                }
+            }
+
+            Rectangle { height: 1px; background: root.rule-col; }
+
+            // Auxiliary power pills
+            HorizontalLayout {
+                spacing: 6px;
+                VersionPillCell {
+                    width: 158px;
+                    tag: "AUX BATTERY";
+                    val: VersionInfo.aux-charge + "% · " + VersionInfo.aux-mv + " mV";
+                    dark: root.dk;
+                    dot-color: VersionInfo.aux-charge <= 25 ? root.warn-col : root.ok-col;
+                }
+                VersionPillCell {
+                    width: 96px;
+                    tag: "CBB";
+                    val: VersionInfo.cb-charge + "%";
+                    dark: root.dk;
+                    dot-color: VersionInfo.cb-charge <= 25 ? root.warn-col : root.ok-col;
+                }
+            }
+
+            if VersionInfo.serial-visible: Rectangle {
+                height: 1px;
+                background: root.rule-col;
+            }
+            if VersionInfo.serial-visible: VersionPillCell {
+                width: 260px;
+                tag: "SERIAL NUMBER";
+                val: VersionInfo.serial;
+                dark: root.dk;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- auto-lock
+
+export global AutoLock {
+    /// `autoStandbyStore.remainingSeconds`.
+    in property <int> remaining: 0;
+}
+
+export component AutoLockCountdownOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <bool> urgent: AutoLock.remaining <= 10;
+    private property <color> ring-accent: urgent ? T.danger : T.warn;
+    private property <float> frac: clamp(AutoLock.remaining / 60.0, 0.0, 1.0);
+
+    DesignCluster {}
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: T.scrim;
+    }
+
+    card := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 396px;
+        height: content.preferred-height + 48px;
+        border-radius: 20px;
+        background: T.modal-bg;
+        border-width: 1px;
+        border-color: root.urgent ? T.danger-border : T.modal-border;
+
+        content := VerticalLayout {
+            x: 24px;
+            y: 24px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 14px;
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: "AUTO-LOCK";
+                    tone: root.urgent ? "danger" : "warn";
+                }
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: 168px;
+                background: transparent;
+
+                CircularProgressRing {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    ring-size: 168px;
+                    progress: root.frac;
+                    arc-color: root.ring-accent;
+                    stroke-w: 4.5px;
+
+                    Text {
+                        x: 0px;
+                        y: 26px;
+                        width: parent.width;
+                        height: 20px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{e899}";  // lock
+                        font-family: "Material Symbols Outlined";
+                        font-size: 18px;
+                        color: root.ring-accent;
+                    }
+
+                    Text {
+                        x: 0px;
+                        y: 44px;
+                        width: parent.width;
+                        height: 68px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: AutoLock.remaining;
+                        font-family: "Roboto Light";
+                        font-weight: 300;
+                        font-size: 56px;
+                        color: T.text-primary;
+                    }
+
+                    Text {
+                        x: 0px;
+                        y: 112px;
+                        width: parent.width;
+                        height: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "SECONDS";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 10px;
+                        letter-spacing: 1.5px;
+                        color: T.text-muted;
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Locking Scooter";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 22px;
+                color: T.text-primary;
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: "Pull a brake or move kickstand to stay awake";
+                font-family: "Roboto";
+                font-size: 13px;
+                color: T.text-secondary;
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- hibernation
+
+export global Hibernation {
+    /// 0 = prompt, 1 = seatbox warning, 2 = confirming.
+    in property <int> mode: 0;
+    in property <bool> both-brakes-held: false;
+    in property <bool> countdown-active: false;
+    in property <int> countdown: 15;
+}
+
+component ActionTile inherits Rectangle {
+    in property <string> glyph: "";
+    in property <color> accent: T.accent-ui;
+    in property <color> soft-bg: T.accent-soft;
+    in property <color> rim: T.accent-border;
+    in property <string> title: "";
+    in property <string> subtitle: "";
+
+    width: 176px;
+    height: 86px;
+    border-radius: 14px;
+    background: root.soft-bg;
+    border-width: 1px;
+    border-color: root.rim;
+
+    // Top 2px semantic accent line.
+    Rectangle {
+        x: 24px;
+        y: 0px;
+        width: parent.width - 48px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.accent;
+    }
+
+    VerticalLayout {
+        x: 10px;
+        y: (parent.height - self.preferred-height) / 2 + 1px;
+        width: parent.width - 20px;
+        height: self.preferred-height;
+        spacing: 3px;
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: root.glyph;
+            font-family: "Material Symbols Outlined";
+            font-size: 22px;
+            color: root.accent;
+        }
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: root.title;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 12px;
+            letter-spacing: 1.2px;
+            color: T.text-primary;
+        }
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: root.subtitle;
+            font-family: "Roboto";
+            font-size: 13px;
+            color: T.text-secondary;
+        }
+    }
+}
+
+export component HibernationOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <bool> prompt: Hibernation.mode == 0;
+    private property <bool> seatbox: Hibernation.mode == 1;
+    private property <bool> confirming: Hibernation.mode == 2;
+
+    DesignCluster {}
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: T.scrim;
+    }
+
+    // --- mode 0: prompt -----------------------------------------------------
+    Rectangle {
+        visible: root.prompt;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 416px;
+        height: prompt-content.preferred-height + 44px;
+        border-radius: 20px;
+        background: T.modal-bg;
+        border-width: 1px;
+        border-color: T.modal-border;
+
+        prompt-content := VerticalLayout {
+            x: 24px;
+            y: 22px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 12px;
+
+            Rectangle {
+                width: parent.width;
+                height: 64px;
+                background: transparent;
+
+                RadialPulseHalo {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    halo-size: 64px;
+                    active: root.visible && root.prompt;
+                    accent: T.accent-ui;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{f8c7}";  // power_settings_new
+                        font-family: "Material Symbols Outlined";
+                        font-size: 24px;
+                        color: T.accent-ui;
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "POWER SAVING";
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 10px;
+                letter-spacing: 1.6px;
+                color: T.accent-ui;
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Hibernate Scooter";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 25px;
+                color: T.text-primary;
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Hold both brakes or tap keycard";
+                font-family: "Roboto";
+                font-size: 14px;
+                color: T.text-secondary;
+            }
+
+            if Hibernation.countdown-active && Hibernation.countdown > 0: Rectangle {
+                width: parent.width;
+                height: 26px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 1px;
+                    label: "FORCING IN " + Hibernation.countdown + "S";
+                    tone: "warn";
+                }
+            }
+
+            if !Hibernation.countdown-active && !Hibernation.both-brakes-held: Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Or hold both brakes for 15 s to force";
+                font-family: "Roboto";
+                font-size: 12px;
+                color: T.text-muted;
+            }
+
+            if Hibernation.countdown == 0 && !Hibernation.countdown-active: Rectangle {
+                width: parent.width;
+                height: 26px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 1px;
+                    label: "KEEP HOLDING TO FORCE";
+                    tone: "warn";
+                }
+            }
+
+            Rectangle { height: 2px; background: transparent; }
+
+            HorizontalLayout {
+                x: (parent.width - self.preferred-width) / 2;
+                width: self.preferred-width;
+                height: 86px;
+                spacing: 14px;
+
+                ActionTile {
+                    glyph: "\u{e5cd}";
+                    accent: T.danger;
+                    soft-bg: T.danger-soft;
+                    rim: T.danger-border;
+                    title: "CANCEL";
+                    subtitle: "Kickstand";
+                }
+                ActionTile {
+                    glyph: "\u{e668}";
+                    accent: T.ok;
+                    soft-bg: T.ok-soft;
+                    rim: T.ok-border;
+                    title: "CONFIRM";
+                    subtitle: "Tap keycard";
+                }
+            }
+        }
+    }
+
+    // --- mode 1: seatbox warning --------------------------------------------
+    Rectangle {
+        visible: root.seatbox;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 396px;
+        height: seatbox-content.preferred-height + 48px;
+        border-radius: 20px;
+        background: T.modal-bg;
+        border-width: 1.5px;
+        border-color: T.warn-border;
+
+        seatbox-content := VerticalLayout {
+            x: 24px;
+            y: 24px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 14px;
+
+            Rectangle {
+                width: parent.width;
+                height: 108px;
+                background: transparent;
+
+                RadialPulseHalo {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    halo-size: 108px;
+                    active: root.visible && root.seatbox;
+                    accent: T.warn;
+                    soft-fill: T.warn-soft;
+                    rim-color: T.warn-border;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{f083}";
+                        font-family: "Material Symbols Outlined";
+                        font-size: 34px;
+                        color: T.warn;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: "ACTION REQUIRED";
+                    tone: "warn";
+                }
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Seatbox Open";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 26px;
+                color: T.text-primary;
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Close the seatbox before hibernating";
+                font-family: "Roboto";
+                font-size: 14px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
+    // --- mode 2: confirming -------------------------------------------------
+    Rectangle {
+        visible: root.confirming;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 380px;
+        height: confirm-content.preferred-height + 48px;
+        border-radius: 20px;
+        background: T.modal-bg;
+        border-width: 1px;
+        border-color: T.modal-border;
+
+        confirm-content := VerticalLayout {
+            x: 24px;
+            y: 24px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 16px;
+
+            Rectangle {
+                width: parent.width;
+                height: 132px;
+                background: transparent;
+
+                RadialArcSpinner {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    ring-size: 132px;
+                    active: root.visible && root.confirming;
+                    arc-color: T.danger;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{f8c7}";
+                        font-family: "Material Symbols Outlined";
+                        font-size: 34px;
+                        color: T.danger;
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Hibernating";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 26px;
+                color: T.text-primary;
+            }
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Shutting down vehicle systems…";
+                font-family: "Roboto";
+                font-size: 13px;
+                color: T.text-secondary;
+            }
+        }
+    }
+}

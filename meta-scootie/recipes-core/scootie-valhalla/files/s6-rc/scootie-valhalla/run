@@ -1,0 +1,45 @@
+#!/usr/bin/execlineb -P
+# scootie-valhalla — Valhalla routing daemon under s6 supervision.
+#
+#   * Waits on scootie-early (which mounts /data) and scootie-ui (starts after
+#     the dashboard).
+#   * Tile gate: if /data/valhalla/tiles.tar is absent, logs once and stays down
+#     instead of crash-looping.
+#   * Runs from /data/valhalla with concurrency=1: on 32-bit ARM each stage
+#     mmaps the tile extract separately, so uncapped concurrency exceeds the
+#     3 GB virtual-address limit (VmPeak ~1.6 GB with `1`).
+#   * Pinned to CPU 0 (`--cpu-weight 25 --affinity 0`) while scootie-ui runs on
+#     CPU 1. No cgroup memory.max limit because mmap VmPeak is ~1.6 GB.
+#   * Restarts after 5 s on genuine crashes (see `finish`).
+#
+# The `ifelse` else branch is deliberately not a brace block: execline's ifelse
+# requires an unbraced trailing sequence for the else arm.
+
+foreground { /bin/mkdir -p /run/scootie /run/log/scootie-valhalla }
+
+# The tile gate: /data/valhalla/tiles.tar is provisioned separately onto /data.
+ifelse { /bin/test -f /data/valhalla/tiles.tar }
+{
+    # Normal path: TAI64N log timestamps (`t`), bounded rotation (n1 s1000000),
+    # no --memory-max (mmap VmPeak is ~1.6 GB).
+    foreground { /bin/rm -f /run/scootie/valhalla-gated }
+    cd /data/valhalla
+    pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-valhalla }
+    fdmove -c 2 1
+    exec /usr/bin/scootie-run-limits
+        --name scootie-valhalla --cpu-weight 25 --affinity 0 --
+        /usr/bin/valhalla_service /etc/valhalla/valhalla_config.json 1
+}
+
+# Tiles absent. One clear line, into the same bounded sink, then a marker the
+# finish script turns into "permanent failure": s6-supervise does not restart a
+# service whose finish exits 125 (s6-supervise(8) 2.15.1.0: "does not restart
+# the service, as if s6-svc -O had been called"). The supervisor stays alive
+# and the service stays down; it is not a crash loop. The marker distinguishes
+# this path from a genuine daemon crash, which still restarts (finish).
+foreground {
+    pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-valhalla }
+    /bin/echo "scootie-valhalla: /data/valhalla/tiles.tar is absent; not starting. Provision routing tiles (installer or SSH writes /data/valhalla/tiles.tar) and reboot."
+}
+foreground { /bin/touch /run/scootie/valhalla-gated }
+exit 1

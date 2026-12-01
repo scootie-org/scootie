@@ -1,0 +1,229 @@
+// Shared vehicle data and status widgets used by detail screens.
+// The riding cluster itself is implemented in design/cluster.slint.
+
+import { Theme } from "theme.slint";
+import { DesignTokens as T } from "design/tokens.slint";
+import "../assets/fonts/Roboto-Light.ttf";
+import "../assets/fonts/Roboto-Regular.ttf";
+import "../assets/fonts/Roboto-Medium.ttf";
+
+// Shared status-bar fields rendered by `TopBar`.
+export global Cluster {
+    // --- top status bar ---------------------------------------------------
+    in property <int> battery0-pct: 0;
+    in property <bool> battery0-present: false;
+    in property <int> battery1-pct: 0;
+    in property <bool> battery1-present: false;
+    in property <bool> cb-visible: false;
+    in property <int> cb-pct: 0;
+    // `aux-battery` — the 12 V auxiliary pack's level glyph (`BatteryDisplay`).
+    in property <bool> aux-visible: false;
+    in property <int> aux-pct: 0;
+    in property <string> clock-text: "";
+    in property <bool> temp-visible: false;
+    // Ambient °C, rounded, as text (e.g. "19"); `TopBar` appends "°".
+    in property <string> temp-text: "";
+    in property <bool> modem-visible: false;
+    // 0 off, 1 disconnected, 2..6 = 0..4 signal bars
+    in property <int> modem-state: 0;
+    in property <string> access-tech: "";
+}
+
+component BatteryGlyph inherits Rectangle {
+    in property <int> pct: 0;
+    in property <bool> present: false;
+    width: 22px;
+    height: 22px;
+    background: transparent;
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        image-fit: contain;
+        colorize: T.text-primary;
+        source: !root.present
+            ? @image-url("../assets/icons/scootie-main-battery-absent.svg")
+            : (root.pct <= 10
+                ? @image-url("../assets/icons/scootie-main-battery-empty.svg")
+                : @image-url("../assets/icons/scootie-main-battery-blank.svg"));
+    }
+    Rectangle {
+        visible: root.present && root.pct > 10;
+        x: 23 * (22 / 144) * 1px;
+        y: 41 * (22 / 144) * 1px;
+        width: 98 * (22 / 144) * 1px * (root.pct / 100);
+        height: 83 * (22 / 144) * 1px;
+        background: root.pct <= 20 ? T.danger : root.pct <= 30 ? T.warn : T.ok;
+    }
+}
+
+component StatusIcon inherits Image {
+    width: 22px;
+    height: 22px;
+    image-fit: contain;
+    colorize: T.text-primary;
+}
+
+// Unified 40px top status bar for secondary screens, echoing `DesignHeader`'s
+// light-weight clock typography, inset hairline, and crisp daylight contrast.
+export component TopBar inherits Rectangle {
+    height: 40px;
+    background: T.background;
+
+    // Inset hairline divider matching `menu.slint` and `BrakeFooter`.
+    Rectangle {
+        x: 18px;
+        y: parent.height - 1px;
+        width: parent.width - 36px;
+        height: 1px;
+        background: T.divider;
+    }
+
+    // Left: main battery packs + conditional CBB / AUX indicators.
+    HorizontalLayout {
+        x: 16px;
+        y: 9px;
+        height: 22px;
+        width: self.preferred-width;
+        spacing: 4px;
+        alignment: start;
+
+        BatteryGlyph { pct: Cluster.battery0-pct; present: Cluster.battery0-present; }
+
+        HorizontalLayout {
+            spacing: 1px;
+            alignment: center;
+            Text {
+                vertical-alignment: center;
+                text: Cluster.battery0-pct;
+                font-family: "Roboto Medium";
+                font-size: 14px;
+                font-weight: 500;
+                color: Cluster.battery0-pct <= 20 ? T.danger : T.text-primary;
+            }
+            Text {
+                vertical-alignment: center;
+                text: "%";
+                font-family: "Roboto Light";
+                font-size: 11px;
+                font-weight: 300;
+                color: T.text-secondary;
+            }
+        }
+
+        if Cluster.battery1-present: Rectangle { width: 4px; height: 1px; background: transparent; }
+
+        if Cluster.battery1-present: BatteryGlyph {
+            pct: Cluster.battery1-pct;
+            present: Cluster.battery1-present;
+        }
+
+        if Cluster.battery1-present: HorizontalLayout {
+            spacing: 1px;
+            alignment: center;
+            Text {
+                vertical-alignment: center;
+                text: Cluster.battery1-pct;
+                font-family: "Roboto Medium";
+                font-size: 14px;
+                font-weight: 500;
+                color: Cluster.battery1-pct <= 20 ? T.danger : T.text-primary;
+            }
+            Text {
+                vertical-alignment: center;
+                text: "%";
+                font-family: "Roboto Light";
+                font-size: 11px;
+                font-weight: 300;
+                color: T.text-secondary;
+            }
+        }
+
+        if Cluster.cb-visible: Rectangle { width: 4px; height: 1px; background: transparent; }
+
+        if Cluster.cb-visible: StatusIcon {
+            source: Cluster.cb-pct < 12 ? @image-url("../assets/icons/scootie-cb-battery-level-0.svg")
+                : Cluster.cb-pct < 37 ? @image-url("../assets/icons/scootie-cb-battery-level-25.svg")
+                : Cluster.cb-pct < 62 ? @image-url("../assets/icons/scootie-cb-battery-level-50.svg")
+                : Cluster.cb-pct < 87 ? @image-url("../assets/icons/scootie-cb-battery-level-75.svg")
+                : @image-url("../assets/icons/scootie-cb-battery-level-100.svg");
+        }
+
+        if Cluster.aux-visible: Rectangle { width: 4px; height: 1px; background: transparent; }
+
+        if Cluster.aux-visible: StatusIcon {
+            source: Cluster.aux-pct < 12 ? @image-url("../assets/icons/scootie-aux-battery-level-0.svg")
+                : Cluster.aux-pct < 37 ? @image-url("../assets/icons/scootie-aux-battery-level-25.svg")
+                : Cluster.aux-pct < 62 ? @image-url("../assets/icons/scootie-aux-battery-level-50.svg")
+                : Cluster.aux-pct < 87 ? @image-url("../assets/icons/scootie-aux-battery-level-75.svg")
+                : @image-url("../assets/icons/scootie-aux-battery-level-100.svg");
+        }
+    }
+
+    // Centre: light-weight clock matching `DesignHeader`.
+    Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height - 1px;
+        text: Cluster.clock-text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 21px;
+        letter-spacing: 0.4px;
+        color: T.text-primary;
+    }
+
+    // Right: ambient temperature + cellular signal & access technology.
+    HorizontalLayout {
+        x: parent.width - self.preferred-width - 16px;
+        y: 9px;
+        height: 22px;
+        width: self.preferred-width;
+        spacing: 8px;
+        alignment: start;
+
+        if Cluster.temp-visible: Text {
+            text: Cluster.temp-text + "°";
+            vertical-alignment: center;
+            font-family: "Roboto Light";
+            font-weight: 300;
+            font-size: 16px;
+            color: T.text-secondary;
+        }
+
+        if Cluster.modem-visible: Rectangle {
+            width: 24px;
+            height: 22px;
+            background: transparent;
+
+            Image {
+                x: 2px;
+                y: 0px;
+                width: 20px;
+                height: 20px;
+                image-fit: contain;
+                colorize: T.text-primary;
+                source: Cluster.modem-state == 0 ? @image-url("../assets/icons/scootie-internet-modem-off.svg")
+                    : Cluster.modem-state == 1 ? @image-url("../assets/icons/scootie-internet-modem-disconnected.svg")
+                    : Cluster.modem-state == 2 ? @image-url("../assets/icons/scootie-internet-modem-connected-0.svg")
+                    : Cluster.modem-state == 3 ? @image-url("../assets/icons/scootie-internet-modem-connected-1.svg")
+                    : Cluster.modem-state == 4 ? @image-url("../assets/icons/scootie-internet-modem-connected-2.svg")
+                    : Cluster.modem-state == 5 ? @image-url("../assets/icons/scootie-internet-modem-connected-3.svg")
+                    : @image-url("../assets/icons/scootie-internet-modem-connected-4.svg");
+            }
+            Text {
+                visible: Cluster.modem-state >= 2 && Cluster.access-tech != "";
+                x: 0px;
+                y: 0px;
+                text: Cluster.access-tech;
+                font-family: "Roboto Medium";
+                font-size: 9px;
+                font-weight: 500;
+                color: T.text-primary;
+            }
+        }
+    }
+}

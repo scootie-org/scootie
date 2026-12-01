@@ -1,0 +1,13 @@
+#!/usr/bin/execlineb -P
+# The power manager — one longrun that owns the suspend/hibernate guards, the
+# power:inhibits set protocol and the scheduled/idle hibernation. Restart policy
+# is s6-supervise's default (restart with a backoff); a power manager that keeps
+# dying must not be silently dropped. Limits come from the shared run wrapper,
+# not the supervisor: the power manager is tiny but it must not be allowed to
+# grow without bound while it holds the system's power transitions.
+foreground { mkdir -p /run/scootie /run/log/scootie-pm }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-pm }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-pm --cpu-weight 50 --memory-max 16M --
+  /usr/bin/scootie-pm --socket /run/scootie/bus.sock

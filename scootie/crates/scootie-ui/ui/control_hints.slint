@@ -1,0 +1,117 @@
+// Brake-lever hints footer component, unified to the bespoke cluster & menu
+// automotive control-bar grammar (`L · TAP ...` / `HOLD ...` / `... TAP · R`).
+
+import { DesignTokens as T } from "design/tokens.slint";
+import "../assets/fonts/Roboto-Light.ttf";
+
+export component ControlHints inherits Rectangle {
+    in property <string> left-tap: "";
+    in property <string> left-hold: "";
+    in property <string> right-tap: "";
+    in property <string> right-hold: "";
+    in property <string> left-hold-long: "";
+    in property <string> right-hold-long: "";
+    in property <int> reserved-rows: 0;
+    // Screens whose background is black in both themes pin this to true.
+    in property <bool> is-dark: T.dark;
+
+    private property <color> rule-ink: is-dark ? #232B35 : T.divider;
+    private property <color> primary-ink: is-dark ? #FFFFFF : T.text-primary;
+    private property <color> secondary-ink: is-dark ? #A9ADB2 : T.text-secondary;
+    private property <color> muted-ink: is-dark ? #78828E : T.text-muted;
+
+    private property <string> left-primary:
+        left-tap != "" ? ("L · TAP  " + left-tap)
+        : left-hold != "" ? ("L · HOLD  " + left-hold)
+        : left-hold-long != "" ? ("L · HOLD 3S  " + left-hold-long)
+        : "";
+    private property <string> left-secondary:
+        (left-tap != "" && left-hold != "") ? ("HOLD  " + left-hold)
+        : (left-tap != "" && left-hold-long != "") ? ("HOLD 3S  " + left-hold-long)
+        : (left-hold != "" && left-hold-long != "") ? ("HOLD 3S  " + left-hold-long)
+        : "";
+    private property <string> right-primary:
+        right-tap != "" ? (right-tap + "  TAP · R")
+        : right-hold != "" ? (right-hold + "  HOLD · R")
+        : right-hold-long != "" ? (right-hold-long + "  HOLD 3S · R")
+        : "";
+    private property <string> right-secondary:
+        (right-tap != "" && right-hold != "") ? ("HOLD  " + right-hold)
+        : (right-tap != "" && right-hold-long != "") ? ("HOLD 3S  " + right-hold-long)
+        : "BRAKE CONTROLS";
+
+    width: 100%;
+    height: 56px;
+    background: transparent;
+
+    Rectangle {
+        x: 18px;
+        y: 0px;
+        width: parent.width - 36px;
+        height: 1px;
+        background: root.rule-ink;
+    }
+
+    Text {
+        visible: root.left-primary != "";
+        x: 20px;
+        y: 5px;
+        width: 220px;
+        height: 24px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        text: root.left-primary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 15px;
+        color: root.secondary-ink;
+        overflow: elide;
+    }
+
+    Text {
+        visible: root.right-primary != "";
+        x: parent.width - 240px;
+        y: 5px;
+        width: 220px;
+        height: 24px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.right-primary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 15px;
+        color: root.primary-ink;
+        overflow: elide;
+    }
+
+    Text {
+        visible: root.left-secondary != "";
+        x: 20px;
+        y: 29px;
+        width: 260px;
+        height: 20px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        text: root.left-secondary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 12px;
+        color: root.muted-ink;
+        overflow: elide;
+    }
+
+    Text {
+        x: parent.width - 180px;
+        y: 29px;
+        width: 160px;
+        height: 20px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.right-secondary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 10px;
+        letter-spacing: 0.9px;
+        color: root.muted-ink;
+    }
+}

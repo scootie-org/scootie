@@ -1,0 +1,27 @@
+#!/usr/bin/execlineb -P
+# The dashboard — one longrun that owns the panel and speaks the bus.
+#
+# `scootie-drm-holder` starts before this unit and holds card1 open for the
+# UI's lifetime so closing a DRM fd never triggers drm_fb_helper_lastclose()
+# on imx-drm. Pinned to CPU 1 (`--affinity 1`) so the UI has a dedicated A9
+# core while Valhalla runs on CPU 0.
+foreground { mkdir -p /run/scootie /run/log/scootie-ui }
+# Persistent caches on /data so Mesa shader and fontconfig caches survive
+# reboots on the read-only rootfs.
+foreground { mkdir -p /data/cache/mesa }
+export XDG_CACHE_HOME /data/cache
+export MESA_SHADER_CACHE_DIR /data/cache/mesa
+# `t` stamps each line TAI64N so `s6-tai64nlocal` produces wall-clock times.
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-ui }
+fdmove -c 2 1
+# Offline vector map MBTiles path on /data.
+export SCOOTIE_MAP_MBTILES /data/maps/map.mbtiles
+# Explicit renderer selection: `linuxkms-femtovg` for GLES2/etnaviv over
+# DRM/KMS (no software fallback).
+export SLINT_BACKEND linuxkms-femtovg
+# Unbind fbcon immediately before the UI takes the display so the kernel splash
+# stays on the panel until the first UI frame flips. Non-fatal by construction.
+foreground { /usr/bin/scootie-ui-fbcon-unbind }
+exec /usr/bin/scootie-run-limits
+  --name scootie-ui --cpu-weight 100 --memory-max 256M --affinity 1 --
+  /usr/bin/scootie-ui --socket /run/scootie/bus.sock

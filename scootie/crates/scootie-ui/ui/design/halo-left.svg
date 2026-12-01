@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480">
+  <!-- Clean measured blink profile. Keep text and dial masks out of the halo:
+       the live clock, road layout and battery values can change independently. -->
+  <defs>
+    <linearGradient id="horizontal" x1="0" y1="0" x2="180" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="white"/>
+      <stop offset=".0556" stop-color="white" stop-opacity=".93"/>
+      <stop offset=".1667" stop-color="white" stop-opacity=".76"/>
+      <stop offset=".2778" stop-color="white" stop-opacity=".58"/>
+      <stop offset=".3889" stop-color="white" stop-opacity=".39"/>
+      <stop offset=".5556" stop-color="white" stop-opacity=".17"/>
+      <stop offset=".8333" stop-color="white" stop-opacity=".01"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="vertical" x1="0" y1="0" x2="0" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="white" stop-opacity=".58"/>
+      <stop offset=".1667" stop-color="white" stop-opacity=".87"/>
+      <stop offset=".25" stop-color="white" stop-opacity=".95"/>
+      <stop offset=".4167" stop-color="white"/>
+      <stop offset=".5" stop-color="white" stop-opacity=".993"/>
+      <stop offset=".75" stop-color="white" stop-opacity=".874"/>
+      <stop offset="1" stop-color="white" stop-opacity=".38"/>
+    </linearGradient>
+    <mask id="fade"><rect width="480" height="480" fill="url(#vertical)"/></mask>
+  </defs>
+  <g><rect width="480" height="480" fill="url(#horizontal)" mask="url(#fade)"/></g>
+</svg>

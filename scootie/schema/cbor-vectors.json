@@ -1,0 +1,324 @@
+{
+  "canonical": true,
+  "float_encoding": "shortest of float16/float32/float64 that round-trips exactly (cbor2 canonical=True)",
+  "decoded_encoding": "plain JSON; byte strings are \"0x<lowercase hex>\"; integer map keys are rendered as decimal strings; float16/32 values are shown widened to their exact double",
+  "vectors": [
+    {
+      "name": "null",
+      "hex": "f6",
+      "decoded": null
+    },
+    {
+      "name": "false",
+      "hex": "f4",
+      "decoded": false
+    },
+    {
+      "name": "true",
+      "hex": "f5",
+      "decoded": true
+    },
+    {
+      "name": "uint_0",
+      "hex": "00",
+      "decoded": 0
+    },
+    {
+      "name": "uint_23",
+      "hex": "17",
+      "decoded": 23
+    },
+    {
+      "name": "uint_24",
+      "hex": "1818",
+      "decoded": 24
+    },
+    {
+      "name": "uint_255",
+      "hex": "18ff",
+      "decoded": 255
+    },
+    {
+      "name": "uint_65535",
+      "hex": "19ffff",
+      "decoded": 65535
+    },
+    {
+      "name": "uint_2p32",
+      "hex": "1b0000000100000000",
+      "decoded": 4294967296
+    },
+    {
+      "name": "uint_2p64_minus_1",
+      "hex": "1bffffffffffffffff",
+      "decoded": 18446744073709551615
+    },
+    {
+      "name": "negint_m1",
+      "hex": "20",
+      "decoded": -1
+    },
+    {
+      "name": "negint_m24",
+      "hex": "37",
+      "decoded": -24
+    },
+    {
+      "name": "negint_m256",
+      "hex": "38ff",
+      "decoded": -256
+    },
+    {
+      "name": "bytes_empty",
+      "hex": "40",
+      "decoded": "0x"
+    },
+    {
+      "name": "bytes_4",
+      "hex": "4401020304",
+      "decoded": "0x01020304"
+    },
+    {
+      "name": "bytes_32_zero",
+      "hex": "58200000000000000000000000000000000000000000000000000000000000000000",
+      "decoded": "0x0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "text_empty",
+      "hex": "60",
+      "decoded": ""
+    },
+    {
+      "name": "text_hello",
+      "hex": "6568656c6c6f",
+      "decoded": "hello"
+    },
+    {
+      "name": "text_utf8",
+      "hex": "6f73636f6f74696520c2b04320e29c93",
+      "decoded": "scootie °C ✓"
+    },
+    {
+      "name": "array_empty",
+      "hex": "80",
+      "decoded": []
+    },
+    {
+      "name": "array_mixed",
+      "hex": "84016161f5f6",
+      "decoded": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    {
+      "name": "map_empty",
+      "hex": "a0",
+      "decoded": {}
+    },
+    {
+      "name": "map_nested",
+      "hex": "a16161a16162820102",
+      "decoded": {
+        "a": {
+          "b": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "float_0_5",
+      "hex": "f93800",
+      "decoded": 0.5
+    },
+    {
+      "name": "float_1_2_hdop",
+      "hex": "fb3ff3333333333333",
+      "decoded": 1.2
+    },
+    {
+      "name": "float_m3_25",
+      "hex": "f9c280",
+      "decoded": -3.25
+    },
+    {
+      "name": "ctrl_request",
+      "hex": "a3616907616d016170a4636170706b73636f6f7469652d61707063766572016661707076657265312e322e33686665617475726573826974656c656d657472796566696c6573",
+      "decoded": {
+        "m": 1,
+        "i": 7,
+        "p": {
+          "ver": 1,
+          "app": "scootie-app",
+          "appver": "1.2.3",
+          "features": [
+            "telemetry",
+            "files"
+          ]
+        }
+      }
+    },
+    {
+      "name": "ctrl_response_ok",
+      "hex": "a4616500616907616ff56170f6",
+      "decoded": {
+        "i": 7,
+        "o": true,
+        "e": 0,
+        "p": null
+      }
+    },
+    {
+      "name": "ctrl_response_error",
+      "hex": "a4616503616908616ff46170f6",
+      "decoded": {
+        "i": 8,
+        "o": false,
+        "e": 3,
+        "p": null
+      }
+    },
+    {
+      "name": "ctrl_event_ota_progress",
+      "hex": "a26170a363706374182a65706861736568646f776e6c6f61646664657461696c636d64626265766c6f74612e70726f6772657373",
+      "decoded": {
+        "ev": "ota.progress",
+        "p": {
+          "phase": "download",
+          "pct": 42,
+          "detail": "mdb"
+        }
+      }
+    },
+    {
+      "name": "telemetry_batch",
+      "hex": "a46166f461731904d261741a0008aa526176a219010266636c6f73656419010301",
+      "decoded": {
+        "s": 1234,
+        "t": 567890,
+        "f": false,
+        "v": {
+          "259": 1,
+          "258": "closed"
+        }
+      }
+    },
+    {
+      "name": "session_hello_request",
+      "hex": "a4636170706b73636f6f7469652d696f7363766572016661707076657265322e302e30686665617475726573846974656c656d657472796566696c6573636f7461657368617265",
+      "decoded": {
+        "ver": 1,
+        "app": "scootie-ios",
+        "appver": "2.0.0",
+        "features": [
+          "telemetry",
+          "files",
+          "ota",
+          "share"
+        ]
+      }
+    },
+    {
+      "name": "session_hello_response_owner",
+      "hex": "a961741b0000018bcfe5687b636d747518f763766572016470617468656f776e657264706565727161613a62623a63633a64643a65653a666664726f6c65656f776e65726673636f70657319ffff6773636f6f746572782030313233343536373839616263646566303132333435363738396162636465666c6d61785f667261676d656e7418f4",
+      "decoded": {
+        "ver": 1,
+        "path": "owner",
+        "role": "owner",
+        "scopes": 65535,
+        "scooter": "0123456789abcdef0123456789abcdef",
+        "peer": "aa:bb:cc:dd:ee:ff",
+        "mtu": 247,
+        "max_fragment": 244,
+        "t": 1700000000123
+      }
+    },
+    {
+      "name": "session_hello_response_share",
+      "hex": "aa61741b0000018bcfe5687b636d747518f76376657201647061746865736861726564706565727161613a62623a63633a64643a65653a666664726f6c6569616e6f6e796d6f75736673636f706573016773636f6f74657278203031323334353637383961626364656630313233343536373839616263646566696368616c6c656e67655820f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff6c6d61785f667261676d656e7418f4",
+      "decoded": {
+        "ver": 1,
+        "path": "share",
+        "role": "anonymous",
+        "scopes": 1,
+        "scooter": "0123456789abcdef0123456789abcdef",
+        "peer": "aa:bb:cc:dd:ee:ff",
+        "mtu": 247,
+        "max_fragment": 244,
+        "t": 1700000000123,
+        "challenge": "0xf0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff"
+      }
+    },
+    {
+      "name": "telemetry_subscribe",
+      "hex": "a1677369676e616c73a3190102011901030219070801",
+      "decoded": {
+        "signals": {
+          "259": 2,
+          "258": 1,
+          "1800": 1
+        }
+      }
+    },
+    {
+      "name": "access_redeem_request",
+      "hex": "a262696448a1b2c3d4e5f607186570726f6f6658202f2cd0558101cfbf06a39f2eee91699a6c7090f9920c0301085fbb69e4e36d34",
+      "decoded": {
+        "id": "0xa1b2c3d4e5f60718",
+        "proof": "0x2f2cd0558101cfbf06a39f2eee91699a6c7090f9920c0301085fbb69e4e36d34"
+      }
+    },
+    {
+      "name": "access_grant_create_response",
+      "hex": "a462696448a1b2c3d4e5f607186573636f70650666736563726574582000000000000000000000000000000000000000000000000000000000000000006a657870697265735f61741a6553ff10",
+      "decoded": {
+        "id": "0xa1b2c3d4e5f60718",
+        "secret": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "expires_at": 1700003600,
+        "scope": 6
+      }
+    },
+    {
+      "name": "session_capabilities_response",
+      "hex": "a7656368756e6b191000676d6574686f64738a01031011121314190100190101190102677369676e616c7383190101190102190708686d61785f66696c651b00000001000000006974656c656d65747279f56c6772616e745f73636f706573066c6d61785f667261676d656e7418f4",
+      "decoded": {
+        "methods": [
+          1,
+          3,
+          16,
+          17,
+          18,
+          19,
+          20,
+          256,
+          257,
+          258
+        ],
+        "signals": [
+          257,
+          258,
+          1800
+        ],
+        "max_file": 4294967296,
+        "chunk": 4096,
+        "max_fragment": 244,
+        "grant_scopes": 6,
+        "telemetry": true
+      }
+    },
+    {
+      "name": "files_open_read_response",
+      "hex": "a46473697a651a0001e240656368756e6b19100066736861323536582000000000000000000000000000000000000000000000000000000000000000006773657373696f6e07",
+      "decoded": {
+        "session": 7,
+        "size": 123456,
+        "sha256": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "chunk": 4096
+      }
+    }
+  ]
+}

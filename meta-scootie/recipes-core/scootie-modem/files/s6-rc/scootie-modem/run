@@ -1,0 +1,12 @@
+#!/usr/bin/execlineb -P
+# The modem service owns power/policy, the wwan0 uplink and SMS queues.
+# ModemManager owns QMI/AT; this service publishes internet.*/modem.* on the bus.
+# Restart policy is s6-supervise's default (restart with a backoff); a service
+# that keeps dying must not be silently dropped. Limits come from the shared run
+# wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-modem }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-modem }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-modem --cpu-weight 50 --memory-max 24M --
+  /usr/bin/scootie-modem --socket /run/scootie/bus.sock --log-level info

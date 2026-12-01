@@ -1,0 +1,11 @@
+#!/usr/bin/execlineb -P
+# The battery service — one longrun that monitors both slots' NFC readers and
+# publishes battery:0/battery:1 on the bus. Restart policy is s6-supervise's
+# default (restart with a backoff); a service that keeps dying must not be
+# silently dropped. Limits come from the shared run wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-battery }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-battery }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-battery --cpu-weight 50 --memory-max 16M --
+  /usr/bin/scootie-battery --socket /run/scootie/bus.sock --log-level info

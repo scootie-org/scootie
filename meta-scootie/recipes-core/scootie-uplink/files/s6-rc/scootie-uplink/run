@@ -1,0 +1,31 @@
+#!/usr/bin/execlineb -P
+# The uplink service — one longrun that is the single cloud bridge: it
+# connects the scootie broker's typed bus to uplink-server over WebSocket, buffers
+# telemetry and events across an offline gap and fans cloud commands into the
+# scooter:* queues. It does not own the data connection (that is scootie-modem),
+# and there is no radio-gaga MQTT path and no data-server.
+# Restart policy is s6-supervise's default (restart with a backoff); a service
+# that keeps dying must not be silently dropped. Limits come from the shared run
+# wrapper, not the supervisor.
+#
+# Config contract: the cloud endpoint and credentials live on /data in
+# `uplink.yaml` under `uplink.server_url`,
+# `scooter.identifier` and `scooter.token` (plus optional `environment`). The
+# token is therefore never packaged; only this path argument names the file.
+# Missing or unreadable: the service still starts and reports
+# `internet:unu-cloud=disconnected` until the file is provisioned.
+#
+# H3 CA probe: `ws::WsCloud` validates with the compiled webpki CA roots (the
+# image's ca-certificates package is not consulted). A public-CA `wss://`
+# endpoint works out of the box; a private CA needs a trust-store hook, which is
+# the remaining H3 item. Probe on target with:
+#   openssl s_client -connect <host>:443 -servername <host> -CAfile \
+#     /etc/ssl/certs/ca-certificates.crt </dev/null
+foreground { mkdir -p /run/scootie /run/log/scootie-uplink }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-uplink }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-uplink --cpu-weight 50 --memory-max 16M --
+  /usr/bin/scootie-uplink
+    --socket /run/scootie/bus.sock
+    --config /data/uplink-service/uplink.yaml

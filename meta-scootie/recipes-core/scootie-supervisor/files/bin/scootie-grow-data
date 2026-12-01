@@ -1,0 +1,144 @@
+#!/bin/sh
+# scootie-grow-data — grow the data partition, then its filesystem, to the end of
+# the eMMC.
+#
+# The partition starts at its image-time size, leaving the rest of the eMMC
+# unallocated after flashing. Expanding it makes room for offline maps and OTA
+# staging.
+#
+# **Idempotent by measurement, not by a flag.** Measures free space after the
+# data partition using an 8196-sector (4 MiB) threshold (a resize always leaves
+# a small alignment slack). Re-imaging a device re-arms it automatically.
+#
+# **Never fatal.** A missing tool, or a step that fails, logs one loud line and
+# exits 0: a board that cannot grow /data still boots, just with the image-time
+# partition. The caller must therefore not run under `set -e` (scootie-early does
+# not abort the boot on this).
+#
+# The data partition device is per board and baked at image build time into
+# /etc/default/scootie-grow-data (SCOOTIE_DATA_PART, from MENDER_DATA_PART).
+set -u
+
+# This script's own start, so its last line can say how long it took. The boot
+# log's TAI64N stamps are wall time, offset from uptime by the hwclock seed, so
+# they can order events but not measure this step; the answer to "is the delay
+# before /data this script or the s6 bring-up?" needs the script to time itself.
+#
+# Two phases, timed separately: `partition` (sfdisk + resizepart, the fallback
+# when the table is already full) and `filesystem sweep` (resize2fs, which walks
+# the block-group/superblock backups even when it has nothing to grow). Without
+# the split, a slow sweep and a slow table write look the same on the console.
+now_ms() {
+    awk '{ printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null || echo 0
+}
+
+CONF=${SCOOTIE_GROW_CONF:-/etc/default/scootie-grow-data}
+if [ -r "$CONF" ]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+data_part=${SCOOTIE_DATA_PART:-}
+if [ -z "$data_part" ]; then
+    echo "scootie-grow-data: no data partition configured ($CONF); nothing to grow" >&2
+    exit 0
+fi
+
+# One line to both stderr (the supervisor's log) and the kernel ring, which is
+# the only console a board with a broken display has.
+log() {
+    echo "scootie-grow-data: $*" >&2
+    echo "scootie: grow-data: $*" > /dev/kmsg 2>/dev/null || true
+}
+
+# The clock starts **at the first line**, not before it. Both clocks here are
+# the kernel's boot clock (`/proc/uptime`, CLOCK_BOOTTIME), the same one dmesg
+# prints, so the two self-measurements below are comparable to the log:
+#
+#   * `grow-data took N ms` is the script's own start→end timer;
+#   * the grow-data start -> complete interval in dmesg is the measurement
+#     between the first and last `scootie: grow-data:` line.
+#
+# They disagreed on the 2026-10-18 boot (200 ms self-timed vs 0.125 s of log
+# span) only because the first line used to come *after* the geometry reads:
+# the log span missed the preamble. With `started` printed first, the two
+# measure the same interval; any residual is the two log calls themselves.
+start_uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+t_start=$(now_ms)
+log "started; growing $data_part (timed from this line)"
+
+# Geometry straight from /sys, in 512-byte sectors: the device that owns the
+# partition, and the partition's start and size within it.
+part_base=$(basename "$data_part")
+disk_base=$(basename "$(readlink -f "/sys/class/block/$part_base/.." 2>/dev/null)" 2>/dev/null)
+partnum=$(cat "/sys/class/block/$part_base/partition" 2>/dev/null)
+total=$(cat "/sys/block/$disk_base/size" 2>/dev/null)
+start=$(cat "/sys/block/$disk_base/$part_base/start" 2>/dev/null)
+size=$(cat "/sys/block/$disk_base/$part_base/size" 2>/dev/null)
+
+if [ -z "$disk_base" ] || [ -z "$partnum" ] || [ -z "$total" ] || [ -z "$start" ] || [ -z "$size" ]; then
+    log "cannot read the geometry of $data_part; not growing"
+    exit 0
+fi
+disk="/dev/$disk_base"
+
+end=$((start + size))
+free=$((total - end))
+
+# All three tools up front, before anything is written: a partition grown with no
+# way to resize the filesystem on top of it is worse than no growth at all.
+missing=
+for tool in sfdisk resizepart resize2fs; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+if [ -n "$missing" ]; then
+    log "missing tool(s):$missing; cannot grow $data_part, /data stays at its image-time size"
+    exit 0
+fi
+
+if [ "$free" -ge 8196 ]; then
+    # Grow the partition to the end of the disk, keeping its start.
+    #
+    # `--no-reread --no-tell-kernel`: sfdisk's own checks refuse a disk that
+    # has a mounted partition ("This disk is currently in use"), and its
+    # BLKRRPART reread would fail with EBUSY on one — both are the DBC's case,
+    # where /init mounts the store before this runs. The kernel is updated by
+    # `resizepart` below instead, which is the ioctl (BLKPG_RESIZE_PARTITION)
+    # that does work on a mounted partition.
+    if ! printf ', +\n' | sfdisk --no-reread --no-tell-kernel -N "$partnum" "$disk" >/dev/null 2>&1; then
+        log "sfdisk could not grow partition $partnum of $disk; /data stays at its image-time size"
+        exit 0
+    fi
+    # resizepart takes the new length in 512-byte sectors; it does not read the
+    # table, so the length is computed here: to the end of the device.
+    if ! resizepart "$disk" "$partnum" "$((total - start))" >/dev/null 2>&1; then
+        log "resizepart did not update the kernel for $disk partition $partnum; /data stays at its image-time size"
+        exit 0
+    fi
+    log "grew partition $partnum of $disk to the end of the device ($free blocks were free)"
+else
+    log "partition $partnum of $disk already fills the device; only the filesystem is checked"
+fi
+
+# Resize the ext4 filesystem unconditionally (online resize2fs is a fast no-op
+# when the filesystem already fills the partition).
+# filesystem step (systemd-growfs /data, BindsTo=data.mount) ran on every boot.
+# resize2fs is its own no-op when the filesystem already fills the partition
+# ("Nothing to do!"), and running it every time is what retries a filesystem grow
+# that failed on an earlier boot (the partition already grew then, so the
+# measurement says "done" and would otherwise strand /data at 128 MiB). It grows
+# online when /data is mounted (the DBC) and offline when it is not (the eMMC
+# boards).
+t_part=$(now_ms)
+log "partition phase $((t_part - t_start)) ms (the superblock sweep below is timed separately)"
+t_sweep=$(now_ms)
+if ! resize2fs "$data_part" >/dev/null 2>&1; then
+    log "resize2fs failed on $data_part; the partition is grown but the filesystem is not"
+    exit 0
+fi
+t_sweep_done=$(now_ms)
+log "filesystem sweep $((t_sweep_done - t_sweep)) ms (resize2fs block-group and superblock backups)"
+
+elapsed_ms=$(awk -v a="$start_uptime" -v b="$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo "$start_uptime")" \
+    'BEGIN { printf "%.0f", (b - a) * 1000 }' 2>/dev/null)
+log "data partition $partnum is at the end of $disk and its filesystem fills it (grow-data took ${elapsed_ms:-?} ms)"
+exit 0

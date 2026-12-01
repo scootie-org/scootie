@@ -1,0 +1,9 @@
+#!/bin/sh
+# Before hardware halt/reboot/poweroff: flush the clock stamp, then bring the
+# whole service set down through s6-rc (the invocation the upstream skeleton
+# documents for s6-rc-managed systems).
+set -e
+
+/usr/bin/scootie-hwclock save || true
+
+exec s6-rc -v2 -bDa change

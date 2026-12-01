@@ -1,0 +1,6 @@
+#!/usr/bin/execlineb -P
+# s6-supervise restarts a longrun immediately after it dies. The holder only
+# dies when its node cannot be opened (no DRM, or the board's node number
+# changing), and that must not become a hot restart loop — so pace it here.
+# On a healthy board this never runs.
+foreground { sleep 1 }

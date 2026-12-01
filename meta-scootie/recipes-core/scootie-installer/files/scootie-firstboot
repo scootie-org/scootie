@@ -1,0 +1,77 @@
+#!/bin/sh
+# scootie-firstboot — the first-boot marker / idempotence gate for a scootie board.
+#
+# WHAT IT IS. A board the factory installer wrote boots the new image and has to
+# run its one-time bring-up exactly once: the bookkeeping that must not repeat
+# on every reboot and must survive an OTA. The gate is a marker file in the
+# board's persistence store — mounted by initramfs before services start — so
+# the test is "does the marker exist", never "which boot is this".
+#
+# WHY A MARKER, NOT A BOOT COUNTER. A counter needs writable state that is
+# itself reset by an update; a marker is idempotent by construction and carries
+# the run identity the installer needs: it is the on-board side of telling a
+# freshly bootstrapped board from one the artefact was already applied to, the
+# distinction `scootie-{mdb,dbc}-bootstrap-image.bb` names via
+# MENDER_ARTIFACT_NAME.
+#
+# SAFETY: dry-run is the DEFAULT. Nothing is written unless --apply is given;
+# the marker is written tmp+rename so a power cut leaves either the old state
+# (not booted) or the new (booted), never a half-written file.
+set -eu
+
+store=/data
+marker=.scootie-first-boot
+run_id=${SCOOTIE_RUN_ID:-}
+version=${SCOOTIE_VERSION:-}
+apply=no
+
+usage() {
+    cat <<'EOF'
+usage: scootie-firstboot [--store DIR] [--marker NAME]
+                       [--run-id ID] [--version V]
+                       [--apply | --dry-run]
+
+The first-boot marker gate. Exits 0 and does nothing when the marker already
+exists (a re-run, a reboot, or a boot after OTA). --dry-run (the default)
+prints the plan and writes nothing.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --store)    store=$2;  shift 2 ;;
+        --marker)   marker=$2; shift 2 ;;
+        --run-id)   run_id=$2; shift 2 ;;
+        --version)  version=$2; shift 2 ;;
+        --apply)    apply=yes; shift ;;
+        --dry-run)  apply=no;  shift ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "firstboot: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+marker_path="$store/$marker"
+
+# Idempotence: the whole point. Already first-booted is success, not an error.
+if [ -e "$marker_path" ]; then
+    echo "firstboot: already-done ($marker_path)"
+    exit 0
+fi
+
+echo "firstboot: plan store=$store marker=$marker run-id=${run_id:--} version=${version:--}"
+
+if [ "$apply" != yes ]; then
+    echo "firstboot: would-create $marker_path"
+    echo "firstboot: dry-run, no changes"
+    exit 0
+fi
+
+mkdir -p "$store"
+tmp="$marker_path.tmp.$$"
+{
+    echo "run-id=${run_id:--}"
+    echo "version=${version:--}"
+    echo "created=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
+} > "$tmp"
+mv -f "$tmp" "$marker_path"
+echo "firstboot: created $marker_path"

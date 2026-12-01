@@ -1,0 +1,4 @@
+#!/bin/sh
+# Also runs after a manager crash or SIGKILL: no orphan pppd may hold the UART.
+s6-svc -wd -T 6000 -D /run/service/scootie-ppp || true
+exec /usr/bin/scootie-restart-delay "$@"

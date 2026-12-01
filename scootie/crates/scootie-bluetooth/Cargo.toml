@@ -1,0 +1,38 @@
+[package]
+name = "scootie-bluetooth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-bluetooth — the nRF52 USOCK link, 2-minute check-in, state mirroring, and muxed BLE tunnel (CTRL RPC, TELEM, BULK files, OTA) on the typed bus"
+
+[lib]
+name = "scootie_bluetooth"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-bluetooth"
+path = "src/bin/scootie-bluetooth.rs"
+
+[dependencies]
+scootie-bus = { workspace = true }
+# The only scope decision in the tree: principal, method table, error codes.
+scootie-access = { workspace = true }
+log = { workspace = true }
+scootie-log = { workspace = true }
+# `libc` for the `/dev/ttymxc1` termios setup and non-blocking UART I/O.
+libc.workspace = true
+# The OTA staging sidecar is a JSON document with fixed field names.
+serde.workspace = true
+serde_json.workspace = true
+# The telemetry signal registry (`schema/ble-signals.toml`) is parsed at startup.
+toml.workspace = true
+# File-transfer integrity is SHA-256 over the whole artifact.
+sha2 = "0.10"
+# Share-grant proofs.
+hmac = "0.12"
+# Free-space margin check for writable stores and the data-root staging area.
+rustix = { version = "0.38", features = ["fs"] }
+
+[dev-dependencies]
+# Test fixtures block a fake transport between threads.
+parking_lot = { workspace = true }

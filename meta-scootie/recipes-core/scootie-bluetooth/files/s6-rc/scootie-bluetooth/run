@@ -1,0 +1,19 @@
+#!/usr/bin/execlineb -P
+# The bluetooth service — one longrun owning the nRF52 USOCK link. It reaches
+# the bus BEFORE it opens the UART (BLE-02): with no bus the process exits
+# FATAL and the nRF's 2-minute boot-up timer power-cycles the board, which is
+# exactly why this unit depends on scootie-bus. Restart policy is s6-supervise's
+# default (restart with a backoff); a service that keeps dying must not be
+# silently dropped. Limits come from the shared run wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-bluetooth /data/ota /data/log-bundles /data/ble-files/inbox }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-bluetooth }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-bluetooth --cpu-weight 100 --memory-max 16M --
+  /usr/bin/scootie-bluetooth
+    --socket /run/scootie/bus.sock
+    --serial /dev/ttymxc1
+    --firmware-dir /usr/share/nrf-fw
+    --ota-staging-dir /data/ota
+    --data-dir /data/ble
+    --log-level info

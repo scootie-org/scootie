@@ -1,0 +1,20 @@
+#!/usr/bin/execlineb -P
+# gpsd — the MDB's GPS daemon, supervised as an s6 longrun.
+#
+# `-N` keeps it in the foreground so s6-supervise tracks it directly. `-n`
+# opens the receiver immediately without waiting for a client so the fix state
+# is current when `scootie-modem` first connects. `-F` exposes the control
+# socket at `/run/gpsd.sock`; the TCP listener on 127.0.0.1:2947 that
+# `scootie-modem`'s TcpSession dials is gpsd's default.
+#
+# The device helper waits quietly for the udev symlink before exec. Hotplug
+# events terminate this longrun so s6 reopens a replaced USB tty; no second
+# daemon or periodic running-device poll is needed.
+#
+# Started after `scootie-early` (the clock seed: gpsd resolves NMEA week numbers
+# against the system clock) and after `scootie-udev-trigger` (coldplug creates
+# the symlink).
+foreground { mkdir -p /run/log/gpsd }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/gpsd }
+fdmove -c 2 1
+exec /usr/bin/scootie-gpsd-device

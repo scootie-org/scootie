@@ -1,0 +1,161 @@
+# scootie — kas base configuration.
+#
+# Every target includes this file. It pins the layer set and the build knobs;
+# the machine, the distro and the targets are the per-board files' business.
+#
+# Series: wrynose — one series for every board. The poky side of a wrynose tree
+# is split upstream (`bitbake`, `openembedded-core` and `meta-yocto` are
+# separate repositories with no `wrynose` branch), so they are pinned by commit
+# to match the NXP `imx-linux-wrynose` manifest (imx-6.18.20-2.0.0.xml).
+#
+# BSP flavour: meta-freescale mainline (`linux-fslc`) via `IMX_DEFAULT_BSP`.
+header:
+  version: 14
+
+distro: scootie
+
+# The release tag, passed through to bitbake via BB_ENV_PASSTHROUGH_ADDITIONS
+# (kas's `env:` mechanism). tools/build-board.sh generates one version per run;
+# direct kas callers must export SCOOTIE_VERSION themselves.
+# With kas-container, also pass --runtime-args '-e SCOOTIE_VERSION'.
+# DISTRO_VERSION, /etc/os-release VERSION_ID and the image artifact name all
+# derive from it, so the running OS and every published asset carry the same
+# tag.
+env:
+  SCOOTIE_VERSION: null
+
+# Only the layers required by the hardware and OTA stack are included.
+repos:
+  # --- core: wrynose splits bitbake out of oe-core ---
+  # Pinned to the wrynose revisions from NXP's imx-6.18.20-2.0.0.xml manifest.
+  #
+  # Do not leave a stale sources/poky checkout around: kas's bitbake detection
+  # would mix old lib/bb with the new bin/bitbake.
+  bitbake:
+    url: https://git.openembedded.org/bitbake
+    commit: a2dd9be788274d9c7280be5b1be5eb5c3990cf54
+    path: sources/bitbake
+    # Not a layer: an explicit empty map, because omitting the key is not the
+    # same thing to kas on wrynose.
+    layers: {}
+
+  openembedded-core:
+    url: https://github.com/openembedded/openembedded-core
+    commit: 42fa856a00ac16b2a7a83d7ecfa60a5be192b16c
+    path: sources/openembedded-core
+    layers:
+      meta:
+
+  meta-yocto:
+    url: https://git.yoctoproject.org/meta-yocto
+    commit: 904846ae078ee20de073040ebb77c86e19250f56
+    path: sources/meta-yocto
+    layers:
+      meta-poky:
+      meta-yocto-bsp:
+
+  # --- the layers that do have wrynose branches ---
+  meta-openembedded:
+    url: https://github.com/openembedded/meta-openembedded
+    branch: wrynose
+    # Same revision the NXP wrynose manifest pins, so the two lines agree.
+    commit: 420222862f5a6d95023b8f5f3b7e1808b2264ef9
+    path: sources/meta-openembedded
+    layers:
+      # meta-oe: the s6-adjacent and assorted support recipes.
+      meta-oe:
+      # chrony, ppp and the network tooling.
+      meta-networking:
+      # required by meta-mender-core.
+      meta-python:
+      # squashfs-tools: the DBC's read-only OS rootfs (a read-only squashfs rootfs).
+      meta-filesystems:
+      # the ramdisk/initramfs work.
+      meta-initramfs:
+
+  # Mainline i.MX, pinned at the *manifest's* revision so it is a matched set
+  # with the oe-core/bitbake pins above (that SHA lives on meta-freescale's
+  # master line, which is what the NXP manifest pins). The repo root is the
+  # layer. With IMX_DEFAULT_BSP = "mainline" (below) this is linux-fslc +
+  # u-boot-fslc, which is what both boards boot.
+  meta-freescale:
+    url: https://github.com/Freescale/meta-freescale
+    commit: 3949624f36cbc5b7fd4033ce5ef001d83fc1a3e9
+    path: sources/meta-freescale
+
+  # meta-mender stays for its *image/bootloader integration* only — the
+  # U-Boot integration include that u-boot-imx requires, `dataimg`, `sdimg` and
+  # the p1-p4 layout. Its update runtime is deleted and nothing installs it.
+  meta-mender:
+    url: https://github.com/mendersoftware/meta-mender
+    branch: wrynose
+    path: sources/meta-mender
+    layers:
+      meta-mender-core:
+
+  # SWUpdate: the single updater that replaces the Mender runtime.
+  # The wrynose branch ships the pinned `swupdate_2026.05.2.bb` (SRCREV
+  # 6afadb8c...); the repository root is the layer. The commit is the pin —
+  # `branch:` alone would let a layer bump move the updater under us.
+  meta-swupdate:
+    url: https://github.com/sbabic/meta-swupdate
+    commit: 21b7ae9235412bb234b1fef493d5a3eec72a13e2
+    path: sources/meta-swupdate
+    layers:
+      .:
+
+  # --- map stack ---
+  # `maplibre-native-slint`'s C++ backend links Slint's C++ API (`Slint::Slint`)
+  # and needs the host `slint-compiler`; slint-ui/meta-slint is the upstream
+  # layer that provides both (its `slint-cpp` recipe + the `slint` class), and
+  # it supports wrynose. Inert unless a recipe inherits it or depends on
+  # `slint-cpp`: the Rust services keep using oe-core's `cargo` class.
+  meta-slint:
+    url: https://github.com/slint-ui/meta-slint
+    commit: add344460bcc67ba467e4fb170347b4b5b6e34d0
+    path: sources/meta-slint
+    layers:
+      .:
+
+  # meta-slint's LAYERDEPENDS and its `cargo_bin` class: the target Rust
+  # toolchain slint-cpp cross-builds Slint's runtime with. Unlike oe-core's
+  # `rust`, this is a prebuilt `rust-bin-cross`, so it cannot fight the
+  # `cargo`-class recipes over the target rust.
+  meta-rust-bin:
+    url: https://github.com/rust-embedded/meta-rust-bin
+    commit: eaea247f32f247ab525112d2fbc16e16a553d880
+    path: sources/meta-rust-bin
+    layers:
+      .:
+
+  # Ourselves. No url: kas leaves the checkout in place.
+  meta-scootie:
+    path: sources/meta-scootie
+
+local_conf_header:
+  scootie: |
+    # Shared, outside the build dirs: this is what turns the second build from
+    # hours into minutes, and it is shared with whatever else builds here.
+    DL_DIR = "/work/downloads"
+    SSTATE_DIR = "/work/sstate-cache"
+    # Hasheserver state, on shared storage like the other caches.
+    BB_HASHSERVE_DB_DIR = "/work/hashserve"
+    # Throttled deliberately: the host OOM-killed a bitbake server at -j12
+    # while two full builds ran here, so keep one build at a time and stay
+    # well under the core count (32 cores, 64 GB, shared with other work).
+    BB_NUMBER_THREADS = "6"
+    PARALLEL_MAKE = "-j6"
+    # meta-freescale's firmware-imx is under the NXP EULA.
+    ACCEPT_FSL_EULA = "1"
+    # L1: the one updater this distro ships, pinned to the exact release
+    # meta-swupdate's wrynose branch carries (the SRCREV is restated in
+    # meta-scootie/recipes-support/swupdate/swupdate_%.bbappend).
+    PREFERRED_VERSION_swupdate = "2026.05.2"
+    # The chosen BSP flavour, stated rather than inherited: mainline
+    # linux-fslc/u-boot-fslc. Switching to the NXP BSP means adding meta-imx
+    # here and flipping this to "nxp" — a deliberate change, with evidence.
+    IMX_DEFAULT_BSP = "mainline"
+    # Pin slint-cpp 1.18.1 to match the `slint` crate used by `scootie-ui`
+    # instead of meta-slint's development `slint-cpp_git` default.
+    PREFERRED_VERSION_slint-cpp = "1.18.1"
+    PREFERRED_VERSION_slint-cpp-native = "1.18.1"

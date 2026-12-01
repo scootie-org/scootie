@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+# The patched Slint backend is a path dependency, not a workspace member: it
+# keeps its own upstream manifest and is only compiled through
+# `[patch.crates-io]` below.
+exclude = ["vendor/i-slint-backend-linuxkms"]
+members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "CC-BY-NC-SA-4.0"
+
+[workspace.dependencies]
+capnp = "0.20"
+parking_lot = "0.12"
+toml = "0.5"
+log = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+scootie-access = { path = "crates/scootie-access" }
+scootie-bus = { path = "crates/scootie-bus" }
+scootie-log = { path = "crates/scootie-log" }
+
+# Vendored patch: Slint's linuxkms backend is patched to adopt an
+# already-programmed CRTC mode (page flip) instead of performing a fresh
+# modeset at handover. Using a Cargo path patch keeps the change reviewable and
+# pinned in `Cargo.lock`. The patch targets 1.18.1 specifically so a version
+# bump fails loudly rather than silently dropping the fix.
+[patch.crates-io]
+i-slint-backend-linuxkms = { path = "vendor/i-slint-backend-linuxkms" }
+
+# Shipped release profile. `lto`/`codegen-units=1` and `opt-level="z"` trade
+# build time for flash footprint; `panic="abort"` is safe because no service
+# unwinds across FFI and tests run on the dev/test profile.
+[profile.release]
+# No `strip` here: Yocto's package step strips target binaries (and splits
+# debug info), and a pre-stripped file fails oe's [already-stripped] QA. The
+# host-side size win comes from lto/opt-level; the image win from OE's strip.
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+opt-level = "z"
+debug = false

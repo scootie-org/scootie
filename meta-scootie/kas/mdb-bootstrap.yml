@@ -1,0 +1,15 @@
+# MDB bootstrap — the installer image .
+header:
+  version: 14
+  # kas 5.5 moved the include list under header.
+  includes:
+    - scootie.yml
+
+machine: scootie-mdb
+distro: scootie
+
+target:
+  # The bootstrap boots from a slot too, so it needs the initramfs stub that
+  # slot's /boot carries — built by this same run.
+  - scootie-mdb-bootstrap-image
+  - scootie-ramdisk-image

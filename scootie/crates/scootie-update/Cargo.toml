@@ -1,0 +1,34 @@
+[package]
+name = "scootie-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-update — OTA update service: consumes vehicle state, emits progress, coordinates reboot and power inhibition"
+
+[lib]
+name = "scootie_update"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-update"
+path = "src/bin/scootie-update.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-log = { workspace = true }
+scootie-bus = { workspace = true }
+# The release index and artifact are fetched over HTTP with resume; no
+# async runtime. `tls` is ureq's rustls backend (no OpenSSL on the target).
+ureq = { version = "2.12", features = ["tls"] }
+serde_json.workspace = true
+# Already in the workspace lockfile; crash-safe sibling temporary files.
+tempfile = "3"
+# Serde derives for durable JSON state records (install-state, commit-gate,
+# boot-attempt, dbcstate) and release index JSON.
+serde.workspace = true
+sha2 = "0.10"
+# SIGTERM/SIGINT handler in the shipped binary.
+libc.workspace = true
+
+[dev-dependencies]
+scootie-harness = { path = "../scootie-harness", default-features = false }

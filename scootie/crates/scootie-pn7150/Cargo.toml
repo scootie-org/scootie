@@ -1,0 +1,13 @@
+[package]
+name = "scootie-pn7150"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-pn7150 — PN7150 NCI framing codec and /dev/pn5xx_i2c* HAL driver shared by scootie-keycard and scootie-battery"
+
+[lib]
+name = "scootie_pn7150"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true

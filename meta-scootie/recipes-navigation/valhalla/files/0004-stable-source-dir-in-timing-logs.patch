@@ -1,0 +1,20 @@
+Upstream-Status: Inappropriate [OE-specific build-path hygiene]
+
+Do not bake the build host's source directory into the shipped library
+
+src/CMakeLists.txt compiles VALHALLA_SOURCE_DIR=<host source dir> into every
+translation unit. Its only reader is src/mjolnir/scoped_timer.h, which strips
+that prefix off __FILE__ for the "[TIMING] ... took Ns" log line. With this
+layer's toolchain, __FILE__ is already remapped by -fdebug-prefix-map to
+/usr/src/debug/valhalla/3.6.3, so the unremapped definition (a) never matches
+and (b) puts /work/build-dbc/... into libvalhalla.so, which the image's
+build-host-path guard rejects. Use the remapped prefix: the strip works as
+intended and no build-host path ships.
+
+This is a log-string change only; routing behaviour is untouched.
+
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -62 +62 @@
+-      VALHALLA_SOURCE_DIR=${VALHALLA_SOURCE_DIR}
++      VALHALLA_SOURCE_DIR=/usr/src/debug/valhalla/3.6.3

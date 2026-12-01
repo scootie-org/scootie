@@ -1,0 +1,27 @@
+#!/bin/sh
+# scootie-ui-fbcon-unbind — unbind fbcon immediately before the UI takes the
+# display (`echo 0 > /sys/class/vtconsole/vtcon1/bind`).
+#
+# Why: with fbcon still bound, the kernel logo is torn down and the fbdev-
+# emulation mode restored/re-owned under the UI during the kernel-splash ->
+# UI handover transition. Unbinding leaves the kernel splash on the panel and
+# takes fbcon out of the display path.
+#
+# NON-FATAL BY CONSTRUCTION: this script always exits 0. A board with no
+# vtcon1, a read-only sysfs or a refused write logs one line and the UI starts
+# anyway. It is invoked from the s6 `run` as a plain `foreground { ... }`, so
+# even an unexpected failure could not stop the UI: execline's foreground
+# (`el_execsequence`) runs the block and then execs the next programme
+# regardless of the block's wait status.
+bind=/sys/class/vtconsole/vtcon1/bind
+
+if [ ! -e "$bind" ]; then
+    echo "scootie-ui: fbcon unbind: $bind absent; continuing" >&2
+    exit 0
+fi
+if echo 0 >"$bind" 2>/dev/null; then
+    echo "scootie-ui: fbcon unbound (vtcon1)"
+else
+    echo "scootie-ui: fbcon unbind (vtcon1) not possible; continuing" >&2
+fi
+exit 0

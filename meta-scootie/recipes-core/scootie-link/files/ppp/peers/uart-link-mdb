@@ -1,0 +1,17 @@
+# PPP backup link over UART to the DBC. This board is 192.168.8.1.
+#
+# The peer config carries the link addresses; the route hooks read the local
+# address back out of the link to decide which board they are on, so this file
+# and the address plan in `scootie-link plan` must agree on the same two addresses.
+/dev/ttymxc2
+passive
+2500000
+local
+nocrtscts
+noauth
+nodefaultroute
+192.168.8.1:192.168.8.2
+persist
+holdoff 5
+maxfail 0
+lock

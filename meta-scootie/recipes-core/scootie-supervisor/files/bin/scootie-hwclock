@@ -1,0 +1,43 @@
+#!/bin/sh
+# Seed from the newest of the image build time and the saved shutdown time.
+# Only advance the clock; this gives plausible time, not proof of time sync.
+set -e
+
+# shellcheck source=/dev/null
+[ -r /etc/default/scootie-hwclock ] && . /etc/default/scootie-hwclock
+STAMP="${SCOOTIE_HWCLOCK_STAMP:-/data/scootie/hwclock}"
+
+case "${1:-}" in
+    load|save) ;;
+    *) echo "usage: scootie-hwclock load|save" >&2; exit 2 ;;
+esac
+
+now=$(date -u +%s)
+newest=$now
+for file in /etc/build-timestamp "$STAMP"; do
+    [ -r "$file" ] || continue
+    candidate=$(cat "$file") || continue
+    case "$candidate" in ''|*[!0-9]*) continue ;; esac
+    # Ignore corrupt/out-of-range integers as well as older timestamps.
+    if [ "$candidate" -gt "$newest" ] 2>/dev/null; then
+        newest=$candidate
+    fi
+done
+
+case "${1:-}" in
+    load)
+        if [ "$newest" -gt "$now" ]; then
+            # BusyBox date accepts absolute epoch seconds.
+            date -u -s "@$newest" >/dev/null
+            echo "scootie-hwclock: advanced clock from $now to $newest"
+        fi
+        ;;
+    save)
+        mkdir -p "$(dirname "$STAMP")"
+        # Replace atomically so an interrupted save cannot truncate the stamp.
+        temp=$(mktemp "$STAMP.XXXXXX")
+        trap 'rm -f "$temp"' EXIT
+        printf '%s\n' "$newest" > "$temp"
+        mv -f "$temp" "$STAMP"
+        ;;
+esac

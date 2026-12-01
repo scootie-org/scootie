@@ -1,0 +1,511 @@
+use super::*;
+
+// -- the I/O half of pn7150_test.go ------------------------------------
+
+#[test]
+fn await_readable_poll_results() {
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    // The fake device shares the pipe's read end, so it must not close it
+    // on drop (`Pn7150`'s Drop closes the descriptor it owns).
+    let check = |expected: Result<(), Error>, wait: Duration| {
+        let mut dev = fake_device(read_fd);
+        let got = dev.await_readable(wait);
+        std::mem::forget(dev);
+        assert_eq!(got, expected);
+    };
+
+    // A reader that never sees data times out.
+    check(Err(Error::Timeout), Duration::ZERO);
+    // A pending byte makes it readable.
+    assert_eq!(
+        unsafe { libc::write(write_fd, b"x".as_ptr() as *const libc::c_void, 1) },
+        1
+    );
+    check(Ok(()), Duration::from_millis(1));
+    // A closed writer reports hangup, a HAL error rather than a timeout.
+    unsafe { libc::close(write_fd) };
+    check(Err(Error::Hal), Duration::ZERO);
+    unsafe { libc::close(read_fd) };
+}
+
+fn fake_device(fd: c_int) -> Pn7150 {
+    Pn7150 {
+        fd,
+        rx: vec![0u8; NCI_BUFFER_SIZE],
+        state: State::Idle,
+        tags: Vec::new(),
+        tag_selected: false,
+        transition_table_sent: false,
+    }
+}
+
+#[test]
+fn call_state_errors_are_transient() {
+    let mut dev = fake_device(-1);
+    dev.state = State::Idle;
+    assert_eq!(
+        dev.start_discovery(MAX_TOTAL_DURATION + 1),
+        Err(Error::Transient)
+    );
+    dev.state = State::Uninitialized;
+    assert_eq!(dev.start_discovery(100), Err(Error::Transient));
+    dev.state = State::Present;
+    assert_eq!(dev.select_tag(0), Err(Error::Transient));
+    assert_eq!(dev.await_readable(Duration::ZERO), Err(Error::Transient));
+}
+
+#[test]
+fn poll_until_deadline_retries_interrupted_wait() {
+    let mut calls = 0;
+    let n = poll_until_deadline(&mut [], Duration::from_secs(1), |_fds, timeout_ms| {
+        calls += 1;
+        assert!(
+            timeout_ms > 0 && timeout_ms <= 1000,
+            "invalid timeout {timeout_ms}"
+        );
+        if calls < 3 {
+            Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        } else {
+            Ok(1)
+        }
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn poll_until_deadline_does_not_extend_timeout() {
+    let mut calls = 0;
+    let n = poll_until_deadline(
+        &mut [],
+        Duration::from_millis(1),
+        |_fds, _timeout_ms| {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(5));
+            Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        },
+    )
+    .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn poll_until_deadline_preserves_errors() {
+    let err = poll_until_deadline(&mut [], Duration::from_secs(1), |_fds, _ms| {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+}
+
+// -- exchanges over a real descriptor ----------------------------------
+//
+// A socket pair stands in for `/dev/pn5xx_i2c*`: the reader writes NCI
+// commands one way and reads the controller's frames the other. The system
+// under test is the ordinary code path, not a mock.
+
+fn socket_pair() -> (c_int, c_int) {
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    (fds[0], fds[1])
+}
+
+fn write_bytes(fd: c_int, bytes: &[u8]) {
+    let n = unsafe { libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+    assert_eq!(n, bytes.len() as isize, "short write to fake controller");
+}
+
+fn read_bytes(fd: c_int, n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    let got = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, n) };
+    assert_eq!(got, n as isize, "short read of the reader's request");
+    buf
+}
+
+fn t2t_tag() -> Tag {
+    Tag {
+        protocol: Protocol::T2T,
+        id: vec![0x11, 0x22, 0x33, 0x44],
+    }
+}
+
+fn device_with(fd: c_int, state: State, tag_selected: bool) -> Pn7150 {
+    device_with_tag(fd, state, tag_selected, t2t_tag())
+}
+
+fn device_with_tag(fd: c_int, state: State, tag_selected: bool, tag: Tag) -> Pn7150 {
+    Pn7150 {
+        fd,
+        rx: vec![0u8; NCI_BUFFER_SIZE],
+        state,
+        tags: vec![tag],
+        tag_selected,
+        transition_table_sent: false,
+    }
+}
+
+fn isodep_tag() -> Tag {
+    Tag {
+        protocol: Protocol::ISODEP,
+        id: vec![0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+    }
+}
+
+/// A complete ISO-DEP DATA response carrying `90 00`.
+fn apdu_status_frame() -> Vec<u8> {
+    vec![0x00, 0x00, 0x02, 0x90, 0x00]
+}
+
+#[test]
+fn exchange_apdu_rejects_invalid_short_lengths() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+
+    assert_eq!(
+        dev.exchange_apdu(&[0x00, 0xa4, 0x04]),
+        Err(Error::Transient)
+    );
+    assert_eq!(dev.exchange_apdu(&[0u8; 256]), Err(Error::Transient));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_rejects_a_non_isodep_tag() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+
+    assert_eq!(
+        dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]),
+        Err(Error::Hal)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_rejects_more_than_one_tag() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    dev.tags.push(isodep_tag());
+
+    assert_eq!(
+        dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]),
+        Err(Error::Hal)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_sends_one_data_packet_and_parses_the_answer() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    write_bytes(ctl, &apdu_status_frame());
+
+    let apdu = [0x00, 0xa4, 0x04, 0x00, 0x08];
+    let got = dev.exchange_apdu(&apdu).expect("apdu");
+    assert_eq!(got, vec![0x90, 0x00]);
+    assert_eq!(
+        read_bytes(ctl, 3 + apdu.len()),
+        vec![0x00, 0x00, 0x05, 0x00, 0xa4, 0x04, 0x00, 0x08]
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_follows_connection_credits() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+    write_bytes(ctl, &apdu_status_frame());
+
+    let got = dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]).expect("apdu");
+    assert_eq!(got, vec![0x90, 0x00]);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_selects_an_unselected_tag_first() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, false, isodep_tag());
+    // RF_DISCOVER_SELECT_RSP, the activation notification, then the answer.
+    write_bytes(ctl, &[0x41, 0x04, 0x01, 0x00]);
+    write_bytes(ctl, &[0x61, 0x05, 0x01, 0x00]);
+    write_bytes(ctl, &apdu_status_frame());
+
+    let got = dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]).expect("apdu");
+    assert_eq!(got, vec![0x90, 0x00]);
+    // ISO-DEP select (protocol 0x04, interface 0x02), then the DATA packet.
+    assert_eq!(read_bytes(ctl, 6), vec![0x21, 0x04, 0x03, 0x01, 0x04, 0x02]);
+    assert_eq!(
+        read_bytes(ctl, 7),
+        vec![0x00, 0x00, 0x04, 0x00, 0xa4, 0x04, 0x00]
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn exchange_apdu_rejects_a_malformed_data_response() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    // A DATA frame too short to carry a 2-byte status word (needs >= 5 bytes).
+    write_bytes(ctl, &[0x00, 0x00, 0x01, 0x90]);
+
+    assert_eq!(
+        dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]),
+        Err(Error::Hal)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+/// The 16-byte STATUS0 block plus the trailing status byte.
+fn status0_data_frame() -> Vec<u8> {
+    let data = [
+        0xa0, 0xc7, 0xd8, 0xff, 0x02, 0x1c, 0x2c, 0x35, 0xe8, 0x80, 0x00, 0x00, 0x1e, 0x1e, 0x64,
+        0x00,
+    ];
+    let mut frame = vec![0x00, 0x00, 0x11];
+    frame.extend_from_slice(&data);
+    frame.push(0x00);
+    frame
+}
+
+#[test]
+fn read_binary_sends_the_t2t_read_and_parses_the_answer() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    write_bytes(ctl, &status0_data_frame());
+
+    let got = dev.read_binary(20).expect("read");
+    assert_eq!(got.len(), 16);
+    assert_eq!(u32::from(got[0]) | u32::from(got[1]) << 8, 51104);
+    // DATA packet carrying T2T READ for block 5 (address 20 >> 2).
+    assert_eq!(read_bytes(ctl, 5), vec![0x00, 0x00, 0x02, 0x30, 0x05]);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn read_binary_follows_connection_credits() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // CORE_CONN_CREDITS_NTF first, then the tag's DATA answer.
+    write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+    write_bytes(ctl, &status0_data_frame());
+
+    let got = dev.read_binary(20).expect("read");
+    assert_eq!(got.len(), 16);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn read_binary_reports_departure_when_credits_are_never_followed() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+
+    // Timing out while awaiting the post-credit frame reports TagDeparted.
+    assert_eq!(dev.read_binary(20), Err(Error::TagDeparted));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn read_binary_rejects_a_non_data_answer() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // A command RESPONSE whose payload would otherwise parse as a T2T READ.
+    let mut frame = vec![0x40, 0x02, 0x11];
+    frame.extend_from_slice(&[0u8; 16]);
+    frame.push(0x00);
+    write_bytes(ctl, &frame);
+
+    // Unexpected response message types are transient so callers retry
+    // instead of reinitialising the reader.
+    assert_eq!(dev.read_binary(20), Err(Error::Transient));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn write_binary_reports_an_invalid_answer_as_transient() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // Neither ACK nor arbiter NAK: transient invalid response error.
+    write_bytes(ctl, &[0x00, 0x00, 0x02, 0x99, 0x00]);
+
+    assert_eq!(
+        dev.write_binary(20, &[0x01, 0x02, 0x03, 0x04]),
+        Err(Error::Transient)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn read_binary_keeps_the_unexpected_notification_hal() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // An unexpected RF notification (not a deactivation) is a HAL error so
+    // the reader reinitialises. A credit notification makes the HAL read the
+    // next notification, which is the branch under test.
+    write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+    write_bytes(ctl, &[0x61, 0x07, 0x01, 0x00]);
+
+    assert_eq!(dev.read_binary(20), Err(Error::Hal));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn detect_tags_reports_a_short_rf_notification_as_transient() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // RF_DISCOVER_NTF shorter than the 7-byte minimum.
+    write_bytes(ctl, &[0x61, 0x03, 0x02, 0x00, 0x00]);
+
+    assert_eq!(dev.detect_tags(), Err(Error::Transient));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn write_binary_sends_fixed_six_byte_command() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    write_bytes(ctl, &[0x00, 0x00, 0x02, 0x0a, 0x00]); // T2T ACK
+
+    dev.write_binary(20, &[0x01, 0x02]).expect("ack");
+    // The command is always six bytes: short data is zero-padded.
+    assert_eq!(
+        read_bytes(ctl, 9),
+        vec![0x00, 0x00, 0x06, 0xa2, 0x05, 0x01, 0x02, 0x00, 0x00]
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn write_binary_maps_the_arbiter_nak() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    write_bytes(ctl, &[0x00, 0x00, 0x02, 0x03, 0x00]); // NTAG NAK
+
+    assert_eq!(
+        dev.write_binary(20, &[0x01, 0x02, 0x03, 0x04]),
+        Err(Error::ArbiterBusy)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn detect_tags_returns_the_cache_for_an_unhandled_rf_notification() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    // An RF-group notification with an unhandled OID falls through to the
+    // cached present-tag list.
+    write_bytes(ctl, &[0x61, 0x07, 0x01, 0x00]);
+
+    let tags = dev.detect_tags().expect("tags");
+    assert_eq!(tags, vec![t2t_tag()]);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}
+
+#[test]
+fn select_tag_reports_a_departure_when_activation_never_arrives() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, false);
+    // RF_DISCOVER_SELECT_RSP, success, then silence.
+    write_bytes(ctl, &[0x41, 0x04, 0x01, 0x00]);
+
+    // Timing out waiting for activation reports TagDeparted.
+    assert_eq!(dev.select_tag(0), Err(Error::TagDeparted));
+    assert_eq!(read_bytes(ctl, 6), vec![0x21, 0x04, 0x03, 0x01, 0x02, 0x01]);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}

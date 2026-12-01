@@ -1,0 +1,537 @@
+; ble-mux.cddl — the BLE tunnel contract, protocol 1.
+;
+; Normative shapes for everything the phone and the iMX exchange through the
+; nRF52 tunnel. Method ids and error codes are listed as comments so this file
+; is readable on its own.
+;
+; This file is the specification; machine-checked contracts live in
+; `ble-signals.toml`, `cbor-vectors.json`, `share-vectors.json` and `consts.rs`.
+;
+; Kinds of bytes on the wire
+; --------------------------
+; 1. ATT fragments — binary, see the fragment header below. Never CBOR.
+; 2. LINK channel payloads — binary, see "LINK frames" below. Never CBOR.
+; 3. BULK/OTA data frames — binary, see "bulk data frame" below. Never CBOR.
+; 4. CTRL payloads and TELEM messages — CBOR, the bulk of this file.
+; 5. nRF iMX USOCK frames 0xB6/0xB7/0xB8/0xB9 — binary, documented here as comments.
+
+; ---------------------------------------------------------------------------
+; Prelude sizes used throughout
+; ---------------------------------------------------------------------------
+u8  = uint .size 1
+u16 = uint .size 2
+u32 = uint .size 4
+u64 = uint .size 8
+
+bytes-8  = bytes .size 8
+bytes-32 = bytes .size 32
+
+; ---------------------------------------------------------------------------
+; Fragment header (binary — one ATT write / one notification per fragment)
+; ---------------------------------------------------------------------------
+;
+;   offset 0  u8   channel      0x00 LINK, 0x01 CTRL, 0x02 TELEM,
+;                               0x03 BULK, 0x04 OTA
+;   offset 1  u8   flags        bit0 FIRST, bit1 LAST; bits 2-7 reserved, zero
+;   offset 2  u16  msg_id       per-direction, per-channel sequence, wraps at
+;                               65535 (RFC 1982 comparison for the window)
+;   offset 4  u16  frag_idx     0-based index of this fragment in the message
+;   offset 6  ..   payload      0 ..= (max_fragment - 6) bytes
+;
+; max_fragment = min(mtu - 3, 244). Each sender sizes its own fragments:
+; the iMX from MTU_CHANGED (20 bytes until the first one arrives), the phone
+; from its platform's negotiated MTU. `session.hello.max_fragment` is
+; informational only.
+;
+; A message is FIRST .. LAST under one msg_id. The assembled message is capped
+; at 8192 bytes (CTRL 2048, BULK/OTA 8192). Up to 4 reliable messages may be in
+; flight per channel, so fragments of different msg_ids interleave; each side
+; keeps one reassembly buffer per in-flight msg_id. A fragment naming a msg_id
+; outside the window, or repeating a frag_idx already seen, is DROP[2].
+;
+; TELEM messages are never fragmented (FIRST|LAST, frag_idx 0) and must fit one
+; fragment: with the TELEM envelope below that needs max_fragment >= 96
+; (MTU >= 99). Fragments are counted, not linked, by CDDL.
+
+channel-id = 0x00..0x04
+fragment-flags = 0x00..0x03   ; FIRST / LAST combinations; upper bits zero
+
+; ---------------------------------------------------------------------------
+; LINK frames (binary payloads on channel 0x00)
+; ---------------------------------------------------------------------------
+;
+; LINK is stateless: every frame is one fragment with msg_id = 0, frag_idx = 0,
+; FIRST|LAST, never retransmitted, never ACKed. Payload after the header:
+;
+;   kind 0x01 ACK               [channel:u8][msg_id:u16 LE]  cumulative
+;   kind 0x02 WINDOW            [channel:u8][credits:u16 LE]
+;   kind 0x03 PING              [nonce:u16 LE]
+;   kind 0x04 PONG              [nonce:u16 LE]
+;   kind 0x05 ERROR             [code:u8][channel:u8][msg_id:u16 LE]
+;   kind 0x06 HOST_UNAVAILABLE  [reason:u8]
+;                                 1 off, 2 suspended, 3 booting, 4 hibernating
+;   kind 0x07 DROP              [channel:u8][msg_id:u16 LE][reason:u8]
+;                                 1 tx_full, 2 bad_frame, 3 too_large,
+;                                 4 no_subscriber
+;
+; Reliability: at most 4 unacked messages; retransmit after 500 ms; after 6
+; attempts (3 s) the session ends with error 8 timeout. The receiver ACKs every
+; message; a duplicate msg_id is ACKed and discarded. Fragment credits: 8 per
+; channel and direction, one credit per transmitted fragment, returned in
+; batches of >= 4 or on an idle tick, never above 8. At TX_READY each side sends
+; WINDOW{channel,8} for CTRL, BULK and OTA. iMX PING every 5 s, PONG expected,
+; 15 s of silence tears the session down.
+
+link-kind = 1..7
+link-error-code = 1..14        ; see the error table below
+drop-reason = 1..4
+host-unavailable-reason = 1..4
+
+; ---------------------------------------------------------------------------
+; nRF iMX USOCK frames 0xB6/0xB7/0xB8/0xB9 (binary, not part of the phone
+; protocol)
+; ---------------------------------------------------------------------------
+;
+;   0xB6 nRF -> iMX   [path:u8][att_payload ...]   one GATT write
+;   0xB7 iMX -> nRF   [path:u8][att_payload ...]   one notification payload
+;   0xB8 nRF -> iMX   link event:
+;        [event:u8] where event 0x01 CONNECTED  [mtu:u16 LE][peer_addr:6]
+;                                               [peer_id:u8][bonded:u8]
+;                                               [encrypted:u8][authenticated:u8]
+;                        event 0x02 DISCONNECTED (empty)
+;                        event 0x03 TX_READY    [path:u8][mtu:u16 LE]
+;                        event 0x04 TX_DISABLED [path:u8]
+;                        event 0x05 MTU_CHANGED [mtu:u16 LE]
+;                        event 0x06 DROP        [path:u8][channel:u8]
+;                                               [msg_id:u16 LE][reason:u8]
+;                        event 0x07 SEC_CHANGED [sm:u8][lv:u8][bonded:u8]
+;
+;   0xB9 iMX -> nRF   pairing window arm:  [ttl_s:u8]   exactly 1 byte
+;        ttl_s is 1..=120 seconds; the nRF sets window_until = now_ms +
+;        ttl_s*1000 (saturating, 64-bit ms). Any other payload length is
+;        dropped: no reply, no crash, no log spam.
+;        Two producers write the identical frame through the same NrfLink:
+;          (a) a successful access.pairing_open (0x0015), ttl_s as requested;
+;          (b) a successful keycard or phone-credential authentication on the
+;              vehicle (the physical bootstrap), with ttl_s = 60.
+;        There is no confirmation event in either direction: the RPC answers
+;        successfully once the frame is written, and no 0xB8 event reports the
+;        window or a bond decision (the nRF logs those locally).
+;
+; path = 0 owner, 1 share. USOCK payload limit 512 bytes; frame overhead 9.
+
+path = 0 / 1
+
+; ---------------------------------------------------------------------------
+; CTRL envelopes (§1.5)
+; ---------------------------------------------------------------------------
+;
+; request   { "m": method, "i": req_id, "p": <payload> }   payload may be null
+; response  { "i": req_id, "o": ok, "e": error, "p": <payload> }
+; event     { "ev": name, "p": <payload> }                 i = 0, iMX -> phone
+;
+; Every CTRL message, request or response, encodes to <= 2048 bytes.
+
+ctrl-request  = { "m": method-id, "i": u32, "p": any }
+ctrl-response = { "i": u32, "o": bool, "e": error-code, "p": any }
+ctrl-event    = { "ev": text, "p": any }
+
+method-id  = 0x0001..0x0808
+error-code = 1..14
+scope      = 0x0001 / 0x0002 / 0x0004 / 0x0008 / 0x0010
+
+empty = {}
+
+; Scope bitmask values (grant/redeem/hello):
+;   0x0001 VIEW     telemetry, session.*, system.version
+;   0x0002 RIDE     lock/unlock/seatbox/blinker/alarm/navigation
+;   0x0004 CONTROL  hibernate/reboot/settings/time/DBC/LTC/USB/service mode
+;   0x0008 MANAGE   grants, keycards, files, OTA, nRF update
+;   0x0010 DIAG     reset info, logs
+
+; Error codes (response "e", LINK ERROR code):
+;   1 bad_version      2 unknown_method    3 denied
+;   4 invalid          5 reserved          6 unavailable
+;   7 not_found        8 timeout           9 internal
+;  10 no_space        11 integrity        12 conflict
+;  13 expired         14 session
+; Protocol 1 never uses 5.
+
+; ---------------------------------------------------------------------------
+; session (§1.5)
+; ---------------------------------------------------------------------------
+
+session-role = "owner" / "guest" / "anonymous"
+session-path = "owner" / "share"
+
+; 0x0001 session.hello — the first message of a new session.
+session-hello-request = {
+  "ver": 1,
+  "app": text,
+  "appver": text,
+  "features": [ * text ],
+}
+
+; "challenge" is present on the share path only (32 fresh bytes per session;
+; access.redeem must arrive within 30 s of HELLO).
+session-hello-response = {
+  "ver": 1,
+  "path": session-path,
+  "role": session-role,
+  "scopes": u16,
+  "scooter": text,
+  "peer": text,
+  "mtu": u16,
+  "max_fragment": u16,
+  "t": u64,
+  ? "challenge": bytes-32,
+}
+
+; 0x0002 reserved (was session.ping; keepalive is LINK PING).
+
+; 0x0003 session.capabilities
+session-capabilities-response = {
+  "methods": [ * u16 ],
+  "signals": [ * u16 ],
+  "max_file": u64,
+  "chunk": u16,
+  "max_fragment": u16,
+  "grant_scopes": u16,
+  "telemetry": bool,
+}
+
+; 0x0010 access.redeem
+access-redeem-request = { "id": bytes-8, "proof": bytes-32 }
+access-redeem-response = { "role": session-role, "scopes": u16, "expires_at": u64 }
+
+; 0x0011 access.grant_create (owner, MANAGE)
+access-grant-create-request = { "scope": u16, "ttl_s": u32, "label": text }
+access-grant-create-response = {
+  "id": bytes-8,
+  "secret": bytes-32,
+  "expires_at": u64,
+  "scope": u16,
+}
+
+; 0x0012 access.grant_list (paginated, <= 32 entries per page)
+access-grant-list-request = { ? "cursor": u32 }
+access-grant-entry = {
+  "id": text,
+  "scope": u16,
+  "label": text,
+  "expires_at": u64,
+  "revoked": bool,
+}
+access-grant-list-response = {
+  "grants": [ * access-grant-entry ],
+  ? "next": u32,
+}
+
+; 0x0013 access.grant_revoke
+access-grant-revoke-request = { "id": text }
+
+; 0x0014 access.logout — empty request/response; scopes reset to anonymous.
+
+; 0x0015 access.pairing_open — owner path only, minimum scope MANAGE.
+;
+; Arms the nRF pairing window for ttl_s seconds (request below); response is
+; empty. Sending it on any path other than 0 (owner) is e=3, even with MANAGE:
+; a GUEST never holds MANAGE anyway (GRANT_SCOPES = RIDE|CONTROL), so no share
+; grant can arm the window. ttl_s absent, 0, or greater than 120 is e=4 (the
+; service also refuses before writing 0xB9). On success the service writes one
+; 0xB9 frame [ttl_s] and answers without waiting for the nRF.
+;
+; New-bond rule on the nRF (ble_scooter_policy.c is the only decision point):
+; a NEW bond is offered only when the vehicle state read live at event time is
+; parked AND no SHARE TX subscription is active AND the window is open. A state
+; the iMX has never sent since boot (state_known = false) denies a new bond, as
+; does every state other than parked. Already-bonded peers are unaffected: they
+; keep SEC_PARAM_BOND and allow_repairing, because repair creates no new trust.
+access-pairing-open-request = { "ttl_s": u32 }
+
+;"session.revoked" is a CTRL event: { "ev": "session.revoked", "p": {} }.
+
+; ---------------------------------------------------------------------------
+; telemetry (§1.7)
+; ---------------------------------------------------------------------------
+;
+; 0x0100 telemetry.subscribe — replaces the whole subscription; hz = 0 removes
+; a signal; values are clamped to the row's max_hz. Rates are 0, 1, 2, 5, 10.
+; 0x0101 telemetry.unsubscribe — empty.
+; 0x0102 telemetry.snapshot    — empty request; full snapshot follows on TELEM.
+
+telemetry-hz = 0 / 1 / 2 / 5 / 10
+
+telemetry-subscribe-request = { "signals": { * u16 => telemetry-hz } }
+
+; TELEM message: one fragment each, at most 16 signals per message.
+;   "s" per-channel sequence, "t" service uptime ms, "f" full snapshot,
+;   "v" id => value. Text signals are CBOR text; int/bool/float are their CBOR
+;   types; enum is a uint index into the registry row (unknown = 255). Absent
+;   fields are omitted, never sent as zero.
+telemetry-message = {
+  "s": u32,
+  "t": u64,
+  "f": bool,
+  "v": { * u16 => telemetry-value },
+}
+
+telemetry-value = int / bool / float64 / text
+telemetry-enum-unknown = 255
+
+; ---------------------------------------------------------------------------
+; vehicle (§1.6)
+; ---------------------------------------------------------------------------
+;
+; 0x0200 vehicle.lock, 0x0201 vehicle.unlock, 0x0202 vehicle.seatbox_open,
+; 0x0205 vehicle.hibernate, 0x0206 vehicle.wake, 0x0207 vehicle.reboot,
+; 0x0208 vehicle.hard_reboot, 0x020A vehicle.hibernate_cancel — empty.
+
+vehicle-blinker-request = { "state": "left" / "right" / "both" / "off" }
+
+vehicle-alarm-action = "enable" / "disable" / "arm" / "disarm" / "start" / "stop"
+vehicle-alarm-request = { "action": vehicle-alarm-action, ? "seconds": u32 }
+
+vehicle-hibernate-for-request = { "seconds": u32 }
+
+; ---------------------------------------------------------------------------
+; settings (§1.6)
+; ---------------------------------------------------------------------------
+;
+; 0x0300 settings.get — at most 16 keys per call (e=4 beyond); absent keys are
+; omitted from the response.
+settings-get-request = { "keys": [ * text ] }
+settings-get-response = { * text => text }
+
+; 0x0301 settings.set
+settings-set-request = { "key": text, "value": text }
+
+; 0x0302 settings.schema (paginated, <= 32 entries per page)
+settings-schema-request = { ? "cursor": u32 }
+settings-schema-entry = {
+  "key": text,
+  "kind": text,
+  "read_only": bool,
+  ? "enum": [ * text ],
+}
+settings-schema-response = {
+  "keys": [ * settings-schema-entry ],
+  ? "next": u32,
+}
+
+; ---------------------------------------------------------------------------
+; navigation (§1.6)
+; ---------------------------------------------------------------------------
+
+navigation-destination-request = { "lat": float64, "lon": float64, "label": text }
+
+; 0x0401 navigation.destination_clear — empty.
+
+navigation-saved-list-request = { ? "cursor": u32 }
+navigation-saved-item = { "id": text, "lat": float64, "lon": float64, "label": text }
+navigation-saved-list-response = {
+  "items": [ * navigation-saved-item ],
+  ? "next": u32,
+}
+
+navigation-saved-save-response = { "id": text }
+navigation-saved-delete-request = { "id": text }
+
+; ---------------------------------------------------------------------------
+; keycard (§1.6)
+; ---------------------------------------------------------------------------
+;
+; add/remove/phone_remove are serialized: one outstanding command per session,
+; answered from the keycard driver's own result. `o=true` only for that result
+; (phone_remove: the driver's `ok` and the fingerprint gone from
+; `keycard.phone-keys`); a driver rejection maps to its closest code (e=7
+; not-found, e=12 conflict, e=9 internal), and no result within 5 s is e=8.
+; The driver has no alias command, so 0x0503/0x0504 stay reserved and no
+; list response carries aliases.
+
+keycard-list-request = { ? "cursor": u32 }
+keycard-list-response = {
+  "cards": [ * text ],
+  "phones": [ * text ],
+  "master": [ * text ],
+  ? "next": u32,
+}
+
+keycard-add-request = { "uid": text }
+keycard-remove-request = { "uid": text }
+
+keycard-phone-list-request = { ? "cursor": u32 }
+keycard-phone-list-response = { "phones": [ * text ], ? "next": u32 }
+keycard-phone-remove-request = { "fingerprint": text }
+
+; ---------------------------------------------------------------------------
+; files (§1.6, §1.8)
+; ---------------------------------------------------------------------------
+;
+; Path validation: no leading "/", no empty or "."/".." component, no NUL, each
+; component <= 255 bytes, total <= 1024 bytes. Symlinks are refused everywhere.
+; Listings paginate at 32 entries. 4 GiB per file, 32 concurrent partials.
+
+files-root = "logs" / "inbox" / "data"
+
+files-list-request = { "root": files-root, "path": text, ? "cursor": u32 }
+files-entry = { "name": text, "dir": bool, "size": u64, "mtime": u64 }
+files-list-response = { "entries": [ * files-entry ], ? "next": u32 }
+
+files-stat-request = { "root": text, "path": text }
+files-stat-response = { "size": u64, "sha256": bytes-32, "mtime": u64 }
+
+files-open-read-request = { "root": text, "path": text }
+files-open-read-response = {
+  "session": u32,
+  "size": u64,
+  "sha256": bytes-32,
+  "chunk": u16,
+}
+
+files-open-write-request = {
+  "root": text,
+  "path": text,
+  "size": u64,
+  "sha256": bytes-32,
+  "intent": "create" / "replace",
+}
+files-open-write-response = { "session": u32, "offset": u64, "chunk": u16 }
+
+files-session-request = { "session": u32 }
+files-close-response = { "sha256": bytes-32 }
+
+; BULK data frame (binary, not CBOR):
+;   u32 session LE | u64 offset LE | up to `chunk` bytes
+; chunk = 4096 when max_fragment >= 4110, otherwise max_fragment - 12.
+
+; ---------------------------------------------------------------------------
+; ota (§1.6, §1.9)
+; ---------------------------------------------------------------------------
+
+ota-component = "mdb" / "dbc" / "nrf"
+
+ota-start-request = {
+  "component": ota-component,
+  "bundle_id": text,
+  "size": u64,
+  "sha256": bytes-32,
+}
+ota-start-response = { "session": u32, "offset": u64, "chunk": u16 }
+
+ota-session-request = { "session": u32 }
+ota-complete-response = { "status": text }
+
+ota-status-response = { "phase": text, "pct": u8, "detail": text }
+
+ota-range-open-request = { "tag": text, "size": u64, "sha256": bytes-32 }
+ota-range-open-response = { "session": u32 }
+ota-range-req-request = { "session": u32, "offset": u64, "length": u32 }
+
+; OTA data frames are the BULK frame shape (u32 session, u64 offset, bytes) on
+; channel 0x04, at most max_fragment - 12 payload bytes per message; a range
+; request is answered by consecutive messages whose bytes sum to exactly
+; `length` (MAX_RANGE_LEN 1 MiB, MAX_RANGES_IN_FLIGHT 4).
+;
+; Install progress is a CTRL event, not a telemetry signal:
+ota-progress-payload = { "phase": text, "pct": u8, "detail": text }
+;   { "ev": "ota.progress", "p": ota-progress-payload }
+
+; 0x0702 ota.abort — ota-session-request.
+; 0x0803 reserved (was system.nrf_update; nRF firmware is ota.start{nrf}).
+
+; ---------------------------------------------------------------------------
+; system (§1.6)
+; ---------------------------------------------------------------------------
+
+system-version-response = { "nrf": text, "mdb": text, "dbc": text, "proto": u16 }
+system-reset-info-response = { "reason": u32, "count": u32 }
+system-time-set-request = { "epoch_ms": u64 }
+system-service-mode-request = { "enabled": bool }
+system-usb-mode-request = { "mode": "ums" / "normal" }
+
+system-ltc-action = "enable" / "disable" / "force-enable" / "force-disable" / "status"
+system-ltc-request = { "action": system-ltc-action }
+system-ltc-response = { "status": text }
+
+system-dbc-power-action = "status" / "on" / "off" / "on-wait" / "off-wait"
+system-dbc-power-request = { "action": system-dbc-power-action }
+system-dbc-power-response = { "status": text }
+; 0x0808 system.forget_bond — empty (the connected owner bond only).
+
+; ---------------------------------------------------------------------------
+; Method table (§1.6). id | method | minimum scope | request p | response p
+; ---------------------------------------------------------------------------
+;
+; 0x0001 | session.hello              | -       | session-hello-request  | session-hello-response
+; 0x0002 | reserved (was session.ping)| -       | -                      | -
+; 0x0003 | session.capabilities       | -       | empty                  | session-capabilities-response
+; 0x0010 | access.redeem              | -       | access-redeem-request  | access-redeem-response
+; 0x0011 | access.grant_create        | MANAGE  | access-grant-create-request | access-grant-create-response
+; 0x0012 | access.grant_list          | MANAGE  | access-grant-list-request   | access-grant-list-response
+; 0x0013 | access.grant_revoke        | MANAGE  | access-grant-revoke-request | empty
+; 0x0014 | access.logout              | -       | empty                  | empty
+; 0x0015 | access.pairing_open        | MANAGE  | access-pairing-open-request | empty
+; 0x0100 | telemetry.subscribe        | VIEW    | telemetry-subscribe-request | empty
+; 0x0101 | telemetry.unsubscribe      | VIEW    | empty                  | empty
+; 0x0102 | telemetry.snapshot         | VIEW    | empty                  | empty
+; 0x0200 | vehicle.lock               | RIDE    | empty                  | empty
+; 0x0201 | vehicle.unlock             | RIDE    | empty                  | empty
+; 0x0202 | vehicle.seatbox_open       | RIDE    | empty                  | empty
+; 0x0203 | vehicle.blinker            | RIDE    | vehicle-blinker-request | empty
+; 0x0204 | vehicle.alarm              | RIDE    | vehicle-alarm-request  | empty
+; 0x0205 | vehicle.hibernate          | CONTROL | empty                  | empty
+; 0x0206 | vehicle.wake               | CONTROL | empty                  | empty
+; 0x0207 | vehicle.reboot             | CONTROL | empty                  | empty
+; 0x0208 | vehicle.hard_reboot        | CONTROL | empty                  | empty
+; 0x0209 | vehicle.hibernate_for      | CONTROL | vehicle-hibernate-for-request | empty
+; 0x020A | vehicle.hibernate_cancel   | CONTROL | empty                  | empty
+; 0x0300 | settings.get               | VIEW    | settings-get-request   | settings-get-response
+; 0x0301 | settings.set               | CONTROL | settings-set-request   | empty
+; 0x0302 | settings.schema            | VIEW    | settings-schema-request | settings-schema-response
+; 0x0400 | navigation.destination_set | RIDE    | navigation-destination-request | empty
+; 0x0401 | navigation.destination_clear | RIDE  | empty                  | empty
+; 0x0402 | navigation.saved_list      | VIEW    | navigation-saved-list-request | navigation-saved-list-response
+; 0x0403 | navigation.saved_save      | RIDE    | navigation-destination-request | navigation-saved-save-response
+; 0x0404 | navigation.saved_delete    | RIDE    | navigation-saved-delete-request | empty
+; 0x0500 | keycard.list               | MANAGE  | keycard-list-request   | keycard-list-response
+; 0x0501 | keycard.add                | MANAGE  | keycard-add-request    | empty
+; 0x0502 | keycard.remove             | MANAGE  | keycard-remove-request | empty
+; 0x0503 | reserved (was keycard.alias_set)   | -       | -                      | -
+; 0x0504 | reserved (was keycard.alias_clear) | -       | -                      | -
+; 0x0505 | keycard.phone_list         | MANAGE  | keycard-phone-list-request | keycard-phone-list-response
+; 0x0506 | keycard.phone_remove       | MANAGE  | keycard-phone-remove-request | empty
+; 0x0600 | files.list                 | MANAGE  | files-list-request     | files-list-response
+; 0x0601 | files.stat                 | MANAGE  | files-stat-request     | files-stat-response
+; 0x0602 | files.open_read            | MANAGE  | files-open-read-request | files-open-read-response
+; 0x0603 | files.open_write           | MANAGE  | files-open-write-request | files-open-write-response
+; 0x0604 | files.close                | MANAGE  | files-session-request  | files-close-response
+; 0x0605 | files.abort                | MANAGE  | files-session-request  | empty
+; 0x0700 | ota.start                  | MANAGE  | ota-start-request      | ota-start-response
+; 0x0701 | ota.complete               | MANAGE  | ota-session-request    | ota-complete-response
+; 0x0702 | ota.abort                  | MANAGE  | ota-session-request    | empty
+; 0x0703 | ota.status                 | VIEW    | empty                  | ota-status-response
+; 0x0704 | ota.range_open             | MANAGE  | ota-range-open-request | ota-range-open-response
+; 0x0705 | ota.range_req              | MANAGE  | ota-range-req-request  | empty
+; 0x0706 | ota.range_end              | MANAGE  | ota-session-request    | empty
+; 0x0800 | system.version             | VIEW    | empty                  | system-version-response
+; 0x0801 | system.reset_info          | DIAG    | empty                  | system-reset-info-response
+; 0x0802 | system.time_set            | CONTROL | system-time-set-request | empty
+; 0x0803 | reserved (was system.nrf_update) | -  | -                      | -
+; 0x0804 | system.service_mode        | CONTROL | system-service-mode-request | empty
+; 0x0805 | system.usb_mode            | CONTROL | system-usb-mode-request | empty
+; 0x0806 | system.ltc                 | CONTROL | system-ltc-request     | system-ltc-response
+; 0x0807 | system.dbc_power           | CONTROL | system-dbc-power-request | system-dbc-power-response
+; 0x0808 | system.forget_bond         | MANAGE  | empty                  | empty
+;
+; Unknown ids return e=2; a method outside the session's scopes returns e=3.
+; The order is fixed: the id is resolved against this table before any
+; authorization happens, so an unknown id is answered e=2 and never reaches a
+; handler or a scope check, while a known id the principal lacks the scope for
+; is e=3. access.pairing_open is additionally refused with e=3 on any non-owner
+; path, and its request body is validated after that (e=4).
+; Paginated methods accept an optional "cursor": u32 and return "next": u32
+; only while more data exists: access.grant_list, navigation.saved_list,
+; keycard.list, keycard.phone_list, files.list, settings.schema.
+; A method returns ok when the bus accepted the request; the resulting state is
+; observed through telemetry, never assumed from the acknowledgement.

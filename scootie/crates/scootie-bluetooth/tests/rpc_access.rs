@@ -1,0 +1,494 @@
+//! Access grants over the RPC table:
+//! a real `access.redeem` through `dispatch`, the per-call re-check that
+//! demotes a guest, the five-failure end, and `capabilities.telemetry` at the
+//! smallest MTU.
+
+mod support;
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use support::*;
+
+use scootie_bluetooth::ble_cbor::{self, Value};
+use scootie_bluetooth::consts::*;
+use scootie_bluetooth::shares::proof;
+
+fn owner_session(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+    link_event(svc, bus, link, &connected(247));
+    // A new connection restarts the peer's msg_id sequence too.
+    link.next_msg.clear();
+    link.acked.clear();
+    link_event(svc, bus, link, &sec_changed(1, 3, 1));
+    link_event(svc, bus, link, &tx_ready(PATH_OWNER, 247));
+    let hello = rpc(
+        svc,
+        bus,
+        link,
+        PATH_OWNER,
+        M_SESSION_HELLO,
+        1,
+        ble_cbor::map([("ver", Value::U64(1))]),
+    );
+    assert_eq!(hello.bool_field("o"), Some(true), "{hello:?}");
+}
+
+fn share_session(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+    mtu: u16,
+) -> Value {
+    link_event(svc, bus, link, &connected(mtu));
+    // A new connection restarts the peer's msg_id sequence too.
+    link.next_msg.clear();
+    link.acked.clear();
+    link_event(svc, bus, link, &tx_ready(PATH_SHARE, mtu));
+    rpc(
+        svc,
+        bus,
+        link,
+        PATH_SHARE,
+        M_SESSION_HELLO,
+        1,
+        ble_cbor::map([("ver", Value::U64(1))]),
+    )
+}
+
+/// The response payload (`p`) of an RPC envelope.
+fn payload(response: &Value) -> &Value {
+    response.get("p").unwrap_or(&Value::Null)
+}
+
+fn create_grant(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+    req: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let response = rpc(
+        svc,
+        bus,
+        link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        req,
+        ble_cbor::map([
+            ("scope", Value::U64(SCOPE_RIDE as u64)),
+            ("ttl_s", Value::U64(600)),
+            ("label", Value::Text("guest".into())),
+        ]),
+    );
+    assert_eq!(response.bool_field("o"), Some(true), "{response:?}");
+    let p = payload(&response);
+    (
+        p.bytes_field("id").unwrap().to_vec(),
+        p.bytes_field("secret").unwrap().to_vec(),
+    )
+}
+
+fn redeem(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+    req: u32,
+    hello: &Value,
+    id: &[u8],
+    secret: &[u8],
+) -> Value {
+    let p = payload(hello);
+    let challenge = p.bytes_field("challenge").expect("share challenge");
+    let scooter = p.text_field("scooter").expect("scooter id");
+    let mac = proof(secret, scooter, id, challenge);
+    rpc(
+        svc,
+        bus,
+        link,
+        PATH_SHARE,
+        M_ACCESS_REDEEM,
+        req,
+        ble_cbor::map([
+            ("id", Value::Bytes(id.to_vec())),
+            ("proof", Value::Bytes(mac.to_vec())),
+        ]),
+    )
+}
+
+fn events(link: &WireLink) -> Vec<String> {
+    ctrl_responses(link)
+        .into_iter()
+        .filter_map(|v| v.text_field("ev").map(|s| s.to_string()))
+        .collect()
+}
+
+#[test]
+fn access_redeem_through_dispatch_grants_view_plus_its_scope() {
+    let (mut bus, mut svc, mut link) = start_service("access-redeem");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
+
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
+    assert_eq!(payload(&redeemed).text_field("role"), Some("guest"));
+    assert_eq!(
+        payload(&redeemed).u64_field("scopes"),
+        Some((SCOPE_VIEW | SCOPE_RIDE) as u64)
+    );
+
+    // The redeemed grant can act: unlock reaches the state queue, tagged with
+    // the session's principal (D5).
+    let unlock = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_VEHICLE_UNLOCK,
+        4,
+        ble_cbor::map([]),
+    );
+    assert_eq!(unlock.bool_field("o"), Some(true), "{unlock:?}");
+    let (origin, verb) = bus
+        .client
+        .queue_receive_tagged(Q_STATE, 500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verb, b"unlock");
+    assert_eq!(
+        origin,
+        scootie_bus::Origin::Remote {
+            role: 2,
+            scopes: SCOPE_VIEW | SCOPE_RIDE,
+        }
+    );
+}
+
+#[test]
+fn a_revoked_grant_denies_the_call_and_revokes_view_too() {
+    let (mut bus, mut svc, mut link) = start_service("access-revoked");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
+
+    // The owner's store revokes it while the guest session lives.
+    let id_hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    svc.shares_mut().revoke(&id_hex).unwrap();
+
+    let denied = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_VEHICLE_UNLOCK,
+        4,
+        ble_cbor::map([]),
+    );
+    assert_eq!(denied.u64_field("e"), Some(E_DENIED as u64), "{denied:?}");
+    assert!(
+        events(&link).iter().any(|e| e == "session.revoked"),
+        "event: {:?}",
+        events(&link)
+    );
+    // After revocation, demoted anonymous sessions lose VIEW too so zero vehicle info leaks.
+    let version = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_VERSION,
+        5,
+        ble_cbor::map([]),
+    );
+    assert_eq!(version.u64_field("e"), Some(E_DENIED as u64), "{version:?}");
+}
+
+#[test]
+fn an_expired_grant_answers_expired_and_demotes() {
+    let epoch = Arc::new(AtomicI64::new(1_000));
+    let (mut bus, mut svc, mut link) = start_service("access-expired");
+    let clock = Arc::clone(&epoch);
+    svc.set_epoch_source(move || clock.load(Ordering::Relaxed));
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let response = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        2,
+        ble_cbor::map([
+            ("scope", Value::U64(SCOPE_RIDE as u64)),
+            ("ttl_s", Value::U64(5)),
+            ("label", Value::Text("short".into())),
+        ]),
+    );
+    assert_eq!(response.bool_field("o"), Some(true), "{response:?}");
+    let p = payload(&response);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
+
+    epoch.store(1_010, Ordering::Relaxed);
+    let expired = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_VEHICLE_UNLOCK,
+        4,
+        ble_cbor::map([]),
+    );
+    assert_eq!(expired.u64_field("e"), Some(E_EXPIRED as u64), "{expired:?}");
+    assert!(events(&link).iter().any(|e| e == "session.revoked"));
+}
+
+#[test]
+fn five_failed_redeems_end_the_session() {
+    let (mut bus, mut svc, mut link) = start_service("access-failures");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let (id, _secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let p = payload(&hello);
+    let challenge = p.bytes_field("challenge").unwrap();
+    let scooter = p.text_field("scooter").unwrap();
+    let wrong = proof(b"not-the-secret-not-the-secret-32!", scooter, &id, challenge);
+
+    let mut last = Value::Null;
+    for attempt in 0..5u32 {
+        last = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_SHARE,
+            M_ACCESS_REDEEM,
+            10 + attempt,
+            ble_cbor::map([
+                ("id", Value::Bytes(id.clone())),
+                ("proof", Value::Bytes(wrong.to_vec())),
+            ]),
+        );
+        assert_eq!(last.bool_field("o"), Some(false), "attempt {attempt}");
+    }
+    assert_eq!(last.u64_field("e"), Some(E_DENIED as u64));
+    assert!(!svc.session().hello_received, "the session ended");
+    assert!(svc.session().grant.is_none());
+}
+
+#[test]
+fn capabilities_report_telemetry_off_at_mtu_23() {
+    let (mut bus, mut svc, mut link) = start_service("access-caps");
+    share_session(&mut svc, &mut bus.client, &mut link, 247);
+    // The link renegotiates down to the minimum MTU: TELEM needs one whole
+    // message inside one fragment, so capabilities must say off.
+    link_event(&mut svc, &mut bus.client, &mut link, &mtu_changed(23));
+    let caps = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SESSION_CAPABILITIES,
+        2,
+        ble_cbor::map([]),
+    );
+    assert_eq!(caps.bool_field("o"), Some(true), "{caps:?}");
+    let p = payload(&caps);
+    assert_eq!(p.u64_field("max_fragment"), Some(20), "{caps:?}");
+    assert_eq!(p.bool_field("telemetry"), Some(false), "{caps:?}");
+}
+
+// --------------------------------------------------------- one entry point
+
+/// SEC-4: a guest holding every non-MANAGE scope still cannot reach a MANAGE
+/// method — the table row is the decision, so a new MANAGE method is covered
+/// the moment it is added.
+#[test]
+fn guest_cannot_reach_any_manage_method() {
+    let guest = scootie_access::Principal::share_path(
+        scootie_access::Role::Guest,
+        SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL,
+    );
+    let manage: Vec<(u16, &str)> = METHODS
+        .iter()
+        .filter(|(_, _, scope)| *scope == SCOPE_MANAGE)
+        .map(|(id, name, _)| (*id, *name))
+        .collect();
+    assert!(manage.len() > 10, "sanity: {} MANAGE rows", manage.len());
+    for (id, name) in manage {
+        assert_eq!(
+            scootie_access::authorize(&guest, scootie_access::MethodId(id)),
+            Err(scootie_access::E_DENIED),
+            "{name} ({id:#06x}) must be MANAGE-only"
+        );
+    }
+}
+
+#[test]
+fn pairing_open_is_manage() {
+    let row = METHODS
+        .iter()
+        .find(|(id, _, _)| *id == M_ACCESS_PAIRING_OPEN)
+        .expect("access.pairing_open is in the table");
+    assert_eq!(row.1, "access.pairing_open");
+    assert_eq!(row.2, SCOPE_MANAGE);
+}
+
+/// SEC-6: the methods intercepted before `rpc::dispatch` are authorized by the
+/// same entry point as everything else.
+#[test]
+fn anonymous_is_denied_view_and_intercepted_control_methods() {
+    let (mut bus, mut svc, mut link) = start_service("access-intercepted");
+    share_session(&mut svc, &mut bus.client, &mut link, 247);
+    assert_eq!(svc.session().scopes, 0, "an unredeemed share session has zero scopes");
+
+    // VIEW methods (telemetry, settings, saved places) must be denied before redemption.
+    for (req_id, method) in [
+        (10, M_TELEMETRY_SUBSCRIBE),
+        (11, M_TELEMETRY_SNAPSHOT),
+        (12, M_SETTINGS_GET),
+        (13, M_NAV_SAVED_LIST),
+        (14, M_VEHICLE_SEATBOX_OPEN),
+        (15, M_VEHICLE_ALARM),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_SHARE,
+            method,
+            req_id,
+            ble_cbor::map([]),
+        );
+        assert_eq!(resp.u64_field("e"), Some(E_DENIED as u64), "method {method:#06x}: {resp:?}");
+    }
+
+    let dbc = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_DBC_POWER,
+        2,
+        ble_cbor::map([("action", Value::Text("on".into()))]),
+    );
+    assert_eq!(dbc.u64_field("e"), Some(E_DENIED as u64), "{dbc:?}");
+
+    let ltc = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_LTC,
+        3,
+        ble_cbor::map([("action", Value::Text("enable".into()))]),
+    );
+    assert_eq!(ltc.u64_field("e"), Some(E_DENIED as u64), "{ltc:?}");
+
+    let time = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_TIME_SET,
+        4,
+        ble_cbor::map([("epoch_ms", Value::U64(1_700_000_000_000))]),
+    );
+    assert_eq!(time.u64_field("e"), Some(E_DENIED as u64), "{time:?}");
+
+    // Nothing reached the link for LTC/time, and nothing reached the hardware
+    // queue for DBC: the denial happened at the entry point.
+    assert!(
+        link.of(T_LTC_CONTROL as u8).is_empty(),
+        "an LTC frame was written"
+    );
+    assert!(
+        bus.client.queue_receive("scooter:hardware", 50).unwrap().is_none(),
+        "a hardware command was queued"
+    );
+}
+
+/// SEC-7: `e=2` is answered before any authorization, for every principal.
+#[test]
+fn unknown_method_is_e2_before_any_authorization() {
+    let (mut bus, mut svc, mut link) = start_service("access-unknown");
+
+    // Anonymous/VIEW.
+    share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let unknown = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        0x7FFF,
+        2,
+        ble_cbor::map([]),
+    );
+    assert_eq!(unknown.u64_field("e"), Some(2), "{unknown:?}");
+    let manage = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_ACCESS_GRANT_CREATE,
+        3,
+        ble_cbor::map([
+            ("scope", Value::U64(SCOPE_RIDE as u64)),
+            ("ttl_s", Value::U64(60)),
+            ("label", Value::Text("x".into())),
+        ]),
+    );
+    assert_eq!(manage.u64_field("e"), Some(E_DENIED as u64), "{manage:?}");
+
+    // The owner: unknown is never a scope verdict.
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let unknown = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        0x7FFF,
+        4,
+        ble_cbor::map([]),
+    );
+    assert_eq!(unknown.u64_field("e"), Some(2), "{unknown:?}");
+}
+
+#[test]
+fn link_connected_formats_peer_mac_msb_first_and_tx_disabled_respects_path() {
+    let (mut bus, mut svc, mut link) = start_service("link-events-path-mac");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    // `connected()` sends SoftDevice LSB-first bytes [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+    // formatted MSB-first it must be "ff:ee:dd:cc:bb:aa".
+    assert_eq!(svc.session().peer, "ff:ee:dd:cc:bb:aa");
+    assert!(svc.session().hello_received);
+    assert_eq!(svc.session().path, PATH_OWNER);
+
+    // TX_DISABLED for the unrelated PATH_SHARE must NOT tear down the active PATH_OWNER session.
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_TX_DISABLED, PATH_SHARE],
+    );
+    assert!(
+        svc.session().hello_received,
+        "TX_DISABLED on another path must not close the active session"
+    );
+
+    // TX_DISABLED for the matching PATH_OWNER tears down the session.
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_TX_DISABLED, PATH_OWNER],
+    );
+    assert!(
+        !svc.session().hello_received,
+        "TX_DISABLED on the active path must end the session"
+    );
+}

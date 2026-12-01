@@ -1,0 +1,30 @@
+[package]
+name = "scootie-uplink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-uplink — cloud bridge (WebSocket to uplink-server) on the bus"
+
+[lib]
+name = "scootie_uplink"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-uplink"
+path = "src/bin/scootie-uplink.rs"
+
+[dependencies]
+serde_json = { workspace = true, features = ["preserve_order"] }
+log = { workspace = true }
+scootie-log = { workspace = true }
+scootie-bus = { workspace = true }
+# The cloud transport: a blocking RFC6455 client over std TcpStream/rustls.
+# `rustls` is already in the lock/recipe via ureq; the direct dep only forces
+# the ring provider so this crate builds alone without relying on another
+# crate's feature unification.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+webpki-roots = "0.26"
+url = "2"
+# SIGTERM/SIGINT handler in the shipped binary.
+libc.workspace = true

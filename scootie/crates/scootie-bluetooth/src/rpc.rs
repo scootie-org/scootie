@@ -1,0 +1,742 @@
+//! The RPC table.
+//!
+//! One entry point, [`dispatch`], after the session's scope check. Methods that
+//! need the service's own state machine (HELLO, OTA, time, LTC, DBC wait,
+//! forget-bond) are intercepted by `service.rs` before this table runs.
+
+use std::collections::BTreeMap;
+
+use scootie_bus::broker::Val;
+use scootie_bus::client::Client;
+use scootie_bus::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
+use scootie_bus::settings::{Kind, Schema};
+use scootie_bus::state_keys_capnp::StateKey;
+
+use crate::ble_cbor::Value;
+use crate::bulk::Bulk;
+use crate::consts::*;
+use crate::mux::Session;
+use crate::shares::GrantStore;
+use crate::telemetry::Telemetry;
+
+/// Everything a handler may touch. `service.rs` builds one per request.
+pub struct RpcCtx<'a> {
+    pub bus: &'a mut Client,
+    pub session: &'a mut Session,
+    pub telemetry: &'a mut Telemetry,
+    pub shares: &'a mut GrantStore,
+    pub bulk: &'a mut Bulk,
+    pub scooter_id: String,
+    pub now_ms: u64,
+    pub now_s: u64,
+    /// CTRL events (name, payload) the service emits after the response.
+    pub events: &'a mut Vec<(String, Value)>,
+    /// The session must end once the response has left.
+    pub end_session: &'a mut bool,
+    /// Who this request came from, copied from the latch in
+    /// `Service::handle_frame`. Only vehicle-queue writes use it.
+    pub origin: scootie_bus::Origin,
+}
+
+/// A guest's grant is re-checked on every scoped method. Revocation
+/// answers `e=3`, expiry `e=13`; either way the session demotes to
+/// anonymous/VIEW. `None` means the grant is still good (or absent).
+///
+/// The verdict is `scootie_access::check_grant`'s, not a local comparison: the
+/// grant store only supplies the state.
+pub fn recheck_grant(
+    session: &mut Session,
+    shares: &GrantStore,
+    now_s: u64,
+) -> Option<u16> {
+    use scootie_access::GrantState;
+    let id = session.grant?;
+    // The store caps live grants at MAX_GRANTS (32), so this snapshot of the
+    // one matching entry is bounded; `GrantStore` keeps the storage format.
+    let state = match shares.list().into_iter().find(|g| g.id == id) {
+        // Pruned (or never persisted) is treated as revoked.
+        None => GrantState::Revoked,
+        Some(g) if g.revoked => GrantState::Revoked,
+        Some(g) => GrantState::Active {
+            expires_at: g.expires_at,
+        },
+    };
+    let Err(code) = scootie_access::check_grant(state, now_s) else {
+        return None;
+    };
+    session.role = crate::mux::Role::Anonymous;
+    session.scopes = 0;
+    session.grant = None;
+    Some(code)
+}
+
+/// One page of a paginated list.
+pub fn page<T>(items: Vec<T>, cursor: Option<u32>) -> (Vec<T>, Option<u32>) {
+    let start = cursor.unwrap_or(0) as usize;
+    let total = items.len();
+    let page: Vec<T> = items.into_iter().skip(start).take(PAGE_MAX).collect();
+    // `next` appears only when more data exists — an exactly-full last
+    // page carries no cursor.
+    let consumed = start.saturating_add(page.len());
+    let next = if consumed < total {
+        Some(consumed as u32)
+    } else {
+        None
+    };
+    (page, next)
+}
+
+/// Dispatch one method. The entry point (`handle_ctrl_request`) already
+/// authorized the request, so this is not a second scope decision: the table
+/// lookup answers `E_UNKNOWN_METHOD` again only as the crate-level guard for a
+/// future call site.
+pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> {
+    let Some((_, _, scope)) = METHODS.iter().find(|(id, _, _)| *id == method) else {
+        return Err(E_UNKNOWN_METHOD);
+    };
+    // Expiry and revocation are checked on every scoped method, not only
+    // at redeem. The call that finds the grant gone demotes the session and
+    // reports the reason; VIEW-scoped methods keep working.
+    if ctx.session.grant.is_some() && !matches!(method, M_ACCESS_REDEEM | M_ACCESS_LOGOUT) {
+        if let Some(code) = recheck_grant(ctx.session, ctx.shares, ctx.now_s) {
+            ctx.telemetry.reset();
+            ctx.events.push((
+                scootie_access::SESSION_REVOKED_EVENT.to_string(),
+                crate::ble_cbor::map([]),
+            ));
+            if *scope != 0 {
+                return Err(code);
+            }
+        }
+    }
+    match method {
+        M_SESSION_CAPABILITIES => capabilities(ctx),
+        M_ACCESS_REDEEM => match redeem(ctx, p) {
+            Ok(value) => {
+                ctx.session.redeem_failures.reset();
+                Ok(value)
+            }
+            Err(code) => {
+                // The fifth failed redeem ends the session.
+                if ctx.session.redeem_failures.record() {
+                    *ctx.end_session = true;
+                    Err(E_DENIED)
+                } else {
+                    Err(code)
+                }
+            }
+        },
+        M_ACCESS_GRANT_CREATE => grant_create(ctx, p),
+        M_ACCESS_GRANT_LIST => grant_list(ctx, p),
+        M_ACCESS_GRANT_REVOKE => grant_revoke(ctx, p),
+        M_ACCESS_LOGOUT => {
+            ctx.session.role = crate::mux::Role::Anonymous;
+            ctx.session.scopes = 0;
+            ctx.session.grant = None;
+            ctx.telemetry.reset();
+            Ok(crate::ble_cbor::map([]))
+        }
+        M_TELEMETRY_SUBSCRIBE => {
+            ctx.telemetry.subscribe(p)?;
+            ctx.telemetry.prime(ctx.bus);
+            Ok(crate::ble_cbor::map([]))
+        }
+        M_TELEMETRY_UNSUBSCRIBE => {
+            ctx.telemetry.unsubscribe();
+            Ok(crate::ble_cbor::map([]))
+        }
+        M_TELEMETRY_SNAPSHOT => {
+            ctx.telemetry.request_snapshot();
+            Ok(crate::ble_cbor::map([]))
+        }
+        M_VEHICLE_LOCK => bus_command(ctx, Q_STATE, "lock"),
+        M_VEHICLE_UNLOCK => bus_command(ctx, Q_STATE, "unlock"),
+        M_VEHICLE_SEATBOX_OPEN => bus_command(ctx, Q_SEATBOX, "open"),
+        M_VEHICLE_BLINKER => {
+            let state = p.text_field("state").ok_or(E_INVALID)?;
+            if !matches!(state, "left" | "right" | "both" | "off") {
+                return Err(E_INVALID);
+            }
+            bus_command(ctx, Q_BLINKER, state)
+        }
+        M_VEHICLE_ALARM => {
+            let action = p.text_field("action").ok_or(E_INVALID)?;
+            if !matches!(
+                action,
+                "enable" | "disable" | "arm" | "disarm" | "start" | "stop"
+            ) {
+                return Err(E_INVALID);
+            }
+            let item = match p.u64_field("seconds") {
+                Some(seconds) if action == "start" => format!("start:{seconds}"),
+                _ => action.to_string(),
+            };
+            queue(ctx, Q_ALARM, &item)
+        }
+        M_VEHICLE_HIBERNATE => queue(ctx, Q_POWER, "hibernate"),
+        M_VEHICLE_WAKE => queue(ctx, Q_POWER, "wakeup"),
+        M_VEHICLE_REBOOT => queue(ctx, Q_POWER, "reboot"),
+        M_VEHICLE_HARD_REBOOT => queue(ctx, Q_POWER, "hard-reboot"),
+        M_VEHICLE_HIBERNATE_FOR => {
+            let seconds = p.u64_field("seconds").ok_or(E_INVALID)?;
+            queue(ctx, Q_POWER, &format!("hibernate-for:{seconds}"))
+        }
+        M_VEHICLE_HIBERNATE_CANCEL => queue(ctx, Q_POWER, "hibernate-cancel"),
+        M_SETTINGS_GET => settings_get(ctx, p),
+        M_SETTINGS_SET => settings_set(ctx, p),
+        M_SETTINGS_SCHEMA => settings_schema(ctx, p),
+        M_NAV_DESTINATION_SET => nav_set(ctx, p),
+        M_NAV_DESTINATION_CLEAR => nav_clear(ctx),
+        M_NAV_SAVED_LIST => nav_saved_list(ctx, p),
+        M_NAV_SAVED_SAVE => nav_saved_save(ctx, p),
+        M_NAV_SAVED_DELETE => nav_saved_delete(ctx, p),
+        // keycard.add/remove/phone_remove never reach here: `service.rs`
+        // intercepts them so the reply can wait for the driver's result.
+        M_KEYCARD_LIST => keycard_list(ctx, p),
+        M_KEYCARD_PHONE_LIST => keycard_phone_list(ctx, p),
+        M_FILES_LIST => ctx.bulk.list(p),
+        M_FILES_STAT => ctx.bulk.stat(p),
+        M_FILES_OPEN_READ => ctx.bulk.open_read(p),
+        M_FILES_OPEN_WRITE => ctx.bulk.open_write(p),
+        M_FILES_CLOSE => ctx.bulk.close(p.u32_field("session").ok_or(E_INVALID)?),
+        M_FILES_ABORT => ctx
+            .bulk
+            .abort(p.u32_field("session").ok_or(E_INVALID)?)
+            .map(|_| crate::ble_cbor::map([])),
+        M_SYSTEM_VERSION => version(ctx),
+        M_SYSTEM_RESET_INFO => reset_info(ctx),
+        M_SYSTEM_SERVICE_MODE => service_mode(ctx, p),
+        M_SYSTEM_USB_MODE => usb_mode(ctx, p),
+        M_SYSTEM_FORGET_BOND => queue(ctx, Q_BLUETOOTH, "delete-bond"),
+        _ => Err(E_UNKNOWN_METHOD),
+    }
+}
+
+fn queue(ctx: &mut RpcCtx, queue: &str, item: &str) -> Result<Value, u16> {
+    ctx.bus.queue_send(queue, item.as_bytes()).map_err(|e| {
+        log::warn!("queue {queue} rejected {item:?}: {e}");
+        E_UNAVAILABLE
+    })?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+/// The vehicle-queue writer: the origin latched at `Service::handle_frame` is
+/// attached so the consumer authorizes a BLE-originated command (D5). Only
+/// `Q_STATE`/`Q_SEATBOX`/`Q_BLINKER` use it — `Q_POWER`, `Q_BLUETOOTH` and
+/// `Q_ALARM` are not vehicle queues and must keep their payload verbatim.
+fn bus_command(ctx: &mut RpcCtx, queue: &str, item: &str) -> Result<Value, u16> {
+    ctx.bus
+        .queue_send_tagged(queue, ctx.origin, item.as_bytes())
+        .map_err(|e| {
+            log::warn!("queue {queue} rejected {item:?}: {e}");
+            E_UNAVAILABLE
+        })?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn capabilities(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    let methods: Vec<Value> = METHODS
+        .iter()
+        .map(|(id, _, _)| Value::U64(*id as u64))
+        .collect();
+    let signals: Vec<Value> = ctx
+        .telemetry
+        .signal_ids()
+        .into_iter()
+        .map(|id| Value::U64(id as u64))
+        .collect();
+    Ok(crate::ble_cbor::map([
+        ("methods", Value::Array(methods)),
+        ("signals", Value::Array(signals)),
+        ("max_file", Value::U64(crate::bulk::MAX_FILE_SIZE)),
+        ("chunk", Value::U64(ctx.bulk.chunk() as u64)),
+        ("max_fragment", Value::U64(ctx.session.max_fragment() as u64)),
+        ("grant_scopes", Value::U64(GRANT_SCOPES as u64)),
+        ("telemetry", Value::Bool(ctx.session.telemetry_enabled())),
+    ]))
+}
+
+fn redeem(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let id = p.bytes_field("id").ok_or(E_INVALID)?;
+    let proof = p.bytes_field("proof").ok_or(E_INVALID)?;
+    if id.len() != 8 || proof.len() != 32 {
+        return Err(E_INVALID);
+    }
+    let Some(challenge) = ctx.session.challenge else {
+        return Err(E_SESSION);
+    };
+    if ctx.now_ms.saturating_sub(ctx.session.hello_ms) > REDEEM_WINDOW_MS {
+        return Err(E_EXPIRED);
+    }
+    let grant = ctx
+        .shares
+        .redeem(id, proof, &ctx.scooter_id, &challenge, ctx.now_s)
+        .map_err(|e| e.0)?;
+    ctx.session.role = crate::mux::Role::Guest;
+    ctx.session.scopes = SCOPE_VIEW | grant.scope;
+    ctx.session.grant = Some(grant.id);
+    // Start telemetry only once the guest pass is authenticated.
+    ctx.telemetry.install_defaults();
+    let _ = ctx.telemetry.subscribe_bus(ctx.bus);
+    ctx.telemetry.prime(ctx.bus);
+    Ok(crate::ble_cbor::map([
+        ("role", Value::Text("guest".into())),
+        ("scopes", Value::U64((SCOPE_VIEW | grant.scope) as u64)),
+        ("expires_at", Value::U64(grant.expires_at)),
+    ]))
+}
+
+fn grant_create(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let scope = p.u16_field("scope").ok_or(E_INVALID)?;
+    let ttl = p.u32_field("ttl_s").ok_or(E_INVALID)?;
+    let label = p.text_field("label").ok_or(E_INVALID)?;
+    let entropy = random_entropy();
+    let grant = ctx
+        .shares
+        .create(scope, ttl, label, ctx.now_s, entropy)
+        .map_err(|e| e.0)?;
+    Ok(crate::ble_cbor::map([
+        ("id", Value::Bytes(grant.id.to_vec())),
+        ("secret", Value::Bytes(grant.secret.to_vec())),
+        ("expires_at", Value::U64(grant.expires_at)),
+        ("scope", Value::U64(grant.scope as u64)),
+    ]))
+}
+
+fn grant_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let items: Vec<Value> = ctx
+        .shares
+        .list()
+        .into_iter()
+        .map(|g| {
+            crate::ble_cbor::map([
+                ("id", Value::Text(g.id_hex())),
+                ("scope", Value::U64(g.scope as u64)),
+                ("label", Value::Text(g.label)),
+                ("expires_at", Value::U64(g.expires_at)),
+                ("revoked", Value::Bool(g.revoked)),
+            ])
+        })
+        .collect();
+    let (page_items, next) = page(items, p.u32_field("cursor"));
+    let mut out = vec![(Value::Text("grants".into()), Value::Array(page_items))];
+    if let Some(next) = next {
+        out.push((Value::Text("next".into()), Value::U64(next as u64)));
+    }
+    Ok(Value::Map(out))
+}
+
+fn grant_revoke(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let id = p.text_field("id").ok_or(E_INVALID)?;
+    ctx.shares.revoke(id).map_err(|e| e.0)?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn settings_hash(ctx: &mut RpcCtx) -> scootie_bus::broker::Hash {
+    ctx.bus.state_get(StateKey::Settings).unwrap_or_default()
+}
+
+fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let Some(Value::Array(keys)) = p.get("keys") else {
+        return Err(E_INVALID);
+    };
+    if keys.len() > SETTINGS_GET_MAX_KEYS {
+        return Err(E_INVALID);
+    }
+    let hash = settings_hash(ctx);
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(key) = key.as_text() else {
+            return Err(E_INVALID);
+        };
+        if let Some(value) = hash.get(key) {
+            out.push((Value::Text(key.to_string()), Value::Text(value.to_string())));
+        }
+    }
+    Ok(Value::Map(out))
+}
+
+fn settings_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let key = p.text_field("key").ok_or(E_INVALID)?;
+    let value = p.text_field("value").ok_or(E_INVALID)?;
+    ctx.bus
+        .state_push(
+            StateKey::Settings,
+            &[(key.to_string(), Val::Text(value.to_string()))],
+        )
+        .map_err(|_| E_UNAVAILABLE)?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn settings_schema(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let _ = ctx;
+    let schema = Schema::load();
+    let entries: Vec<Value> = schema
+        .defs()
+        .iter()
+        .map(|(key, def)| {
+            let kind = match def.kind {
+                Kind::Str => "string",
+                Kind::Int => "integer",
+                Kind::Bool => "boolean",
+                Kind::Float => "float",
+            };
+            let mut fields = vec![
+                (Value::Text("key".into()), Value::Text(key.clone())),
+                (Value::Text("kind".into()), Value::Text(kind.into())),
+                (Value::Text("read_only".into()), Value::Bool(def.read_only)),
+            ];
+            if !def.values.is_empty() {
+                fields.push((
+                    Value::Text("enum".into()),
+                    Value::Array(def.values.iter().cloned().map(Value::Text).collect()),
+                ));
+            }
+            Value::Map(fields)
+        })
+        .collect();
+    let (items, next) = page(entries, p.u32_field("cursor"));
+    let mut out = vec![(Value::Text("keys".into()), Value::Array(items))];
+    if let Some(next) = next {
+        out.push((Value::Text("next".into()), Value::U64(next as u64)));
+    }
+    Ok(Value::Map(out))
+}
+
+fn nav_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let lat = p.f64_field("lat").ok_or(E_INVALID)?;
+    let lon = p.f64_field("lon").ok_or(E_INVALID)?;
+    let label = p.text_field("label").unwrap_or("");
+    let body = serde_json::json!({ "lat": lat, "lon": lon, "label": label });
+    ctx.bus
+        .rpc_call(
+            &nav::method(NAV_CHANNEL, "destination.set"),
+            &serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?,
+            5_000,
+        )
+        .map_err(|_| E_UNAVAILABLE)?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn nav_clear(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    ctx.bus
+        .rpc_call(
+            &nav::method(NAV_CHANNEL, "destination.clear"),
+            b"{}",
+            5_000,
+        )
+        .map_err(|_| E_UNAVAILABLE)?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn saved_locations(ctx: &mut RpcCtx) -> Vec<Value> {
+    let hash = settings_hash(ctx);
+    let mut items = Vec::new();
+    for slot in 0..30 {
+        let prefix = format!("dashboard.saved-locations.{slot}");
+        let get = |field: &str| {
+            hash.get(&format!("{prefix}.{field}"))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let latitude = get("latitude");
+        if latitude.is_empty() {
+            continue;
+        }
+        items.push(crate::ble_cbor::map([
+            ("id", Value::Text(get("uuid"))),
+            ("lat", Value::Float(latitude.parse().unwrap_or(0.0))),
+            ("lon", Value::Float(get("longitude").parse().unwrap_or(0.0))),
+            ("label", Value::Text(get("label"))),
+        ]));
+    }
+    items
+}
+
+fn nav_saved_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let (items, next) = page(saved_locations(ctx), p.u32_field("cursor"));
+    let mut out = vec![(Value::Text("items".into()), Value::Array(items))];
+    if let Some(next) = next {
+        out.push((Value::Text("next".into()), Value::U64(next as u64)));
+    }
+    Ok(Value::Map(out))
+}
+
+/// Apply one `nav::destination_call` to the settings hash and publish the
+/// difference, returning the call's JSON reply.
+fn destination_rpc(ctx: &mut RpcCtx, name: &str, body: serde_json::Value) -> Result<Vec<u8>, u16> {
+    let mut hash = settings_hash(ctx);
+    let before = hash.clone();
+    let reply = nav::destination_call(
+        &mut hash,
+        &nav::method(DEST_CHANNEL, name),
+        &serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?,
+    )
+    .map_err(|e| {
+        log::warn!("destination.{name} failed: {e}");
+        E_INVALID
+    })?;
+    let changed: Vec<(String, Val)> = hash
+        .into_iter()
+        .filter(|(k, v)| before.get(k) != Some(v))
+        .collect();
+    if !changed.is_empty() {
+        ctx.bus
+            .state_push(StateKey::Settings, &changed)
+            .map_err(|_| E_UNAVAILABLE)?;
+    }
+    Ok(reply)
+}
+
+fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let lat = p.f64_field("lat").ok_or(E_INVALID)?;
+    let lon = p.f64_field("lon").ok_or(E_INVALID)?;
+    let label = p.text_field("label").unwrap_or("");
+    let reply = destination_rpc(
+        ctx,
+        "destination.save",
+        serde_json::json!({ "latitude": lat, "longitude": lon, "label": label }),
+    )?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|_| E_INTERNAL)?;
+    let uuid = parsed["uuid"].as_str().unwrap_or("").to_string();
+    Ok(crate::ble_cbor::map([("id", Value::Text(uuid))]))
+}
+
+fn nav_saved_delete(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let id = p.text_field("id").ok_or(E_INVALID)?;
+    // Resolve the UUID to its slot.
+    let hash = settings_hash(ctx);
+    let mut slot = None;
+    for candidate in 0..30 {
+        let key = format!("dashboard.saved-locations.{candidate}.uuid");
+        if hash.get(&key).map(|v| v.to_string()).as_deref() == Some(id) {
+            slot = Some(candidate);
+        }
+    }
+    let Some(slot) = slot else {
+        return Err(E_NOT_FOUND);
+    };
+    destination_rpc(ctx, "destination.delete", serde_json::json!({ "id": slot }))?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn keycard_setting(ctx: &mut RpcCtx, key: &str) -> Vec<String> {
+    settings_hash(ctx)
+        .get(key)
+        .map(|v| {
+            v.to_string()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn keycard_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let cards = keycard_setting(ctx, "keycard.authorized");
+    let masters = keycard_setting(ctx, "keycard.masters");
+    let phones = keycard_setting(ctx, "keycard.phone-keys");
+    // One combined page keeps the whole response at <= PAGE_MAX entries
+    // instead of paginating each list independently.
+    let mut entries: Vec<(Field, Value)> = Vec::new();
+    entries.extend(cards.into_iter().map(|v| (Field::Cards, Value::Text(v))));
+    entries.extend(phones.into_iter().map(|v| (Field::Phones, Value::Text(v))));
+    entries.extend(masters.into_iter().map(|v| (Field::Master, Value::Text(v))));
+    let (page_items, next) = page(entries, p.u32_field("cursor"));
+    let mut buckets: BTreeMap<Field, Vec<Value>> = BTreeMap::new();
+    for (field, value) in page_items {
+        buckets.entry(field).or_default().push(value);
+    }
+    let mut out = vec![
+        (Value::Text("cards".into()), Value::Array(buckets.remove(&Field::Cards).unwrap_or_default())),
+        (Value::Text("phones".into()), Value::Array(buckets.remove(&Field::Phones).unwrap_or_default())),
+        (Value::Text("master".into()), Value::Array(buckets.remove(&Field::Master).unwrap_or_default())),
+    ];
+    if let Some(next) = next {
+        out.push((Value::Text("next".into()), Value::U64(next as u64)));
+    }
+    Ok(Value::Map(out))
+}
+
+/// Which response array a keycard entry belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Field {
+    Cards,
+    Phones,
+    Master,
+}
+
+fn keycard_phone_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let phones = keycard_setting(ctx, "keycard.phone-keys");
+    let (items, next) = page(
+        phones.into_iter().map(Value::Text).collect(),
+        p.u32_field("cursor"),
+    );
+    let mut out = vec![(Value::Text("phones".into()), Value::Array(items))];
+    if let Some(next) = next {
+        out.push((Value::Text("next".into()), Value::U64(next as u64)));
+    }
+    Ok(Value::Map(out))
+}
+
+fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    let system = ctx.bus.state_get(StateKey::System).unwrap_or_default();
+    let field = |hash: &scootie_bus::broker::Hash, key: &str| {
+        hash.get(key).map(|v| v.to_string()).unwrap_or_default()
+    };
+    let mdb = ctx
+        .bus
+        .state_get(StateKey::VersionMdb)
+        .ok()
+        .map(|h| field(&h, "version_id"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(field(&system, "mdb-version")).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let dbc = ctx
+        .bus
+        .state_get(StateKey::VersionDbc)
+        .ok()
+        .map(|h| field(&h, "version_id"))
+        .unwrap_or_default();
+    Ok(crate::ble_cbor::map([
+        ("nrf", Value::Text(field(&system, "nrf-fw-version"))),
+        ("mdb", Value::Text(mdb)),
+        ("dbc", Value::Text(dbc)),
+        ("proto", Value::U64(PROTO_VERSION as u64)),
+    ]))
+}
+
+fn reset_info(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    let hash = ctx.bus.state_get(StateKey::PowerManager).unwrap_or_default();
+    let num = |key: &str| -> u64 {
+        hash.get(key)
+            .and_then(|v| v.to_string().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    Ok(crate::ble_cbor::map([
+        ("reason", Value::U64(num("nrf-reset-reason"))),
+        ("count", Value::U64(num("nrf-reset-count"))),
+    ]))
+}
+
+fn service_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let enabled = p.bool_field("enabled").ok_or(E_INVALID)?;
+    let request = if enabled { "apply:service" } else { "clear:service" };
+    ctx.bus
+        .rpc_call(scootie_bus::settings::OVERLAY_METHOD, request.as_bytes(), 2_000)
+        .map_err(|_| E_UNAVAILABLE)?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn usb_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let mode = p.text_field("mode").ok_or(E_INVALID)?;
+    if !matches!(mode, "ums" | "normal") {
+        return Err(E_INVALID);
+    }
+    queue(ctx, Q_POWER, &format!("usb:{mode}"))
+}
+
+fn random_entropy() -> [u8; 40] {
+    use std::io::Read;
+    let mut out = [0u8; 40];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    // Fall back to a time/pid mix; the HMAC still needs an unguessable secret,
+    // so this path is logged loudly.
+    log::error!("no /dev/urandom: share grant entropy is weak");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let mut seed = nanos ^ (pid << 64);
+    for (i, byte) in out.iter_mut().enumerate() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *byte = (seed >> (i % 16 * 8)) as u8;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_caps_at_32_and_reports_next() {
+        let items: Vec<u32> = (0..100).collect();
+        let (first, next) = page(items.clone(), None);
+        assert_eq!(first.len(), 32);
+        assert_eq!(next, Some(32));
+        let (second, next) = page(items.clone(), next);
+        assert_eq!(second.first(), Some(&32));
+        assert_eq!(next, Some(64));
+        let (third, next) = page(items.clone(), next);
+        assert_eq!(third.len(), 32);
+        assert_eq!(next, Some(96));
+        let (last, next) = page(items, next);
+        assert_eq!(last.len(), 4);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn next_is_absent_on_an_exactly_full_page() {
+        let exactly: Vec<u32> = (0..32).collect();
+        let (first, next) = page(exactly, None);
+        assert_eq!(first.len(), 32);
+        assert_eq!(next, None, "32 items is the whole set");
+        let extra: Vec<u32> = (0..33).collect();
+        let (first, next) = page(extra.clone(), None);
+        assert_eq!(first.len(), 32);
+        assert_eq!(next, Some(32), "33 items leave one behind");
+        let (last, next) = page(extra, next);
+        assert_eq!(last, vec![32]);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn schema_doc_matches_rpc_table() {
+        // C1: every method id in the CDDL table has exactly one consts entry.
+        let cddl = include_str!("../../../schema/ble-mux.cddl");
+        let mut table = Vec::new();
+        for line in cddl.lines() {
+            let line = line.trim_start_matches(';').trim();
+            let Some((id, rest)) = line.split_once(" | ") else {
+                continue;
+            };
+            let Ok(id) = u16::from_str_radix(id.trim_start_matches("0x"), 16) else {
+                continue;
+            };
+            let name = rest.split('|').next().unwrap_or("").trim();
+            if name.contains("reserved") || name.is_empty() {
+                continue;
+            }
+            table.push((id, name.to_string()));
+        }
+        assert!(table.len() > 50, "parsed {} method rows", table.len());
+        let parsed = table.len();
+        for (id, name) in table {
+            let found = METHODS.iter().find(|(m, _, _)| *m == id);
+            assert_eq!(found.map(|(_, n, _)| *n), Some(name.as_str()), "id {id:#06x}");
+        }
+        assert_eq!(METHODS.len(), parsed, "every non-reserved method is in consts.rs");
+    }
+
+    #[test]
+    fn scope_check_denies_before_any_handler_runs() {
+        // An unauthenticated share session holds zero scopes: neither VIEW nor RIDE.
+        let session = crate::mux::Session::new(PATH_SHARE, "id", 247);
+        assert!(!session.has_scope(SCOPE_VIEW));
+        assert!(!session.has_scope(SCOPE_RIDE));
+        let scope = METHODS
+            .iter()
+            .find(|(id, _, _)| *id == M_VEHICLE_UNLOCK)
+            .map(|(_, _, scope)| *scope)
+            .unwrap();
+        assert_eq!(scope, SCOPE_RIDE);
+    }
+}

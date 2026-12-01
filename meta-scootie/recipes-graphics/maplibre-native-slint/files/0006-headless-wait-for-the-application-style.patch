@@ -1,0 +1,64 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] headless: do not render synthetic bootstrap or fallback styles
+
+The caller supplies the offline style. A red bootstrap can remain in the
+frontend framebuffer after the requested style loads, or blend into its
+first transition. Leave initialization unloaded and preserve load errors
+instead of replacing the application style with a red fallback.
+
+Upstream-Status: Inappropriate [dashboard native backend integration]
+
+--- a/cpp/src/slint_maplibre_headless.cpp
++++ b/cpp/src/slint_maplibre_headless.cpp
+@@ -132,27 +132,7 @@
+     map->setBounds(
+         mbgl::BoundOptions().withMinZoom(min_zoom).withMaxZoom(max_zoom));
+
+-    // Set a more reliable background color style
+-    std::cout << "Setting solid background color style..." << std::endl;
+-    std::string simple_style = R"JSON({
+-        "version": 8,
+-        "name": "solid-background",
+-        "sources": {},
+-        "layers": [
+-            {
+-                "id": "background",
+-                "type": "background",
+-                "paint": {
+-                    "background-color": "rgb(255, 0, 0)",
+-                    "background-opacity": 1.0
+-                }
+-            }
+-        ]
+-    })JSON";
+-    // The application supplies its offline style immediately after initialization.
+-    // Do not start a remote request which can race it or block startup.
+-    map->getStyle().loadJSON(simple_style);
+-
++    // Leave the map unloaded until the caller supplies its actual style.
+     // Set initial display position (around Tokyo)
+     // std::cout << "Setting initial map position..." << std::endl;
+     // map->jumpTo(mbgl::CameraOptions()
+@@ -189,21 +169,7 @@
+     std::cout << "    Error type: " << static_cast<int>(error) << std::endl;
+     std::cout << "    What: " << what << std::endl;
+     std::cout << "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" << std::endl;
+-    if (!fallback_style_applied && map) {
+-        fallback_style_applied = true;
+-        std::cout << "[MapObserver] Applying fallback local JSON style"
+-                  << std::endl;
+-        const std::string fallback_json = R"JSON({
+-            "version": 8,
+-            "name": "solid-background",
+-            "sources": {},
+-            "layers": [
+-                {"id": "background", "type": "background",
+-                 "paint": {"background-color": "rgb(255, 0, 0)",
+-                            "background-opacity": 1.0}}]
+-        })JSON";
+-        map->getStyle().loadJSON(fallback_json);
+-    }
++
+ }
+
+ void SlintMapLibre::onCameraDidChange(CameraChangeMode) {

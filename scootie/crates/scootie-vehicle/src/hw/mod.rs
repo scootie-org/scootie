@@ -1,0 +1,186 @@
+//! The board hardware backend: GPIO outputs, PWM LEDs, usb0 and the physical
+//! input reader, behind [`crate::device::VehicleHardware`].
+//!
+//! Missing devices are retried without reopening healthy GPIO handles. Drive
+//! readiness remains false until inputs, lights and required outputs work.
+
+pub mod dbc_led;
+pub mod gpio;
+pub mod input;
+pub mod pwm;
+pub mod usb0;
+
+use crate::device::{HwError, VehicleHardware};
+
+pub use gpio::GpioOutputs;
+pub use input::InputReader;
+pub use pwm::Pwm;
+pub use usb0::CommandRunner;
+
+/// The real board backend.
+pub struct BoardHardware {
+    outputs: GpioOutputs,
+    pwm: Option<Pwm>,
+    runner: Box<dyn CommandRunner>,
+    inputs: Option<InputReader>,
+    /// The DBC LP5562 blinker mirror; absent on the host and the MDB.
+    dbc: Option<dbc_led::DbcLed>,
+    /// Edges produced by an explicit `resync_inputs` (which returns `()` on the
+    /// trait), drained by the next `poll_inputs`.
+    pending: Vec<(&'static str, bool)>,
+    retry_at_ms: u64,
+}
+
+impl BoardHardware {
+    /// Open every device, logging and tolerating each absence.
+    pub fn open() -> BoardHardware {
+        let mut outputs = GpioOutputs::init(Box::new(gpio::LinuxLineWriter::new()));
+        // Claim momentary outputs low immediately, before any slower setup.
+        // Rail levels remain lazy so restoration never glitches healthy power.
+        for line in ["seatbox_lock", "horn", "handlebar_lock_close", "handlebar_lock_open"] {
+            let _ = outputs.write(line, false);
+        }
+        let _ = outputs.write("engine_brake", true);
+        let pwm = match Pwm::open() {
+            Ok(pwm) => { log::info!("PWM lighting initialized"); Some(pwm) },
+            Err(e) => {
+                log::warn!("PWM LED unavailable: {e:?}");
+                None
+            }
+        };
+        let inputs = match InputReader::open(input::GPIOKEYS_DEVICE) {
+            Ok(reader) => { log::info!("vehicle input device initialized"); Some(reader) },
+            Err(e) => {
+                log::warn!("input device unavailable: {e:?}");
+                None
+            }
+        };
+        BoardHardware {
+            outputs,
+            pwm,
+            runner: Box::new(usb0::SystemRunner),
+            inputs,
+            dbc: dbc_led::DbcLed::open(dbc_led::DBC_LED_I2C_DEVICE).ok(),
+            pending: Vec::new(),
+            retry_at_ms: 0,
+        }
+    }
+
+    /// Drain queued key events and fire debounce deadlines up to `now_ms`.
+    /// Returns edges in occurrence order, ready to feed `Service::input`.
+    pub fn poll_inputs(&mut self, now_ms: u64) -> Vec<(&'static str, bool)> {
+        let mut edges = std::mem::take(&mut self.pending);
+        if let Some(inputs) = self.inputs.as_mut() {
+            edges.extend(inputs.poll_at(now_ms));
+        }
+        edges
+    }
+
+    /// Retry missing devices at most once a second. The caller suppresses
+    /// potentially slow PWM setup while riding or an actuator pulse is live.
+    pub fn recover(&mut self, now_ms: u64, allow_setup: bool) {
+        if now_ms < self.retry_at_ms { return; }
+        self.retry_at_ms = now_ms.saturating_add(1000);
+        self.outputs.recover();
+        if self.inputs.as_ref().is_some_and(|r| !r.healthy()) { self.inputs = None; }
+        if self.inputs.is_none() {
+            if let Ok(mut reader) = InputReader::open(input::GPIOKEYS_DEVICE) {
+                // Seed physical levels after recovery, not just future edges.
+                for (_, name, delivered) in input::KEY_MAP {
+                    if delivered { if let Ok(value) = reader.read(name) { self.pending.push((name, value)); } }
+                }
+                log::info!("vehicle input device recovered");
+                self.inputs = Some(reader);
+            }
+        }
+        if allow_setup && !self.pwm.as_ref().is_some_and(Pwm::ready) && pwm::devices_ready() {
+            self.pwm = Pwm::open().ok();
+            if self.pwm.is_some() { log::info!("PWM lighting recovered"); }
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        [Some(self.retry_at_ms), self.inputs.as_ref().and_then(InputReader::next_deadline)]
+            .into_iter().flatten().min()
+    }
+
+    /// Kernel input readiness wakes immediately; pending debounce deadlines
+    /// participate in the caller's timeout. EINTR returns to the signal check.
+    pub fn wait(&mut self, timeout_ms: u64) {
+        let fd = self.inputs.as_ref().and_then(InputReader::raw_fd).unwrap_or(-1);
+        let mut pollfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut pollfd, 1, timeout_ms.min(i32::MAX as u64) as i32); }
+        if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            self.inputs = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_inputs(&self) -> bool {
+        self.inputs.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn has_pwm(&self) -> bool {
+        self.pwm.is_some()
+    }
+}
+
+impl VehicleHardware for BoardHardware {
+    fn ready(&self) -> bool {
+        self.inputs.as_ref().is_some_and(InputReader::healthy) && self.pwm.as_ref().is_some_and(Pwm::ready) && self.outputs.healthy()
+    }
+    fn read_input(&mut self, line: &str) -> Result<bool, HwError> {
+        match self.inputs.as_mut() {
+            Some(inputs) => inputs.read(line),
+            None => Err(HwError::LineFailed),
+        }
+    }
+
+    fn write_output(&mut self, line: &str, value: bool) -> Result<(), HwError> {
+        self.outputs.write(line, value)
+    }
+
+    fn play_cue(&mut self, cue: u8) -> Result<(), HwError> {
+        let result = match self.pwm.as_mut() {
+            Some(pwm) => pwm.play_cue(cue),
+            None => Err(HwError::LineFailed),
+        };
+        if result.is_err() { self.pwm = None; }
+        result
+    }
+
+    fn play_fade(&mut self, channel: u8, fade: u8) -> Result<(), HwError> {
+        match self.pwm.as_mut() {
+            Some(pwm) => pwm.play_fade(channel, fade),
+            None => Err(HwError::LineFailed),
+        }
+    }
+
+    fn set_dbc_led(&mut self, color: &str, brightness: u8) -> Result<(), HwError> {
+        match self.dbc.as_mut() {
+            Some(led) => led.set(color, brightness),
+            None => Err(HwError::LineFailed),
+        }
+    }
+
+    fn set_usb0(&mut self, enabled: bool) -> Result<(), HwError> {
+        usb0::set_usb0(self.runner.as_mut(), enabled)
+    }
+
+    fn resync_inputs(&mut self) {
+        if let Some(inputs) = self.inputs.as_mut() {
+            self.pending.extend(inputs.resync());
+        }
+    }
+
+    fn leds_off(&mut self) {
+        if let Some(pwm) = self.pwm.as_mut() {
+            pwm.deactivate_all();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/hw/mod.rs"]
+mod tests;

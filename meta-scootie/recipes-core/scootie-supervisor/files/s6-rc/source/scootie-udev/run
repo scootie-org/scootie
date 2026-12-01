@@ -1,0 +1,61 @@
+#!/usr/bin/execlineb -P
+# The device manager (§7.4): eudev, not busybox mdev — the .rules and .link
+# files the modem/WWAN path depends on are load-bearing. Started by the
+# supervisor, not by an init script: there is no sysvinit here.
+#
+# `--debug` was here and it made the serial console unusable: thousands of
+# per-device lines (`handling device node '/dev/ttyNN'`, `created empty file
+# '/run/udev/data/c4:NN'`, `passed NNN byte device to netlink monitor 0x…`,
+# `seq NNNN processed`), all of them LOG_DEBUG, and the getty on ttymxc0 buried
+# under them. The flag had to go; both claims about it below were read out
+# of the 3.2.14 source that ships (eudev-3.2.14.tar.gz):
+#
+#   1. it raises the level to LOG_DEBUG and forces the log TARGET to the console
+#      (`src/udev/udevd.c:1171-1174`: `log_set_target(LOG_TARGET_CONSOLE);
+#      log_set_max_level(LOG_DEBUG);`). The LEVEL is what buried the getty — the
+#      per-device lines above — and the flag is the only reason they existed: a
+#      service should take its level from the configuration, not from its own
+#      command line. What the console target writes into is the process's
+#      standard error, not a private fd: `console_fd` is initialised to
+#      `STDERR_FILENO` (`src/shared/log.c:45`), `log_open_console()` returns
+#      immediately while that fd is open (`log.c:71-74`) and only ever calls
+#      `open_terminal("/dev/console", …)` when the daemon *is* pid 1
+#      (`log.c:76-77`); every other process gets `console_fd = STDERR_FILENO`
+#      (`log.c:80-81`), and udevd under s6 is never pid 1. `write_to_console()`
+#      then puts the records on exactly that fd (`log.c:239`, `:277`). So the
+#      `pipeline`/`s6-log` sink below *would* have contained the debug flood on
+#      its own. The flag goes for its volume and because the level belongs in
+#      `udev.conf`, not because the fd could not have been redirected.
+#   2. it is not what keeps udevd in the foreground. Dropping it does NOT
+#      daemonise: `arg_daemonize` defaults to false
+#      (`src/udev/udevd.c:68`), only `-d/--daemon` sets it
+#      (`src/udev/udevd.c:1071`), and the two places that act on it are the
+#      stdio detach (`src/udev/udevd.c:1207`) and the `fork()`
+#      (`src/udev/udevd.c:1264`). So without `--debug` udevd stays in
+#      the foreground, which is what this s6 longrun needs: a udevd that forked
+#      would look dead to s6-supervise and be restarted forever while /dev
+#      never populated.
+#
+# The level now comes from the configuration, where it belongs:
+# `/etc/udev/udev.conf`'s `udev_log=` (read by `udev_new()`,
+# `src/libudev/libudev.c:166-174`), shipped as `udev_log="info"` by this layer's
+# eudev bbappend. A diagnostic session can raise it at run time without editing
+# anything — `udevadm control --log-priority=debug` is handled by the daemon
+# itself (`src/udev/udevd.c:714-717`) — and that is the supported way to ask for
+# the firehose back.
+#
+# The log sink, the same shape scootie-ui uses. It guarantees the console can
+# never be a destination again (no fd 1/2 of this service reaches it), and it
+# keeps whatever the service does write to fd 2. Stated plainly, because it is
+# easy to over-claim: with the debug flag gone udevd's log target is
+# `LOG_TARGET_AUTO` (`src/udev/udevd.c:1160`), which with a pipe on stderr picks
+# `/dev/kmsg` (`src/shared/log.c:189-210`), and udevd then detaches its own
+# stdio to /dev/null (`src/udev/udevd.c:1304`). So the operational records land
+# in the kernel log, readable with `dmesg`, and this directory receives what
+# udevd and any program it execs hand to the inherited fd 2 — it is the guard,
+# not the primary record. `scootie-udev-trigger`'s own `up` is untouched.
+foreground { mkdir -p /run/log/udev }
+# `t`: TAI64N per line, converted with `s6-tai64nlocal`.
+pipeline -w { s6-log -b n1 s1000000 t /run/log/udev }
+fdmove -c 2 1
+exec /sbin/udevd

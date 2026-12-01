@@ -1,0 +1,38 @@
+From 769cf2a8869561505ace6cd14f10b10008e6c7ab Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Tue, 7 Jan 2025 18:19:47 +0000
+Subject: [PATCH] add console boot args and splash position
+
+boot_animation names the kernel's alternative logo slot and the userspace
+animation; splashpos 0,0 draws the compiled logo - now the animation's frame
+0 at 480x480 - at the panel origin so U-Boot, the kernel logo and the first
+animation frame occupy the same pixels.  The version string the cfb console
+would paint over it is suppressed separately (CONFIG_HIDE_LOGO_VERSION).
+
+imxdrm.legacyfb_depth=32 makes the kernel's fbdev framebuffer XRGB8888 rather
+than imx-drm's default RGB565 (16bpp).  The DRM page-flip ioctl refuses a
+FOURCC change, so this is what lets Slint's first flip adopt the mode the
+kernel programmed instead of being rejected with EINVAL and falling back to
+the blink-causing modeset.
+
+Upstream-Status: Inappropriate [embedded platform config]
+---
+ include/configs/mx6sabre_common.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/include/configs/mx6sabre_common.h b/include/configs/mx6sabre_common.h
+index fe1fbb142ac..df752bca617 100644
+--- a/include/configs/mx6sabre_common.h
++++ b/include/configs/mx6sabre_common.h
+@@ -150,6 +150,9 @@
+ 	"fdt_file=undefined\0" \
+ 	"fdt_addr=0x18000000\0" \
+ 	"kernel_addr_r=0x12000000\0" \
++	"splashpos=0,0\0" \
++	"boot_animation=scootie\0" \
++	"bootargs=console=ttymxc0,115200 loglevel=0 quiet systemd.show_status=false vt.global_cursor_default=0 boot.animation=${boot_animation} logo.name=${boot_animation} imxdrm.legacyfb_depth=32\0" \
+ 	"tee_addr=0x20000000\0" \
+ 	"tee_file=undefined\0" \
+ 	"boot_fdt=try\0" \
+--
+2.34.1

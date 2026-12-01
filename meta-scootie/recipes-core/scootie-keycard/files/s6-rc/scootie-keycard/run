@@ -1,0 +1,12 @@
+#!/usr/bin/execlineb -P
+# The keycard service — one longrun that reads the PN7150 card reader and keeps
+# the three credential settings (keycard.masters, keycard.authorized,
+# keycard.phone-keys) in the broker's settings capability (no card file). Restart policy is s6-supervise's default (restart with a backoff); a
+# service that keeps dying must not be silently dropped. Limits come from the
+# shared run wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-keycard }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-keycard }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-keycard --cpu-weight 50 --memory-max 16M --
+  /usr/bin/scootie-keycard --socket /run/scootie/bus.sock

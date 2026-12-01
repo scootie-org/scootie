@@ -1,0 +1,219 @@
+#!/bin/sh
+# scootie ramdisk /init — shared initramfs boot script for DBC and MDB.
+#
+# This initramfs is a minimal stub (busybox + this script). The OS lives inside
+# the active A/B rootfs slot as `/os.squashfs`. This script mounts the selected
+# slot read-only, loop-mounts `/os.squashfs` as the real root, mounts volatile
+# tmpfs directories and `/data`, moves `/proc`, `/sys`, and `/dev` into the new
+# root, and execs `switch_root`.
+#
+# The root filesystem is read-only by construction; compressed blocks are read
+# from eMMC on demand and cached in reclaimable page cache.
+#
+# The bulk map+Valhalla assets are NOT touched here: they live on a separate
+# read-only asset image that is mounted only when navigation is requested
+# (the on-demand half), so nothing on this path reads them.
+set -e
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+# Generated at image build time: the small persistence store's device (see
+# scootie-ramdisk-image.bb). The OS slot is not here — mender names it on the
+# kernel command line, below.
+[ -r /ramdisk.conf ] && . /ramdisk.conf
+: "${SCOOTIE_DATA_PART:=}"
+
+# Mounted here because /proc/cmdline is read below and /dev/kmsg is written to
+# just after — and then **moved into the new root** at the bottom of this
+# script, because switch_root would otherwise orphan them. See the move, which
+# is where the reasoning lives; the two belong together and must not be
+# separated.
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+# Log each initramfs stage to /dev/kmsg for boot diagnostics. A missing
+# /dev/kmsg must never abort the boot (`|| true`).
+mark() {
+    echo "scootie: $*" > /dev/kmsg 2>/dev/null || true
+}
+
+# Boot marker (1 of 2): marks entry into initramfs /init once devtmpfs is up.
+echo "scootie: /init entered" > /dev/kmsg 2>/dev/null || true
+mark "/init: /proc, /sys and /dev are up"
+
+# Which half of the A/B pair this boot is. mender's bootcmd puts it on the kernel
+# command line as `root=` (env_mender.h: `setenv bootargs
+# root=${mender_kernel_root}`, where mender_kernel_root is
+# MENDER_STORAGE_DEVICE_BASE + mender_boot_part), and the kernel does not act on
+# it because this initramfs has an /init — so it is pure information here, and
+# the one source of truth for the slot.
+rootdev=""
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        root=*) rootdev="${arg#root=}" ;;
+    esac
+done
+
+# Everything below this point is fatal if it fails: with no slot there is no OS
+# to hand over to. Never hang PID 1 in an interactive shell — on a sealed board
+# with no serial operator, hanging defeats CONFIG_PANIC_TIMEOUT and U-Boot
+# bootlimit auto-rollback. Log clearly, pause briefly so console/kmsg flush, and
+# force a reboot so U-Boot increments bootcount and rolls back to the healthy
+# A/B slot.
+rescue() {
+    set +e
+    echo "scootie: FATAL: $1"
+    echo "scootie: FATAL: $1" > /dev/kmsg 2>/dev/null || true
+    echo "scootie: rebooting in 2s for A/B rollback"
+    echo "scootie: rebooting in 2s for A/B rollback" > /dev/kmsg 2>/dev/null || true
+    sleep 2
+    reboot -f
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo b > /proc/sysrq-trigger 2>/dev/null || true
+    # Last resort: exiting PID 1 panics the kernel, honoring CONFIG_PANIC_TIMEOUT.
+    exit 1
+}
+
+[ -n "$rootdev" ] || rescue "no root= on the kernel command line; cannot find the OS slot"
+
+# The slot, read-only. Its fstype is mender's ARTIFACTIMG_FSTYPE (ext4 on both
+# boards), named rather than probed.
+mkdir -p /os-slot
+try_slot_mount() {
+    mount -t ext4 -o ro "$rootdev" /os-slot
+}
+# Bounded wait, the same shape as the /data wait below: an initramfs /init can
+# run before the MMC bus has finished probing, so the first attempt is immediate
+# (the common case: the partition is already there) and only a failure starts
+# retrying. Each attempt is on the kernel log before it is made, so a mount that
+# never returns is named by the attempt it was making rather than by silence.
+i=0
+while true; do
+    i=$((i + 1))
+    mark "/init: mounting $rootdev on /os-slot read-only (attempt $i/10)"
+    try_slot_mount && break
+    if [ "$i" -ge 10 ]; then
+        rescue "$rootdev never became mountable; cannot find the OS"
+    fi
+    mark "/init: $rootdev is not mountable yet (attempt $i/10); retrying in 1s"
+    sleep 1
+done
+mark "/init: the OS slot is mounted (read-only, $rootdev)"
+
+mkdir -p /newroot
+
+# The real root: read-only by construction, out of the file the slot carries.
+# The slot stays mounted under it — the loop device reads the file through it,
+# and switch_root leaves it alone (busybox skips other filesystems when it
+# clears the initramfs). The marker goes first: this is a nested mount (loop over
+# ext4 over the emulated/eMMC block device) and it is the step a boot that never
+# reaches userspace is most likely to be sitting in.
+mark "/init: loop-mounting /os-slot/os.squashfs on /newroot (read-only)"
+if ! mount -t squashfs -o loop,ro /os-slot/os.squashfs /newroot; then
+    rescue "no mountable /os.squashfs in $rootdev"
+fi
+mark "/init: the OS root is up (squashfs, loop, read-only)"
+
+# Volatile directories, mounted on the read-only root so nothing ever writes
+# the image itself. /run is handed over rather than shared: s6-linux-init
+# unmounts it and mounts its own tmpfs there as stage 1.
+mkdir -p /newroot/run /newroot/tmp /newroot/var/volatile
+mark "/init: mounting the volatile directories (tmpfs: /run, /tmp, /var/volatile)"
+mount -t tmpfs -o mode=0755 tmpfs /newroot/run
+mount -t tmpfs -o mode=1777 tmpfs /newroot/tmp
+mount -t tmpfs -o mode=0755 tmpfs /newroot/var/volatile
+mark "/init: the volatile directories are up"
+
+# The small early persistence store, mounted BEFORE the first service starts
+# (§7.5): settings, keycard pairing and update state are needed that early, so
+# they must not wait on anything.
+#
+# It must be **mounted**, though — §7.5 calls that a correctness requirement,
+# not an optimisation: the broker's settings capability, the keycard gate and
+# update-service must not start before this store exists. An initramfs `/init`
+# can run before the MMC bus has finished probing, so the first attempt is
+# immediate (the common case: the partitions are already there) and only a
+# failure starts retrying, boundedly. A partition that genuinely never appears
+# costs at most ten seconds and then boots anyway, loudly, rather than hanging.
+mkdir -p /newroot/data
+try_data_mount() {
+    [ -b "$SCOOTIE_DATA_PART" ] || return 1
+    mount -o rw "$SCOOTIE_DATA_PART" /newroot/data
+}
+if [ -n "$SCOOTIE_DATA_PART" ]; then
+    i=0
+    while true; do
+        i=$((i + 1))
+        mark "/init: mounting the persistence store $SCOOTIE_DATA_PART on /data (attempt $i/10)"
+        if try_data_mount; then
+            mark "/init: the persistence store is up"
+            break
+        fi
+        if [ "$i" -ge 10 ]; then
+            mark "$SCOOTIE_DATA_PART never became mountable; booting without the persistence store"
+            break
+        fi
+        mark "/init: $SCOOTIE_DATA_PART is not mountable yet (attempt $i/10); retrying in 1s"
+        sleep 1
+    done
+fi
+
+# Boot marker (2 of 2): closes the pre-userspace interval before /dev is moved.
+echo "scootie: /init handing over to switch_root" > /dev/kmsg 2>/dev/null || true
+
+# The pseudo-filesystems, moved into the new root so that they survive the
+# hand-over above. **This is not tidiness, it is the boot.**
+#
+# busybox's switch_root MS_MOVEs the *new root* over / and deletes what is left
+# of the old one; it does not bring the old root's other mounts with it. So the
+# three mounts made at the top of this script would be orphaned right here, and
+# the real root's /proc, /sys and /dev would stay the empty directories the OS
+# squashfs carries. Userspace needs all three immediately: s6-linux-init cannot
+# run without /dev/null, scootie-early reads the hostname out of /proc/cmdline and
+# only then can set it, scootie-grow-data measures /sys/class/block, and udev is
+# blind without /dev and /sys. The result is a boot that reaches userspace and
+# dies quietly — indistinguishable on a board from "the panel is broken".
+#
+# Moving each mount *under* the new root makes it a child of the mount that
+# switch_root moves, so it travels with it. The destinations are the OS's own
+# directories, so the mkdir below is a no-op there — it is written because a
+# mount needs a target that exists, and a `set -e` abort with no message is the
+# failure mode this whole block exists to remove.
+#
+# The mount table is read once, up front and before any move: /proc/mounts is a
+# file *on the mount being moved*, so it stops existing the moment /proc moves.
+# A table that cannot be read at all means /proc is not mounted — there is
+# nothing to move and nothing downstream would work — so that is fatal with a
+# reason, not a silent skip.
+if ! mounted=$(cat /proc/mounts); then
+    rescue "/proc is not mounted; cannot move the pseudo-filesystems into the new root"
+fi
+# A pseudo-filesystem that is not in the table is skipped rather than failed on,
+# because "not mounted, nothing to move" is the correct action: devtmpfs is the
+# one that can legitimately be missing, and the `|| true` on its mount above is
+# what allows that (a kernel built without CONFIG_DEVTMPFS has no devtmpfs to
+# mount at all). Measured, not assumed, for this board: its kernel has
+# CONFIG_DEVTMPFS_MOUNT=y, but that option is acted on in prepare_namespace(),
+# which a boot with an initramfs /init never reaches (drivers/base/Kconfig says
+# so in as many words), so the /dev in the table here is this script's own
+# mount. A move that fails with the mount present is fatal instead, and says so:
+# without it the boot has no /proc, and a shell on the console is more use than
+# a silent death.
+for fs in proc sys dev; do
+    case "$mounted" in
+        *" /$fs "*) ;;
+        *) continue ;;
+    esac
+    # Named before each move, not after the loop: once /dev has moved, /dev/kmsg
+    # is a path in the *new* root and a marker written here goes nowhere. So the
+    # last thing this script can say is which move it is on.
+    mark "/init: moving /$fs into the new root"
+    mkdir -p "/newroot/$fs" 2>/dev/null \
+        || rescue "no /$fs directory in the new root to move the mount onto"
+    mount --move "/$fs" "/newroot/$fs" || rescue "could not move /$fs into the new root"
+done
+
+# Hand over to the supervisor. /sbin/init is s6-linux-init.
+exec switch_root /newroot /sbin/init

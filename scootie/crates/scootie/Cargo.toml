@@ -1,0 +1,90 @@
+[package]
+name = "scootie"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie — the multicall dispatcher (busybox-style applet set behind one binary)"
+
+[[bin]]
+name = "scootie"
+path = "src/main.rs"
+
+[dependencies]
+scootie-log = { workspace = true }
+# PR_SET_NAME so `ps`/`pidof` and the UI prefetch's /proc/*/comm scan keep
+# seeing the applet name after dispatch.
+libc.workspace = true
+
+# One optional dependency per applet, switched on only through its `applet-*`
+# feature (`dep:` syntax). A disabled applet is not linked: build.rs emits a
+# dispatch arm only for the features cargo actually enables.
+scootie-bus = { path = "../scootie-bus", optional = true }
+scootie-cli = { path = "../scootie-cli", optional = true }
+scootie-link = { path = "../scootie-link", optional = true }
+scootie-update = { path = "../scootie-update", optional = true }
+scootie-alarm = { path = "../scootie-alarm", optional = true }
+scootie-battery = { path = "../scootie-battery", optional = true }
+scootie-bluetooth = { path = "../scootie-bluetooth", optional = true }
+scootie-ecu = { path = "../scootie-ecu", optional = true }
+scootie-keycard = { path = "../scootie-keycard", optional = true }
+scootie-modem = { path = "../scootie-modem", optional = true }
+scootie-motion = { path = "../scootie-motion", optional = true }
+scootie-pm = { path = "../scootie-pm", optional = true }
+scootie-uplink = { path = "../scootie-uplink", optional = true }
+scootie-vehicle = { path = "../scootie-vehicle", optional = true }
+# DBC only. `default-features = false` keeps the host `software` renderer out;
+# `applet-ui` selects the device backend (linuxkms + map) below.
+scootie-ui = { path = "../scootie-ui", default-features = false, optional = true }
+
+[build-dependencies]
+# Reads `../../applets.toml`; offline, no `cargo metadata`.
+toml = { workspace = true }
+
+[dev-dependencies]
+# The always-on manifest consistency test parses both manifests.
+toml = { workspace = true }
+
+[features]
+default = []
+
+applet-broker = ["dep:scootie-bus"]
+applet-cli = ["dep:scootie-cli"]
+applet-link = ["dep:scootie-link"]
+applet-update = ["dep:scootie-update"]
+applet-alarm = ["dep:scootie-alarm"]
+applet-battery = ["dep:scootie-battery"]
+applet-bluetooth = ["dep:scootie-bluetooth"]
+applet-ecu = ["dep:scootie-ecu"]
+applet-keycard = ["dep:scootie-keycard"]
+applet-modem = ["dep:scootie-modem"]
+applet-motion = ["dep:scootie-motion"]
+applet-pm = ["dep:scootie-pm"]
+applet-uplink = ["dep:scootie-uplink"]
+applet-vehicle = ["dep:scootie-vehicle"]
+applet-ui = ["dep:scootie-ui", "scootie-ui/linuxkms", "scootie-ui/map"]
+
+# Board presets, exactly `[presets]` in `applets.toml` (the manifest test keeps
+# them equal; the recipe builds one of these at image time).
+mdb = [
+    "applet-broker",
+    "applet-cli",
+    "applet-link",
+    "applet-update",
+    "applet-alarm",
+    "applet-battery",
+    "applet-bluetooth",
+    "applet-ecu",
+    "applet-keycard",
+    "applet-modem",
+    "applet-motion",
+    "applet-pm",
+    "applet-uplink",
+    "applet-vehicle",
+]
+dbc = [
+    "applet-broker",
+    "applet-cli",
+    "applet-link",
+    "applet-update",
+    "applet-ui",
+]

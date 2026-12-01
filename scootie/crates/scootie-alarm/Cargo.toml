@@ -1,0 +1,25 @@
+[package]
+name = "scootie-alarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-alarm — vehicle alarm controller: arm/escalate, suspend inhibitor, and horn/hazard cues on the bus"
+
+[lib]
+name = "scootie_alarm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-alarm"
+path = "src/bin/scootie-alarm.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-log = { workspace = true }
+scootie-bus = { workspace = true }
+# SIGTERM/SIGINT handler in the shipped binary.
+libc.workspace = true
+serde_json.workspace = true
+
+[features]
+test-support = []

@@ -1,0 +1,8 @@
+# MDB side: usb0 is the gadget's server interface. Its configured
+# address set is dropped when the gadget is reloaded after a USB session,
+# so re-add it on appearance and on re-bind. No shell: RUN+= takes the binary
+# and its argument. `scootie-link usb0-mdb` is a silent no-op on a DBC, so a
+# hand-copied rule on a bench is inert (the role guard is defence in depth).
+ACTION=="add|bind", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/usr/bin/scootie-link usb0-mdb"
+# `change` is deliberately not matched: address/link churn raises it, and this
+# handler itself changes the interface, so matching it would feed itself.

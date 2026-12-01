@@ -1,0 +1,241 @@
+use super::*;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+
+/// Encode a sequence of LatLng points with Google Polyline6 for round-trip tests.
+fn encode_polyline6(points: &[LatLng]) -> String {
+    fn encode_signed(v: i64, out: &mut String) {
+        let mut x = if v < 0 { !(v << 1) } else { v << 1 } as u64;
+        loop {
+            let mut chunk = (x & 0x1F) as u8;
+            x >>= 5;
+            if x != 0 {
+                chunk |= 0x20;
+            }
+            out.push((chunk + 63) as char);
+            if x == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut prev_lat = 0i64;
+    let mut prev_lon = 0i64;
+    for p in points {
+        let lat = (p.lat * 1e6).round() as i64;
+        let lon = (p.lon * 1e6).round() as i64;
+        encode_signed(lat - prev_lat, &mut out);
+        encode_signed(lon - prev_lon, &mut out);
+        prev_lat = lat;
+        prev_lon = lon;
+    }
+    out
+}
+
+#[test]
+fn polyline6_round_trips_berlin_coordinates_and_handles_truncation() {
+    let pts = vec![
+        LatLng::new(52.520008, 13.404954),
+        LatLng::new(52.521500, 13.407100),
+        LatLng::new(52.523012, 13.410555),
+    ];
+    let encoded = encode_polyline6(&pts);
+    let decoded = decode_polyline6(&encoded);
+    assert_eq!(decoded.len(), pts.len());
+    for (a, b) in pts.iter().zip(decoded.iter()) {
+        assert!((a.lat - b.lat).abs() < 1e-6);
+        assert!((a.lon - b.lon).abs() < 1e-6);
+    }
+    assert!(decode_polyline6("").is_empty());
+    // Truncated string returns whatever complete pairs were decoded without panicking.
+    let truncated = &encoded[..encoded.len() - 1];
+    assert!(decode_polyline6(truncated).len() < pts.len());
+}
+
+#[test]
+fn valhalla_request_matches_motor_scooter_polyline6_contract() {
+    let from = LatLng::new(52.52, 13.405);
+    let to = LatLng::new(52.53, 13.42);
+    let req = build_route_request(from, to, Some(90.0));
+    assert_eq!(req["costing"], "motor_scooter");
+    assert_eq!(req["shape_format"], "polyline6");
+    assert_eq!(req["units"], "kilometers");
+    assert_eq!(req["directions_options"]["units"], "kilometers");
+    assert_eq!(req["locations"][0]["heading"], 90.0);
+    assert_eq!(req["locations"][0]["heading_tolerance"], 45);
+    assert_eq!(req["locations"][1]["type"], "break");
+}
+
+#[test]
+fn valhalla_maneuver_mapping_covers_turns_roundabouts_and_arrival() {
+    assert_eq!(map_valhalla_maneuver(1), "straight");
+    assert_eq!(map_valhalla_maneuver(4), "arrive");
+    assert_eq!(map_valhalla_maneuver(10), "turn-right");
+    assert_eq!(map_valhalla_maneuver(15), "turn-left");
+    assert_eq!(map_valhalla_maneuver(11), "turn-sharp-right");
+    assert_eq!(map_valhalla_maneuver(14), "turn-sharp-left");
+    assert_eq!(map_valhalla_maneuver(13), "u-turn-left");
+    assert_eq!(map_valhalla_maneuver(26), "roundabout");
+    assert_eq!(map_valhalla_maneuver(27), "roundabout-exit");
+}
+
+#[test]
+fn parse_and_track_valhalla_route_progress_and_off_route_detection() {
+    let pts = vec![
+        LatLng::new(52.520000, 13.400000),
+        LatLng::new(52.520000, 13.405000), // ~339 m east
+        LatLng::new(52.523000, 13.405000), // ~334 m north
+    ];
+    let shape = encode_polyline6(&pts);
+    let body = serde_json::json!({
+        "trip": {
+            "legs": [{
+                "shape": shape,
+                "summary": { "length": 0.673, "time": 120.0 },
+                "maneuvers": [
+                    {
+                        "type": 1,
+                        "length": 0.339,
+                        "time": 60.0,
+                        "begin_shape_index": 0,
+                        "instruction": "Head east on Karl-Liebknecht-Straße.",
+                        "street_names": ["Karl-Liebknecht-Straße"]
+                    },
+                    {
+                        "type": 15,
+                        "length": 0.334,
+                        "time": 60.0,
+                        "begin_shape_index": 1,
+                        "instruction": "Turn left onto Torstraße.",
+                        "street_names": ["Torstraße"]
+                    },
+                    {
+                        "type": 4,
+                        "length": 0.0,
+                        "time": 0.0,
+                        "begin_shape_index": 2,
+                        "instruction": "You have arrived at your destination."
+                    }
+                ]
+            }]
+        }
+    })
+    .to_string();
+
+    let route = parse_route_response(body.as_bytes()).expect("valid route");
+    assert_eq!(route.waypoints.len(), 3);
+    assert_eq!(route.maneuvers.len(), 3);
+    assert!(route.geojson.contains("\"LineString\""));
+
+    // Midway along segment 0: on-route, next upcoming maneuver after start is Turn Left (~170 m).
+    let mid_seg0 = LatLng::new(52.520000, 13.402500);
+    let p0 = evaluate_progress(&route, mid_seg0);
+    assert!(!p0.off_route);
+    assert!(!p0.arrived);
+    assert!(p0.remaining_m > 450.0 && p0.remaining_m < 560.0);
+
+    // On segment 1 (past start maneuver): start is hidden, heading to destination.
+    let mid_seg1 = LatLng::new(52.521500, 13.405000);
+    let p1 = evaluate_progress(&route, mid_seg1);
+    assert_eq!(p1.segment_idx, 1);
+    assert!(!p1.off_route);
+    assert_eq!(p1.maneuver, "turn-left");
+
+    // 200 m north of segment 0: off-route triggers reroute.
+    let off = LatLng::new(52.522000, 13.402500);
+    let p_off = evaluate_progress(&route, off);
+    assert!(p_off.off_route);
+    assert!(p_off.off_route_m > OFF_ROUTE_THRESHOLD_M);
+
+    // At destination: arrived.
+    let p_arr = evaluate_progress(&route, pts[2]);
+    assert!(p_arr.arrived);
+    assert_eq!(p_arr.maneuver, "arrive");
+}
+
+#[test]
+fn query_valhalla_talks_http_to_local_mock_server_and_handles_unavailable() {
+    let pts = vec![
+        LatLng::new(52.520000, 13.400000),
+        LatLng::new(52.521000, 13.402000),
+    ];
+    let response_json = serde_json::json!({
+        "trip": {
+            "legs": [{
+                "shape": encode_polyline6(&pts),
+                "summary": { "length": 0.175, "time": 35.0 },
+                "maneuvers": [
+                    {
+                        "type": 10,
+                        "length": 0.175,
+                        "time": 35.0,
+                        "begin_shape_index": 0,
+                        "instruction": "Turn right onto Alexanderstraße.",
+                        "street_names": ["Alexanderstraße"]
+                    },
+                    {
+                        "type": 4,
+                        "length": 0.0,
+                        "time": 0.0,
+                        "begin_shape_index": 1,
+                        "instruction": "Arrive."
+                    }
+                ]
+            }]
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("POST /route HTTP/1.1"));
+        assert!(req.contains("\"motor_scooter\""));
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+        stream.write_all(http.as_bytes()).unwrap();
+    });
+
+    let url = format!("http://{addr}/route");
+    let route = query_valhalla(
+        &url,
+        pts[0],
+        pts[1],
+        Some(45.0),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .expect("mock valhalla route succeeds");
+    server.join().unwrap();
+    assert_eq!(route.waypoints.len(), 2);
+    assert_eq!(route.maneuvers[0].street_name, "Alexanderstraße");
+
+    // Closed port degrades cleanly with an error instead of hanging or panicking.
+    let err = query_valhalla(
+        &url,
+        pts[0],
+        pts[1],
+        None,
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    assert!(err.is_err());
+}
+
+#[test]
+fn formatting_helpers_match_compact_hud() {
+    assert_eq!(format_distance_m(85), "85 m");
+    assert_eq!(format_distance_m(1450), "1.4 km");
+    assert_eq!(format_duration_s(0), "");
+    assert_eq!(format_duration_s(45), "1 min");
+    assert_eq!(format_duration_s(840), "14 min");
+    assert_eq!(format_duration_s(4320), "1 h 12 m");
+}

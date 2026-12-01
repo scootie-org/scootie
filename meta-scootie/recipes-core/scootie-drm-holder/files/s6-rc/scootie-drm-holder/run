@@ -1,0 +1,46 @@
+#!/bin/sh
+# scootie-drm-holder — keep the UI's DRM node open across the handover, without
+# ever gating a dependent.
+#
+# WHY THE FD IS HELD: when the last userspace DRM client closes its fd, the
+# kernel fb helper runs drm_fb_helper_lastclose(), a full modeset back to the
+# fbdev-emulation mode. On the DBC (imx-drm, DPI-1 480x480) the panel loses
+# sync during CRTC disable -> reprogram -> enable — the visible handover blink.
+# A plain open() keeps dev->open_count above zero, so lastclose never runs, and
+# the holder does not need to be DRM master. card1 is imx-drm, the node the UI
+# opens for KMS (card0 is etnaviv and has no connected connector).
+#
+# `/usr/bin/drm-holder` opens the node, drops master, and pauses to hold the fd
+# open. This script supervises that process.
+#
+# This run process never exits on its own: it waits for the node, starts the
+# holder, and if the holder exits it loops.
+# ever dies it waits and retries. s6-rc treats a longrun with no
+# notification-fd as up as soon as `run` is spawned, so a dependent can never
+# be left waiting for a service that is down. The earlier design put the
+# verbatim holder directly in `run`; a nonexistent/renamed node made it exit,
+# `finish` paced the restarts, and `scootie-ui` — which depends on this service
+# — never started. A flapping longrun must never be a dependency.
+#
+# STOPPING: s6-supervise sends SIGTERM to this process. The trap forwards it to
+# the holder and exits; the supervisor then sees the service down. The holder's
+# own signal mask (all signals blocked except TERM/INT) is untouched.
+NODE=/dev/dri/card1
+HOLDER=/usr/bin/drm-holder
+child=
+
+stop() {
+    [ -n "$child" ] && kill -TERM "$child" 2>/dev/null
+    exit 0
+}
+trap stop TERM INT
+
+while :; do
+    if [ -e "$NODE" ]; then
+        "$HOLDER" "$NODE" &
+        child=$!
+        wait "$child"
+        child=
+    fi
+    sleep 1
+done

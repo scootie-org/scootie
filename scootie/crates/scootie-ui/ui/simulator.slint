@@ -1,0 +1,134 @@
+import { Button, Slider, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+// Desktop controls drive the same bus fields as the vehicle services.
+export component Simulator inherits Window {
+    title: "Scootie simulator";
+    preferred-width: 560px;
+    preferred-height: 780px;
+    min-width: 460px;
+    min-height: 540px;
+    in property <string> connection;
+    in property <string> status: "Ready";
+    in-out property <float> speed;
+    in-out property <float> power;
+    in-out property <float> battery0: 80;
+    in-out property <float> battery1: 75;
+    in-out property <bool> present0: true;
+    in-out property <bool> present1: true;
+    in property <bool> driving;
+    in property <bool> drive-started;
+    in property <bool> arrived;
+    in-out property <int> route-index;
+    in-out property <float> target-speed: 25;
+    in property <bool> static-map-preview;
+    in-out property <int> vehicle-index;
+    in-out property <int> road-index;
+    callback command(string);
+    callback input(string, bool);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text { text: "Scootie simulator"; font-size: 24px; font-weight: 700; }
+        Text { text: root.connection; overflow: elide; font-size: 12px; }
+        ScrollView {
+            VerticalLayout {
+                spacing: 12px;
+                HorizontalLayout {
+                    Button { text: root.static-map-preview ? "Navigation preview" : "Navigation"; clicked => { root.command("preset navigation"); } }
+                    Button { text: "Cluster"; clicked => { root.command("screen cluster"); } }
+                }
+                if root.static-map-preview: Text { text: "Static offline map · Berlin example route"; font-size: 12px; }
+                Text { text: "Scenarios"; font-weight: 700; }
+                HorizontalLayout {
+                    Button { text: "Parked"; clicked => { root.command("preset parked"); } }
+                    Button { text: "Ready"; clicked => { root.command("preset ready"); } }
+                    Button { text: "Driving"; clicked => { root.command("preset driving"); } }
+                }
+                HorizontalLayout {
+                    Button { text: "Low battery"; clicked => { root.command("preset low-battery"); } }
+                    Button { text: "One battery"; clicked => { root.command("preset single-battery"); } }
+                    Button { text: "Off"; clicked => { root.command("preset off"); } }
+                }
+                Button { text: "Charging"; clicked => { root.command("preset charging"); } }
+                Text { text: "Speed · " + round(root.speed) + " km/h"; font-weight: 700; }
+                Slider { minimum: 0; maximum: 100; value <=> root.speed; changed(v) => { root.command("speed " + round(v)); } }
+                HorizontalLayout {
+                    Text { text: "Auto-drive route"; vertical-alignment: center; }
+                    ComboBox {
+                        model: ["No route", "Berlin · Charlottenburg to Moabit"];
+                        current-index <=> root.route-index;
+                        selected(value) => { root.command(value == "No route" ? "route off" : "route berlin"); }
+                    }
+                }
+                HorizontalLayout {
+                    Button {
+                        min-width: 120px;
+                        text: root.arrived ? "Arrived" : (root.driving ? "Pause" : (root.drive-started ? "Resume" : "Start auto-drive"));
+                        enabled: !root.arrived;
+                        clicked => { root.command(root.driving ? "pause" : "autodrive " + round(target.value)); }
+                    }
+                    Button { text: "Reset"; clicked => { root.command("reset"); } }
+                    target := Slider {
+                        minimum: 5; maximum: 80; value <=> root.target-speed;
+                        changed(v) => { if root.driving { root.command("autodrive " + round(v)); } }
+                    }
+                    Text { text: round(target.value) + " km/h"; vertical-alignment: center; }
+                }
+                Text { text: "Power · " + round(root.power) + " W (negative = regeneration)"; }
+                Slider { minimum: -1080; maximum: 3000; value <=> root.power; changed(v) => { root.command("power " + round(v)); } }
+                Text { text: "Batteries"; font-weight: 700; }
+                HorizontalLayout {
+                    CheckBox { text: "A"; checked <=> root.present0; toggled => { root.command("battery-present 0 " + (self.checked ? "1" : "0")); } }
+                    Slider { minimum: 0; maximum: 100; value <=> root.battery0; changed(v) => { root.command("battery 0 " + round(v)); } }
+                    Text { text: round(root.battery0) + "%"; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    CheckBox { text: "B"; checked <=> root.present1; toggled => { root.command("battery-present 1 " + (self.checked ? "1" : "0")); } }
+                    Slider { minimum: 0; maximum: 100; value <=> root.battery1; changed(v) => { root.command("battery 1 " + round(v)); } }
+                    Text { text: round(root.battery1) + "%"; vertical-alignment: center; }
+                }
+                Text { text: "Vehicle"; font-weight: 700; }
+                ComboBox {
+                    model: ["parked", "ready-to-drive", "stand-by", "off"];
+                    current-index <=> root.vehicle-index;
+                    selected(value) => { root.command("state " + value); }
+                }
+                HorizontalLayout {
+                    Button { text: "Stand down"; clicked => { root.command("kickstand down"); } }
+                    Button { text: "Stand up"; clicked => { root.command("kickstand up"); } }
+                    Button { text: "Seat open"; clicked => { root.command("seatbox open"); } }
+                    Button { text: "Seat closed"; clicked => { root.command("seatbox closed"); } }
+                }
+                HorizontalLayout {
+                    Text { text: "Road display"; vertical-alignment: center; }
+                    ComboBox { model: ["street", "limit", "overspeed", "none"]; current-index <=> root.road-index; selected(value) => { root.command("roadmode " + value); } }
+                }
+                Text { text: "Indicators"; font-weight: 700; }
+                HorizontalLayout {
+                    Button { text: "Left"; clicked => { root.command("blinker left"); } }
+                    Button { text: "Right"; clicked => { root.command("blinker right"); } }
+                    Button { text: "Hazards"; clicked => { root.command("blinker both"); } }
+                    Button { text: "Off"; clicked => { root.command("blinker off"); } }
+                }
+                Text { text: "Handlebar inputs · hold or double-click as on the scooter"; font-weight: 700; wrap: word-wrap; }
+                HorizontalLayout {
+                    Button { text: "Left brake"; changed pressed => { root.input("brake:left", self.pressed); } }
+                    Button { text: "Right brake"; changed pressed => { root.input("brake:right", self.pressed); } }
+                    Button { text: "Seat"; changed pressed => { root.input("seatbox:button", self.pressed); } }
+                    Button { text: "Horn"; changed pressed => { root.input("horn:button", self.pressed); } }
+                }
+                HorizontalLayout {
+                    Button { text: "Motor fault"; clicked => { root.command("fault engine-ecu 1"); } }
+                    Button { text: "Clear faults"; clicked => { root.command("faults-clear"); } }
+                }
+                Text { text: "Command · type help to list all controls in the terminal"; wrap: word-wrap; }
+                HorizontalLayout {
+                    entry := LineEdit { placeholder-text: "road Alexanderplatz"; accepted => { root.command(self.text); } }
+                    Button { text: "Send"; clicked => { root.command(entry.text); } }
+                }
+            }
+        }
+        Text { text: root.status; wrap: word-wrap; }
+    }
+}

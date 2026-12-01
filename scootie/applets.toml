@@ -1,0 +1,114 @@
+# Single source of truth for the scootie multicall binary's applet set.
+#
+# Read at build time by `crates/scootie/build.rs`, which emits the dispatch table
+# and the sorted `scootie --list` output for the enabled `applet-*` features, and
+# by the Yocto `scootie-applets` recipe, which validates `SCOOTIE_APPLETS` and
+# installs exactly the selected `/usr/bin/scootie-<applet>` symlinks. Add or
+# remove an applet here and nowhere else: `feature` is the Cargo feature that
+# compiles the code in, `crate` is the Rust package providing `applet_main`,
+# `package` is the OE package that owns the applet's service files (or, for an
+# applet with no service, the package that ships its binary — today that is the
+# multicall package for `cli`; every other value equals the crate name), and
+# `s6` is the installed s6 fragment directory that launches it. `s6` is omitted
+# for applets with no service. Note: `package` and `s6` are validated by
+# `meta-scootie/recipes-core/scootie-applets/tests/test_applets.py` rather than
+# read at Rust build time.
+#
+# Presets list *applets*, never services: `broker` is the applet, `scootie-bus`
+# is its s6 fragment.
+
+[presets]
+mdb = ["broker", "cli", "link", "update", "alarm", "battery", "bluetooth", "ecu", "keycard", "modem", "motion", "pm", "uplink", "vehicle"]
+dbc = ["broker", "cli", "link", "update", "ui"]
+
+[applets.broker]
+feature = "applet-broker"
+crate = "scootie-bus"
+package = "scootie-bus"
+s6 = "scootie-bus"
+
+[applets.cli]
+feature = "applet-cli"
+crate = "scootie-cli"
+# No `scootie-cli` OE recipe exists (and none is wanted: a CLI is not a
+# service). The binary lives in the multicall package, which is the only
+# runtime package that ships this applet.
+package = "scootie-applets"
+
+[applets.link]
+feature = "applet-link"
+crate = "scootie-link"
+package = "scootie-link"
+s6 = "scootie-link"
+
+[applets.update]
+feature = "applet-update"
+crate = "scootie-update"
+package = "scootie-update"
+s6 = "scootie-update"
+
+[applets.alarm]
+feature = "applet-alarm"
+crate = "scootie-alarm"
+package = "scootie-alarm"
+s6 = "scootie-alarm"
+
+[applets.battery]
+feature = "applet-battery"
+crate = "scootie-battery"
+package = "scootie-battery"
+s6 = "scootie-battery"
+
+[applets.bluetooth]
+feature = "applet-bluetooth"
+crate = "scootie-bluetooth"
+package = "scootie-bluetooth"
+s6 = "scootie-bluetooth"
+
+[applets.ecu]
+feature = "applet-ecu"
+crate = "scootie-ecu"
+package = "scootie-ecu"
+s6 = "scootie-ecu"
+
+[applets.keycard]
+feature = "applet-keycard"
+crate = "scootie-keycard"
+package = "scootie-keycard"
+s6 = "scootie-keycard"
+
+[applets.modem]
+feature = "applet-modem"
+crate = "scootie-modem"
+package = "scootie-modem"
+s6 = "scootie-modem"
+
+[applets.motion]
+feature = "applet-motion"
+crate = "scootie-motion"
+package = "scootie-motion"
+s6 = "scootie-motion"
+
+[applets.pm]
+feature = "applet-pm"
+crate = "scootie-pm"
+package = "scootie-pm"
+s6 = "scootie-pm"
+
+[applets.uplink]
+feature = "applet-uplink"
+crate = "scootie-uplink"
+package = "scootie-uplink"
+s6 = "scootie-uplink"
+
+[applets.vehicle]
+feature = "applet-vehicle"
+crate = "scootie-vehicle"
+package = "scootie-vehicle"
+s6 = "scootie-vehicle"
+
+[applets.ui]
+feature = "applet-ui"
+crate = "scootie-ui"
+package = "scootie-ui"
+s6 = "scootie-ui"

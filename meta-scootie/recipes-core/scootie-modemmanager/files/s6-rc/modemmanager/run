@@ -1,0 +1,9 @@
+#!/usr/bin/execlineb -P
+# The 64 MiB ceiling covers ModemManager (~12 MiB RSS) plus its QMI proxy.
+# Do not wait for a modem: scootie-modem powers it after this longrun starts.
+foreground { mkdir -p /run/log/modemmanager }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/modemmanager }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name modemmanager --cpu-weight 10 --memory-max 64M --
+  /usr/sbin/ModemManager --log-level=INFO --log-file=/proc/self/fd/2

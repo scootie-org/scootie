@@ -1,0 +1,1661 @@
+// Secondary content screens and state overlays, unified to the bespoke cluster
+// automotive design language (`design/tokens.slint` + `design/chrome.slint`).
+
+import { DesignCluster } from "design/cluster.slint";
+import { DesignTokens as T } from "design/tokens.slint";
+import {
+    BrakeFooter,
+    CircularProgressRing,
+    DesignCard,
+    RadialPulseHalo,
+    StatusPill,
+} from "design/chrome.slint";
+import { TopBar } from "cluster.slint";
+
+component BodyText inherits Text {
+    font-family: "Roboto";
+}
+
+component WrappedText inherits Text {
+    font-family: "Roboto";
+    line-height-factor: 1.35;
+}
+
+// Bespoke thin-stroke vector icon matching `menu.slint`'s geometric glyph style.
+component VectorBadgeIcon inherits Path {
+    in property <string> kind: "keycard";
+    in property <color> ink: T.accent-ui;
+    width: 34px;
+    height: 34px;
+    viewbox-x: -40;
+    viewbox-y: -40;
+    viewbox-width: 80;
+    viewbox-height: 80;
+    stroke: ink;
+    stroke-width: 2.4px;
+    fill: transparent;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: kind == "keycard" ? "M-30 -21H30V21H-30Z M-30 -9H30 M-20 8H-8"
+        : kind == "bluetooth" ? "M0 -34V34L22 13L-19 -18M0 -34L22 -13L-19 18"
+        : kind == "hop" ? "M-29 18H17L28 -10H6L-1 18M18 -10L12 -29H23 M-32 23A9 9 0 1 0 -14 23A9 9 0 1 0 -32 23 M16 23A9 9 0 1 0 34 23A9 9 0 1 0 16 23"
+        : kind == "update" ? "M-28 -7A29 29 0 1 1 -23 19 M-28 -7V-28M-28 -7H-7"
+        : "M-23 -5H23V30H-23Z M-15 -5V-17A15 15 0 0 1 15 -17V-5 M0 8V18";
+}
+
+export struct DbgLine {
+    label: string,
+    value: string,
+    value-color: color,
+    small: bool,
+}
+
+export global S4 {
+    // --- faults -----------------------------------------------------------
+    in property <string> faults-count-text: "0 active";
+    in property <string> faults-empty-text: "No active faults";
+    in property <[string]> faults-items: [];
+
+    // --- navigation setup -------------------------------------------------
+    in property <string> nav-title: "Map Tiles Not Available";
+    in property <bool> nav-maps-ok: false;
+    in property <bool> nav-routing-ok: true;
+    in property <string> nav-region-label: "Berlin & Brandenburg (200 MB)";
+    in property <string> nav-body: "";
+    in property <string> nav-action: "Download";
+
+    // --- address selection ------------------------------------------------
+    in property <string> addr-title: "Destination";
+    in property <string> addr-error: "Map file not found.";
+
+    // --- update channel ---------------------------------------------------
+    in property <string> ch-caption: "SWITCH RELEASE CHANNEL";
+    in property <string> ch-from: "Stable";
+    in property <string> ch-to: "Nightly";
+    in property <string> ch-body: "Checking what this would download…";
+
+    // --- keycard enroll ---------------------------------------------------
+    in property <string> kc-title: "Add unlock card or phone";
+    in property <string> kc-body: "";
+    in property <string> kc-action: "Start";
+
+    // --- hop-on info ------------------------------------------------------
+    in property <string> hopon-title: "Hop On / Hop Off";
+    in property <string> hopon-body1: "";
+    in property <string> hopon-body2: "";
+
+    // --- hop-on learn overlay ---------------------------------------------
+    in property <int> learn-seconds: 3;
+    in property <int> learn-tokens: 0;
+
+    // --- blinker overlay --------------------------------------------------
+    in property <int> blinker-state: 0;
+    in property <bool> blinker-overlay-enabled: true;
+    in property <float> blink-opacity: 0;
+
+    // --- bluetooth pin overlay --------------------------------------------
+    in property <string> bt-pin: "";
+
+    // --- motion debug -----------------------------------------------------
+    in property <string> md-roll: "180.0°";
+    in property <string> md-pitch: "180.0°";
+    in property <float> md-roll-deg: 180;
+
+    // --- debug overlay (developer HUD) ------------------------------------
+    in property <string> dbg-state: "parked";
+    in property <[DbgLine]> dbg-gps: [];
+    in property <[DbgLine]> dbg-modem: [];
+    in property <[DbgLine]> dbg-switch: [];
+    in property <[DbgLine]> dbg-dash: [];
+    in property <[DbgLine]> dbg-engine: [];
+    in property <[DbgLine]> dbg-motor: [];
+    in property <[DbgLine]> dbg-b0: [];
+    in property <[DbgLine]> dbg-b1: [];
+    in property <[DbgLine]> dbg-cb: [];
+    in property <[DbgLine]> dbg-aux: [];
+    in property <[DbgLine]> dbg-blink: [];
+}
+
+// ---------------------------------------------------------------------------
+// faults — vehicle diagnostics screen
+// ---------------------------------------------------------------------------
+export component FaultsScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    private property <bool> has-faults: S4.faults-items.length > 0;
+
+    // Header: eyebrow + title left, semantic status pill right.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 58px;
+        background: T.background;
+
+        BodyText {
+            x: 20px;
+            y: 9px;
+            height: 13px;
+            text: "DIAGNOSTICS";
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 10px;
+            letter-spacing: 1.5px;
+            color: root.has-faults ? T.warn : T.ok;
+        }
+
+        BodyText {
+            x: 20px;
+            y: 23px;
+            height: 28px;
+            vertical-alignment: center;
+            text: "Faults";
+            font-family: "Roboto Light";
+            font-size: 22px;
+            font-weight: 300;
+            color: T.text-primary;
+        }
+
+        StatusPill {
+            x: parent.width - 20px - self.width;
+            y: 17px;
+            label: root.has-faults ? S4.faults-count-text : "ALL SYSTEMS NORMAL";
+            tone: root.has-faults ? "warn" : "ok";
+        }
+
+        Rectangle {
+            x: 18px;
+            y: 57px;
+            width: parent.width - 36px;
+            height: 1px;
+            background: T.divider;
+        }
+    }
+
+    // Healthy empty state: concentric green automotive halo.
+    if !root.has-faults: Rectangle {
+        x: 0px;
+        y: 58px;
+        width: parent.width;
+        height: parent.height - 58px - footer.height;
+        background: transparent;
+
+        VerticalLayout {
+            x: 32px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - 64px;
+            height: self.preferred-height;
+            spacing: 14px;
+
+            Rectangle {
+                width: parent.width;
+                height: 112px;
+                background: transparent;
+
+                RadialPulseHalo {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    halo-size: 112px;
+                    active: false;
+                    accent: T.ok;
+                    soft-fill: T.ok-soft;
+                    rim-color: T.ok-border;
+
+                    BodyText {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{f0be}";
+                        font-family: "Material Symbols Outlined";
+                        font-size: 34px;
+                        color: T.ok;
+                    }
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "All Systems Normal";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 24px;
+                color: T.text-primary;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.faults-empty-text;
+                font-size: 14px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
+    // Active faults list: grouped automotive cards with severity accent bar.
+    if root.has-faults: Rectangle {
+        x: 0px;
+        y: 58px;
+        width: parent.width;
+        height: parent.height - 58px - footer.height;
+        clip: true;
+        background: transparent;
+
+        VerticalLayout {
+            x: 16px;
+            y: 12px;
+            width: parent.width - 32px;
+            height: self.preferred-height;
+            spacing: 8px;
+            alignment: start;
+
+            for item[i] in S4.faults-items: DesignCard {
+                width: parent.width;
+                height: 54px;
+                border-radius: 12px;
+                rim: T.warn-border;
+
+                // Left 3px severity accent bar.
+                Rectangle {
+                    x: 0px;
+                    y: 10px;
+                    width: 3px;
+                    height: parent.height - 20px;
+                    border-radius: 1.5px;
+                    background: T.warn;
+                }
+
+                Rectangle {
+                    x: 14px;
+                    y: 11px;
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: T.warn-soft;
+                    border-width: 1px;
+                    border-color: T.warn-border;
+
+                    BodyText {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "\u{f083}";
+                        font-family: "Material Symbols Outlined";
+                        font-size: 18px;
+                        color: T.warn;
+                    }
+                }
+
+                BodyText {
+                    x: 56px;
+                    y: 0px;
+                    width: parent.width - 134px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: item;
+                    font-family: "Roboto Medium";
+                    font-size: 14.5px;
+                    font-weight: 500;
+                    color: T.text-primary;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 72px;
+                    y: 16px;
+                    width: 58px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: T.warn-soft;
+                    border-width: 1px;
+                    border-color: T.warn-border;
+
+                    BodyText {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "ACTIVE";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 9.5px;
+                        letter-spacing: 0.9px;
+                        color: T.warn;
+                    }
+                }
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Back";
+        right-tap: "Back";
+    }
+}
+
+// A check/cross row for the navigation-setup availability card.
+component StatusRow inherits Rectangle {
+    in property <bool> ok: true;
+    in property <string> label: "";
+    in property <bool> divider: false;
+
+    height: 30px;
+    width: 100%;
+    background: transparent;
+
+    HorizontalLayout {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: parent.height;
+        spacing: 8px;
+        alignment: start;
+
+        BodyText {
+            vertical-alignment: center;
+            text: root.ok ? "\u{f0be}" : "\u{e888}";
+            font-family: "Material Symbols Outlined";
+            font-size: 17px;
+            color: root.ok ? T.ok : T.danger;
+        }
+        BodyText {
+            vertical-alignment: center;
+            text: root.label;
+            font-size: 14px;
+            color: T.text-primary;
+        }
+    }
+
+    Rectangle {
+        visible: root.divider;
+        x: 12px;
+        y: parent.height - 1px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: T.divider;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// navigation setup
+// ---------------------------------------------------------------------------
+export component NavSetupScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    TopBar { x: 0px; y: 0px; width: parent.width; }
+
+    // Top row: availability card + QR code card.
+    DesignCard {
+        x: 16px;
+        y: 52px;
+        width: 306px;
+        height: 148px;
+
+        VerticalLayout {
+            x: 14px;
+            y: 12px;
+            width: parent.width - 28px;
+            height: self.preferred-height;
+            spacing: 8px;
+
+            BodyText {
+                text: "NAVIGATION SETUP";
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 10px;
+                letter-spacing: 1.4px;
+                color: T.accent-ui;
+            }
+            BodyText {
+                width: parent.width;
+                text: S4.nav-title;
+                font-family: "Roboto Light";
+                font-size: 19px;
+                font-weight: 300;
+                color: T.text-primary;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                width: parent.width;
+                height: 60px;
+                background: transparent;
+
+                StatusRow { y: 0px; ok: S4.nav-maps-ok; label: "Offline display maps"; divider: true; }
+                StatusRow { y: 30px; ok: S4.nav-routing-ok; label: "Routing engine"; }
+            }
+        }
+    }
+
+    DesignCard {
+        x: 334px;
+        y: 52px;
+        width: 130px;
+        height: 148px;
+
+        Rectangle {
+            x: 14px;
+            y: 10px;
+            width: 102px;
+            height: 102px;
+            border-radius: 8px;
+            background: #FFFFFF;
+
+            Image {
+                x: 4px;
+                y: 4px;
+                width: 94px;
+                height: 94px;
+                image-fit: contain;
+                source: @image-url("../assets/icons/nav-setup-qr.png");
+            }
+        }
+        BodyText {
+            x: 8px;
+            y: 116px;
+            width: parent.width - 16px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: "Scan for setup guide";
+            font-size: 10px;
+            color: T.text-secondary;
+        }
+    }
+
+    // Region download info card.
+    DesignCard {
+        x: 16px;
+        y: 212px;
+        width: parent.width - 32px;
+        height: 196px;
+
+        VerticalLayout {
+            x: 18px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - 36px;
+            height: self.preferred-height;
+            spacing: 10px;
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: "REGION PACK";
+                    tone: "accent";
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.nav-region-label;
+                font-family: "Roboto Medium";
+                font-size: 16px;
+                font-weight: 500;
+                color: T.accent-ui;
+            }
+
+            WrappedText {
+                width: parent.width;
+                text: S4.nav-body;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                font-size: 14px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Back";
+        right-tap: S4.nav-action;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// address selection (error state)
+// ---------------------------------------------------------------------------
+export component AddressSelectionScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    TopBar { x: 0px; y: 0px; width: parent.width; }
+
+    DesignCard {
+        x: 28px;
+        y: 112px;
+        width: parent.width - 56px;
+        height: 244px;
+        rim: T.danger-border;
+
+        VerticalLayout {
+            x: 24px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 12px;
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: "UNAVAILABLE";
+                    tone: "danger";
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-title;
+                font-family: "Roboto Light";
+                font-size: 24px;
+                font-weight: 300;
+                color: T.text-primary;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: S4.addr-error;
+                font-size: 15px;
+                color: T.danger;
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        right-tap: "Back";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// update channel
+// ---------------------------------------------------------------------------
+export component UpdateChannelScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    TopBar { x: 0px; y: 0px; width: parent.width; }
+
+    DesignCard {
+        x: 24px;
+        y: 84px;
+        width: parent.width - 48px;
+        height: 296px;
+
+        VerticalLayout {
+            x: 22px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            spacing: 16px;
+
+            Rectangle {
+                width: parent.width;
+                height: 76px;
+                background: transparent;
+
+                RadialPulseHalo {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    halo-size: 76px;
+                    active: false;
+                    accent: T.accent-ui;
+
+                    VectorBadgeIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        kind: "update";
+                        ink: T.accent-ui;
+                    }
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.ch-caption;
+                font-family: "Roboto Medium";
+                font-size: 10.5px;
+                font-weight: 500;
+                letter-spacing: 1.5px;
+                color: T.accent-ui;
+            }
+
+            HorizontalLayout {
+                x: (parent.width - self.preferred-width) / 2;
+                width: self.preferred-width;
+                spacing: 12px;
+                alignment: center;
+
+                BodyText {
+                    vertical-alignment: center;
+                    text: S4.ch-from;
+                    font-family: "Roboto Light";
+                    font-size: 26px;
+                    font-weight: 300;
+                    color: T.text-secondary;
+                }
+                BodyText {
+                    vertical-alignment: center;
+                    text: "\u{e5c8}";
+                    font-family: "Material Symbols Outlined";
+                    font-size: 22px;
+                    color: T.accent-ui;
+                }
+                BodyText {
+                    vertical-alignment: center;
+                    text: S4.ch-to;
+                    font-family: "Roboto Medium";
+                    font-size: 26px;
+                    font-weight: 500;
+                    color: T.text-primary;
+                }
+            }
+
+            WrappedText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.ch-body;
+                wrap: word-wrap;
+                font-size: 14px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Back";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// keycard enroll — NFC credential pairing screen
+// ---------------------------------------------------------------------------
+export component KeycardEnrollScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    private property <bool> enrolling: S4.kc-action == "Stop";
+
+    TopBar { x: 0px; y: 0px; width: parent.width; }
+
+    VerticalLayout {
+        x: 24px;
+        y: 58px;
+        width: parent.width - 48px;
+        height: 352px;
+        spacing: 14px;
+        alignment: center;
+
+        Rectangle {
+            width: parent.width;
+            height: 124px;
+            background: transparent;
+
+            RadialPulseHalo {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                halo-size: 124px;
+                active: root.visible && root.enrolling;
+                accent: root.enrolling ? T.ok : T.accent-ui;
+                soft-fill: root.enrolling ? T.ok-soft : T.accent-soft;
+                rim-color: root.enrolling ? T.ok-border : T.accent-border;
+
+                VectorBadgeIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 34px;
+                    height: 34px;
+                    kind: "keycard";
+                    ink: root.enrolling ? T.ok : T.accent-ui;
+                }
+            }
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: 24px;
+            background: transparent;
+
+            StatusPill {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                label: root.enrolling ? "NFC READER ACTIVE" : "NFC KEYCARD";
+                tone: root.enrolling ? "ok" : "accent";
+            }
+        }
+
+        BodyText {
+            width: parent.width;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: S4.kc-title;
+            font-family: "Roboto Light";
+            font-size: 23px;
+            font-weight: 300;
+            color: T.text-primary;
+        }
+
+        DesignCard {
+            width: parent.width;
+            height: kc-text.preferred-height + 24px;
+            rim: root.enrolling ? T.ok-border : T.panel-border;
+
+            kc-text := WrappedText {
+                x: 16px;
+                y: 12px;
+                width: parent.width - 32px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: S4.kc-body;
+                font-size: 14px;
+                color: T.text-body;
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Back";
+        right-tap: S4.kc-action;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hop-on info — brake-sequence lock introduction
+// ---------------------------------------------------------------------------
+export component HopOnInfoScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    TopBar { x: 0px; y: 0px; width: parent.width; }
+
+    VerticalLayout {
+        x: 24px;
+        y: 54px;
+        width: parent.width - 48px;
+        height: 360px;
+        spacing: 12px;
+        alignment: center;
+
+        Rectangle {
+            width: parent.width;
+            height: 100px;
+            background: transparent;
+
+            RadialPulseHalo {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                halo-size: 100px;
+                active: false;
+                accent: T.accent-ui;
+
+                VectorBadgeIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 32px;
+                    height: 32px;
+                    kind: "hop";
+                    ink: T.accent-ui;
+                }
+            }
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: 24px;
+            background: transparent;
+
+            StatusPill {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                label: "HANDLEBAR COMBO";
+                tone: "accent";
+            }
+        }
+
+        BodyText {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: S4.hopon-title;
+            font-family: "Roboto Light";
+            font-size: 23px;
+            font-weight: 300;
+            color: T.text-primary;
+        }
+
+        DesignCard {
+            width: parent.width;
+            height: hop-col.preferred-height + 28px;
+
+            hop-col := VerticalLayout {
+                x: 16px;
+                y: 14px;
+                width: parent.width - 32px;
+                height: self.preferred-height;
+                spacing: 10px;
+
+                WrappedText {
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    text: S4.hopon-body1;
+                    font-size: 13.5px;
+                    color: T.text-primary;
+                }
+
+                Rectangle {
+                    width: parent.width;
+                    height: 1px;
+                    background: T.divider;
+                }
+
+                WrappedText {
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    text: S4.hopon-body2;
+                    font-size: 13px;
+                    color: T.text-secondary;
+                }
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Back";
+        right-tap: "Start";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hop-on learn overlay — live combo capture with circular ring & token pills
+// ---------------------------------------------------------------------------
+export component HopOnLearnOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <float> sec-frac: clamp(S4.learn-seconds / 5.0, 0.0, 1.0);
+    private property <bool> ready-to-save: S4.learn-tokens >= 2;
+
+    DesignCluster {}
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: T.scrim;
+    }
+
+    Rectangle {
+        width: 416px;
+        height: card.preferred-height + 44px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: T.modal-bg;
+        border-width: 1px;
+        border-color: root.ready-to-save ? T.ok-border : T.modal-border;
+        border-radius: 20px;
+
+        card := VerticalLayout {
+            x: 24px;
+            y: 22px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 14px;
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: root.ready-to-save ? "COMBO READY" : "RECORDING COMBO";
+                    tone: root.ready-to-save ? "ok" : "accent";
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Press your sequence";
+                font-family: "Roboto Light";
+                font-size: 24px;
+                font-weight: 300;
+                color: T.text-primary;
+            }
+
+            // Concentric countdown ring.
+            Rectangle {
+                width: parent.width;
+                height: 128px;
+                background: transparent;
+
+                CircularProgressRing {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    ring-size: 128px;
+                    progress: root.sec-frac;
+                    arc-color: root.ready-to-save ? T.ok : T.accent-ui;
+                    stroke-w: 4px;
+
+                    BodyText {
+                        x: 0px;
+                        y: 28px;
+                        width: parent.width;
+                        height: 52px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: S4.learn-seconds;
+                        font-family: "Roboto Light";
+                        font-weight: 300;
+                        font-size: 46px;
+                        color: T.text-primary;
+                    }
+
+                    BodyText {
+                        x: 0px;
+                        y: 82px;
+                        width: parent.width;
+                        height: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "SEC LEFT";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 9.5px;
+                        letter-spacing: 1.4px;
+                        color: T.text-muted;
+                    }
+                }
+            }
+
+            // Captured step/token pill strip (8 crisp slots).
+            HorizontalLayout {
+                x: (parent.width - self.preferred-width) / 2;
+                width: self.preferred-width;
+                height: 24px;
+                spacing: 6px;
+                alignment: center;
+
+                for slot in [0, 1, 2, 3, 4, 5, 6, 7]: Rectangle {
+                    private property <bool> filled: slot < S4.learn-tokens;
+                    width: 34px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: filled ? T.accent-soft : T.panel;
+                    border-width: 1px;
+                    border-color: filled ? T.accent-ui : T.panel-border;
+
+                    BodyText {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: filled ? (slot + 1) : "·";
+                        font-family: "Roboto Medium";
+                        font-weight: 500;
+                        font-size: 11px;
+                        color: filled ? T.accent-ui : T.text-muted;
+                    }
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.learn-tokens == 0
+                    ? "Waiting for input (min 2 steps)"
+                    : S4.learn-tokens + (S4.learn-tokens == 1 ? " step captured" : " steps captured");
+                font-family: "Roboto Medium";
+                font-weight: 500;
+                font-size: 13px;
+                color: root.ready-to-save ? T.ok : T.text-secondary;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: "Saves 5 s after last press · Touch nothing to cancel";
+                font-size: 12px;
+                color: T.text-muted;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// service mode overlay
+// ---------------------------------------------------------------------------
+export component ServiceModeBanner inherits Rectangle {
+    height: 26px;
+    background: T.warn;
+
+    BodyText {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        text: "SERVICE MODE ACTIVE";
+        color: #FFFFFF;
+        font-family: "Roboto Medium";
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 1.5px;
+    }
+}
+
+export component ServiceModeOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    DesignCluster {}
+    ServiceModeBanner { x: 0px; y: 0px; width: parent.width; }
+}
+
+// ---------------------------------------------------------------------------
+// blinker overlay
+// ---------------------------------------------------------------------------
+export component BlinkerOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <length> top-inset: 40px;
+    private property <length> bottom-inset: 48px;
+    private property <bool> lit: S4.blinker-overlay-enabled
+        && (S4.blinker-state == 1 || S4.blinker-state == 2);
+
+    DesignCluster {}
+
+    Rectangle {
+        visible: root.lit;
+        width: 360px;
+        height: 360px;
+        x: (parent.width - self.width) / 2;
+        y: root.top-inset + (parent.height - root.top-inset - root.bottom-inset - self.height) / 2;
+        background: transparent;
+
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            image-fit: contain;
+            opacity: 0.12 + 0.88 * S4.blink-opacity;
+            source: S4.blinker-state == 1
+                ? @image-url("../assets/icons/scootie-turn-left.svg")
+                : @image-url("../assets/icons/scootie-turn-right.svg");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bluetooth pin overlay — Apple/Tesla automotive pairing card
+// ---------------------------------------------------------------------------
+export component BluetoothPinOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    private property <bool> has-pin: S4.bt-pin != "";
+
+    DesignCluster {}
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height - footer.height;
+        background: T.scrim;
+    }
+
+    // Centered automotive pairing card above the unified BrakeFooter.
+    Rectangle {
+        x: 28px;
+        y: (parent.height - footer.height - self.height) / 2;
+        width: 424px;
+        height: bt-col.preferred-height + 48px;
+        border-radius: 20px;
+        background: T.modal-bg;
+        border-width: 1px;
+        border-color: T.accent-border;
+
+        bt-col := VerticalLayout {
+            x: 24px;
+            y: 24px;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 14px;
+
+            // Concentric Bluetooth beacon halo ring.
+            Rectangle {
+                width: parent.width;
+                height: 92px;
+                background: transparent;
+
+                RadialPulseHalo {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    halo-size: 92px;
+                    active: root.visible;
+                    accent: T.accent-ui;
+
+                    VectorBadgeIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 30px;
+                        height: 30px;
+                        kind: "bluetooth";
+                        ink: T.accent-ui;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: root.has-pin ? "PAIRING REQUEST" : "DISCOVERABLE";
+                    tone: "accent";
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: root.has-pin ? "Confirm PIN on your device" : "Bluetooth Pairing";
+                font-family: "Roboto Light";
+                font-weight: 300;
+                font-size: 22px;
+                color: T.text-primary;
+            }
+
+            // Ultra-crisp tabular PIN chamber with bottom accent glow bar.
+            if root.has-pin: Rectangle {
+                width: parent.width;
+                height: 82px;
+                border-radius: 14px;
+                background: T.panel-elevated;
+                border-width: 1px;
+                border-color: T.accent-border;
+
+                // Bottom accent glow bar.
+                Rectangle {
+                    x: 32px;
+                    y: parent.height - 2px;
+                    width: parent.width - 64px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: T.accent-ui;
+                }
+
+                // Letter-spaced tabular Roboto Light digits (x compensates half of trailing tracking).
+                BodyText {
+                    x: 9px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height - 2px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: S4.bt-pin;
+                    font-family: "Roboto Light";
+                    font-size: 48px;
+                    font-weight: 300;
+                    letter-spacing: 18px;
+                    color: T.text-primary;
+                }
+            }
+
+            if root.has-pin: BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "Verify this 6-digit code matches your phone";
+                font-size: 12.5px;
+                color: T.text-secondary;
+            }
+
+            if !root.has-pin: DesignCard {
+                width: parent.width;
+                height: 58px;
+
+                WrappedText {
+                    x: 16px;
+                    y: 0px;
+                    width: parent.width - 32px;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    text: "Open Bluetooth settings on your phone and select Scootie.";
+                    font-size: 13.5px;
+                    color: T.text-secondary;
+                }
+            }
+        }
+    }
+
+    footer := BrakeFooter {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        left-hold: "Cancel";
+        center-hint: "BLUETOOTH PAIRING";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// motion debug (developer IMU / drivetrain diagnostic view)
+// ---------------------------------------------------------------------------
+component Mono inherits Text {
+    font-family: "Roboto";
+    font-size: 10px;
+    color: #ffffff;
+}
+
+component RoseLabel inherits Text {
+    in property <float> bearing: 0;
+    x: 100px + 68px * Math.sin(root.bearing * 1deg) - self.width / 2;
+    y: 124px - 68px * Math.cos(root.bearing * 1deg) - self.height / 2;
+    font-size: 10px;
+    color: root.bearing == 0 ? #ff5050 : #888888;
+}
+
+component RoseTick inherits Path {
+    in property <float> bearing: 0;
+    in property <float> len: 3;
+    in property <color> tick-color: #444444;
+
+    x: 0px;
+    y: 0px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 200;
+    viewbox-height: 240;
+    stroke-width: 1px;
+    stroke: root.tick-color;
+    MoveTo {
+        x: 100 + 86 * Math.sin(root.bearing * 1deg) - root.len;
+        y: 124 - 86 * Math.cos(root.bearing * 1deg) + root.len;
+    }
+    LineTo {
+        x: 100 + 86 * Math.sin(root.bearing * 1deg);
+        y: 124 - 86 * Math.cos(root.bearing * 1deg);
+    }
+}
+
+export component MotionDebugScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: #0a0a0a;
+
+    // --- Top-left: virtual horizon (200x240) ------------------------------
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 200px;
+        height: 240px;
+        background: #1a3a6a;
+        border-width: 1px;
+        border-color: #222222;
+
+        Mono { x: 4px; y: 4px; text: "R " + S4.md-roll; font-size: 11px; }
+        Mono { x: 200px - self.width - 4px; y: 4px; text: "P " + S4.md-pitch; font-size: 11px; }
+
+        Path {
+            x: 0px;
+            y: 0px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 200;
+            viewbox-height: 240;
+            fill: transparent;
+            stroke: #444444;
+            stroke-width: 1px;
+            MoveTo { x: 39.19; y: 59.19; }
+            LineTo { x: 44.72; y: 54.13; }
+            LineTo { x: 50.67; y: 49.55; }
+            LineTo { x: 57.00; y: 45.52; }
+            LineTo { x: 63.66; y: 42.06; }
+            LineTo { x: 70.59; y: 39.19; }
+            LineTo { x: 77.74; y: 36.93; }
+            LineTo { x: 85.07; y: 35.31; }
+            LineTo { x: 92.50; y: 34.33; }
+            LineTo { x: 100.00; y: 34.00; }
+            LineTo { x: 107.50; y: 34.33; }
+            LineTo { x: 114.93; y: 35.31; }
+            LineTo { x: 122.26; y: 36.93; }
+            LineTo { x: 129.41; y: 39.19; }
+            LineTo { x: 136.34; y: 42.06; }
+            LineTo { x: 143.00; y: 45.52; }
+            LineTo { x: 149.33; y: 49.55; }
+            LineTo { x: 155.28; y: 54.13; }
+            LineTo { x: 160.81; y: 59.19; }
+        }
+
+        Rectangle { x: 70px;  y: 118.5px; width: 22px; height: 3px; background: #ffaa44; }
+        Rectangle { x: 108px; y: 118.5px; width: 22px; height: 3px; background: #ffaa44; }
+        Rectangle { x: 98.5px; y: 116px; width: 3px; height: 8px; background: #ffaa44; }
+
+        Path {
+            x: 0px;
+            y: 0px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 200;
+            viewbox-height: 240;
+            fill: #ffaa44;
+            stroke: #ffaa44;
+            stroke-width: 1px;
+            MoveTo {
+                x: 100 - 86 * Math.sin(S4.md-roll-deg * 1deg);
+                y: 120 - 86 * Math.cos(S4.md-roll-deg * 1deg);
+            }
+            LineTo {
+                x: 100 - 78 * Math.sin(S4.md-roll-deg * 1deg) - 5;
+                y: 120 - 78 * Math.cos(S4.md-roll-deg * 1deg);
+            }
+            LineTo {
+                x: 100 - 78 * Math.sin(S4.md-roll-deg * 1deg) + 5;
+                y: 120 - 78 * Math.cos(S4.md-roll-deg * 1deg);
+            }
+            Close {}
+        }
+
+        Mono { x: 4px; y: 240px - self.height - 4px; text: "|a|0.00g"; font-size: 11px; }
+        Mono { x: 200px - self.width - 4px; y: 240px - self.height - 4px; text: "X/Y only"; color: #9e9e9e; font-size: 11px; }
+    }
+
+    // --- Top-right: gyro chart (280x240) ----------------------------------
+    Rectangle {
+        x: 200px;
+        y: 0px;
+        width: 280px;
+        height: 240px;
+        background: #000000;
+        border-width: 1px;
+        border-color: #222222;
+
+        Mono { x: 4px;   y: 2px; text: "gyro ±10°/s  (vehicle frame)"; color: #888888; }
+        Mono { x: 170px - self.width; y: 2px; text: "X (roll)";  color: #ff5050; }
+        Mono { x: 224px - self.width; y: 2px; text: "Y (pitch)"; color: #50ff50; }
+        Mono { x: 274px - self.width; y: 2px; text: "Z (yaw)";   color: #5080ff; }
+
+        Rectangle { x: 0px; y: 4px;   width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 62px;  width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 120px; width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 178px; width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 236px; width: parent.width; height: 1px; background: #222222; }
+
+        Rectangle { x: 0px; y: 119px; width: parent.width; height: 2px; background: #ff505080; }
+        Rectangle { x: 0px; y: 119px; width: parent.width; height: 2px; background: #50ff5080; }
+        Rectangle { x: 0px; y: 119px; width: parent.width; height: 2px; background: #5080ff80; }
+    }
+
+    // --- Bottom-left: compass (200x240) -----------------------------------
+    Rectangle {
+        x: 0px;
+        y: 240px;
+        width: 200px;
+        height: 240px;
+        background: #0a0a0a;
+        border-width: 1px;
+        border-color: #222222;
+
+        Mono { x: 4px;  y: 6px;  text: "GPS  0°";  color: #ff4040; }
+        Mono { x: 4px;  y: 20px; text: "raw  0°";  color: #7fc8ff; }
+        Mono { x: 4px;  y: 32px; text: "fast 0°";  color: #ffaa44; }
+        Mono { x: 4px;  y: 44px; text: "med  0°";  color: #3aa0ff; }
+        Mono { x: 4px;  y: 56px; text: "slow 0°";  color: #c060ff; }
+
+        Mono { x: 196px - self.width; y: 6px;  text: "±0.0°";  color: #999999; }
+        Mono { x: 196px - self.width; y: 18px; text: "|B|0.0"; color: #999999; }
+        Mono { x: 196px - self.width; y: 30px; text: "Δ +0°";  color: #dddd66; }
+
+        Rectangle {
+            x: 100px - 86px;
+            y: 124px - 86px;
+            width: 172px;
+            height: 172px;
+            border-radius: 86px;
+            border-width: 1px;
+            border-color: #444444;
+            background: transparent;
+        }
+        for i in 36: RoseTick {
+            bearing: i * 10;
+            len: (Math.mod(i, 3) == 0) ? 8 : 3;
+            tick-color: (Math.mod(i, 3) == 0) ? #888888 : #444444;
+        }
+        RoseLabel { bearing: 0; text: "N"; }
+        RoseLabel { bearing: 30; text: "30"; }
+        RoseLabel { bearing: 60; text: "60"; }
+        RoseLabel { bearing: 120; text: "120"; }
+        RoseLabel { bearing: 150; text: "150"; }
+        RoseLabel { bearing: 210; text: "210"; }
+        RoseLabel { bearing: 240; text: "240"; }
+        RoseLabel { bearing: 300; text: "300"; }
+        RoseLabel { bearing: 330; text: "330"; }
+        RoseLabel { bearing: 90; text: "E"; }
+        RoseLabel { bearing: 270; text: "W"; }
+        RoseLabel { bearing: 180; text: "S"; }
+
+        Rectangle { x: 99px; y: 40px; width: 2px; height: 84px; background: #ff4040; }
+        Rectangle { x: 97px; y: 37px; width: 6px; height: 6px; border-radius: 3px; background: #ff4040; }
+        Rectangle { x: 99px; y: 46px; width: 2px; height: 78px; background: #c060ff; }
+        Rectangle { x: 97px; y: 43px; width: 6px; height: 6px; border-radius: 3px; background: #c060ff; }
+        Rectangle { x: 99px; y: 52px; width: 2px; height: 72px; background: #3aa0ff; }
+        Rectangle { x: 97px; y: 49px; width: 6px; height: 6px; border-radius: 3px; background: #3aa0ff; }
+        Rectangle { x: 99px; y: 58px; width: 2px; height: 66px; background: #ffaa44; }
+        Rectangle { x: 97px; y: 55px; width: 6px; height: 6px; border-radius: 3px; background: #ffaa44; }
+        Rectangle { x: 99px; y: 64px; width: 2px; height: 60px; background: #7fc8ff; }
+        Rectangle { x: 97px; y: 61px; width: 6px; height: 6px; border-radius: 3px; background: #7fc8ff; }
+        Rectangle { x: 97px; y: 121px; width: 6px; height: 6px; border-radius: 3px; background: #bbbbbb; }
+    }
+
+    // --- Bottom-right: heading chart (280x120) ----------------------------
+    Rectangle {
+        x: 200px;
+        y: 240px;
+        width: 280px;
+        height: 120px;
+        background: #000000;
+        border-width: 1px;
+        border-color: #222222;
+
+        Mono { x: 4px; y: 2px; text: "heading 0–360°"; color: #888888; }
+        Mono { x: 156px - self.width; y: 2px; text: "gps";  color: #ff4040; }
+        Mono { x: 184px - self.width; y: 2px; text: "raw";  color: #7fc8ff; }
+        Mono { x: 212px - self.width; y: 2px; text: "fast"; color: #ffaa44; }
+        Mono { x: 244px - self.width; y: 2px; text: "med";  color: #3aa0ff; }
+        Mono { x: 276px - self.width; y: 2px; text: "slow"; color: #c060ff; }
+
+        Rectangle { x: 0px; y: 119px;  width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 89.5px; width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 60px;   width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 30.5px; width: parent.width; height: 1px; background: #222222; }
+    }
+
+    // --- Bottom-right: speed chart (280x120) ------------------------------
+    Rectangle {
+        x: 200px;
+        y: 360px;
+        width: 280px;
+        height: 120px;
+        background: #000000;
+        border-width: 1px;
+        border-color: #222222;
+
+        Mono { x: 4px; y: 2px; text: "speed 0–60 kph"; color: #888888; }
+        Mono { x: 276px - self.width; y: 2px; text: "0 kph"; color: #66dd66; }
+        Rectangle { x: 4px; y: 12px; width: 12px; height: 6px; background: #553300; }
+        Mono { x: 20px; y: 11px; text: "throttle off"; color: #888888; }
+
+        Rectangle { x: 0px; y: 106px;  width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 79.5px; width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 53px;   width: parent.width; height: 1px; background: #222222; }
+        Rectangle { x: 0px; y: 26.5px; width: parent.width; height: 1px; background: #222222; }
+
+        Mono { x: 276px - self.width; y: 100px; text: "0";  color: #888888; }
+        Mono { x: 276px - self.width; y: 47px;  text: "30"; color: #888888; }
+        Mono { x: 276px - self.width; y: -6px;  text: "60"; color: #888888; }
+
+        Rectangle { x: 0px; y: 106px; width: parent.width; height: 1px; background: #66dd66; }
+    }
+}
+
+component DbgPanel inherits Rectangle {
+    in property <[DbgLine]> lines: [];
+    in property <color> bc: #1F2A38;
+
+    background: #0D1117CC;
+    border-width: 1px;
+    border-color: bc;
+    border-radius: 6px;
+    width: col.width + 18px;
+    height: col.height + 10px;
+
+    col := VerticalLayout {
+        x: 9px;
+        y: 5px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        spacing: 1px;
+        alignment: start;
+
+        for l in root.lines: HorizontalLayout {
+            spacing: 0px;
+            alignment: start;
+            BodyText { text: l.label; font-size: l.small ? 9px : 10px; color: #9AA4B2; }
+            BodyText {
+                text: l.value;
+                font-size: l.small ? 9px : 10px;
+                font-weight: 700;
+                color: l.value-color;
+            }
+        }
+    }
+}
+
+export component DebugOverlay inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: transparent;
+
+    DesignCluster {}
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 160px;
+        width: st.width + 20px;
+        height: st.height + 10px;
+        background: #0D1117CC;
+        border-width: 1px;
+        border-color: #038FFF;
+        border-radius: 6px;
+
+        st := BodyText {
+            x: 10px;
+            y: 5px;
+            width: self.preferred-width;
+            height: self.preferred-height;
+            text: S4.dbg-state;
+            font-size: 12px;
+            font-weight: 700;
+            color: #ffffff;
+        }
+    }
+
+    DbgPanel { x: 60px; y: 50px; lines: S4.dbg-blink; }
+    DbgPanel { x: parent.width - self.width - 60px; y: 50px; lines: S4.dbg-blink; }
+
+    DbgPanel { x: 10px; y: 100px; lines: S4.dbg-gps; bc: #21DF8288; }
+    DbgPanel { x: parent.width - self.width - 10px; y: 100px; lines: S4.dbg-modem; bc: #038FFF88; }
+
+    DbgPanel { x: parent.width - self.width - 10px; y: 200px; lines: S4.dbg-switch; }
+    DbgPanel { x: 10px; y: 250px; lines: S4.dbg-dash; }
+    DbgPanel { x: 10px; y: 290px; lines: S4.dbg-engine; }
+    DbgPanel { x: parent.width - self.width - 10px; y: 290px; lines: S4.dbg-motor; }
+
+    VerticalLayout {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        spacing: 4px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: center;
+            DbgPanel { lines: S4.dbg-b0; bc: #21DF8288; }
+            DbgPanel { lines: S4.dbg-b1; bc: #21DF8288; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: center;
+            DbgPanel { lines: S4.dbg-cb; }
+            DbgPanel { lines: S4.dbg-aux; }
+        }
+    }
+}

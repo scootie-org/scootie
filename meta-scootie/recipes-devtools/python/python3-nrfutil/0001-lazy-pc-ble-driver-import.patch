@@ -1,0 +1,86 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] make the pc_ble_driver_py exception optional (serial-only DFU)
+
+The nRF52 on this board is flashed over its serial USOCK transport; the BLE DFU
+backend (pc_ble_driver_py, a SWIG C extension over pc-ble-driver) is not shipped.
+Four nordicsemi modules import NordicSemiException at module import time, which
+made `python3 -m nordicsemi` (and its serial DFU command) fail with ImportError.
+Move the import into one shim that falls back to a local exception class, so the
+error-type identity stays shared and the serial path works without the backend.
+The BLE transport still imports the real backend (lazily, unchanged).
+
+Upstream-Status: Inappropriate [scootie packaging; serial-only DFU]
+
+---
+diff --git a/nordicsemi/__main__.py b/nordicsemi/__main__.py
+index d3faff9..439f17b 100755
+--- a/nordicsemi/__main__.py
++++ b/nordicsemi/__main__.py
+@@ -51,7 +51,7 @@ from nordicsemi.dfu.dfu_transport_serial import DfuTransportSerial
+ from nordicsemi.dfu.package import Package
+ from nordicsemi import version as nrfutil_version
+ from nordicsemi.dfu.signing import Signing
+-from pc_ble_driver_py.exceptions import NordicSemiException
++from nordicsemi.dfu.pc_ble_exceptions import NordicSemiException
+ from nordicsemi.lister.device_lister import DeviceLister
+ 
+ logger = logging.getLogger(__name__)
+diff --git a/nordicsemi/dfu/bl_dfu_sett.py b/nordicsemi/dfu/bl_dfu_sett.py
+index 75fccd9..095a5e7 100644
+--- a/nordicsemi/dfu/bl_dfu_sett.py
++++ b/nordicsemi/dfu/bl_dfu_sett.py
+@@ -49,7 +49,7 @@ import intelhex
+ # Nordic libraries
+ from nordicsemi.dfu.nrfhex import nRFArch
+ from nordicsemi.dfu.package import Package
+-from pc_ble_driver_py.exceptions import NordicSemiException
++from nordicsemi.dfu.pc_ble_exceptions import NordicSemiException
+ 
+ logger = logging.getLogger(__name__)
+ 
+diff --git a/nordicsemi/dfu/dfu_transport_serial.py b/nordicsemi/dfu/dfu_transport_serial.py
+index da47c56..d6cef15 100644
+--- a/nordicsemi/dfu/dfu_transport_serial.py
++++ b/nordicsemi/dfu/dfu_transport_serial.py
+@@ -48,7 +48,7 @@ from serial.serialutil import SerialException
+ 
+ # Nordic Semiconductor imports
+ from nordicsemi.dfu.dfu_transport   import DfuTransport, DfuEvent, TRANSPORT_LOGGING_LEVEL
+-from pc_ble_driver_py.exceptions    import NordicSemiException
++from nordicsemi.dfu.pc_ble_exceptions import NordicSemiException
+ from nordicsemi.lister.device_lister import DeviceLister
+ from nordicsemi.dfu.dfu_trigger import DFUTrigger
+ 
+diff --git a/nordicsemi/dfu/dfu_trigger.py b/nordicsemi/dfu/dfu_trigger.py
+index 7d456f8..ffce38b 100644
+--- a/nordicsemi/dfu/dfu_trigger.py
++++ b/nordicsemi/dfu/dfu_trigger.py
+@@ -42,7 +42,7 @@ import ctypes
+ from importlib import import_module
+ import logging
+ 
+-from pc_ble_driver_py.exceptions import NordicSemiException
++from nordicsemi.dfu.pc_ble_exceptions import NordicSemiException
+ 
+ 
+ LIBUSB_ENDPOINT_IN = 0x80
+diff --git a/nordicsemi/dfu/pc_ble_exceptions.py b/nordicsemi/dfu/pc_ble_exceptions.py
+new file mode 100644
+index 0000000..0d904bd
+--- /dev/null
++++ b/nordicsemi/dfu/pc_ble_exceptions.py
+@@ -0,0 +1,14 @@
++"""The `pc_ble_driver_py` exception type, optional for this installation.
++
++The nRF52 on this board is flashed over its serial USOCK transport; the BLE DFU
++backend (`pc_ble_driver_py`, a SWIG C extension over pc-ble-driver) is not
++shipped. The nordicsemi modules use `NordicSemiException` as their error type
++throughout, so use the real class when the backend is present and a local
++equivalent when it is not. One shim, not one fallback per module: the `except`
++handlers in different modules must agree on the class identity.
++"""
++try:
++    from pc_ble_driver_py.exceptions import NordicSemiException
++except ImportError:  # serial-only installation: no BLE backend
++    class NordicSemiException(Exception):
++        pass

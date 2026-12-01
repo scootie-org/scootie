@@ -1,0 +1,30 @@
+#!/bin/sh
+# scootie-ui-prefetch-start — start the page-cache warm and return immediately.
+#
+# INVOKED BY THE ONESHOT'S `up`, which is a single execline command line:
+#
+#     /bin/sh /usr/bin/scootie-ui-prefetch-start
+#
+# s6-rc-compile lexes `up` as execline and stores an argv (s6-rc-compile(7): "a
+# single Unix command line"); a POSIX-sh script placed *directly* in `up` is
+# tokenised, not run. That mistake made the first image's warm a no-op.
+#
+# THE ONESHOT RUNNER IS SERIAL, so this shell detaches the read (`setsid`) and
+# exits at once; a warm streaming here would hold every later oneshot, including
+# scootie-netcfg, the bus/UI gate. Stdio is redirected away from the runner's fds
+# (they belong to s6-rc's transition socket); the summary line goes to the
+# /run tmpfs, truncated each boot.
+#
+# CPU 0: the UI is pinned to CPU 1 (its run script's --affinity 1), so the warm
+# cannot steal the UI's core.
+#
+# NON-FATAL BY CONSTRUCTION: a missing warm, taskset or setsid exits 0; nothing
+# depends on this service.
+set -u
+[ -x /usr/bin/scootie-ui-prefetch ] || exit 0
+
+LOG=/run/log/scootie-ui-prefetch.log
+: >"$LOG" 2>/dev/null || LOG=/dev/null
+
+setsid /usr/bin/taskset -c 0 /usr/bin/scootie-ui-prefetch </dev/null >>"$LOG" 2>&1 &
+exit 0

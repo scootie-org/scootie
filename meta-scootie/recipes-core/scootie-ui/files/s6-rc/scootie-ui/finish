@@ -1,0 +1,104 @@
+#!/bin/sh
+# scootie-ui's finish — the UI's death certificate.
+#
+# WHY THIS FILE EXISTS. The DBC's panel can be a black void for two very
+# different reasons that look identical (DIAGNOSIS §1.4): the UI is alive and
+# showing its own pure-black splash/dark theme, or the UI is dead. The UI's own
+# stdout/stderr already lands in /run/log/scootie-ui/current (its `run` is an
+# s6-log pipeline), so a *panic* is already on disk — but a silent exit, a
+# SIGSEGV with no message, or a clean stop leaves the log looking like a healthy
+# boot. This script writes, right after the UI's last words, the four things a
+# reader on the other side of a card needs to tell the cases apart: how the
+# process died, what the supervisor thinks, what /init and the DRM/panel path
+# said at boot, and whether the panel was even lit.
+#
+# THE CONTRACT (s6-supervise(8), s6 2.15.1.0). s6-supervise runs ./finish with
+# two arguments: $1 is the exit code the process produced (256+signum when it
+# died of a signal, runit's convention) and $2 is that signal number, or 0 for
+# an ordinary exit. Both raw values are recorded verbatim below, so the decode
+# cannot lose information if this comment is wrong; `s6-svstat` prints the
+# supervisor's own wstat as the authority.
+#
+# IT MUST NEVER BLOCK THE SUPERVISOR. s6-supervise runs finish synchronously —
+# it does not restart run, and does not answer a stop, until this exits — so
+# every probe here is a local syscall or a unix-socket read (dmesg, s6-svstat,
+# ls, cat) and nothing waits on the network or on /data beyond the one append.
+# The record is delivered by s6-log already having exited: `run` is
+# `pipeline -w { s6-log ... }`, so s6-log ends with the pipeline (when the UI
+# dies, its last writer is gone) *before* s6-supervise starts finish, and the
+# next run's s6-log — which owns `current` again — starts only after finish
+# returns. The append below therefore has no writer to race, which is why it can
+# open `current` directly instead of spawning a second s6-log on the directory
+# (that second s6-log would fight the run's own over the lock file, and a
+# blocked lock is exactly the supervisor stall this comment exists to forbid).
+#
+# IT DOES NOTHING WHILE THE UI IS HEALTHY. finish is only ever run on exit, so a
+# healthy UI (up, ready, drawing) never executes a line of this. A *deliberate*
+# stop — s6-svc -d, or the SIGTERM BOT-04's blackout sends — does run it, and
+# that is wanted: the record then says signal=15, which names the stop rather
+# than leaving a bare last frame.
+#
+# Note: `dmesg | grep` scans the kernel ring buffer once on unexpected exit.
+# buffer. It is a syscall, never a wait, and the kernel ring is what it is; if a
+# board ever ships a ring so large that this is measurable against the
+# supervisor's restart budget, bound it with `timeout 2 dmesg`. Not done now
+# because busybox's timeout is not guaranteed present and the measured cost is
+# sub-millisecond.
+
+LOG=/run/log/scootie-ui/current
+
+# The log directory is the UI's own; the run script creates it, but a UI that
+# died before its own run ever started (or a board with no /data) must not make
+# finish fail. If the append cannot be opened, the record still goes to finish's
+# own stdout/stderr, which s6-supervise passes to the catch-all logger — and, on
+# this image, to the console (rc.init's comment: it is a dup of stage 1's).
+if mkdir -p "${LOG%/*}" 2>/dev/null && : >>"$LOG" 2>/dev/null; then
+    exec >>"$LOG" 2>&1 || exit 0
+else
+    echo "scootie-ui finish: $LOG is not writable; the record follows on the console" >&2
+fi
+
+rc=$1
+sig=$2
+now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null) || now=unknown
+
+echo "==================== scootie-ui finished ===================="
+echo "when:    $now"
+echo "finish:  exit code arg=$rc  signal arg=$sig"
+if [ "${sig:-0}" != 0 ]; then
+    echo "death:   the run process was killed by signal $sig"
+else
+    echo "death:   the run process exited normally with status $rc"
+fi
+
+echo "supervisor (s6-svstat /run/service/scootie-ui):"
+s6-svstat /run/service/scootie-ui 2>&1 || echo "  (s6-svstat did not answer)"
+# The field set is the one s6-svstat 2.15 accepts (`s6-svstat -o` usage line);
+# `wstat` and `restartcount` are not fields it has, and one bad name makes the
+# whole call fatal — hence the exact list and not a plausible-looking one.
+s6-svstat -o pid,exitcode,signal,up,ready,updownfor /run/service/scootie-ui 2>&1 \
+    || echo "  (s6-svstat -o fields unavailable on this s6)"
+
+echo "boot + graphics, from the kernel ring (scootie: markers + DRM/panel/backlight):"
+dmesg 2>/dev/null \
+    | grep -iE 'scootie:|drm|etnaviv|galcore|panel|backlight|fbcon|Console: switching' \
+    || echo "  (no matching dmesg lines, or dmesg is not readable)"
+
+echo "ls -l /dev/dri:"
+ls -l /dev/dri 2>&1 || true
+
+echo "backlight (sysfs):"
+found=
+for f in /sys/class/backlight/*/brightness \
+         /sys/class/backlight/*/max_brightness \
+         /sys/class/backlight/*/bl_power; do
+    [ -e "$f" ] || continue
+    found=1
+    echo "  $f = $(cat "$f" 2>&1)"
+done
+[ -n "$found" ] || echo "  (no /sys/class/backlight entries — no backlight device bound)"
+echo "================== end scootie-ui finished =================="
+
+# Never let the probes' status reach s6-supervise: finish's exit code is not
+# part of the service's state, and a non-zero here has no meaning to act on.
+exit 0

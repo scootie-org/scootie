@@ -1,0 +1,16 @@
+# DBC — the full image, plus the ramdisk form (the ramdisk rootfs form).
+header:
+  version: 14
+  # kas 5.5 moved the include list under header.
+  includes:
+    - scootie.yml
+
+machine: scootie-dbc
+distro: scootie
+
+target:
+  # The full image (its OS squashfs is installed into the rootfs slot)
+  # and the initramfs stub that mounts the selected slot and loop-mounts
+  # os.squashfs out of it read-only at boot.
+  - scootie-dbc-image
+  - scootie-ramdisk-image

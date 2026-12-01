@@ -1,0 +1,17 @@
+#!/bin/sh
+# scootie-restart-delay — the shared s6 `finish` for a bare longrun.
+#
+# s6-supervise restarts a longrun immediately when `run` dies, with no built-in
+# backoff; a service whose startup fails (bus not ready, device absent, bad
+# config) would therefore hot-loop for the life of the board and fill its ring
+# with identical lines. Every longrun that has no bespoke finish installs a
+# two-line `finish` that execs this script, pacing restarts by one second.
+#
+# s6-supervise calls ./finish with $1 = the exit code (256+n when the process
+# died of a signal) and $2 = that signal, or 0. A deliberate stop (`s6-svc -d`,
+# SIGTERM, $2 = 15) is not a crash: it exits immediately so shutdown is not
+# slowed by one second per service. 125 would mean "permanent failure, do not
+# restart" — never returned here; every service in this set can recover.
+[ "${2:-0}" = "15" ] && exit 0
+sleep 1
+exit 0

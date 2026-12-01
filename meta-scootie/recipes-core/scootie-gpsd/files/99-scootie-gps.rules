@@ -1,0 +1,10 @@
+# SIMCom SIM7100E (1e0e:9001): interface 01 is the NMEA GPS port.
+# idVendor/idProduct belong to the USB device; bInterfaceNumber belongs to its
+# USB-interface child. ATTRS tests within ONE rule must match the SAME ancestor,
+# so split the two ancestry checks. Keep ModemManager's GPS port tags intact.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1e0e", ATTRS{idProduct}=="9001", ENV{.SCOOTIE_SIM7100}="1"
+SUBSYSTEM=="tty", ENV{.SCOOTIE_SIM7100}=="1", ATTRS{bInterfaceNumber}=="01", ENV{SCOOTIE_GPS_PORT}="1", SYMLINK+="simtech_gps"
+# The non-private marker survives in udev's database for remove events, when
+# the USB parents may already be gone. Reopen gpsd on a new tty incarnation;
+# this also covers fast unplug/replug which would beat a periodic file check.
+SUBSYSTEM=="tty", ENV{SCOOTIE_GPS_PORT}=="1", ACTION=="add|change|remove", RUN+="/usr/bin/scootie-gpsd-device changed"

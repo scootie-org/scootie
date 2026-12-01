@@ -1,0 +1,40 @@
+# Raspberry Pi 4 — the hardware-light DBC dev proxy .
+#
+# Same role as the DBC (UI host, dashboard side of the link) on a board that is
+# available when the scooter is not. Its GPU stack differs, so it validates
+# logic and the boot story, never graphics.
+header:
+  version: 14
+  includes:
+    - scootie.yml
+
+machine: scootie-dbc-rpi4
+distro: scootie
+
+repos:
+  # MIXED SERIES, on purpose: meta-raspberrypi has no wrynose branch, and the
+  # proxy is a development convenience, never a shipped target. Pairs
+  # meta-raspberrypi@scarthgap with meta-lts-mixins@wrynose.
+  meta-raspberrypi:
+    url: https://git.yoctoproject.org/meta-raspberrypi
+    branch: scarthgap
+    path: sources/meta-raspberrypi
+    layers:
+      .:
+
+  # The LTS-mixins backports meta-raspberrypi needs to sit on a wrynose core.
+  meta-lts-mixins:
+    url: https://git.yoctoproject.org/meta-lts-mixins
+    branch: wrynose
+    path: sources/meta-lts-mixins
+    layers:
+      meta-lts-mixins-rpi:
+
+  # meta-raspberrypi's multimedia bits come from the same meta-openembedded
+  # checkout the base file already pins, so only the layer is added here.
+  meta-openembedded:
+    layers:
+      meta-multimedia:
+
+target:
+  - scootie-dbc-image

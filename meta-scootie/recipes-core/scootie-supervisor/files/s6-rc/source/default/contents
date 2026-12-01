@@ -1,0 +1,4 @@
+# Generated at image build time (recipes-core/images/scootie-s6-rc.inc):
+# the `default` bundle names exactly the service fragments the rootfs holds, per
+# board. This shipped file is a placeholder only; the build overwrites it. Do NOT
+# list services here — a static entry would name a service a board may not install.

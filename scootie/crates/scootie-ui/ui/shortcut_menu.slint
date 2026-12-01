@@ -1,0 +1,242 @@
+// Shortcut menu overlay, unified to the bespoke cluster automotive design
+// language (translucent frosted panel, 1px hairline border, electric blue focus).
+
+import { Theme } from "theme.slint";
+import "../assets/fonts/Roboto-Light.ttf";
+import "../assets/fonts/Roboto-Medium.ttf";
+
+export struct ShortcutAction {
+    kind: string,
+    label: string,
+    icon: string,
+}
+
+export global ShortcutMenu {
+    in property <[ShortcutAction]> actions: [];
+    in property <int> selected: 0;
+    in property <bool> confirming: false;
+    in property <image> backdrop;
+}
+
+export component ShortcutMenuOverlay inherits Rectangle {
+    in property <[ShortcutAction]> actions: ShortcutMenu.actions;
+    in property <int> selected: ShortcutMenu.selected;
+    in property <bool> confirming: ShortcutMenu.confirming;
+
+    in property <bool> dark: Theme.dark;
+    in property <bool> view-is-cluster: true;
+
+    private property <int> count: actions.length;
+    private property <length> cell-width: count > 0 ? (368px - (count - 1) * 8px) / count : 368px;
+    private property <color> accent: dark ? #038FFF : #0066DD;
+    private property <color> accent-soft: dark ? #038FFF22 : #0066DD16;
+    private property <color> accent-rim: dark ? #038FFF99 : #0066DD88;
+    private property <color> surface-tint: dark ? #0B1016 : #FFFFFF;
+    private property <color> card-rim: dark ? #243244 : #C6D0DC;
+    private property <color> bar-bg: dark ? #0D1117F0 : #FFFFFFF5;
+    private property <color> item-ink: dark ? #D0D6DE : #1F2937;
+    private property <color> item-rim: dark ? #2A384B : #C6D0DC;
+    private property <color> item-bg: dark ? #141B24CC : #F3F5F8E6;
+    private property <color> title-ink: dark ? #FFFFFF : #0B0E14;
+    private property <color> sub-ink: dark ? #A9ADB2 : #3C4656;
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Frosted action tile deck.
+    card := Rectangle {
+        x: (parent.width - 404px) / 2;
+        y: parent.height - 98px - 112px;
+        width: 404px;
+        height: 112px;
+        border-radius: 18px;
+        clip: true;
+        background: transparent;
+
+        Image {
+            x: -card.x;
+            y: -card.y;
+            width: root.width;
+            height: root.height;
+            source: ShortcutMenu.backdrop;
+            image-fit: fill;
+        }
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: root.surface-tint;
+            opacity: root.dark ? 0.72 : 0.84;
+        }
+    }
+
+    // Crisp 1px hairline border over the clipped frosted panel.
+    Rectangle {
+        x: card.x;
+        y: card.y;
+        width: card.width;
+        height: card.height;
+        border-radius: 18px;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.card-rim;
+    }
+
+    HorizontalLayout {
+        x: card.x + 18px;
+        y: card.y + 16px;
+        width: 368px;
+        height: 80px;
+        spacing: 8px;
+        alignment: start;
+
+        for a[i] in actions: Rectangle {
+            width: root.cell-width;
+            height: 80px;
+            background: transparent;
+
+            Rectangle {
+                private property <bool> sel: i == root.selected;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: sel ? min(76px, root.cell-width) : min(58px, min(76px, root.cell-width) * 0.78);
+                height: self.width;
+                border-radius: 16px;
+                background: sel ? root.accent-soft : root.item-bg;
+                border-width: sel ? 2px : 1px;
+                border-color: sel ? root.accent : root.item-rim;
+
+                Text {
+                    private property <bool> sel: i == root.selected;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: a.kind == "view"
+                        ? (root.view-is-cluster ? "\u{e55b}" : "\u{e9e4}")
+                        : a.kind == "theme" ? (root.dark ? "\u{e518}" : "\u{e51c}")
+                        : a.kind == "keep-stop" ? "\u{f1db}"
+                        : a.kind == "route-overview" ? "\u{e55b}"
+                        : a.kind == "skip-stop" ? "\u{e5c8}"
+                        : a.kind == "stop-navigation" ? "\u{e888}"
+                        : a.kind == "debug-overlay" ? "\u{e868}"
+                        : a.kind == "motion-debug" ? "\u{e55d}"
+                        : a.icon == "home" ? "\u{e9b2}"
+                        : a.icon == "work" ? "\u{e943}"
+                        : a.icon == "favorite" ? "\u{f09a}"
+                        : "\u{f1db}";
+                    color: sel ? root.accent : root.item-ink;
+                    font-family: "Material Symbols Outlined";
+                    font-size: max(18px, parent.width * (sel ? 0.44 : 0.46));
+                }
+            }
+        }
+    }
+
+    // Hint bar: selected action title and release gesture.
+    Rectangle {
+        x: (parent.width - 404px) / 2;
+        y: parent.height - 26px - 62px;
+        width: 404px;
+        height: 62px;
+        border-radius: 16px;
+        background: root.bar-bg;
+        border-width: 1px;
+        border-color: root.accent-rim;
+        visible: !root.confirming && root.count > 0;
+
+        VerticalLayout {
+            x: 16px;
+            width: parent.width - 32px;
+            height: self.preferred-height;
+            y: (parent.height - self.height) / 2;
+            spacing: 4px;
+
+            Text {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: root.count > 0 ? root.actions[min(root.selected, root.count - 1)].label : "";
+                color: root.title-ink;
+                font-family: "Roboto Light";
+                font-size: 19px;
+                font-weight: 300;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                x: (parent.width - self.preferred-width) / 2;
+                width: self.preferred-width;
+                spacing: 6px;
+                alignment: start;
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    y: 2px;
+                    image-fit: contain;
+                    colorize: root.accent;
+                    source: @image-url("../assets/icons/scootie-seatbox-button.svg");
+                }
+                Text {
+                    text: "Release to select · Press to confirm";
+                    color: root.sub-ink;
+                    font-family: "Roboto";
+                    font-size: 12px;
+                    letter-spacing: 0.3px;
+                }
+            }
+        }
+    }
+
+    // Confirm bar: shown while a press confirms the selected shortcut.
+    Rectangle {
+        x: (parent.width - 404px) / 2;
+        y: parent.height - 26px - 62px;
+        width: 404px;
+        height: 62px;
+        border-radius: 16px;
+        background: root.bar-bg;
+        border-width: 1.5px;
+        border-color: root.accent;
+        visible: root.confirming;
+
+        VerticalLayout {
+            x: 18px;
+            width: parent.width - 36px;
+            height: self.preferred-height;
+            y: (parent.height - self.height) / 2;
+            spacing: 10px;
+
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 8px;
+                alignment: center;
+
+                Image {
+                    width: 18px;
+                    height: 18px;
+                    y: 2px;
+                    image-fit: contain;
+                    colorize: root.accent;
+                    source: @image-url("../assets/icons/scootie-seatbox-button.svg");
+                }
+                Text {
+                    horizontal-alignment: center;
+                    text: root.count > 0 ? root.actions[min(root.selected, root.count - 1)].label : "";
+                    color: root.title-ink;
+                    font-family: "Roboto Medium";
+                    font-size: 17px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                width: parent.width;
+                height: 4px;
+                border-radius: 2px;
+                background: root.accent;
+            }
+        }
+    }
+}

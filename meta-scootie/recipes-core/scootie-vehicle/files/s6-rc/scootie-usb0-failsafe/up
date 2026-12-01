@@ -1,0 +1,15 @@
+#!/usr/bin/execlineb -P
+# Raise usb0 if the vehicle never recorded a gate decision. The work runs in an
+# execline background block so the s6-rc oneshot completes immediately and does
+# not hold the boot transaction.
+background {
+    /bin/sh -c "
+        sleep 120
+        cli=\${SCOOTIE_CLI:-/usr/bin/scootie-cli}
+        if ! \"\$cli\" --socket /run/scootie/bus.sock get system 2>/dev/null \
+                | grep -q '^usb0-gate='; then
+            echo 'no usb0-gate decision after 120 s; raising usb0 for recovery' >&2
+            ip link set usb0 up
+        fi
+    "
+}

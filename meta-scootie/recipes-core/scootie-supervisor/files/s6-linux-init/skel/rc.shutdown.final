@@ -1,0 +1,4 @@
+#!/bin/sh
+# Right before the machine is rebooted or powered off, at the very end of the
+# shutdown sequence. Deliberately empty: rc.shutdown has done everything.
+exec true

@@ -1,0 +1,21 @@
+#!/bin/sh
+# udev only requests a restart; s6 remains the sole gpsd lifecycle owner.
+# -t only signals the existing process; it never requests a down service up.
+if [ "${1:-}" = changed ]; then
+    if [ -p /run/service/gpsd/supervise/control ]; then
+        exec /usr/bin/s6-svc -t /run/service/gpsd
+    fi
+    # Coldplug can precede s6-rc-init. The normal run path handles that race.
+    exit 0
+fi
+
+# The modem enumerates asynchronously and is intentionally absent while powered
+# down. Wait without respawning gpsd or filling its log with device-open errors.
+if [ ! -c /dev/simtech_gps ]; then
+    echo 'INFO gpsd: waiting for SIM7100 NMEA device' >&2
+    while [ ! -c /dev/simtech_gps ]; do sleep 1; done
+fi
+echo 'INFO gpsd: NMEA device available; starting receiver' >&2
+# Foreground, always read the receiver, and keep the existing local control
+# socket/TCP protocol. exec preserves signal and exit-status supervision.
+exec /usr/sbin/gpsd -N -n -F /run/gpsd.sock /dev/simtech_gps

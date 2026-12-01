@@ -1,0 +1,11 @@
+#!/usr/bin/execlineb -P
+# The vehicle service — one longrun owning the state machine, the GPIO/LED
+# actions and the usb0 gate. Restart policy is s6-supervise's default (restart
+# with a backoff); a service that keeps dying must not be silently dropped.
+# Limits come from the shared run wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-vehicle }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-vehicle }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-vehicle --cpu-weight 100 --memory-max 16M --
+  /usr/bin/scootie-vehicle --socket /run/scootie/bus.sock --log-level info --notify-ready

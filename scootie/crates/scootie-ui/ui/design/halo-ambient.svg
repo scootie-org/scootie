@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480">
+  <!-- Measured final-board ellipse: centre (-275,220), axes450×580,
+       intensity5.11*(1-radius)^2.1. Stops converted from source ICC to sRGB. -->
+  <defs><radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(-275 220) scale(450 580)">
+    <stop offset="0.6" stop-color="#00c165"/>
+    <stop offset="0.625" stop-color="#00a958"/>
+    <stop offset="0.65" stop-color="#00924c"/>
+    <stop offset="0.675" stop-color="#007d41"/>
+    <stop offset="0.7" stop-color="#036a37"/>
+    <stop offset="0.725" stop-color="#08582e"/>
+    <stop offset="0.75" stop-color="#094826"/>
+    <stop offset="0.775" stop-color="#093a1e"/>
+    <stop offset="0.8" stop-color="#082d18"/>
+    <stop offset="0.825" stop-color="#072311"/>
+    <stop offset="0.85" stop-color="#07180d"/>
+    <stop offset="0.875" stop-color="#041109"/>
+    <stop offset="0.9" stop-color="#030a06"/>
+    <stop offset="0.925" stop-color="#010603"/>
+    <stop offset="0.95" stop-color="#010201"/>
+    <stop offset="0.975" stop-color="#000100"/>
+    <stop offset="1" stop-color="#000000"/>
+  </radialGradient></defs>
+  <rect width="480" height="480" fill="url(#halo)"/>
+</svg>

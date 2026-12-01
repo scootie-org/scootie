@@ -1,0 +1,16 @@
+# Configure usb0 on appearance rather than blocking at boot.
+#
+# The boot step (`scootie-netcfg`) applies this config when usb0 is already there;
+# this rule is the other half: when the MDB's gadget brings the interface up
+# after the UI has started, the same idempotent apply runs here. Directly, no
+# shell: udev's RUN+= takes the binary and its argument.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/usr/bin/scootie-link netcfg-iface"
+# A gadget re-bind can preserve the netdev and emit only `bind`, so `add` alone
+# misses it. `bind` is the kernel's "this driver is now attached" event: the
+# addresses have to be put back after every session, not only at boot.
+ACTION=="bind", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/usr/bin/scootie-link netcfg-iface"
+# `change` is deliberately not matched: address/link churn raises it, and this
+# rule itself changes the interface (link up, addr replace, route replace), so
+# matching it would restart the handler on its own output. `addr replace` being
+# idempotent is not a loop guard — it prevents duplicate state, not duplicate
+# events.

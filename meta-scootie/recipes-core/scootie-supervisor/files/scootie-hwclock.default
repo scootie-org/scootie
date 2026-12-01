@@ -1,0 +1,3 @@
+# Where the clock stamp lives: on the small early persistence store, so it
+# survives reboot and OTA. Read by /usr/bin/scootie-hwclock.
+SCOOTIE_HWCLOCK_STAMP="/data/scootie/hwclock"

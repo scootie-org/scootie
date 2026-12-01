@@ -1,0 +1,76 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] headless: adapt the backend to the pre-ES3 MapLibre Native API
+
+The recipe pins `vendor/maplibre-native` to `b50faeb9` (upstream's `opengl-2`
+head, GLSL ES 1.00) so the map runs on the DBC's GLES2-only GC880. That branch
+is a *backport* line, so its C++ API is older than the one the current
+`maplibre-native-slint` backend is written against, and the backend does not
+compile unmodified against it:
+
+    cpp/src/slint_maplibre_headless.hpp:111: error:
+      'void SlintMapLibre::onDidFinishRenderingFrame(const mbgl::MapObserver::RenderFrameStatus&)'
+      marked 'override', but does not override
+    cpp/src/slint_maplibre_headless.cpp:38: error:
+      no matching function for call to 'mbgl::Scheduler::GetCurrent(bool)'
+    cpp/src/slint_maplibre_headless.cpp:439: (same)
+
+At `b50faeb9` the two APIs are:
+
+    include/mbgl/map/map_observer.hpp:54   virtual void onDidFinishRenderingFrame(RenderFrameStatus) {}
+    include/mbgl/actor/scheduler.hpp:68    static Scheduler* GetCurrent();
+
+i.e. the observer takes `RenderFrameStatus` **by value** (not `const&`), and
+`Scheduler::GetCurrent` takes **no** argument (the later `bool` parameter does
+not exist yet). Both changes below are mechanical and keep the behaviour
+identical; nothing else in the backend uses the newer API.
+
+This is a direct consequence of the GLES2 pin (`20a30e41`, the pre-ES3
+mainline parent, is older still and would also require these adaptations).
+
+Upstream-Status: Inappropriate [downstream pin]
+---
+ cpp/src/slint_maplibre_headless.hpp | 2 +-
+ cpp/src/slint_maplibre_headless.cpp | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/cpp/src/slint_maplibre_headless.hpp b/cpp/src/slint_maplibre_headless.hpp
+--- a/cpp/src/slint_maplibre_headless.hpp
++++ b/cpp/src/slint_maplibre_headless.hpp
+@@ -109,6 +109,6 @@
+     void onCameraDidChange(CameraChangeMode) override;
+     void onSourceChanged(mbgl::style::Source&) override;
+-    void onDidFinishRenderingFrame(const RenderFrameStatus&) override;
++    void onDidFinishRenderingFrame(RenderFrameStatus) override;
+ 
+ private:
+     // Declaration order matters for destruction order (bottom-up).
+diff --git a/cpp/src/slint_maplibre_headless.cpp b/cpp/src/slint_maplibre_headless.cpp
+--- a/cpp/src/slint_maplibre_headless.cpp
++++ b/cpp/src/slint_maplibre_headless.cpp
+@@ -35,7 +35,7 @@
+     if (auto existing = weak_run_loop.lock()) {
+         return existing;
+     }
+-    if (mbgl::Scheduler::GetCurrent(false)) {
++    if (mbgl::Scheduler::GetCurrent()) {
+         return nullptr;
+     }
+ 
+@@ -217,7 +217,7 @@
+     arm_forced_repaint_ms(100);
+ }
+ 
+-void SlintMapLibre::onDidFinishRenderingFrame(const RenderFrameStatus& status) {
++void SlintMapLibre::onDidFinishRenderingFrame(RenderFrameStatus status) {
+     if (status.needsRepaint) {
+         request_repaint();
+         arm_forced_repaint_ms(100);
+@@ -436,7 +436,7 @@
+ 
+     // Pump whichever RunLoop this thread has, not just one we own: when
+     // several maps share a thread only the first of them owns it.
+-    if (mbgl::Scheduler::GetCurrent(false)) {
++    if (mbgl::Scheduler::GetCurrent()) {
+         mbgl::util::RunLoop::Get()->runOnce();
+     } else {
+         // Not initialized yet; nothing to pump.

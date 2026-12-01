@@ -1,0 +1,191 @@
+//! `scootie-map` — the Rust face of the `maplibre-native-slint` C++ backend.
+//!
+//! A thin FFI boundary to MapLibre Native's supported C++ headless backend.
+//! Live views keep a [`Renderer`] on one worker thread, retaining its GL
+//! context, run loop, loaded style and tile cache across camera updates.
+//! [`render`] uses the same implementation for one-shot captures.
+//!
+//! Rendering returns an RGBA8 buffer for Slint to display. Initial/style loads
+//! and explicitly settled frames wait for native tile readiness off the UI
+//! thread; warm camera frames render immediately without rebuilding the map.
+//!
+//! When the backend has not been built (see `build.rs`), the crate compiles to
+//! the `MapError::Unavailable` variant and never touches the FFI. That variant
+//! — and its text — **exist only in that build**: a binary with the real
+//! backend linked cannot report "backend not built", and carries no string
+//! saying so.
+
+#[cfg(not(scootie_map_unavailable))]
+use std::ffi::CString;
+
+pub mod style;
+
+/// The camera for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub lat: f64,
+    pub lon: f64,
+    pub zoom: f64,
+    /// Degrees; 55–60 for the 3-D dashboard view, 0 for route overview / 2-D.
+    pub pitch: f64,
+    pub bearing: f64,
+    /// Screen px the vehicle coordinate sits **below** the viewport centre
+    /// (60 in the circular 3-D dashboard, 0 in 2-D/overview).
+    pub offset_y: f64,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        // Berlin Alexanderplatz — default fallback location when no GPS fix is available.
+        Camera {
+            lat: 52.520008,
+            lon: 13.404954,
+            zoom: 17.0,
+            pitch: tilt_for_zoom(17.0),
+            bearing: 0.0,
+            offset_y: 60.0,
+        }
+    }
+}
+
+/// The dashboard's dynamic zoom range and corresponding perspective tilt.
+pub const ZOOM_MAX: f64 = 17.5;
+pub const ZOOM_DEFAULT: f64 = 17.0;
+
+/// A stronger perspective at normal/far zoom, flattening slightly near a turn.
+/// The native engine supports 80°; the dashboard uses 60°, easing to 55° near turns.
+pub fn tilt_for_zoom(zoom: f64) -> f64 {
+    let p = ((zoom - ZOOM_DEFAULT) / (ZOOM_MAX - ZOOM_DEFAULT)).clamp(0.0, 1.0);
+    60.0 - 5.0 * p
+}
+
+/// One rendered map frame: straight (non-premultiplied) RGBA8, row-major.
+#[derive(Clone, Debug)]
+pub struct MapFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum MapError {
+    /// The C++ shim was not built into this binary (`build.rs` degraded). Only
+    /// compiled in that build, so a real-backend binary carries neither the
+    /// variant nor its message.
+    #[cfg(scootie_map_unavailable)]
+    Unavailable,
+    /// The style never loaded within the wait window.
+    StyleTimeout,
+    /// The frame came back the wrong size / without an RGBA8 buffer.
+    BadFrame,
+    /// The shim received bad arguments / a too-small buffer.
+    BadArgs(i32),
+}
+
+impl std::fmt::Display for MapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(scootie_map_unavailable)]
+            MapError::Unavailable => write!(
+                f,
+                "scootie-map: maplibre-native-slint backend not built (see crates/scootie-map/build.rs)"
+            ),
+            MapError::StyleTimeout => write!(f, "scootie-map: style did not load"),
+            MapError::BadFrame => write!(f, "scootie-map: no RGBA8 frame"),
+            MapError::BadArgs(c) => write!(f, "scootie-map: shim rejected the call ({c})"),
+        }
+    }
+}
+
+impl std::error::Error for MapError {}
+
+#[cfg(not(scootie_map_unavailable))]
+extern "C" {
+    fn scootie_map_create(width: i32, height: i32) -> *mut std::ffi::c_void;
+    fn scootie_map_destroy(renderer: *mut std::ffi::c_void);
+    fn scootie_map_render_frame(
+        renderer: *mut std::ffi::c_void,
+        style_url: *const std::os::raw::c_char,
+        lat: f64, lon: f64, zoom: f64, pitch: f64, bearing: f64, offset_y: f64,
+        settle_ms: i32, out: *mut u8, out_cap: i32,
+    ) -> i32;
+}
+
+/// True when the real backend is linked (not the degrade stub).
+pub const fn available() -> bool {
+    !cfg!(scootie_map_unavailable)
+}
+
+/// A persistent renderer. Create, render and drop it on the same worker thread;
+/// MapLibre's GL context and run loop are thread-bound. Reuse avoids reloading
+/// the style and cached tiles on every GPS update.
+pub struct Renderer {
+    #[cfg(not(scootie_map_unavailable))]
+    native: std::ptr::NonNull<std::ffi::c_void>,
+    #[cfg(not(scootie_map_unavailable))]
+    width: u32,
+    #[cfg(not(scootie_map_unavailable))]
+    height: u32,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Renderer {
+    pub fn new(width: u32, height: u32) -> Result<Self, MapError> {
+        let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
+        if width == 0 || height == 0 || bytes.is_none_or(|n| n > i32::MAX as u32) {
+            return Err(MapError::BadArgs(-1));
+        }
+        #[cfg(scootie_map_unavailable)]
+        { Err(MapError::Unavailable) }
+        #[cfg(not(scootie_map_unavailable))]
+        {
+            let native = std::ptr::NonNull::new(unsafe { scootie_map_create(width as i32, height as i32) })
+                .ok_or(MapError::BadFrame)?;
+            Ok(Self { native, width, height, _thread_bound: std::marker::PhantomData })
+        }
+    }
+
+    /// Camera updates reuse the existing context. A changed style URL loads
+    /// its tiles before returning; warm updates normally use `settle_ms = 0`.
+    /// A nonzero settle value also waits for all tiles, useful on the final
+    /// camera frame before the worker goes idle.
+    pub fn render(&mut self, style_url: &str, camera: Camera, settle_ms: u32) -> Result<MapFrame, MapError> {
+        #[cfg(scootie_map_unavailable)]
+        {
+            let _ = (style_url, camera, settle_ms);
+            Err(MapError::Unavailable)
+        }
+        #[cfg(not(scootie_map_unavailable))]
+        {
+            let c_url = CString::new(style_url).map_err(|_| MapError::BadArgs(-1))?;
+            let mut rgba = vec![0; self.width as usize * self.height as usize * 4];
+            let n = unsafe {
+                scootie_map_render_frame(self.native.as_ptr(), c_url.as_ptr(),
+                    camera.lat, camera.lon, camera.zoom, camera.pitch, camera.bearing, camera.offset_y,
+                    settle_ms.min(i32::MAX as u32) as i32, rgba.as_mut_ptr(), rgba.len() as i32)
+            };
+            match n {
+                n if n == rgba.len() as i32 => Ok(MapFrame { width: self.width, height: self.height, rgba }),
+                -2 => Err(MapError::StyleTimeout),
+                -3 => Err(MapError::BadFrame),
+                other => Err(MapError::BadArgs(other)),
+            }
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        #[cfg(not(scootie_map_unavailable))]
+        unsafe { scootie_map_destroy(self.native.as_ptr()) };
+    }
+}
+
+/// Render one settled frame for a capture. Live views retain a [`Renderer`].
+pub fn render(style_url: &str, camera: Camera, width: u32, height: u32, settle_ms: u32) -> Result<MapFrame, MapError> {
+    Renderer::new(width, height)?.render(style_url, camera, settle_ms)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/lib_renderer_tests.rs"]
+mod renderer_tests;

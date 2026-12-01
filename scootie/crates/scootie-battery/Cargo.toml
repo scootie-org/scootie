@@ -1,0 +1,22 @@
+[package]
+name = "scootie-battery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-battery — NFC battery pack monitoring and power control service on the typed bus"
+
+[lib]
+name = "scootie_battery"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-battery"
+path = "src/bin/scootie-battery.rs"
+
+[dependencies]
+scootie-bus = { workspace = true }
+scootie-pn7150 = { path = "../scootie-pn7150" }
+log = { workspace = true }
+scootie-log = { workspace = true }
+# `libc` for the SIGTERM/SIGINT handler the s6 supervisor's stop sends.
+libc.workspace = true

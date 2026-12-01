@@ -1,0 +1,4 @@
+#!/usr/bin/execlineb -P
+# chronyd standalone (§7.3 time row) — no timesyncd, no D-Bus. The clock is
+# seeded from the on-disk stamp by scootie-early, then corrected here.
+exec /usr/sbin/chronyd -d -f /etc/chrony.conf

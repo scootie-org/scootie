@@ -1,0 +1,168 @@
+// The dashboard shell: one window, one design language.
+// Cluster, navigation and the menu share one moving set of dial readouts.
+// Lock and shutdown replace them immediately. The cluster is the first frame;
+// there is no boot surface.
+//
+// `screen` is the service's Screen: 1 cluster, 2 menu, 3 lock, 4 shutdown,
+// 5 about, 6 system-info, 7 debug, 8 map, plus the state-driven surfaces
+// 9 maintenance, 10 version, 11 hibernation, 12 auto-lock.
+
+// Bundled dashboard typefaces, embedded so rendering does not depend on system
+// font installation.
+import "../assets/fonts/Roboto-Regular.ttf";
+import "../assets/fonts/Roboto-Medium.ttf";
+import "../assets/fonts/Roboto-Bold.ttf";
+// Bundled Material Symbols icon font for glyph tiles.
+import "../assets/fonts/MaterialSymbolsOutlined-Filled.ttf";
+
+import { Theme } from "theme.slint";
+import { DesignCluster, DesignChrome } from "design/cluster.slint";
+import { Menu, MenuScreen } from "menu.slint";
+import { LockScreen } from "lock.slint";
+import { AboutScreen } from "about.slint";
+import { SystemInfoScreen } from "system_info.slint";
+import { DebugScreen } from "debug.slint";
+import { ShortcutMenuOverlay } from "shortcut_menu.slint";
+import { NotificationDock } from "notification.slint";
+import { MapScreen } from "map.slint";
+import { MaintenanceScreen, VersionOverlay, AutoLockCountdownOverlay, HibernationOverlay } from "overlays.slint";
+import {
+    FaultsScreen, NavSetupScreen, AddressSelectionScreen, UpdateChannelScreen,
+    KeycardEnrollScreen, HopOnInfoScreen, HopOnLearnOverlay,
+    ServiceModeOverlay, BlinkerOverlay, BluetoothPinOverlay, DebugOverlay,
+    MotionDebugScreen,
+} from "screens4.slint";
+
+// Re-exported so the globals are part of the compiled API and reachable from
+// Rust (`ui.global::<Theme>()`, `ui.global::<Cluster>()`).
+export { Theme } from "theme.slint";
+export { DesignState } from "design/cluster.slint";
+export { Cluster } from "cluster.slint";
+export { Menu, MenuItem } from "menu.slint";
+export { About } from "about.slint";
+export { SystemInfo } from "system_info.slint";
+export { DebugInfo } from "debug.slint";
+export { ShortcutMenu } from "shortcut_menu.slint";
+export { Map } from "map.slint";
+export { Maintenance, VersionInfo, AutoLock, Hibernation } from "overlays.slint";
+export { S4 } from "screens4.slint";
+
+export component Dashboard inherits Window {
+    title: "Scootie dashboard";
+    callback telemetry-ready();
+    callback input-ready();
+
+    width: 480px;
+    height: 480px;
+    background: Theme.bg;
+
+    // `main.cpp` sets the application default font to Roboto; without this the
+    // software renderer's font fallback picked a different face for texts that
+    // name no family (the 700-weight hibernation title ended up taking its
+    // *space* glyph from the 1 em-wide Material Symbols space).
+    default-font-family: "Roboto";
+
+    in property <int> screen: 1;
+
+    // The shortcut menu overlay sits above whatever screen is showing; the
+    // driver raises it and picks the highlighted action.
+    in property <bool> shortcut-visible: false;
+
+    // The attention/notification dock (`UnifiedAttentionDock.qml`): one card at
+    // the top of the cluster screen, seeded here so the parity harness can
+    // render the simulated severities (`NotificationService::simulate*`).
+    in property <bool> notification-visible: false;
+    in property <string> notification-title: "";
+    in property <string> notification-body: "";
+    in property <int> notification-priority: 4;
+    in property <string> notification-kind: "info";
+
+    // `Theme.dark` and the `Cluster` fields are set from Rust
+    // (`Theme`/`Cluster` singletons): the theme comes from `dashboard.theme`,
+    // the cluster fields from the bus (see `service.rs`).
+
+    // The same designer dial is used by the live app and capture harness.
+    DesignCluster {
+        shared-chrome: true;
+        visible: root.screen == 1 || root.screen == 27 || (root.screen == 2 && Menu.background-screen != 8);
+    }
+
+    LockScreen { visible: root.screen == 3; }
+
+    // Shutdown (BOT-04): the panel is blacked out; this is what stays on screen
+    // until the vehicle cuts the rail.
+    Rectangle { visible: root.screen == 4; background: #000000; }
+
+    // The read-only screens reached from the menu / gestures.
+    AboutScreen { visible: root.screen == 5; }
+    SystemInfoScreen { visible: root.screen == 6; }
+    DebugScreen { visible: root.screen == 7; }
+
+    // The map screen. Its surface is a MapLibre frame handed in through the
+    // `Map` global (see `mapstate.rs` / `scootie-map`).
+    MapScreen {
+        shared-chrome: true;
+        visible: root.screen == 8 || (root.screen == 2 && Menu.background-screen == 8);
+    }
+
+    // State-driven overlays and the maintenance screen. In the app they appear
+    // from vehicle state, not navigation; each has a screen id for direct capture.
+    MaintenanceScreen { visible: root.screen == 9; }
+    VersionOverlay { visible: root.screen == 10; }
+    HibernationOverlay { visible: root.screen == 11; }
+    AutoLockCountdownOverlay { visible: root.screen == 12; }
+
+    // Secondary content screens, reached from the menu and handlebar gestures.
+    FaultsScreen { visible: root.screen == 13; }
+    NavSetupScreen { visible: root.screen == 14; }
+    AddressSelectionScreen { visible: root.screen == 15; }
+    UpdateChannelScreen { visible: root.screen == 16; }
+    KeycardEnrollScreen { visible: root.screen == 18; }
+    HopOnInfoScreen { visible: root.screen == 19; }
+
+    // Batch-4 overlays. Each draws the cluster behind it (Main.qml stacks them
+    // over whichever screen is showing) and the overlay chrome on top.
+    HopOnLearnOverlay { visible: root.screen == 20; }
+    ServiceModeOverlay { visible: root.screen == 21; }
+    BlinkerOverlay { visible: root.screen == 22; }
+    BluetoothPinOverlay { visible: root.screen == 24; }
+    DebugOverlay { visible: root.screen == 26; }
+    MotionDebugScreen { visible: root.screen == 23; }
+
+    MenuScreen {
+        shared-chrome: true;
+        shown: root.screen == 2;
+        fade-close: root.screen == 1 || root.screen == 8;
+    }
+
+    // One instance changes geometry between main views. Its visibility is
+    // immediate so a lock, shutdown or maintenance screen always takes over.
+    DesignChrome {
+        visible: root.screen == 1 || root.screen == 2 || root.screen == 8 || root.screen == 27;
+        mode: root.screen == 2 ? 2 : root.screen == 8 ? 1 : 0;
+        menu-root: Menu.parent-title == "";
+        menu-index: Menu.selected;
+        menu-count: Menu.items.length;
+        animate: Menu.animate;
+    }
+
+    // The shortcut menu overlay floats above whichever screen is showing.
+    ShortcutMenuOverlay {
+        visible: root.shortcut-visible;
+        view-is-cluster: root.screen != 8;
+    }
+
+    // The attention dock sits on the cluster screen at y=40 (`ClusterScreen.qml:81`,
+    // `z: 20`), above the dial and below the top status bar.
+    NotificationDock {
+        visible: root.screen == 1 && root.notification-visible;
+        x: 0;
+        y: 40px;
+        width: parent.width;
+        shown: root.notification-visible;
+        title: root.notification-title;
+        body: root.notification-body;
+        priority: root.notification-priority;
+        kind: root.notification-kind;
+    }
+}

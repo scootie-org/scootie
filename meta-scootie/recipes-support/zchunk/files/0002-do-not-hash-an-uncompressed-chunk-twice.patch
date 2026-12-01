@@ -1,0 +1,74 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] do not hash an uncompressed chunk twice
+
+With `has_uncompressed_source` set (SWUpdate's delta handler and `zck -u` both
+set it) zchunk feeds every chunk through two hash contexts: `work_index_hash`
+over the stored bytes and `work_index_hash_uncomp` over the source bytes. When
+the file is stored uncompressed those are the same bytes, so the second pass is
+pure cost for an identical result: `digest_uncompressed` gets the value the
+chunk digest already has.
+
+That pass is the largest part of indexing a slot on the scootie MDB, where
+SWUpdate hashes the 256 MiB source before a delta install and `sourceindex`
+does the same at idle: measured 50 s of user CPU for one 256 MiB slot scanned
+with `--compression-format=none`, against ~6 s of read. Skipping it halves that.
+
+The emitted header is unchanged - same digests, same table layout - verified by
+comparing every chunk digest of a run before and after the change on a 256 MiB
+image.
+
+Upstream-Status: Pending
+
+---
+diff --git a/src/lib/comp/comp.c b/src/lib/comp/comp.c
+index 5fbc02f..1f3430a 100644
+--- a/src/lib/comp/comp.c
++++ b/src/lib/comp/comp.c
+@@ -175,7 +175,16 @@ static ssize_t comp_write(zckCtx *zck, const char *src, const size_t src_size) {
+         free(dst);
+         return -1;
+     }
+-    if(zck->has_uncompressed_source && !hash_update(zck, &(zck->work_index_hash_uncomp), src, src_size))
++    /*
++     * With no compression the stored chunk *is* the source bytes, so
++     * `work_index_hash` (fed below with `dst`, which is that same data) already
++     * describes them: hashing them again for the uncompressed-digest table
++     * doubles the CPU cost of indexing a slot for an identical result. SWUpdate's
++     * delta handler indexes a 256 MiB source on every install; on the scootie MDB
++     * this pass alone is ~25 s.
++     */
++    if(zck->has_uncompressed_source && zck->comp.type != ZCK_COMP_NONE &&
++       !hash_update(zck, &(zck->work_index_hash_uncomp), src, src_size))
+         return -1;
+     free(dst);
+     return src_size;
+diff --git a/src/lib/index/index_create.c b/src/lib/index/index_create.c
+index 200f457..fb7c0e9 100644
+--- a/src/lib/index/index_create.c
++++ b/src/lib/index/index_create.c
+@@ -229,6 +229,17 @@ bool index_finish_chunk(zckCtx *zck) {
+                             zck_hash_name_from_type(zck->index.hash_type));
+             return false;
+         }
++        if(zck->has_uncompressed_source && zck->comp.type == ZCK_COMP_NONE) {
++            /* Uncompressed chunks: the two digests cover the same bytes and the
++             * uncompressed pass was skipped (see comp_write). */
++            digest_uncompressed = zmalloc(zck->chunk_hash_type.digest_size);
++            if (!digest_uncompressed) {
++                free(digest);
++                zck_log(ZCK_LOG_ERROR, "OOM in %s", __func__);
++                return false;
++            }
++            memcpy(digest_uncompressed, digest, zck->chunk_hash_type.digest_size);
++        } else {
+         digest_uncompressed = hash_finalize(zck, &(zck->work_index_hash_uncomp));
+         if(digest_uncompressed == NULL) {
+             set_fatal_error(zck, "Unable to calculate %s checksum for new chunk",
+@@ -236,6 +247,7 @@ bool index_finish_chunk(zckCtx *zck) {
+             free(digest);
+             return false;
+         }
++        }
+     } else {
+         digest = zmalloc(zck->chunk_hash_type.digest_size);
+         digest_uncompressed = zmalloc(zck->chunk_hash_type.digest_size);

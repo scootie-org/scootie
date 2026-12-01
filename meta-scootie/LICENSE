@@ -1,0 +1,13 @@
+The `meta-scootie` layer metadata and first-party Scootie recipes are licensed
+under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International Public License (CC-BY-NC-SA-4.0).
+
+The full license text is available in:
+- `files/common-licenses/CC-BY-NC-SA-4.0` (within this layer)
+- `../LICENSE` (at the repository root)
+
+Third-party recipes, patches, and upstream components packaged by this layer
+retain their respective upstream licenses (including `GPL-2.0-only`,
+`GPL-2.0-or-later`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`,
+`Proprietary`, and `CLOSED`), as declared in each individual recipe (`.bb`
+file).

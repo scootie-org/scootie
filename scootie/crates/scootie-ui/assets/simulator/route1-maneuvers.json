@@ -1,0 +1,94 @@
+{
+  "source": "Berlin sample route; Valhalla maneuver indices refer to scootie-map/assets/routes/route1.geojson",
+  "maneuvers": [
+    {
+      "type": 2,
+      "instruction": "Auf Schillerstraße Richtung Westen fahren.",
+      "street_names": [
+        "Schillerstraße"
+      ],
+      "begin_shape_index": 0
+    },
+    {
+      "type": 10,
+      "instruction": "Rechts auf Rückertstraße abbiegen.",
+      "street_names": [
+        "Rückertstraße"
+      ],
+      "begin_shape_index": 8
+    },
+    {
+      "type": 10,
+      "instruction": "Rechts auf Bismarckstraße/B 2/B 5 abbiegen.",
+      "street_names": [
+        "Bismarckstraße",
+        "B 2",
+        "B 5"
+      ],
+      "begin_shape_index": 14
+    },
+    {
+      "type": 26,
+      "instruction": "Auf Ernst-Reuter-Platz fahren und die 2. Ausfahrt in Richtung B 2/B 5/Mitte/Tiergarten nehmen.",
+      "street_names": [
+        "Ernst-Reuter-Platz"
+      ],
+      "begin_shape_index": 85
+    },
+    {
+      "type": 27,
+      "instruction": "Aus dem Kreisverkehr in Richtung B 2/B 5/Mitte/Tiergarten ausfahren.",
+      "street_names": [
+        "Straße des 17. Juni",
+        "B 2",
+        "B 5"
+      ],
+      "begin_shape_index": 106
+    },
+    {
+      "type": 26,
+      "instruction": "Auf Großer Stern fahren und die 3. Ausfahrt in Richtung Schloß Bellevue nehmen.",
+      "street_names": [
+        "Großer Stern"
+      ],
+      "begin_shape_index": 179
+    },
+    {
+      "type": 27,
+      "instruction": "Aus dem Kreisverkehr in Richtung Schloß Bellevue ausfahren.",
+      "street_names": [
+        "Spreeweg"
+      ],
+      "begin_shape_index": 209
+    },
+    {
+      "type": 10,
+      "instruction": "Rechts auf Alt-Moabit abbiegen.",
+      "street_names": [
+        "Alt-Moabit"
+      ],
+      "begin_shape_index": 280
+    },
+    {
+      "type": 24,
+      "instruction": "Links halten auf Invalidenstraße.",
+      "street_names": [
+        "Invalidenstraße"
+      ],
+      "begin_shape_index": 288
+    },
+    {
+      "type": 13,
+      "instruction": "In Richtung A 100 eine Kehrtwende nach links machen.",
+      "street_names": [
+        "Invalidenstraße"
+      ],
+      "begin_shape_index": 333
+    },
+    {
+      "type": 5,
+      "instruction": "Ziel befindet sich auf der rechten Seite.",
+      "begin_shape_index": 340
+    }
+  ]
+}

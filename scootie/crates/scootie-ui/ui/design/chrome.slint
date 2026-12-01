@@ -1,0 +1,529 @@
+// Shared automotive chrome primitives unifying secondary screens and overlays
+// with the bespoke riding cluster (`design/cluster.slint` + `menu.slint`).
+
+import { DesignTokens as T } from "tokens.slint";
+import "../../assets/fonts/Roboto-Light.ttf";
+import "../../assets/fonts/Roboto-Regular.ttf";
+import "../../assets/fonts/Roboto-Medium.ttf";
+import "../../assets/fonts/Roboto-Bold.ttf";
+import "../../assets/fonts/MaterialSymbolsOutlined-Filled.ttf";
+
+// ----------------------------------------------------------------- brake footer
+
+// Identical bottom brake-lever control bar used across secondary screens and
+// overlays (`y: 424px`, `height: 56px` on the 480x480 panel), matching
+// `menu.slint`'s sleek inset hairline and left/right alignment.
+export component BrakeFooter inherits Rectangle {
+    in property <string> left-tap: "";
+    in property <string> left-hold: "";
+    in property <string> right-tap: "";
+    in property <string> right-hold: "";
+    in property <string> center-hint: "";
+    in property <bool> force-dark: false;
+
+    private property <color> surface-bg: force-dark ? #000000 : T.background;
+    private property <color> rule-ink: force-dark ? #232B35 : T.divider;
+    private property <color> primary-ink: force-dark ? #FFFFFF : T.text-primary;
+    private property <color> secondary-ink: force-dark ? #A9ADB2 : T.text-secondary;
+    private property <color> muted-ink: force-dark ? #78828E : T.text-muted;
+
+    private property <string> left-primary:
+        left-tap != "" ? ("L · TAP  " + left-tap)
+        : left-hold != "" ? ("L · HOLD  " + left-hold)
+        : "";
+    private property <string> left-secondary:
+        (left-tap != "" && left-hold != "") ? ("HOLD  " + left-hold)
+        : center-hint;
+    private property <string> right-primary:
+        right-tap != "" ? (right-tap + "  TAP · R")
+        : right-hold != "" ? (right-hold + "  HOLD · R")
+        : "";
+    private property <string> right-secondary:
+        (right-tap != "" && right-hold != "") ? ("HOLD  " + right-hold)
+        : "BRAKE CONTROLS";
+
+    width: 480px;
+    height: 56px;
+    background: root.surface-bg;
+
+    Rectangle {
+        x: 18px;
+        y: 0px;
+        width: parent.width - 36px;
+        height: 1px;
+        background: root.rule-ink;
+    }
+
+    Text {
+        visible: root.left-primary != "";
+        x: 20px;
+        y: 5px;
+        width: 220px;
+        height: 24px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        text: root.left-primary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 15px;
+        color: root.left-tap != "" ? root.secondary-ink : root.secondary-ink;
+        overflow: elide;
+    }
+
+    Text {
+        visible: root.right-primary != "";
+        x: parent.width - 240px;
+        y: 5px;
+        width: 220px;
+        height: 24px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.right-primary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 15px;
+        color: root.primary-ink;
+        overflow: elide;
+    }
+
+    Text {
+        visible: root.left-secondary != "";
+        x: 20px;
+        y: 29px;
+        width: 260px;
+        height: 20px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        text: root.left-secondary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 12px;
+        color: root.muted-ink;
+        overflow: elide;
+    }
+
+    Text {
+        x: parent.width - 180px;
+        y: 29px;
+        width: 160px;
+        height: 20px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.right-secondary;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 10px;
+        letter-spacing: 0.9px;
+        color: root.muted-ink;
+    }
+}
+
+// ----------------------------------------------------------------- status pill
+
+// Semantic capsule badge (`neutral` | `accent` | `ok` | `warn` | `danger`).
+export component StatusPill inherits Rectangle {
+    in property <string> label: "";
+    in property <string> tone: "neutral";
+    in property <bool> show-dot: true;
+
+    private property <color> fg:
+        tone == "ok" ? T.ok
+        : tone == "warn" ? T.warn
+        : tone == "danger" ? T.danger
+        : tone == "accent" ? T.accent-ui
+        : T.text-secondary;
+    private property <color> bg:
+        tone == "ok" ? T.ok-soft
+        : tone == "warn" ? T.warn-soft
+        : tone == "danger" ? T.danger-soft
+        : tone == "accent" ? T.accent-soft
+        : T.panel;
+    private property <color> rim:
+        tone == "ok" ? T.ok-border
+        : tone == "warn" ? T.warn-border
+        : tone == "danger" ? T.danger-border
+        : tone == "accent" ? T.accent-border
+        : T.panel-border;
+
+    height: 24px;
+    width: pill-row.preferred-width + 18px;
+    border-radius: 12px;
+    background: root.bg;
+    border-width: 1px;
+    border-color: root.rim;
+
+    pill-row := HorizontalLayout {
+        x: 9px;
+        y: 0px;
+        height: parent.height;
+        width: self.preferred-width;
+        spacing: 6px;
+        alignment: center;
+
+        if root.show-dot: Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.fg;
+        }
+
+        Text {
+            vertical-alignment: center;
+            text: root.label;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 11px;
+            letter-spacing: 0.9px;
+            color: root.fg;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ design card
+
+// Translucent/graphite automotive surface card with a crisp 1px hairline ring.
+export component DesignCard inherits Rectangle {
+    in property <bool> elevated: false;
+    in property <color> rim: T.panel-border;
+    border-radius: 14px;
+    background: elevated ? T.panel-elevated : T.panel;
+    border-width: 1px;
+    border-color: root.rim;
+}
+
+// ------------------------------------------------------------------- design row
+
+// Tabular key-value row for grouped cards.
+export component DesignRow inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <color> value-color: T.text-primary;
+    in property <bool> divider: true;
+    in property <length> pad-x: 14px;
+
+    height: 30px;
+    width: 100%;
+    background: transparent;
+
+    Text {
+        x: root.pad-x;
+        y: 0px;
+        width: max(0px, parent.width - 2 * root.pad-x - val-text.preferred-width - 10px);
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+        text: root.label;
+        font-family: "Roboto";
+        font-weight: 400;
+        font-size: 14px;
+        color: T.text-secondary;
+        overflow: elide;
+    }
+
+    val-text := Text {
+        x: parent.width - root.pad-x - self.preferred-width;
+        y: 0px;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        text: root.value;
+        font-family: "Roboto Medium";
+        font-weight: 500;
+        font-size: 14px;
+        color: root.value-color;
+    }
+
+    Rectangle {
+        visible: root.divider;
+        x: root.pad-x;
+        y: parent.height - 1px;
+        width: parent.width - 2 * root.pad-x;
+        height: 1px;
+        background: T.divider;
+    }
+}
+
+// -------------------------------------------------------- circular progress ring
+
+// Concentric automotive circular gauge ring matching the cluster dial's stroke
+// language (`Path` arc swept clockwise from 12 o'clock + outer 1px hairline).
+export component CircularProgressRing inherits Rectangle {
+    in property <length> ring-size: 148px;
+    /// Normalized 0..1 fill fraction.
+    in property <float> progress: 1.0;
+    in property <color> arc-color: T.accent-ui;
+    in property <color> track-color: T.panel-border;
+    in property <color> hairline-color: T.divider;
+    in property <length> stroke-w: 4px;
+    in property <bool> show-inner-plate: true;
+
+    private property <float> s: ring-size / 1px;
+    private property <float> c: s / 2;
+    private property <float> r: c - 10;
+    private property <float> clamped: clamp(progress, 0.0, 1.0);
+    // Avoid degenerate 360° SVG arc where start == end.
+    private property <float> sweep-deg: clamped >= 0.998 ? 359.5 : clamped * 360.0;
+    private property <angle> start-ang: -90deg;
+    private property <angle> end-ang: start-ang + sweep-deg * 1deg;
+
+    width: ring-size;
+    height: ring-size;
+    background: transparent;
+
+    // Outer concentric 1px hairline ring (signature cluster grammar).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.hairline-color;
+    }
+
+    // Subtle inner circular dial plate.
+    if root.show-inner-plate: Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        border-radius: self.width / 2;
+        background: T.panel;
+        border-width: 1px;
+        border-color: T.panel-border;
+    }
+
+    // Recessed track circle.
+    Rectangle {
+        x: (root.c - root.r) * 1px - root.stroke-w / 2;
+        y: (root.c - root.r) * 1px - root.stroke-w / 2;
+        width: root.r * 2px + root.stroke-w;
+        height: root.r * 2px + root.stroke-w;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: root.stroke-w;
+        border-color: root.track-color;
+    }
+
+    // Active progress arc.
+    Path {
+        visible: root.clamped > 0.004;
+        x: 0px;
+        y: 0px;
+        width: root.ring-size;
+        height: root.ring-size;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.s;
+        viewbox-height: root.s;
+        stroke: root.arc-color;
+        stroke-width: root.stroke-w;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo {
+            x: root.c + root.r * root.start-ang.cos();
+            y: root.c + root.r * root.start-ang.sin();
+        }
+        ArcTo {
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: root.sweep-deg > 180;
+            sweep: true;
+            x: root.c + root.r * root.end-ang.cos();
+            y: root.c + root.r * root.end-ang.sin();
+        }
+    }
+
+    @children
+}
+
+// ------------------------------------------------------------ radial arc spinner
+
+// Smooth 60 fps automotive concentric arc spinner driven by `animation-tick()`.
+// Freezes cleanly at -90° when `active` is false (static captures / off-screen).
+export component RadialArcSpinner inherits Rectangle {
+    in property <bool> active: true;
+    in property <length> ring-size: 132px;
+    in property <color> arc-color: T.accent-ui;
+    in property <color> track-color: T.panel-border;
+    in property <color> hairline-color: T.divider;
+    in property <length> stroke-w: 3.5px;
+    in property <bool> show-inner-plate: true;
+
+    private property <float> s: ring-size / 1px;
+    private property <float> c: s / 2;
+    private property <float> r: c - 10;
+    private property <angle> phase: root.active
+        ? (-90deg + mod(animation-tick() / 1ms, 1400) * (360deg / 1400))
+        : -90deg;
+    private property <angle> tail-phase: root.active
+        ? (90deg + mod(animation-tick() / 1ms, 2800) * (360deg / 2800))
+        : 120deg;
+
+    width: ring-size;
+    height: ring-size;
+    background: transparent;
+
+    // Outer 1px concentric hairline.
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.hairline-color;
+    }
+
+    // Subtle inner plate.
+    if root.show-inner-plate: Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        border-radius: self.width / 2;
+        background: T.panel;
+        border-width: 1px;
+        border-color: T.panel-border;
+    }
+
+    // Track ring.
+    Rectangle {
+        x: (root.c - root.r) * 1px - root.stroke-w / 2;
+        y: (root.c - root.r) * 1px - root.stroke-w / 2;
+        width: root.r * 2px + root.stroke-w;
+        height: root.r * 2px + root.stroke-w;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: root.stroke-w;
+        border-color: root.track-color;
+    }
+
+    // Secondary subtle trailing hairline arc on outer rim.
+    Path {
+        x: 0px;
+        y: 0px;
+        width: root.ring-size;
+        height: root.ring-size;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.s;
+        viewbox-height: root.s;
+        stroke: root.arc-color;
+        opacity: 0.45;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo {
+            x: root.c + (root.c - 2) * root.tail-phase.cos();
+            y: root.c + (root.c - 2) * root.tail-phase.sin();
+        }
+        ArcTo {
+            radius-x: root.c - 2;
+            radius-y: root.c - 2;
+            large-arc: false;
+            sweep: true;
+            x: root.c + (root.c - 2) * (root.tail-phase + 65deg).cos();
+            y: root.c + (root.c - 2) * (root.tail-phase + 65deg).sin();
+        }
+    }
+
+    // Primary rotating 110° automotive arc.
+    Path {
+        x: 0px;
+        y: 0px;
+        width: root.ring-size;
+        height: root.ring-size;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.s;
+        viewbox-height: root.s;
+        stroke: root.arc-color;
+        stroke-width: root.stroke-w;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo {
+            x: root.c + root.r * root.phase.cos();
+            y: root.c + root.r * root.phase.sin();
+        }
+        ArcTo {
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: false;
+            sweep: true;
+            x: root.c + root.r * (root.phase + 115deg).cos();
+            y: root.c + root.r * (root.phase + 115deg).sin();
+        }
+    }
+
+    @children
+}
+
+// ------------------------------------------------------------- radial pulse halo
+
+// Concentric beacon/NFC halo matching the cluster's blue accent ring.
+export component RadialPulseHalo inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> halo-size: 112px;
+    in property <color> accent: T.accent-ui;
+    in property <color> soft-fill: T.accent-soft;
+    in property <color> rim-color: T.accent-border;
+
+    // 0..1 gentle pulse cycle (1.8 s) when active; static 0.35 when idle/capture.
+    private property <float> t: root.active
+        ? mod(animation-tick() / 1ms, 1800) / 1800.0
+        : 0.35;
+    private property <float> pulse: 0.5 - 0.5 * (root.t * 360deg).cos();
+
+    width: halo-size;
+    height: halo-size;
+    background: transparent;
+
+    // Outer breathing hairline ring.
+    Rectangle {
+        private property <length> d: root.halo-size * (0.86 + 0.14 * root.pulse);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: d;
+        height: d;
+        border-radius: d / 2;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.accent;
+        opacity: 0.25 + 0.35 * (1.0 - root.pulse);
+    }
+
+    // Middle concentric accent ring.
+    Rectangle {
+        private property <length> d: root.halo-size * 0.74;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: d;
+        height: d;
+        border-radius: d / 2;
+        background: root.soft-fill;
+        border-width: 1.5px;
+        border-color: root.rim-color;
+    }
+
+    // Inner core disc.
+    Rectangle {
+        private property <length> d: root.halo-size * 0.56;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: d;
+        height: d;
+        border-radius: d / 2;
+        background: T.panel-elevated;
+        border-width: 1.5px;
+        border-color: root.accent;
+    }
+
+    @children
+}

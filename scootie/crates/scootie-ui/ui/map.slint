@@ -1,0 +1,299 @@
+// Navigation is a map inside the designer cluster dial. The cluster owns
+// status, turn signals, speed and battery; this view owns map/navigation data.
+import "../assets/fonts/Roboto-Regular.ttf";
+import "../assets/fonts/Roboto-Light.ttf";
+import "../assets/fonts/Roboto-Bold.ttf";
+import "../assets/fonts/MaterialSymbolsOutlined-Filled.ttf";
+import { DesignCluster, DesignState } from "design/cluster.slint";
+import { DesignTokens as T } from "design/tokens.slint";
+
+export global Map {
+    /// The square MapLibre frame (300×300), rendered by the `scootie-map` shim.
+    in property <image> map-image;
+    in property <bool> map-ready: false;
+    // Empty while loading; only an actual file/renderer failure supplies text.
+    in property <string> load-error: "";
+    in property <float> loading-phase: 0;
+    in property <bool> animate: false;
+    /// Same offset as the rendered follow camera; zero in 2-D/overview.
+    in property <length> vehicle-offset-y: 60px;
+    /// Pitch of the displayed frame, including camera interpolation.
+    in property <angle> vehicle-pitch: 0deg;
+
+    /// Route overview / 2-D: no chevron, flat, north-up (Addendum A).
+    in property <bool> route-overview: false;
+    in property <bool> view-2d: false;
+    /// Navigating: the 3-D follow camera is live and the maneuver strip shows.
+    in property <bool> navigating: false;
+
+    /// Capture override for the limit; live navigation uses DesignState's
+    /// shared limit. The sign sits beside the bottom guidance strip.
+    in property <string> speed-limit: "";
+
+    /// Vehicle chevron (`VehicleMarker.qml`): recent-fix colour + eph circle.
+    in property <bool> has-recent-fix: true;
+    in property <length> eph-circle: 30px;
+    /// The no-fix sonar-ring phase, 0..1 over a 2 s + 0.5 s cycle, driven
+    /// from the service clock so it stays testable (see `Service::sonar_phase`).
+    in property <float> sonar-phase: 0;
+    /// The chevron dart path, pre-rotated by the screen rotation
+    /// (`mapstate::chevron_path`); the default is the 2-D (unrotated) dart.
+    in property <string> chevron-path: "M 12 2 L 20 20 L 12 15 L 4 20 Z";
+
+    /// Active navigation data. The compact strip shows the current turn,
+    /// distance, instruction and remaining-trip summary.
+    in property <string> nav-dest-distance: "";
+    in property <string> nav-dest-time: "";
+    in property <string> nav-dest-eta: "";
+    /// The upcoming maneuver's kind (`TurnByTurnWidget.maneuverIcon()`'s switch
+    /// over `maneuverType`), e.g. "turn-right", mapped to Material Symbols
+    /// codepoints in `ManeuverGlyph` below.
+    in property <string> nav-maneuver: "straight";
+    in property <string> nav-distance: "";
+    in property <string> nav-instruction: "";
+}
+
+component ManeuverGlyph inherits Text {
+    in property <string> kind: "straight";
+    text: kind == "turn-left" ? "\u{eba6}"
+        : kind == "turn-right" ? "\u{ebab}"
+        : kind == "turn-sharp-left" ? "\u{eba7}"
+        : kind == "turn-sharp-right" ? "\u{ebaa}"
+        : kind == "turn-slight-left" ? "\u{eba4}"
+        : kind == "turn-slight-right" ? "\u{eb9a}"
+        : kind == "keep-left" ? "\u{eba4}"
+        : kind == "keep-right" ? "\u{eb9a}"
+        : kind == "u-turn-left" ? "\u{eba1}"
+        : kind == "u-turn-right" ? "\u{eba2}"
+        : kind == "merge" ? "\u{eb98}"
+        : kind == "arrive" ? "\u{f0c6}"
+        : "\u{eb95}";
+    font-family: "Material Symbols Outlined";
+}
+
+component VehicleChevron inherits Rectangle {
+    in property <bool> active: true;
+    width: 100px;
+    height: 100px;
+    background: transparent;
+
+    // Service samples arrive every 200ms. Interpolate on the renderer's
+    // animation clock, resetting the completed sweep instead of rewinding it.
+    property <float> sampled-phase: Map.sonar-phase;
+    property <float> shown-phase: Map.sonar-phase;
+    property <bool> reset-phase: false;
+    property <bool> animate-sonar: active && Map.animate && Map.map-ready
+        && !Map.has-recent-fix && !Map.route-overview;
+    animate shown-phase {
+        duration: root.animate-sonar && !root.reset-phase ? 200ms : 0ms;
+        easing: linear;
+    }
+    changed sampled-phase => {
+        root.reset-phase = root.sampled-phase < root.shown-phase;
+        root.shown-phase = root.sampled-phase;
+    }
+    changed animate-sonar => {
+        root.reset-phase = true;
+        root.shown-phase = root.sampled-phase;
+    }
+
+    // Foreshorten around the same fixed rider anchor as the rendered map.
+    // Heading is already baked into the dart; pitch only changes its height.
+    tilt := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        transform-scale-y: Map.vehicle-pitch.cos();
+
+        // No-fix sonar rings: each expands while fading from 0.6 to 0 over
+        // 2 s, with a 500 ms pause before the next sweep. Hidden while a GPS
+        // fix is current.
+        Rectangle {
+            visible: !Map.has-recent-fix && Map.map-ready && !Map.route-overview;
+            property <float> grow: 1 + 0.5 * root.shown-phase;
+            width: (Map.eph-circle + 40px) * grow;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: transparent;
+            border-width: 2px;
+            border-color: rgba(128, 128, 128, 0.6);
+            opacity: 0.6 * (1 - root.shown-phase);
+        }
+        Rectangle {
+            visible: !Map.has-recent-fix && Map.map-ready && !Map.route-overview;
+            // The second ring runs half a cycle behind the first.
+            property <float> phase2: root.shown-phase < 0.5 ? root.shown-phase + 0.5 : root.shown-phase - 0.5;
+            property <float> grow: 1 + 0.5 * phase2;
+            width: (Map.eph-circle + 40px) * grow;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: transparent;
+            border-width: 2px;
+            border-color: rgba(128, 128, 128, 0.6);
+            opacity: 0.6 * (1 - phase2);
+        }
+
+        Rectangle {
+            x: (tilt.width - Map.eph-circle) / 2;
+            y: (tilt.height - Map.eph-circle) / 2;
+            width: Map.eph-circle;
+            height: Map.eph-circle;
+            border-radius: Map.eph-circle / 2;
+            background: Map.has-recent-fix ? rgba(66, 66, 66, 0.7) : rgba(128, 128, 128, 0.5);
+            border-width: 1px;
+            border-color: Map.has-recent-fix ? rgba(117, 117, 117, 0.9) : rgba(153, 153, 153, 0.6);
+        }
+
+        Path {
+            x: (tilt.width - 24px) / 2;
+            y: (tilt.height - 24px) / 2;
+            width: 24px;
+            height: 24px;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+            commands: Map.chevron-path;
+            fill: Map.has-recent-fix ? T.accent : #888888;
+        }
+    }
+}
+
+export component MapScreen inherits Rectangle {
+    in property <bool> shared-chrome: false;
+    width: 480px; height: 480px;
+    background: T.background;
+    property <string> shown-limit: Map.speed-limit != "" ? Map.speed-limit : DesignState.speed-limit;
+
+    DesignCluster {
+        shared-chrome: root.shared-chrome;
+        navigation-mode: true;
+        // Children occupy the cluster's 300px circular clipping viewport.
+        Image {
+            width: T.nav-map-size; height: T.nav-map-size;
+            source: Map.map-image;
+            image-fit: fill;
+            visible: Map.map-ready;
+            opacity: Map.map-ready ? 1 : 0;
+            animate opacity { duration: Map.animate ? 180ms : 0ms; easing: ease-out; }
+        }
+        // Fade the map into the cluster, leaving the live marker above the
+        // shading. Keep 15% of the map visible even at the darkest edge.
+        Rectangle {
+            x: 0px; y: 0px; width: T.nav-map-size; height: T.nav-map-size;
+            background: !Map.map-ready ? T.map-background
+                : Map.route-overview || Map.view-2d
+                ? @radial-gradient(circle 150px, T.background.with-alpha(0) 90%, T.background.with-alpha(0.85) 100%)
+                : @radial-gradient(circle 150px, T.background.with-alpha(0) 78%, T.background.with-alpha(0.85) 100%);
+        }
+        // The same restrained pulse and navigation dart as the live marker.
+        // Driven by the existing 25 Hz UI timer, only while this view loads.
+        if !Map.map-ready && Map.load-error == "" : Rectangle {
+            x: (T.nav-map-size - self.width) / 2;
+            y: (T.nav-map-size - self.height) / 2;
+            width: 72px; height: 72px; background: transparent;
+            Rectangle {
+                width: 48px + 24px * Map.loading-phase; height: self.width;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: self.width / 2;
+                border-width: 1px; border-color: T.accent;
+                background: transparent;
+                opacity: 0.65 * (1 - Map.loading-phase);
+            }
+            Path {
+                x: 24px; y: 24px; width: 24px; height: 24px;
+                viewbox-width: 24; viewbox-height: 24;
+                commands: "M 12 2 L 20 20 L 12 15 L 4 20 Z";
+                fill: T.accent;
+                opacity: 0.65 + 0.25 * (Map.loading-phase * 360deg).cos();
+            }
+        }
+        Text {
+            visible: !Map.map-ready && Map.load-error != "";
+            x: (T.nav-map-size - self.width) / 2;
+            y: 106px; width: 264px; height: 32px;
+            horizontal-alignment: center;
+            text: Map.load-error;
+            font-family: "Roboto Light"; font-size: 20px; color: T.text-secondary;
+        }
+        VehicleChevron {
+            active: root.visible;
+            visible: Map.map-ready && !Map.route-overview;
+            x: (T.nav-map-size - self.width) / 2;
+            y: (T.nav-map-size - self.height) / 2 + Map.vehicle-offset-y;
+        }
+    }
+
+    // Legal speed stays outside the map so labels and route never obscure it.
+    Rectangle {
+        visible: root.shown-limit != "";
+        x: 18px; y: 435px; width: 36px; height: 36px;
+        border-radius: 18px;
+        border-width: root.shown-limit == "none" ? 0px : 3px;
+        border-color: #FF382A;
+        background: root.shown-limit == "none" ? transparent : white;
+        Image {
+            visible: root.shown-limit == "none";
+            width: parent.width; height: parent.height;
+            source: @image-url("../assets/icons/speedlimit_none.svg");
+        }
+        Text {
+            visible: root.shown-limit != "none";
+            width: parent.width; height: parent.height;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.shown-limit;
+            font-family: "Roboto"; font-weight: 700; font-size: 17px; color: black;
+        }
+    }
+
+    // Guidance has its own bottom strip, separated from both readouts.
+    Rectangle {
+        x: 18px; y: 421px; width: 444px; height: 1px;
+        background: T.divider;
+    }
+    ManeuverGlyph {
+        visible: Map.navigating && Map.nav-maneuver != "roundabout" && Map.nav-maneuver != "roundabout-exit";
+        x: root.shown-limit != "" ? 64px : 18px;
+        y: 430px; width: 42px; height: 42px;
+        kind: Map.nav-maneuver; font-size: 42px;
+        horizontal-alignment: center; vertical-alignment: center;
+        color: T.accent;
+    }
+    // The embedded icon subset has no roundabout glyph. A small circle/exit
+    // arrow preserves the instruction without adding another font or engine.
+    Path {
+        visible: Map.navigating && (Map.nav-maneuver == "roundabout" || Map.nav-maneuver == "roundabout-exit");
+        x: root.shown-limit != "" ? 64px : 18px;
+        y: 430px; width: 42px; height: 42px;
+        viewbox-width: 42; viewbox-height: 42;
+        commands: "M 18 40 L 18 30 A 12 12 0 1 1 30 18 L 39 9 M 30 9 L 39 9 L 39 18";
+        stroke: T.accent; stroke-width: 3px;
+        stroke-line-cap: round; fill: transparent;
+    }
+    Text {
+        visible: Map.navigating;
+        x: root.shown-limit != "" ? 118px : 76px;
+        y: 427px; width: 130px; height: 30px;
+        text: Map.nav-distance;
+        font-family: "Roboto Light"; font-size: 25px; color: T.text-primary;
+    }
+    Text {
+        visible: Map.navigating;
+        x: 248px; y: 434px; width: 214px; height: 18px;
+        horizontal-alignment: right; overflow: elide;
+        text: Map.nav-dest-distance + (Map.nav-dest-time != "" ? " · " + Map.nav-dest-time : "")
+            + (Map.nav-dest-eta != "" ? " · " + Map.nav-dest-eta : "");
+        font-family: "Roboto Light"; font-size: 12px; color: T.map-caption;
+    }
+    Text {
+        x: Map.navigating ? (root.shown-limit != "" ? 118px : 76px)
+            : (root.shown-limit != "" ? 64px : 18px);
+        y: Map.navigating ? 455px : 436px;
+        width: 462px - self.x; height: 24px;
+        overflow: elide;
+        text: Map.navigating ? Map.nav-instruction : DesignState.road-name;
+        font-family: "Roboto Light"; font-size: 17px; color: T.text-primary;
+    }
+}

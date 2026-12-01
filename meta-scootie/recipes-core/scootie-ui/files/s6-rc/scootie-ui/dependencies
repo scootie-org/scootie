@@ -1,0 +1,4 @@
+scootie-bus-ready
+# The DRM fd holder starts before the UI and stays up to suppress imx-drm's
+# lastclose modeset. Nothing depends on the holder in turn.
+scootie-drm-holder

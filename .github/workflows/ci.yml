@@ -1,0 +1,348 @@
+name: CI & Firmware Release
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: Boards to build
+        type: choice
+        default: both
+        options:
+          - both
+          - dbc
+          - mdb
+      publish_release:
+        description: Create a GitHub Release (only allowed on dev, main, or v* tags)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve build metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      channel: ${{ steps.meta.outputs.channel }}
+      version: ${{ steps.meta.outputs.version }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      boards: ${{ steps.meta.outputs.boards }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      retention_days: ${{ steps.meta.outputs.retention_days }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine channel, version, and release policy
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_BOARDS: ${{ inputs.boards }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          SHOULD_BUILD="true"
+          CREATE_RELEASE="false"
+          PRERELEASE="true"
+          CHANNEL="custom"
+          BOARDS="${INPUT_BOARDS:-both}"
+          RETENTION_DAYS="7"
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            # PRs run only the fast host verification gate without queuing on
+            # the single self-hosted Yocto runner.
+            SHOULD_BUILD="false"
+            VERSION="pr-${{ github.event.pull_request.number }}"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            # Versioned releases are only permitted for tags on `main`.
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "::error::Tag '$REF_NAME' is not on the 'main' branch; refusing to cut a versioned release."
+              exit 1
+            fi
+            CHANNEL="stable"
+            VERSION="$(GITHUB_REF="refs/tags/${REF_NAME}" ./tools/build-version.sh testing main)"
+            PRERELEASE="false"
+            if [[ "$EVENT_NAME" == "push" || "$INPUT_PUBLISH" == "true" ]]; then
+              CREATE_RELEASE="true"
+              RETENTION_DAYS="3"
+            fi
+          elif [[ "$REF_NAME" == "main" ]]; then
+            CHANNEL="testing"
+            VERSION="$(./tools/build-version.sh testing main)"
+            PRERELEASE="true"
+            if [[ "$EVENT_NAME" == "push" || "$INPUT_PUBLISH" == "true" ]]; then
+              CREATE_RELEASE="true"
+              RETENTION_DAYS="3"
+            fi
+          elif [[ "$REF_NAME" == "dev" ]]; then
+            CHANNEL="nightly"
+            VERSION="$(./tools/build-version.sh nightly dev)"
+            PRERELEASE="true"
+            if [[ "$EVENT_NAME" == "push" || "$INPUT_PUBLISH" == "true" ]]; then
+              CREATE_RELEASE="true"
+              RETENTION_DAYS="3"
+            fi
+          else
+            # Any branch other than `main` or `dev`: custom build outside the
+            # standard OTA channels; build and upload artifacts, never release.
+            CHANNEL="custom"
+            VERSION="$(./tools/build-version.sh nightly "$REF_NAME")"
+            CREATE_RELEASE="false"
+            PRERELEASE="true"
+            RETENTION_DAYS="7"
+          fi
+
+          # Only full-pair builds (`both`) should create a GitHub Release so a
+          # release always carries both DBC and MDB assets.
+          if [[ "$CREATE_RELEASE" == "true" && "$BOARDS" != "both" ]]; then
+            echo "::warning::Skipping GitHub Release because boards='$BOARDS' (only 'both' publishes releases)."
+            CREATE_RELEASE="false"
+          fi
+
+          ARTIFACT_NAME="scootie-images-${VERSION}"
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "channel=${CHANNEL}"
+            echo "version=${VERSION}"
+            echo "create_release=${CREATE_RELEASE}"
+            echo "prerelease=${PRERELEASE}"
+            echo "boards=${BOARDS}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "retention_days=${RETENTION_DAYS}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Event:          ${EVENT_NAME}"
+          echo "Ref:            ${REF_TYPE}/${REF_NAME}"
+          echo "Should build:   ${SHOULD_BUILD}"
+          echo "Channel:        ${CHANNEL}"
+          echo "Version:        ${VERSION}"
+          echo "Boards:         ${BOARDS}"
+          echo "Create release: ${CREATE_RELEASE} (prerelease=${PRERELEASE})"
+
+  verify:
+    name: Host tests (Rust + meta-scootie)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config e2fsprogs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scootie -> target
+
+      - name: Run Rust workspace tests
+        run: |
+          cargo test --workspace --locked --no-fail-fast --manifest-path scootie/Cargo.toml
+
+      - name: Run scootie-harness oracle-free scenarios
+        run: |
+          cargo build -p scootie-harness --locked --manifest-path scootie/Cargo.toml
+          ./scootie/target/debug/scootie-harness --oracle-free
+
+      - name: Run meta-scootie and tooling host tests
+        run: |
+          bash -n ./tools/ci-build.sh ./tools/build-version.sh
+          ./tools/check-s6-fragments.sh --self-test
+          python3 ./tools/test-build-version.py -v
+          python3 ./tools/test-mkfs-slot.py -v
+          python3 ./tools/test-update-release-index.py -v
+          python3 ./meta-scootie/recipes-support/swupdate/test-swupdate-config.py -v
+
+  build-images:
+    name: Build Yocto images (${{ needs.prepare.outputs.version }})
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: self-hosted
+    # Single self-hosted build host: serialize Yocto builds one at a time and
+    # never cancel mid-build (cancelling mid do_image_* corrupts pseudo state).
+    concurrency:
+      group: scootie-yocto-build-host
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build DBC and MDB images and package artifacts
+        env:
+          SCOOTIE_CACHE_DIR: ${{ vars.SCOOTIE_CACHE_DIR || '/var/cache/scootie' }}
+        run: |
+          rm -rf ci-out
+          ./tools/ci-build.sh \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --channel "${{ needs.prepare.outputs.channel }}" \
+            --boards "${{ needs.prepare.outputs.boards }}" \
+            --cache-dir "${SCOOTIE_CACHE_DIR}" \
+            --out ci-out
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact_name }}
+          path: |
+            ci-out/scootie-*.swu
+            ci-out/scootie-*.img.zck
+            ci-out/scootie-*.img.zhr
+            ci-out/scootie-*.sdimg.zst
+            ci-out/scootie-*.sdimg.bmap
+            ci-out/SHA256SUMS
+            ci-out/BUILD-INFO.txt
+            ci-out/ota/
+          retention-days: ${{ fromJSON(needs.prepare.outputs.retention_days) }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release (${{ needs.prepare.outputs.version }})
+    needs: [prepare, build-images]
+    if: needs.prepare.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    # Serialize gh-pages OTA index updates so simultaneous releases never race.
+    concurrency:
+      group: scootie-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release-index helper
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          sparse-checkout: tools/update-release-index.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact_name }}
+          path: release-assets
+
+      - name: Verify checksums
+        working-directory: release-assets
+        run: |
+          sha256sum -c SHA256SUMS
+          ls -lh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+
+          TITLE="Scootie ${VERSION} (${CHANNEL})"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Scootie ${VERSION}"
+            echo ""
+            echo "- **Channel:** \`${CHANNEL}\`"
+            echo "- **Source ref:** \`${REF_NAME}\` (\`${TARGET_SHA}\`)"
+            echo ""
+            echo "### Build Manifest"
+            echo '```text'
+            cat BUILD-INFO.txt
+            echo '```'
+            echo ""
+            echo "### Checksums (SHA-256)"
+            echo '```text'
+            cat SHA256SUMS
+            echo '```'
+          } > "$NOTES_FILE"
+
+          EXTRA_FLAGS=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          else
+            EXTRA_FLAGS+=(--latest)
+          fi
+
+          shopt -s nullglob
+          ASSETS=(
+            scootie-*.swu
+            scootie-*.img.zck
+            scootie-*.img.zhr
+            scootie-*.sdimg.zst
+            scootie-*.sdimg.bmap
+            SHA256SUMS
+            BUILD-INFO.txt
+          )
+
+          gh release create "$VERSION" \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_FILE" \
+            "${EXTRA_FLAGS[@]}" \
+            "${ASSETS[@]}"
+
+      - name: Update GitHub Pages OTA release index (gh-pages)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          rm -rf pages
+          if git ls-remote --exit-code --heads "$REMOTE_URL" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$REMOTE_URL" pages
+          else
+            git init -b gh-pages pages
+            git -C pages remote add origin "$REMOTE_URL"
+          fi
+
+          python3 repo/tools/update-release-index.py \
+            --index-dir pages/releases \
+            --repo "$REPO" \
+            --channel "$CHANNEL" \
+            --tag "$VERSION" \
+            --assets-dir release-assets \
+            --prerelease "$PRERELEASE"
+          touch pages/.nojekyll
+
+          cd pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .nojekyll releases/
+          if git diff --cached --quiet; then
+            echo "OTA index unchanged."
+          else
+            git commit -m "ota index: ${CHANNEL} -> ${VERSION}"
+            git push origin gh-pages
+          fi

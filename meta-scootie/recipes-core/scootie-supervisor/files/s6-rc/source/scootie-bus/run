@@ -1,0 +1,12 @@
+#!/usr/bin/execlineb -P
+# The bus broker — one process per board, the one everything waits on. Its
+# stdout+stderr go to a bounded s6-log ring on the /run tmpfs (§7.3);
+# limits are applied by the shared run-wrapper, not by the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-bus }
+# `t`: TAI64N per line, converted with `s6-tai64nlocal`. Applies to the broker
+# and, on the DBC, its bridge flag.
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-bus }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-bus --cpu-weight 300 --memory-max 64M --
+  /usr/bin/scootie-broker --socket /run/scootie/bus.sock --settings-file /data/settings.toml

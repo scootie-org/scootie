@@ -1,0 +1,97 @@
+#!/bin/sh
+# scootie-ui-prefetch — warm the page cache for the two objects the UI's own
+# pre-`main` loading is attributed to: the executable, and the first object the
+# loader resolves for it (libslint_cpp.so on this image).
+#
+# `$UI` IS A SYMLINK TO THE MULTICALL BINARY. Since the applets were folded into
+# `/usr/bin/scootie`, `/usr/bin/scootie-ui` is a relative symlink to it (the
+# dispatcher resolves the applet from argv[0]). `[ -x ]`/`[ -f ]` follow that
+# link, and `dd` reads the file the kernel actually execs — so this warm now
+# covers the WHOLE multicall ELF, every applet the board selected, not the
+# UI-only executable it was sized against.
+#
+# WHY NOT THE FULL 103 MB CLOSURE. The DT_NEEDED closure is 36 files / 103.0 MB,
+# but `libicudata` (33.1 MB) and `libgallium` (16.9 MB) dominate it and their
+# pages may not be touched before the first paint; the eMMC sustains roughly
+# 30 MB/s, so a 103 MB warm would still be streaming when the UI starts and
+# would compete with the very faults it exists to hide. The exact touched set
+# cannot be established off the board without executing the target. This is the
+# documented fallback: the two objects the loader term is made of.
+#
+# THE BUDGET, RE-DERIVED: the old figure (16 284 484 B + 20 288 808 B =
+# 36 573 292 B, ~1.2 s at 30 MB/s, inside the ~1.9 s window) described the
+# UI-only executable. The multicall binary's size is NOT MEASURED — build host
+# unavailable — so it is not stated. It is strictly larger than the UI-only ELF
+# (it carries the UI plus the DBC's broker/cli/link/update applets), and
+# `stat -c %s /usr/bin/scootie` on the built DBC image is the measurement to put
+# here. The window is unchanged: the scheme is only worth keeping while the warm
+# still finishes before the first frame.
+#
+# THE PATHS ARE DERIVED, NOT WRITTEN DOWN: `ld.so --list` prints the resolved
+# NEEDED objects in loader order; the first `=>` line is the executable's first
+# NEEDED. The executable is never in that list (it is the main object), so it is
+# warmed first. No library name appears in this file. Note the NEEDED set is now
+# the UNION over the selected applets (the multicall ELF's DT_NEEDED), not the
+# UI-only set — for the DBC that is UI + broker + link + update.
+#
+# IT STOPS WHEN THE UI STARTS. Before each object, /proc is scanned for a
+# process named `scootie-ui`; once the UI is exec'ing, this reader exits rather
+# than compete for the eMMC. That is the "low-priority reader that stops at UI
+# start" variant. `comm` stays `scootie-ui`: the dispatcher pins it with
+# `prctl(PR_SET_NAME)` before the applet runs, so the multicall process is not
+# named `scootie`. `posix_fadvise(WILLNEED)` was not used: it has no shell
+# binding (a compiled helper would be a new binary), and its populate behaviour
+# on squashfs cannot be demonstrated from this environment, whereas a plain
+# read provably fills the page cache.
+#
+# The reader runs detached and CPU-pinned by scootie-ui-prefetch-start, which the
+# oneshot's `up` invokes.
+set -u
+
+UI=/usr/bin/scootie-ui
+LD=/usr/lib/ld-linux-armhf.so.3
+
+[ -x "$UI" ] || exit 0
+[ -x "$LD" ] || exit 0
+
+n=0
+bytes=0
+stopped=
+
+ui_running() {
+    for c in /proc/[0-9]*/comm; do
+        [ -r "$c" ] || continue
+        read -r name <"$c" 2>/dev/null || continue
+        [ "$name" = scootie-ui ] && return 0
+    done
+    return 1
+}
+
+warm() {
+    # $1 = file. 64 KiB is close to the squashfs block size, so the read streams
+    # whole compressed blocks rather than half blocks.
+    [ -f "$1" ] || return 0
+    if ui_running; then
+        stopped=1
+        return 1
+    fi
+    dd if="$1" of=/dev/null bs=65536 2>/dev/null
+    n=$((n + 1))
+    bytes=$((bytes + $(stat -c %s "$1" 2>/dev/null || echo 0)))
+}
+
+warm "$UI" || {
+    echo "scootie-ui-prefetch: warmed $n objects, $((bytes / 1024)) KiB (stopped-at-ui-start)"
+    exit 0
+}
+
+first=
+for f in $("$LD" --list "$UI" 2>/dev/null | sed -n 's/.*=> \(\/[^ ]*\).*/\1/p'); do
+    first=$f
+    break
+done
+[ -n "$first" ] && warm "$first"
+
+if [ -n "$stopped" ]; then state=stopped-at-ui-start; else state=complete; fi
+echo "scootie-ui-prefetch: warmed $n objects, $((bytes / 1024)) KiB ($state)"
+exit 0

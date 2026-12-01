@@ -1,0 +1,225 @@
+// Graphical, brake-operated menu. The service owns actions and selection;
+// this view presents the focused item and its immediate neighbours.
+import { DesignHeader, DesignChrome } from "design/cluster.slint";
+import { DesignTokens as T } from "design/tokens.slint";
+import "../assets/fonts/Roboto-Light.ttf";
+
+export struct MenuItem {
+    id: string,
+    title: string,
+    subtitle: string,
+    kind: string,
+    value-label: string,
+    leading-icon: string,
+    caution: bool,
+}
+
+export global Menu {
+    in property <string> title: "MENU";
+    in property <[MenuItem]> items: [];
+    in property <int> selected: 0;
+    in property <string> parent-title: "";
+    in property <int> background-screen: 1;
+    // Captures remain deterministic; the live app enables native transitions.
+    in property <bool> animate: false;
+}
+
+component MenuGlyph inherits Path {
+    in property <string> kind;
+    in property <color> ink: T.accent;
+    width: 84px; height: 84px;
+    viewbox-x: -40; viewbox-y: -40; viewbox-width: 80; viewbox-height: 80;
+    stroke: ink; stroke-width: 2.5px; fill: transparent;
+    stroke-line-cap: round; stroke-line-join: round;
+    commands: kind == "navigation" ? "M0 -33L27 32L0 19L-27 32Z"
+        : kind == "settings" ? "M-24 -30V-17M-24 -5V30M0 -30V5M0 17V30M24 -30V-17M24 -5V30 M-30 -11A6 6 0 1 0 -18 -11A6 6 0 1 0 -30 -11 M-6 11A6 6 0 1 0 6 11A6 6 0 1 0 -6 11 M18 -11A6 6 0 1 0 30 -11A6 6 0 1 0 18 -11"
+        : kind == "theme" ? "M0 -30A30 30 0 1 0 0 30A30 30 0 1 0 0 -30 M0 -30V30"
+        : kind == "map" ? "M-31 -24L-11 -31L11 -24L31 -31V24L11 31L-11 24L-31 31Z M-11 -31V24M11 -24V31"
+        : kind == "hop" ? "M-29 18H17L28 -10H6L-1 18M18 -10L12 -29H23 M-32 23A9 9 0 1 0 -14 23A9 9 0 1 0 -32 23 M16 23A9 9 0 1 0 34 23A9 9 0 1 0 16 23"
+        : kind == "lock" ? "M-23 -5H23V30H-23Z M-15 -5V-17A15 15 0 0 1 15 -17V-5 M0 8V18"
+        : kind == "hazard" ? "M0 -31L34 29H-34Z M0 -10V9M0 19V20"
+        : kind == "exit" ? "M-4 -29H-27V29H-4M-8 0H32M18 -14L32 0L18 14"
+        : kind == "cluster" ? "M-30 24A34 34 0 1 1 30 24 M0 12L19 -17 M-22 -5L-17 -2M22 -5L17 -2M0 -22V-17"
+        : kind == "keycard" ? "M-30 -21H30V21H-30Z M-30 -9H30 M-20 8H-8"
+        : kind == "bluetooth" ? "M0 -34V34L22 13L-19 -18M0 -34L22 -13L-19 18"
+        : kind == "update" ? "M-28 -7A29 29 0 1 1 -23 19 M-28 -7V-28M-28 -7H-7"
+        : kind == "backlight" ? "M0 -13A13 13 0 1 0 0 13A13 13 0 1 0 0 -13 M0 -31V-22M0 22V31M-31 0H-22M22 0H31M-22 -22L-16 -16M16 16L22 22M22 -22L16 -16M-16 16L-22 22"
+        : kind == "alarm" ? "M-22 14H22L17 4V-8A17 17 0 1 0 -17 -8V4Z M-6 21A6 6 0 0 0 6 21"
+        : kind == "storage" ? "M-27 -30H27V30H-27Z M-17 -20H17V0H-17Z M-17 11H17M-17 20H7"
+        : "M0 -30A30 30 0 1 0 0 30A30 30 0 1 0 0 -30 M0 -2V19M0 -16V-15";
+}
+
+component MenuText inherits Text {
+    font-family: "Roboto Light"; font-weight: 300;
+    color: T.text-primary; font-size: 15px;
+    horizontal-alignment: center; vertical-alignment: center;
+}
+
+component MenuChoice inherits Rectangle {
+    in property <MenuItem> item;
+    in property <bool> selected;
+    in property <bool> divider;
+    width: 364px; height: 50px;
+    background: transparent;
+    MenuGlyph {
+        x: 12px; y: 11px; width: 28px; height: 28px;
+        kind: root.item.leading-icon; ink: root.selected ? T.accent : T.text-muted;
+        stroke-width: 1.5px;
+    }
+    MenuText {
+        x: 54px; y: 3px; width: root.item.value-label != "" ? 190px : 270px; height: 44px;
+        text: root.item.title; font-size: 19px;
+        color: root.selected ? T.text-primary : T.text-body;
+        horizontal-alignment: left; wrap: word-wrap; overflow: elide;
+    }
+    MenuText {
+        x: 252px; y: 3px; width: 94px; height: 44px;
+        text: root.item.value-label; font-size: 16px;
+        color: root.selected ? T.accent : T.text-secondary; horizontal-alignment: right;
+    }
+    MenuText {
+        visible: root.item.kind == "submenu" && root.item.value-label == "";
+        x: 333px; y: 8px; width: 16px; height: 32px;
+        text: "›"; font-size: 26px; color: T.text-muted;
+    }
+    Rectangle {
+        visible: root.divider;
+        x: 54px; y: 49px; width: 290px; height: 1px; background: T.divider;
+    }
+}
+
+export component MenuScreen inherits Rectangle {
+    in property <bool> shared-chrome: false;
+    in property <bool> shown: false;
+    // Only ordinary dismissal fades; lock/shutdown and other state screens
+    // take over immediately, without leaving an old menu over the new state.
+    in property <bool> fade-close: true;
+    width: 480px; height: 480px; background: T.background;
+    opacity: shown ? 1 : 0;
+    visible: self.opacity > 0;
+    animate opacity { duration: Menu.animate && (root.shown || root.fade-close) ? 180ms : 0ms; easing: ease-out; }
+
+    property <MenuItem> focused: Menu.items[Menu.selected];
+    property <MenuItem> previous: Menu.items[mod(Menu.selected + Menu.items.length - 1, max(1, Menu.items.length))];
+    property <MenuItem> next: Menu.items[mod(Menu.selected + 1, max(1, Menu.items.length))];
+    property <bool> is-root: Menu.parent-title == "";
+    property <int> visible-rows: min(4, Menu.items.length);
+    property <int> first-row: clamp(Menu.selected - 1, 0, max(0, Menu.items.length - 4));
+    property <string> selection-key: Menu.title + "/" + focused.id + "/" + Menu.items.length;
+    property <bool> switching: false;
+    changed selection-key => {
+        if Menu.animate && root.shown && root.is-root {
+            root.switching = true;
+            // Commit the start values now: a short-lived binding could be
+            // evaluated only after the timer, skipping the transition.
+            focus-content.opacity = 0;
+            focus-content.x = 8px;
+        }
+    }
+    Timer {
+        interval: 1ms;
+        running: root.switching;
+        triggered => {
+            root.switching = false;
+            focus-content.opacity = 1;
+            focus-content.x = 0px;
+        }
+    }
+
+    DesignHeader {}
+    Path {
+        visible: root.is-root;
+        width: 480px; height: 480px;
+        viewbox-width: 480; viewbox-height: 480;
+        commands: "M240 392A167 167 0 1 1 381 135";
+        stroke: T.track; stroke-width: 1.5px; fill: transparent;
+    }
+    MenuText {
+        visible: !root.is-root;
+        x: 35px; y: 54px; width: 410px; height: 28px;
+        text: Menu.parent-title == "" || Menu.parent-title == "MENU" ? Menu.title : Menu.parent-title + " / " + Menu.title;
+        font-size: 16px; letter-spacing: 1px; color: T.text-secondary; overflow: elide;
+    }
+    Rectangle {
+        visible: root.is-root;
+        x: 134px; y: 114px; width: 212px; height: 212px;
+        border-radius: 106px; background: T.panel;
+    }
+    // A short reveal keeps each brake tap immediate; it never queues motion.
+    focus-content := Rectangle {
+        visible: root.is-root;
+        y: 0px;
+        width: 480px; height: 325px; background: transparent;
+        x: 0px;
+        opacity: 1;
+        animate x, opacity { duration: Menu.animate && !root.switching ? 120ms : 0ms; easing: ease-out; }
+        MenuGlyph { x: 202px; y: 137px; width: 76px; height: 76px; kind: root.focused.leading-icon; ink: root.focused.caution ? T.lamp-orange : T.accent; }
+        MenuText {
+            x: 150px; y: 224px; width: 180px; height: 42px;
+            text: root.focused.title; font-size: 30px; overflow: elide;
+        }
+        MenuText {
+            x: 170px; y: 264px; width: 140px; height: 34px;
+            text: root.focused.value-label != "" ? root.focused.value-label : root.focused.subtitle;
+            font-size: 13px; color: T.text-secondary; wrap: word-wrap; overflow: elide;
+        }
+        Rectangle {
+            visible: Menu.items.length > 1;
+            x: 0px; y: 0px;
+            width: 480px; height: 300px; background: transparent;
+            MenuGlyph { x: 33px; y: 198px; width: 34px; height: 34px; kind: root.previous.leading-icon; ink: T.text-muted; stroke-width: 1.1px; }
+            MenuText { x: 7px; y: 239px; width: 86px; height: 36px; text: root.previous.title; font-size: 12px; color: T.text-muted; wrap: word-wrap; overflow: elide; }
+            MenuGlyph { x: 413px; y: 198px; width: 34px; height: 34px; kind: root.next.leading-icon; ink: T.text-muted; stroke-width: 1.1px; }
+            MenuText { x: 387px; y: 239px; width: 86px; height: 36px; text: root.next.title; font-size: 12px; color: T.text-muted; wrap: word-wrap; overflow: elide; }
+        }
+    }
+
+    // Nested choices stay visible together; only the focus highlight moves.
+    Rectangle {
+        visible: !root.is-root;
+        x: 50px; y: 100px + (4 - root.visible-rows) * 25px;
+        width: 380px; height: root.visible-rows * 50px + 20px;
+        border-radius: 18px; background: T.panel;
+        border-width: 1px; border-color: T.panel-border;
+        Rectangle {
+            x: 8px; y: 10px + (Menu.selected - root.first-row) * 50px;
+            width: 364px; height: 48px; border-radius: 10px;
+            background: T.selection; border-width: 1px; border-color: T.selection-border;
+            animate y { duration: Menu.animate ? 120ms : 0ms; easing: ease-out; }
+            Rectangle { x: 0px; y: 12px; width: 3px; height: 24px; border-radius: 1.5px; background: T.accent; }
+        }
+        for offset in [0, 1, 2, 3]: MenuChoice {
+            visible: offset < root.visible-rows;
+            x: 8px; y: 10px + offset * 50px;
+            item: Menu.items[root.first-row + offset];
+            selected: Menu.selected == root.first-row + offset;
+            divider: offset + 1 < root.visible-rows;
+        }
+    }
+
+    if !root.shared-chrome: DesignChrome {
+        mode: 2; menu-root: root.is-root;
+        menu-index: Menu.selected; menu-count: Menu.items.length;
+        animate: Menu.animate;
+    }
+    MenuText { x: 170px; y: 369px; width: 140px; height: 23px; text: Menu.items.length > 0 ? (Menu.selected + 1) + " / " + Menu.items.length : ""; font-size: 13px; color: T.label; letter-spacing: 1px; }
+
+    Rectangle { x: 18px; y: 424px; width: 444px; height: 1px; background: T.divider; }
+    MenuText {
+        x: 20px; y: 429px; width: 215px; height: 25px; horizontal-alignment: left;
+        text: Menu.items.length > 1 ? "L · TAP  Next" : "L · HOLD  Back"; color: T.text-secondary;
+    }
+    MenuText {
+        x: 245px; y: 429px; width: 215px; height: 25px; horizontal-alignment: right;
+        text: (root.focused.id == "settings_theme"
+            || root.focused.id == "settings_backlight"
+            || root.focused.id == "settings_alarm"
+            || root.focused.id == "hazard_lights" ? "Change" : "Select") + "  TAP · R";
+    }
+    MenuText {
+        x: 20px; y: 453px; width: 270px; height: 20px; horizontal-alignment: left;
+        text: Menu.items.length > 1 ? (Menu.parent-title == "" ? "HOLD  Close" : "HOLD  Back") : Menu.parent-title;
+        font-size: 12px; color: T.text-muted; overflow: elide;
+    }
+    MenuText { x: 300px; y: 453px; width: 160px; height: 20px; horizontal-alignment: right; text: "BRAKE CONTROLS"; font-size: 10px; color: T.text-muted; }
+}

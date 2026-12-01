@@ -1,0 +1,475 @@
+//! `scootie-bluetooth` — the Bluetooth service.
+//!
+//! Owns the nRF52 USOCK link, the 2-minute check-in that keeps the board alive,
+//! vehicle/battery/power state mirroring onto the nRF, and the muxed BLE tunnel
+//! (`0xB6`/`0xB7`/`0xB8`/`0xB9`: CBOR CTRL RPCs, TELEM deltas, BULK file
+//! transfers, and OTA) over the typed bus. The service runs as one explicit,
+//! virtual-clock-driven state machine with no hidden background timers:
+//!
+//! ```text
+//! let mut svc = Service::new(Config::default());
+//! svc.start(0, &mut bus, &mut link)?;          // bus first, then UART + check-in
+//! svc.pump(&mut bus, &mut link)?;              // drain the link, forward state
+//! svc.advance_to(120_000, &mut bus, &mut link); // drive deadlines and tunnel ticks
+//! ```
+
+mod calendar;
+
+pub mod ble_cbor;
+pub mod bulk;
+pub mod cbor;
+pub mod consts;
+pub mod dfu;
+pub mod firmware_update;
+pub mod link;
+pub mod mux;
+pub mod ota;
+pub mod rpc;
+pub mod service;
+pub mod shares;
+pub mod signal_registry;
+pub mod staging;
+pub mod telemetry;
+pub mod usock;
+
+pub use service::{Config, Service};
+
+// ---------------------------------------------------------------------------
+// Applet entry point
+// ---------------------------------------------------------------------------
+//
+// `scootie-bluetooth` — the shipped service entry point.
+//
+// Connects to the scootie broker **first** (BLE-02: with no datastore the service
+// would exit FATAL before ever opening the UART, and the board would power-cycle
+// on the nRF's 2-minute timer), then opens the nRF52 USOCK port, runs the init
+// sequence — which carries the check-in — and pumps the link.
+//
+// The real `/dev/ttymxc1` USOCK framing is the image/HIL seam
+// (`HARDWARE-CHECKLIST.md` H3), so the on-target backend opens the board's
+// UART and the harness replaces only the wire with its scripted peer.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::firmware_update::DFU_BAUD;
+use crate::link::{LinkError, NrfLink};
+
+/// Set from the handler; the run loop performs the shutdown.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Idle cap: the service polls forwarded bus fields every pass (the old loop
+/// woke every 20 ms). Link keepalive/negotiation deadlines pull it lower.
+const IDLE_CAP_MS: u64 = 500;
+
+/// Sleep before the next pass: to the earliest armed deadline, capped.
+fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
+    next_deadline
+        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
+        .unwrap_or(IDLE_CAP_MS)
+}
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// The on-target UART backend: `/dev/ttymxc1`, 8N1 raw, no flow control.
+///
+/// Opening first clears the attributes at 9600, then reopens at the link rate.
+/// The read side is non-blocking (`poll` with a zero timeout) because
+/// [`Service::pump`] calls it on every [`Service::advance_to`] pass (bounded by
+/// [`IDLE_CAP_MS`] and armed protocol deadlines).
+struct Ttymxc1 {
+    device: String,
+    baud: u32,
+    fd: Option<RawFd>,
+}
+
+impl Ttymxc1 {
+    fn speed(baud: u32) -> Result<libc::speed_t, LinkError> {
+        match baud {
+            9_600 => Ok(libc::B9600),
+            115_200 => Ok(libc::B115200),
+            1_000_000 => Ok(libc::B1000000),
+            other => Err(LinkError(format!("unsupported USOCK baud rate {other}"))),
+        }
+    }
+
+    fn configure(&self, fd: RawFd, baud: u32) -> Result<(), LinkError> {
+        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut tio) } != 0 {
+            return Err(LinkError(format!(
+                "tcgetattr {}: {}",
+                self.device,
+                io::Error::last_os_error()
+            )));
+        }
+        unsafe { libc::cfmakeraw(&mut tio) };
+        tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        tio.c_cflag &= !libc::CRTSCTS;
+        tio.c_cflag &= !libc::CSTOPB;
+        tio.c_cflag &= !libc::PARENB;
+        tio.c_cflag = (tio.c_cflag & !libc::CSIZE) | libc::CS8;
+        tio.c_cc[libc::VMIN] = 0;
+        tio.c_cc[libc::VTIME] = 0;
+        let speed = Self::speed(baud)?;
+        if unsafe { libc::cfsetispeed(&mut tio, speed) } != 0
+            || unsafe { libc::cfsetospeed(&mut tio, speed) } != 0
+        {
+            return Err(LinkError(format!(
+                "cfset*speed {}: {}",
+                self.device,
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &tio) } != 0 {
+            return Err(LinkError(format!(
+                "tcsetattr {}: {}",
+                self.device,
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    fn open_fd(&self, baud: u32) -> Result<RawFd, LinkError> {
+        let path = CString::new(self.device.as_str())
+            .map_err(|_| LinkError("serial device path contains NUL".into()))?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(LinkError(format!(
+                "open {}: {}",
+                self.device,
+                io::Error::last_os_error()
+            )));
+        }
+        if let Err(e) = self.configure(fd, baud) {
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        Ok(fd)
+    }
+
+    /// Clear the port's UART attributes: open at 9600, close, settle, reopen.
+    fn clear_attributes(&self) -> Result<(), LinkError> {
+        let fd = self.open_fd(9_600)?;
+        unsafe { libc::close(fd) };
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn open_at(&mut self, baud: u32) -> Result<(), LinkError> {
+        self.close();
+        self.clear_attributes()?;
+        self.fd = Some(self.open_fd(baud)?);
+        Ok(())
+    }
+}
+
+/// A one-byte reader bounded by a deadline, for the SLIP probe.
+struct DeadlineReader {
+    fd: RawFd,
+    deadline: Instant,
+}
+
+impl io::Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(0);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout = (remaining.as_millis() as i32).saturating_add(1);
+            let r = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if r == 0 {
+                continue;
+            }
+            if usock::poll_link_failure(pfd.revents) {
+                return Ok(0);
+            }
+            let n = unsafe {
+                libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
+/// The UART fd as a non-blocking writer for [`usock::write_all_bounded`].
+struct FdWriter(RawFd);
+
+impl usock::RawWriter for FdWriter {
+    fn write_some(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = unsafe { libc::write(self.0, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+
+    fn wait_writable(&mut self, timeout_ms: i32) -> io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if r == 0 {
+            return Ok(false);
+        }
+        if usock::poll_link_failure(pfd.revents) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "USOCK port hung up",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+impl NrfLink for Ttymxc1 {
+    fn open(&mut self) -> Result<(), LinkError> {
+        self.open_at(self.baud)
+    }
+    fn close(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            unsafe { libc::close(fd) };
+        }
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<(), LinkError> {
+        let fd = self
+            .fd
+            .ok_or_else(|| LinkError("USOCK port not open".into()))?;
+        usock::write_all_bounded(&mut FdWriter(fd), bytes)
+            .map_err(|e| LinkError(e.to_string()))
+    }
+    fn read(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        let fd = self
+            .fd
+            .ok_or_else(|| LinkError("USOCK port not open".into()))?;
+        usock::read_nonblocking(fd).map_err(|e| LinkError(e.to_string()))
+    }
+    fn reopen_at_baud(&mut self, baud: u32) -> Result<(), LinkError> {
+        self.baud = baud;
+        self.open_at(baud)
+    }
+    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, String> {
+        // A bootloader speaks SLIP at 115200 and cannot answer USOCK. Use a
+        // private descriptor so a stale partial frame on the service port is
+        // not consumed by the probe.
+        let fd = self
+            .open_fd(DFU_BAUD)
+            .map_err(|e| format!("opening the DFU probe port: {e}"))?;
+        let result = (|| {
+            let mut writer = FdWriter(fd);
+            usock::write_all_bounded(
+                &mut writer,
+                &dfu::slip_encode(&[
+                    dfu::NRF_DFU_OP_FIRMWARE_VERSION,
+                    dfu::NRF_DFU_IMAGE_IDX_BOOTLOADER,
+                ]),
+            )
+            .map_err(|e| format!("writing the bootloader probe: {e}"))?;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut reader = DeadlineReader { fd, deadline };
+            let packet = dfu::slip_read_packet(&mut reader, 64)
+                .map_err(|e| format!("reading the bootloader probe: {e}"))?;
+            let info = dfu::parse_firmware_version_response(&packet)?;
+            Ok(info.version)
+        })();
+        unsafe { libc::close(fd) };
+        result
+    }
+}
+
+const USAGE: &str = "\
+usage: scootie-bluetooth [flags]
+
+  --socket <path>           scootie bus socket (default: the platform default)
+  --serial <device>         USOCK serial device (default /dev/ttymxc1)
+  --baud <rate>             serial baud rate (default 115200)
+  --firmware-dir <dir>      nRF DFU zip directory (default /usr/share/nrf-fw)
+  --ota-staging-dir <dir>   BLE OTA staging directory (default /data/ota)
+  --log-bundles-dir <dir>   file-transfer log store (default /data/log-bundles)
+  --ble-inbox-dir <dir>     file-transfer upload inbox (default /data/ble-files/inbox)
+  --nrfupdate <path>        DFU tool the updater execs (default /usr/share/nrf-fw/nrfupdate.py)
+  --data-dir <dir>          tunnel state directory (default /data/ble)
+  --grants-file <path>      share grants (default <data-dir>/grants.json)
+  --auto-update[=bool]      check the shipped nRF firmware on start (default true)
+  --no-auto-update          same as --auto-update=false
+  --log-level <level>       log verbosity (error, warn, info, debug, trace)
+  --version                 print the version and exit
+  --help                    print this help and exit
+";
+
+fn usage_error(msg: &str) -> ! {
+    eprintln!("scootie-bluetooth: {msg}");
+    eprint!("{USAGE}");
+    std::process::exit(2);
+}
+
+/// Run the `bluetooth` applet. `args` is the full argv, `args[0]` being the
+/// applet name; logging is already initialised by the caller.
+pub fn applet_main(args: Vec<String>) -> i32 {
+    log::info!("starting bluetooth service");
+    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
+    let mut device = "/dev/ttymxc1".to_string();
+    let mut baud: u32 = 115200;
+    let mut auto_update = true;
+    let mut firmware_dir = crate::consts::DEFAULT_FIRMWARE_DIR.to_string();
+    let mut staging_dir = crate::consts::DEFAULT_STAGING_DIR.to_string();
+    let mut log_bundles_dir = crate::consts::DEFAULT_LOG_BUNDLES_DIR.to_string();
+    let mut ble_inbox_dir = crate::consts::DEFAULT_BLE_INBOX_DIR.to_string();
+    let mut nrfupdate = crate::consts::DEFAULT_NRFUPDATE_SCRIPT.to_string();
+    let mut data_dir = crate::consts::DEFAULT_DATA_DIR.to_string();
+    let mut grants_file: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if !arg.starts_with('-') || arg == "-" {
+            // The port's positional form names the bus socket.
+            socket = arg.clone();
+            i += 1;
+            continue;
+        }
+        let name = arg.trim_start_matches('-');
+        let (name, inline) = match name.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (name, None),
+        };
+        let take = |i: &mut usize| -> String {
+            if let Some(v) = &inline {
+                return v.clone();
+            }
+            *i += 1;
+            match args.get(*i) {
+                Some(v) => v.clone(),
+                None => usage_error(&format!("flag needs an argument: -{name}")),
+            }
+        };
+        match name {
+            "socket" => socket = take(&mut i),
+            "serial" => device = take(&mut i),
+            "baud" => {
+                baud = take(&mut i)
+                    .parse()
+                    .unwrap_or_else(|_| usage_error("invalid value for -baud"))
+            }
+            "firmware-dir" => firmware_dir = take(&mut i),
+            "ota-staging-dir" => staging_dir = take(&mut i),
+            "log-bundles-dir" => log_bundles_dir = take(&mut i),
+            "ble-inbox-dir" => ble_inbox_dir = take(&mut i),
+            "nrfupdate" => nrfupdate = take(&mut i),
+            "data-dir" => data_dir = take(&mut i),
+            "grants-file" => grants_file = Some(take(&mut i)),
+            "auto-update" => {
+                auto_update = match inline.as_deref() {
+                    None | Some("true") => true,
+                    Some("false") => false,
+                    Some(_) => usage_error("invalid value for -auto-update"),
+                }
+            }
+            "no-auto-update" => auto_update = false,
+            "version" => {
+                println!("scootie-bluetooth {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            "help" | "h" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            other => usage_error(&format!("flag provided but not defined: -{other}")),
+        }
+        i += 1;
+    }
+
+    let cfg = Config {
+        auto_update,
+        firmware_dir: firmware_dir.into(),
+        staging_dir: staging_dir.into(),
+        log_bundles_dir: log_bundles_dir.into(),
+        ble_inbox_dir: ble_inbox_dir.into(),
+        nrfupdate_script: nrfupdate.into(),
+        serial_device: device.clone(),
+        data_dir: data_dir.into(),
+        grants_file: grants_file.map(Into::into),
+    };
+    let mut service = Service::new(cfg);
+    let mut link = Ttymxc1 {
+        device: device.clone(),
+        baud,
+        fd: None,
+    };
+
+    // The bus, before anything else (BLE-02). An unreachable bus exits 1.
+    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("FATAL: cannot reach the bus at {socket}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // SIGINT and SIGTERM run the shutdown sequence; s6's `s6-svc -d` sends
+    // SIGTERM. The handler only records the signal so the UART teardown stays
+    // in normal (non-async-signal) context. Installed before `start` so a stop
+    // request during initialisation is not lost.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+
+    let start = Instant::now();
+    if let Err(e) = service.start(0, &mut bus, &mut link) {
+        log::error!("FATAL: {e}");
+        std::process::exit(1);
+    }
+    log::info!("USOCK open on {device}; running");
+
+    loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            log::info!("shutting down; disabling nRF data stream");
+            service.shutdown(&mut bus, &mut link);
+            break;
+        }
+        let now = start.elapsed().as_millis() as u64;
+        service.advance_to(now, &mut bus, &mut link);
+        let sleep = sleep_budget(
+            service.next_deadline(),
+            start.elapsed().as_millis() as u64,
+        );
+        std::thread::sleep(Duration::from_millis(sleep));
+    }
+    0
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/bin/scootie-bluetooth.rs"]
+mod bin_tests;

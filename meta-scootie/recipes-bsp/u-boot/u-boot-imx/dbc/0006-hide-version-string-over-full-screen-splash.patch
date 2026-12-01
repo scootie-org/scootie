@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Sat, 17 Oct 2026 21:00:00 +0000
+Subject: [PATCH] dbc: hide U-Boot's version string over the full-screen splash
+
+The compiled logo is now the boot animation's frame 0, 480x480, drawn at
+splashpos 0,0: it covers the whole panel.  cfb_console's video_logo() skips its
+info block only when splashpos is non-zero (it assumes the console text belongs
+below the logo), so with the logo at the origin it would draw " U-Boot
+2017.03-..." straight over the wordmark, and the panel would stop being
+pixel-identical to the kernel's logo.
+
+CONFIG_HIDE_LOGO_VERSION is the switch that block is already guarded by
+(gw_ventana.h uses it the same way).  Printed output is unaffected: the board's
+console is serial (SYS_CONSOLE_IS_IN_ENV, stdout=serial), this only stops the
+version line from being painted into the frame buffer.
+
+Upstream-Status: Inappropriate [embedded platform config]
+---
+ include/configs/mx6sabre_common.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/configs/mx6sabre_common.h b/include/configs/mx6sabre_common.h
+index df752dca617..1a4b0c9a1f2 100644
+--- a/include/configs/mx6sabre_common.h
++++ b/include/configs/mx6sabre_common.h
+@@ -434,6 +434,7 @@
+ #define CONFIG_BMP_16BPP
+ #define CONFIG_VIDEO_LOGO
+ #define CONFIG_VIDEO_BMP_LOGO
++#define CONFIG_HIDE_LOGO_VERSION
+ #ifdef CONFIG_MX6DL
+ #define CONFIG_IPUV3_CLK 198000000
+ #else
+-- 
+2.34.1
+

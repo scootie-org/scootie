@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+mkdir -p /run/dbus
+# Match the existing fuse-derived board identity without writing the rootfs or
+# adding another persistent identity store. A board without that boot argument
+# gets a boot-local ID, not the same fallback ID on every device.
+identity=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^scootie\.hostname=//p' | head -n 1)
+[ -n "$identity" ] || identity=$(cat /proc/sys/kernel/random/boot_id)
+printf '%s' "$identity" | md5sum | cut -c1-32 > /run/dbus/machine-id
+chmod 0644 /run/dbus/machine-id
+# dbus-daemon writes a newline to fd 3 only after binding its socket. s6-rc
+# therefore releases ModemManager after the system bus is listening.
+exec /usr/bin/dbus-daemon --system --nofork --nopidfile --print-address=3

@@ -1,0 +1,106 @@
+[package]
+name = "scootie-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-ui — the Rust/Slint dashboard: cluster as the first frame, hop-on lock, pruned menu and display supervision, as a bus client"
+
+[lib]
+name = "scootie_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-ui"
+path = "src/bin/scootie-ui.rs"
+
+# Dev-only, host-only: renders one screen offscreen for visual regression capture.
+# It explicitly installs the software renderer, independently of the desktop
+# window renderer. Neither the device nor ordinary workspace tests carry this
+# binary.
+[[bin]]
+name = "scootie-ui-capture"
+path = "src/bin/scootie-ui-capture.rs"
+required-features = ["desktop", "software"]
+
+# Dev-only, host-only: the desktop simulator. It drives a running `scootie-ui`
+# by writing real bus state through an embedded broker. Gated on `desktop`, so
+# the linuxkms device build (multicall `scootie` with `--features applet-ui`)
+# never carries it.
+[[bin]]
+name = "scootie-sim"
+path = "src/bin/scootie-sim.rs"
+required-features = ["desktop"]
+
+[dependencies]
+scootie-bus = { workspace = true }
+scootie-log = { workspace = true }
+# The MapLibre Native C++ backend FFI. Optional: it needs the built
+# maplibre-native-slint tree, so it is pulled in by the `map` feature
+# explicitly; the desktop launcher enables it for the live navigation map.
+scootie-map = { path = "../scootie-map", optional = true }
+# `libc` for the SIGTERM handler the s6 supervisor's stop sends (BOT-04).
+libc.workspace = true
+serde_json = { workspace = true }
+# Slint is pulled here with NO renderer: the renderer is a feature choice, and
+# the device must not be able to fall back to the software renderer. The base
+# carries only what both paths need — `compat-1-2` is also what brings the
+# linuxkms backend's libseat/libinput halves. Tests and headless capture use
+# `software` (the default); interactive desktop and device windows use FemtoVG
+# OpenGL, selected by their respective features below.
+slint = { version = "1.18", default-features = false, features = [
+    "std",
+    "compat-1-2",
+] }
+# Direct only to switch on the runtime resource decoders on `i-slint-core`
+# (feature unification; nothing here imports it). The facade does not expose
+# them, and `EmbedFiles` needs them: fonts are registered as files and the SVG/
+# PNG icons are decoded at run time. Without `svg` the icons fail to load;
+# without `image-default-formats` the PNGs do. Same crate/version Slint uses.
+i-slint-core = { version = "=1.18.1", default-features = false, features = [
+    "image-decoders",
+    "image-default-formats",
+    "svg",
+] }
+
+[build-dependencies]
+slint-build = "1.18"
+
+[dev-dependencies]
+scootie-ui = { path = ".", features = ["test-support"] }
+serde_json.workspace = true
+# The font-coverage test reads the embedded faces' cmaps directly: with
+# `EmbedFiles` the fonts are full files, so "is this character drawable" is a
+# cmap question. Already in `Cargo.lock` (Slint's fontique pulls it).
+ttf-parser = "0.25"
+
+[features]
+# Harness-only observation; never enabled by the firmware recipe.
+test-support = []
+# Host-safe default: the software renderer (`software`, below) pulls no
+# GL/DRM/udev system libraries, so `cargo test --workspace` (and a plain
+# `cargo build -p scootie-ui`) builds and runs everywhere. The DEVICE build turns
+# this off with `--no-default-features` (see the recipe) so the shipped binary
+# carries **no software renderer at all** — a black screen cannot silently
+# degrade into one, and the device renderer is explicit.
+default = ["software"]
+# The map surface: the maplibre-native-slint C++ backend FFI (`scootie-map`) and
+# the offline vector style. Off by default because it needs the built backend
+# tree; enable `desktop,map` when a native map build is available.
+map = ["dep:scootie-map"]
+# Software rendering for host tests and offscreen capture.
+# Never enabled in the device build.
+software = ["slint/renderer-software"]
+# The DBC target: Slint's linuxkms (DRM/KMS) backend AND the femtovg renderer —
+# GLES2 over EGL/etnaviv, the only GL renderer the GC880 can actually run (P0c).
+# femtovg is mandatory here: with no GL renderer the device would be
+# software-only, which is the requirement this feature split exists to prevent.
+# Off by default so a host build needs no DRM/GLES dev files; the recipe builds
+# the device multicall binary with `--features applet-ui` (enabling `linuxkms,map`
+# with default features off).
+linuxkms = ["slint/backend-linuxkms", "slint/renderer-femtovg"]
+# Interactive desktop: winit + FemtoVG/OpenGL, matching the device renderer.
+# Slint 1.18's winit backend prefers FemtoVG over software when both are enabled;
+# the default software feature remains available to the explicit capture backend.
+# Run WITHOUT sudo, or the windowing environment (DISPLAY/WAYLAND_DISPLAY) is
+# stripped and Slint reports "No default Slint platform was selected".
+desktop = ["slint/backend-winit", "slint/renderer-femtovg"]

@@ -1,0 +1,930 @@
+//! The dashboard's input is **event-driven** (the vehicle port's `buttons`
+//! topic), not sampled off the `vehicle` hash.
+//!
+//! Both tests drive the shipped [`Service`] against a **real** `scootie-broker`
+//! (in-process, via [`scootie_bus::broker`]) over its own bus connection — nothing
+//! about the system under test is mocked:
+//!
+//! * [`a_sub_second_brake_double_tap_opens_the_menu`] publishes the four
+//!   `buttons` edges of a sub-second double-tap and applies them **as the reader
+//!   thread would** (immediately, in arrival order) — the menu opens.
+//! * [`dropping_the_edge_subscription_loses_the_sub_second_tap`] is the
+//!   mutation control: the same four edges go on the wire and the hash level
+//!   is pushed the way the vehicle service does, but the service never consumes
+//!   the topic — so the only input path is the ~600 ms hash pump, which samples
+//!   the tap away. The menu does **not** open.
+//!
+//! The asserted screen ids are literals from `ui/main.slint` (1 = cluster,
+//! 2 = menu), so a wrong `Screen` mapping cannot make the test pass.
+
+use scootie_bus::state_keys_capnp::StateKey;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use scootie_bus::broker::{self, Broker, Val};
+use scootie_bus::client::{Client, Inbound};
+use scootie_bus::settings::Schema;
+
+use scootie_ui::{Display, DisplayError, Service};
+
+/// `cluster` and `menu` in `ui/main.slint` / `Screen::index`.
+const CLUSTER: i32 = 1;
+const MENU: i32 = 2;
+
+/// The `buttons` topic the vehicle port publishes a button edge on.
+const TOPIC_BUTTONS: &str = "buttons";
+
+/// A display that does nothing but accept the calls (the panel is the Slint
+/// window on the target; here only the service's *state machine* is under test).
+struct NullDisplay;
+
+impl Display for NullDisplay {
+    fn first_frame(&mut self) -> Result<(), DisplayError> {
+        Ok(())
+    }
+    fn blackout(&mut self) -> Result<(), DisplayError> {
+        Ok(())
+    }
+    fn backlight(&mut self, _on: bool) -> Result<(), DisplayError> {
+        Ok(())
+    }
+}
+
+/// A real broker on a temp socket, plus a client connected to it.
+fn start_broker(tag: &str) -> (PathBuf, Client) {
+    let dir = std::env::temp_dir().join(format!("scootie-ui-edges-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("bus.sock");
+
+    let broker = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
+    broker.seed_settings().expect("seed settings");
+    let listener = broker::bind(&sock).expect("bind bus socket");
+    std::thread::spawn(move || {
+        let _ = broker::serve(broker, listener);
+    });
+
+    // `bind` already guarantees nothing answers, so the first client to win the
+    // race is ours.
+    let client = loop {
+        match Client::connect(&sock) {
+            Ok(c) => break c,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    (sock, client)
+}
+
+/// Boot the service to the cluster surface with the scooter parked — the state
+/// in which the left-brake double-tap opens the menu (`dispatch_gestures`).
+fn boot_to_cluster(svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay) {
+    // The cluster is the first frame: `start` is already the booted state.
+    svc.start(bus, dev, 0).expect("start");
+    assert_eq!(svc.screen().index(), CLUSTER, "booted to the cluster");
+}
+
+/// Park the vehicle through a second client (the vehicle service's write).
+fn park(bus: &mut Client) {
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".to_string(), Val::Text("parked".into()))],
+    )
+    .expect("push vehicle.state");
+}
+
+/// The four edges of a sub-second double-tap, as `publish_input_level` emits
+/// them (`"<input>:on"` / `"<input>:off"`), published back to back.
+fn publish_double_tap(bus: &mut Client) {
+    for wire in ["brake:left:on", "brake:left:off", "brake:left:on", "brake:left:off"] {
+        // The vehicle port writes the hash level *and* publishes the edge; the
+        // hash write is what the (sampling) state poll would read.
+        let on = wire.ends_with(":on");
+        bus.state_push(
+            StateKey::Vehicle,
+            &[(
+                "brake:left".to_string(),
+                Val::Text(if on { "on" } else { "off" }.into()),
+            )],
+        )
+        .expect("push brake:left level");
+        bus.topic_publish(TOPIC_BUTTONS, wire.as_bytes(), 32)
+            .expect("publish button edge");
+    }
+}
+
+#[test]
+fn a_sub_second_brake_double_tap_opens_the_menu() {
+    let (_sock, mut bus) = start_broker("open");
+    let mut publisher = Client::connect(&_sock).unwrap();
+    let mut dev = NullDisplay;
+    let mut svc = Service::new();
+
+    boot_to_cluster(&mut svc, &mut bus, &mut dev);
+    // The reader connection owns the subscription (the shipped binary pattern).
+    svc.subscribe(&mut bus).expect("subscribe buttons");
+    park(&mut publisher);
+    svc.advance_to(2_600, &mut bus, &mut dev).expect("pump state");
+
+    publish_double_tap(&mut publisher);
+
+    // Apply the edges the moment they arrive, exactly as the reader thread's
+    // drain does — *not* waiting for the next ~600 ms pump.
+    for _ in 0..4 {
+        let n = bus.next_notification().expect("button edge");
+        svc.handle_inbound(&mut bus, &mut dev, Inbound::Notification(n))
+            .expect("handle edge");
+    }
+
+    // The UI-side trace (visible with `-- --nocapture`): the subscribe, the four
+    // edges, and the menu open they caused.
+    for note in svc.journal() {
+        println!("ui-input trace: {note}");
+    }
+    assert_eq!(
+        svc.screen().index(),
+        MENU,
+        "the sub-second brake double-tap opened the menu; journal={:?}",
+        svc.journal()
+    );
+    assert!(
+        svc.journal().iter().any(|s| s == "menu:open (brake:left:double-tap)"),
+        "the double-tap gesture fired: {:?}",
+        svc.journal()
+    );
+}
+
+/// Mutation control: drop the edge subscription and the sub-second tap is lost
+/// — the hash pump samples both `on` and `off` between passes and sees neither edge.
+#[test]
+fn dropping_the_edge_subscription_loses_the_sub_second_tap() {
+    let (_sock, mut bus) = start_broker("lost");
+    let mut publisher = Client::connect(&_sock).unwrap();
+    let mut dev = NullDisplay;
+    let mut svc = Service::new();
+
+    boot_to_cluster(&mut svc, &mut bus, &mut dev);
+    // NO subscribe: the old polling-only path (the defect).
+    park(&mut publisher);
+    svc.advance_to(2_600, &mut bus, &mut dev).expect("pump state");
+
+    // The same four edges go on the wire — but nothing consumes the topic.
+    publish_double_tap(&mut publisher);
+
+    // The next pump, one sampling interval later, reads only the final `off`:
+    // no `on → off → on → off` transition is ever seen.
+    svc.advance_to(3_200, &mut bus, &mut dev).expect("pump state");
+
+    assert_eq!(
+        svc.screen().index(),
+        CLUSTER,
+        "without the topic the sub-second tap is lost; journal={:?}",
+        svc.journal()
+    );
+    assert!(
+        !svc.journal().iter().any(|s| s.starts_with("bus:topic:buttons")),
+        "the topic was never consumed: {:?}",
+        svc.journal()
+    );
+}
+
+// --------------------------------------------------------- the boot contract
+
+/// A display that records which panel calls the service actually made, so the
+/// "the cluster is the first frame, exactly once" claim is checked against the
+/// panel, not the state.
+#[derive(Default)]
+struct RecordingDisplay {
+    frames: usize,
+}
+
+impl Display for RecordingDisplay {
+    fn first_frame(&mut self) -> Result<(), DisplayError> {
+        self.frames += 1;
+        Ok(())
+    }
+    fn blackout(&mut self) -> Result<(), DisplayError> {
+        Ok(())
+    }
+    fn backlight(&mut self, _on: bool) -> Result<(), DisplayError> {
+        Ok(())
+    }
+}
+
+/// Boot contract: the cluster is the first frame, `first_frame` is called
+/// exactly once, and there is no splash or boot deadline. Advancing time must
+/// not paint another first frame.
+#[test]
+fn the_cluster_is_the_first_frame_and_there_is_no_splash_phase() {
+    let (_sock, mut bus) = start_broker("boot-contract");
+    let mut dev = RecordingDisplay::default();
+    let mut svc = Service::new();
+    svc.start(&mut bus, &mut dev, 0).expect("start");
+    assert!(matches!(svc.phase(), scootie_ui::Phase::Running));
+    assert_eq!(svc.screen().index(), CLUSTER, "the cluster is the first screen");
+    assert_eq!(dev.frames, 1, "first_frame must be called exactly once");
+    svc.pump(&mut bus, &mut dev).expect("pump");
+    assert_eq!(dev.frames, 1, "a pump must not paint another frame");
+    svc.advance_to(3_000, &mut bus, &mut dev).expect("advance");
+    assert_eq!(dev.frames, 1, "no later time may produce a splash handover");
+    assert_eq!(svc.screen().index(), CLUSTER);
+    assert_eq!(svc.phase(), scootie_ui::Phase::Running);
+}
+
+
+/// ECU notifications can be partial and already superseded when the event loop
+/// handles them. The fast path must read the latest full hash without waiting
+/// for the periodic service pump or losing corrected speed/regen availability.
+#[test]
+fn telemetry_refresh_reads_current_complete_state_without_advancing_clock() {
+    let (sock, mut bus) = start_broker("telemetry");
+    let mut publisher = Client::connect(&sock).unwrap();
+    let mut subscriber = Client::connect(&sock).unwrap();
+    subscriber.state_subscribe(StateKey::EngineEcu, "").unwrap();
+    park(&mut publisher);
+    publisher.state_push(StateKey::EngineEcu, &[
+        ("corrected-speed".into(), Val::Text("0".into())),
+        ("speed".into(), Val::Text("0".into())),
+        ("odometer".into(), Val::Int(12_300)),
+    ]).unwrap();
+    let mut svc = Service::new();
+    let mut dev = NullDisplay;
+    svc.start(&mut bus, &mut dev, 0).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    let now = svc.now_ms();
+    assert!(svc.cluster().parked());
+    assert_eq!(svc.cluster().speed_kmh, 0);
+    // Two writes occur before the old notification is handled.
+    publisher.state_push(StateKey::EngineEcu, &[
+        ("corrected-speed".into(), Val::Text("21".into())),
+    ]).unwrap();
+    publisher.state_push(StateKey::EngineEcu, &[
+        ("corrected-speed".into(), Val::Text("37".into())),
+        ("power".into(), Val::Int(1_250_000)),
+    ]).unwrap();
+    assert!(matches!(subscriber.read().unwrap(), Inbound::Notification(_)));
+    svc.refresh_engine(&mut bus).unwrap();
+    assert_eq!(svc.cluster().speed_kmh, 37);
+    assert_eq!(svc.cluster().power_w, 1250);
+    assert_eq!(svc.cluster().odometer_m, 12_300);
+    // A raw-speed-only delta must not displace the retained corrected speed.
+    publisher.state_push(StateKey::EngineEcu, &[
+        ("speed".into(), Val::Text("99".into())),
+        ("power".into(), Val::Int(-300_000)),
+    ]).unwrap();
+    svc.refresh_engine(&mut bus).unwrap();
+    assert_eq!(svc.cluster().speed_kmh, 37);
+    assert_eq!(svc.cluster().power_w, -300);
+    assert_eq!(svc.cluster().odometer_m, 12_300);
+    assert_eq!(svc.now_ms(), now, "telemetry does not await the next pump");
+}
+
+/// The reader must recover through read() alone: it never makes status RPCs
+/// or constructs a replacement Client. Break only its socket, as a DBC bridge
+/// outage does, while the real broker and main UI connection remain alive.
+#[test]
+fn persistent_reader_restores_buttons_and_telemetry_after_transport_loss() {
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use scootie_bus::client::Notification;
+
+    let (sock, mut bus) = start_broker("reader-reconnect");
+    let mut publisher = Client::connect(&sock).unwrap();
+    let proxy_path = sock.with_file_name("reader.sock");
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let (connections, accepted) = mpsc::channel();
+    let proxy = std::thread::spawn(move || {
+        // Two real connections: the initial session and the recovered one.
+        for _ in 0..2 {
+            let (mut downstream, _) = listener.accept().unwrap();
+            let mut upstream = UnixStream::connect(&sock).unwrap();
+            connections.send((downstream.try_clone().unwrap(), upstream.try_clone().unwrap())).unwrap();
+            let mut from_broker = upstream.try_clone().unwrap();
+            let mut to_reader = downstream.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut downstream, &mut upstream);
+                let _ = upstream.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_broker, &mut to_reader);
+                let _ = to_reader.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    let mut reader = Client::connect(&proxy_path).unwrap();
+    reader.topic_subscribe(TOPIC_BUTTONS, 0).unwrap();
+    reader.state_subscribe(StateKey::EngineEcu, "").unwrap();
+    let generation = reader.generation();
+    park(&mut publisher);
+    let mut svc = Service::new();
+    let mut dev = NullDisplay;
+    boot_to_cluster(&mut svc, &mut bus, &mut dev);
+    svc.advance_to(2_600, &mut bus, &mut dev).unwrap();
+
+    let (downstream, upstream) = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+    downstream.shutdown(Shutdown::Both).unwrap();
+    upstream.shutdown(Shutdown::Both).unwrap();
+    assert!(reader.read().is_err(), "transport loss reaches the reader");
+    publisher.state_push(StateKey::EngineEcu, &[
+        ("corrected-speed".into(), Val::Text("0".into())),
+        ("power".into(), Val::Int(1_250_000)),
+    ]).unwrap();
+
+    // No producer sends another delta during restoration. A completed idle
+    // read must expose the changed generation, allowing the reader loop to
+    // request a fresh snapshot even with an otherwise quiet bus.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match reader.read() {
+            Err(error) if error == "broker idle" && reader.generation() != generation => break,
+            Err(error) => assert!(Instant::now() < deadline, "reader failed to recover: {error}"),
+            Ok(message) => panic!("unexpected replay during idle recovery: {message:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reader.generation(), generation + 1);
+    svc.refresh_engine(&mut bus).unwrap();
+    assert_eq!(svc.cluster().power_w, 1250, "snapshot includes outage writes");
+
+    publisher.state_push(StateKey::EngineEcu, &[("power".into(), Val::Int(-300_000))]).unwrap();
+    assert!(matches!(reader.read().unwrap(), Inbound::Notification(Notification::StateDelta {
+        key: StateKey::EngineEcu, ..
+    })), "ECU subscription was restored");
+    svc.refresh_engine(&mut bus).unwrap();
+    assert_eq!(svc.cluster().power_w, -300);
+    publish_double_tap(&mut publisher);
+    for _ in 0..4 {
+        svc.handle_inbound(&mut bus, &mut dev, reader.read().unwrap()).unwrap();
+    }
+    assert_eq!(svc.screen().index(), MENU, "restored button subscription opens the menu");
+    assert_eq!(reader.generation(), generation + 1, "healthy reads keep the recovered session");
+
+    let (downstream, upstream) = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = downstream.shutdown(Shutdown::Both);
+    let _ = upstream.shutdown(Shutdown::Both);
+    proxy.join().unwrap();
+    std::fs::remove_file(proxy_path).unwrap();
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn simulator_view_controls_preserve_state_and_the_normal_menu_path() {
+    use scootie_bus::client::Notification;
+    use scootie_ui::Screen;
+    let (_sock, mut bus) = start_broker("sim-view");
+    park(&mut bus);
+    let mut svc = Service::new();
+    let mut dev = NullDisplay;
+    svc.start(&mut bus, &mut dev, 0).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    let select = |svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay, view: &str| {
+        svc.handle_inbound(
+            bus,
+            dev,
+            Inbound::Notification(Notification::TopicEntry {
+                topic: "simulator:view".into(),
+                seq: 1,
+                payload: view.as_bytes().to_vec(),
+            }),
+        )
+        .unwrap();
+    };
+    select(&mut svc, &mut bus, &mut dev, "map");
+    assert_eq!(svc.screen(), Screen::Map);
+    assert!(svc.cluster().parked());
+    assert!(
+        svc.open_menu(),
+        "normal handlebar menu remains available on map"
+    );
+    assert!(svc.close_menu());
+    assert_eq!(svc.screen(), Screen::Map);
+    select(&mut svc, &mut bus, &mut dev, "cluster");
+    assert_eq!(svc.screen(), Screen::Cluster);
+    // Enter a full-screen menu page (Info -> Components), then leave through the
+    // simulator. Its remembered page must be cleared, or a later brake tap would reopen it.
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "info");
+    menu_choose(&mut svc, &mut bus, &mut dev, "info_components");
+    let now = svc.now_ms();
+    assert_eq!(svc.menu().page(), Some(Screen::SystemInfo));
+    select(&mut svc, &mut bus, &mut dev, "cluster");
+    assert_eq!(svc.menu().page(), None);
+    for edge in ["brake:left:on", "brake:left:off"] {
+        svc.handle_inbound(
+            &mut bus,
+            &mut dev,
+            Inbound::Notification(Notification::TopicEntry {
+                topic: TOPIC_BUTTONS.into(),
+                seq: 1,
+                payload: edge.as_bytes().to_vec(),
+            }),
+        )
+        .unwrap();
+    }
+    svc.advance_to(now + 600, &mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Cluster);
+    select(&mut svc, &mut bus, &mut dev, "shutdown");
+    assert_eq!(
+        svc.screen(),
+        Screen::Cluster,
+        "private topic accepts only two views"
+    );
+    svc.shutdown(&mut dev).unwrap();
+    select(&mut svc, &mut bus, &mut dev, "map");
+    assert_eq!(
+        svc.screen(),
+        Screen::Shutdown,
+        "view controls cannot revive shutdown"
+    );
+}
+
+fn menu_service(tag: &str) -> (Service, Client, NullDisplay) {
+    let (_, mut bus) = start_broker(tag);
+    park(&mut bus);
+    let mut svc = Service::new();
+    let mut dev = NullDisplay;
+    svc.start(&mut bus, &mut dev, 0).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    (svc, bus, dev)
+}
+
+/// Deliver a raw edge with its matching persistent level, as the vehicle does.
+fn menu_edge(svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay, name: &str, on: bool) {
+    let level = if on { "on" } else { "off" };
+    bus.state_push(StateKey::Vehicle, &[(name.into(), Val::Text(level.into()))]).unwrap();
+    svc.handle_inbound(bus, dev, Inbound::Notification(scootie_bus::client::Notification::TopicEntry {
+        topic: TOPIC_BUTTONS.into(), seq: 1, payload: format!("{name}:{level}").into_bytes(),
+    })).unwrap();
+}
+
+fn menu_tap(svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay, name: &str) {
+    menu_edge(svc, bus, dev, name, true);
+    menu_edge(svc, bus, dev, name, false);
+}
+
+fn menu_back(svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay) {
+    menu_edge(svc, bus, dev, "brake:left", true);
+    svc.advance_to(svc.now_ms() + scootie_ui::input::LONG_TAP_MS, bus, dev).unwrap();
+    menu_edge(svc, bus, dev, "brake:left", false);
+}
+
+fn menu_choose(svc: &mut Service, bus: &mut Client, dev: &mut NullDisplay, id: &str) {
+    for _ in 0..svc.menu().items().len() {
+        if svc.menu().items()[svc.menu().selected()].id == id {
+            menu_tap(svc, bus, dev, "brake:right");
+            return;
+        }
+        menu_tap(svc, bus, dev, "brake:left");
+    }
+    panic!("menu item {id} missing from {}", svc.menu().title());
+}
+
+#[test]
+fn graphical_menu_rapid_taps_advance_without_delay_or_accidental_close() {
+    let (mut svc, mut bus, mut dev) = menu_service("menu-rapid");
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen().index(), CLUSTER);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen().index(), MENU);
+    assert_eq!(svc.menu().selected(), 0);
+    let count = svc.menu().items().len();
+    // All edges arrive at the same injected time, inside the double-tap window.
+    for i in 1..=count * 2 {
+        menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+        assert_eq!(svc.screen().index(), MENU);
+        assert_eq!(svc.menu().selected(), i % count);
+    }
+    assert_eq!(svc.now_ms(), 0);
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings");
+    assert_eq!(svc.menu().title(), "SETTINGS");
+    menu_back(&mut svc, &mut bus, &mut dev);
+    assert_eq!(svc.menu().items()[svc.menu().selected()].id, "settings");
+    menu_back(&mut svc, &mut bus, &mut dev);
+    assert_eq!(svc.screen().index(), CLUSTER);
+    assert!(!svc.menu().open());
+    assert_eq!(svc.menu().items()[svc.menu().selected()].id, "settings", "retain closing card for fade");
+    assert!(svc.open_menu());
+    assert_eq!(svc.menu().selected(), 0, "new opening starts at fresh root");
+}
+
+#[test]
+fn graphical_menu_pages_and_exit_restore_the_map_and_its_context() {
+    let (mut svc, mut bus, mut dev) = menu_service("menu-map");
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "switch_map");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Map);
+    assert!(svc.open_menu());
+    assert_eq!(svc.menu_background(), scootie_ui::Screen::Map);
+    menu_choose(&mut svc, &mut bus, &mut dev, "info");
+    menu_choose(&mut svc, &mut bus, &mut dev, "faults");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Faults);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right");
+    assert_eq!(svc.menu().title(), "INFO");
+    menu_back(&mut svc, &mut bus, &mut dev);
+    assert!(svc.menu().items().iter().any(|i| i.id == "switch_cluster"));
+    assert!(!svc.menu().items().iter().any(|i| i.id == "switch_map"));
+    menu_choose(&mut svc, &mut bus, &mut dev, "exit");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Map);
+    assert!(svc.open_menu());
+    menu_back(&mut svc, &mut bus, &mut dev);
+    assert_eq!(svc.screen(), scootie_ui::Screen::Map);
+    assert!(svc.open_menu());
+    bus.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("ready-to-drive".into()))]).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert!(!svc.menu().open(), "leaving parked dismisses the menu");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Map, "departure restores the map");
+}
+
+#[test]
+fn graphical_menu_values_are_live_and_opening_remains_parked_only() {
+    let (mut svc, mut bus, mut dev) = menu_service("menu-values");
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings");
+    assert_eq!(svc.menu_value("settings_theme"), "Dark");
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings_theme");
+    assert_eq!(svc.menu_value("settings_theme"), "Light");
+    assert_eq!(svc.menu_value("settings_backlight"), "Auto");
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings_backlight");
+    assert_eq!(svc.menu_value("settings_backlight"), "Low");
+    assert_eq!(svc.menu_value("settings_alarm"), "On");
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings_alarm");
+    assert_eq!(svc.menu_value("settings_alarm"), "Off");
+    bus.state_push(StateKey::Vehicle, &[("blinker:state".into(), Val::Text("both".into()))]).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.menu_value("hazard_lights"), "On");
+    assert!(svc.menu().open());
+    bus.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("ready-to-drive".into()))]).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert!(!svc.menu().open(), "leaving parked dismisses the menu");
+    assert_eq!(svc.screen().index(), CLUSTER);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen().index(), CLUSTER);
+    assert!(!svc.menu().open());
+}
+
+#[test]
+fn graphical_menu_is_cancelled_by_lock_and_shutdown() {
+    let (mut svc, mut bus, mut dev) = menu_service("menu-interrupt");
+    bus.state_push(StateKey::Settings, &[(scootie_ui::settings::HOP_ON_COMBO.into(), Val::Text("LB|RB".into()))]).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "hop_on_activate");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Lock);
+    assert!(!svc.menu().open());
+    // Leaving the at-rest family releases Hop-on; a new parked menu must open.
+    bus.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("ready-to-drive".into()))]).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    park(&mut bus);
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert!(svc.open_menu());
+    svc.shutdown(&mut dev).unwrap();
+    assert!(!svc.menu().open());
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen(), scootie_ui::Screen::Shutdown);
+}
+
+#[test]
+fn graphical_menu_timestamped_hold_backs_once_without_a_state_pump() {
+    let (mut svc, mut bus, mut dev) = menu_service("menu-timestamp");
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings");
+    let edge = |level: &str| Inbound::Notification(scootie_bus::client::Notification::TopicEntry {
+        topic: TOPIC_BUTTONS.into(), seq: 1,
+        payload: format!("brake:left:{level}").into_bytes(),
+    });
+    // Both edges may be drained together. The release is already past the
+    // long-tap threshold, but no periodic state pump ran between them.
+    svc.handle_inbound_at(150, &mut bus, &mut dev, edge("on")).unwrap();
+    svc.handle_inbound_at(950, &mut bus, &mut dev, edge("off")).unwrap();
+    assert!(svc.menu().open());
+    assert_eq!(svc.menu().items()[svc.menu().selected()].id, "settings",
+        "hold returns to the parent without advancing its selection");
+    assert_eq!(svc.now_ms(), 950);
+    svc.advance_to(900, &mut bus, &mut dev).unwrap();
+    assert_eq!(svc.now_ms(), 950, "a timer sampled before draining cannot rewind time");
+    svc.advance_to(1200, &mut bus, &mut dev).unwrap();
+    assert!(svc.menu().open(), "the timed gesture is not dispatched twice");
+    assert_eq!(svc.menu().items()[svc.menu().selected()].id, "settings");
+    svc.handle_inbound_at(1250, &mut bus, &mut dev, edge("on")).unwrap();
+    svc.handle_inbound_at(1290, &mut bus, &mut dev, edge("off")).unwrap();
+    assert_eq!(svc.menu().items()[svc.menu().selected()].id, "info",
+        "a subsequent short tap advances immediately without a state pump");
+}
+
+#[test]
+fn shortcut_menu_reads_items_setting_cycles_and_confirms_actions() {
+    use scootie_ui::consts::SHORTCUT_CYCLE_MS;
+    use scootie_ui::input::LONG_TAP_MS;
+    use scootie_ui::settings::{SHORTCUT_MENU_ITEMS, THEME};
+    use scootie_ui::Screen;
+
+    let (_, mut bus) = start_broker("shortcut-confirm");
+    let mut dev = NullDisplay;
+    let mut svc = Service::new();
+    svc.start(&mut bus, &mut dev, 0).unwrap();
+
+    // Configure shortcut items and put the scooter into ready-to-drive.
+    bus.state_push(
+        StateKey::Settings,
+        &[(
+            SHORTCUT_MENU_ITEMS.into(),
+            Val::Text(r#"["view","theme","stop-navigation"]"#.into()),
+        )],
+    )
+    .unwrap();
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("ready-to-drive".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+
+    // Without active navigation, `stop-navigation` is filtered out.
+    let kinds: Vec<_> = svc
+        .shortcut_actions()
+        .into_iter()
+        .map(|a| a.kind)
+        .collect();
+    assert_eq!(kinds, vec!["view", "theme"]);
+
+    let seatbox = |level: &str| {
+        Inbound::Notification(scootie_bus::client::Notification::TopicEntry {
+            topic: TOPIC_BUTTONS.into(),
+            seq: 1,
+            payload: format!("seatbox:{level}").into_bytes(),
+        })
+    };
+
+    // 1. Long-tap seatbox and release immediately -> confirms item 0 ("view"),
+    // switching Cluster -> Map and closing the overlay.
+    svc.handle_inbound_at(100, &mut bus, &mut dev, seatbox("on"))
+        .unwrap();
+    svc.advance_to(100 + LONG_TAP_MS, &mut bus, &mut dev)
+        .unwrap();
+    assert!(svc.shortcut_visible());
+    assert_eq!(svc.shortcut_selected(), 0);
+    svc.handle_inbound_at(100 + LONG_TAP_MS + 50, &mut bus, &mut dev, seatbox("off"))
+        .unwrap();
+    assert!(!svc.shortcut_visible());
+    assert_eq!(svc.screen(), Screen::Map);
+
+    // 2. Long-tap seatbox, hold through one cycle -> selects item 1 ("theme"),
+    // release -> toggles theme dark -> light and persists `dashboard.theme`.
+    let t = svc.now_ms() + 100;
+    svc.handle_inbound_at(t, &mut bus, &mut dev, seatbox("on"))
+        .unwrap();
+    svc.advance_to(t + LONG_TAP_MS + SHORTCUT_CYCLE_MS, &mut bus, &mut dev)
+        .unwrap();
+    assert!(svc.shortcut_visible());
+    assert_eq!(svc.shortcut_selected(), 1);
+    assert!(svc.theme_dark());
+    svc.handle_inbound_at(
+        t + LONG_TAP_MS + SHORTCUT_CYCLE_MS + 50,
+        &mut bus,
+        &mut dev,
+        seatbox("off"),
+    )
+    .unwrap();
+    assert!(!svc.shortcut_visible());
+    assert!(!svc.theme_dark());
+    let settings = bus.state_get(StateKey::Settings).unwrap();
+    assert_eq!(
+        settings.get(THEME).map(|v| v.to_string()).as_deref(),
+        Some("light")
+    );
+
+    // 3. Activate navigation on the broker -> `stop-navigation` appears at
+    // index 2; cycling to it and releasing clears navigation on the broker.
+    bus.rpc_call(
+        "navigation.destination.set",
+        br#"{"lat":52.52,"lon":13.40,"label":"Alexanderplatz"}"#,
+        1_000,
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    let kinds: Vec<_> = svc
+        .shortcut_actions()
+        .into_iter()
+        .map(|a| a.kind)
+        .collect();
+    assert_eq!(kinds, vec!["view", "theme", "stop-navigation"]);
+
+    let t = svc.now_ms() + 100;
+    svc.handle_inbound_at(t, &mut bus, &mut dev, seatbox("on"))
+        .unwrap();
+    svc.advance_to(
+        t + LONG_TAP_MS + 2 * SHORTCUT_CYCLE_MS,
+        &mut bus,
+        &mut dev,
+    )
+    .unwrap();
+    assert!(svc.shortcut_visible());
+    assert_eq!(svc.shortcut_selected(), 2);
+    svc.handle_inbound_at(
+        t + LONG_TAP_MS + 2 * SHORTCUT_CYCLE_MS + 50,
+        &mut bus,
+        &mut dev,
+        seatbox("off"),
+    )
+    .unwrap();
+    assert!(!svc.shortcut_visible());
+    let nav = bus.state_get(StateKey::Navigation).unwrap();
+    assert_eq!(
+        nav.get("destination").map(|v| v.to_string()).as_deref(),
+        Some("")
+    );
+    assert!(!svc.cluster().navigating());
+}
+
+#[test]
+fn gps_recent_fix_expires_on_staleness_and_clears_when_inactive() {
+    use scootie_ui::consts::GPS_FIX_STALE_MS;
+
+    let (mut svc, mut bus, mut dev) = menu_service("gps-stale");
+    assert!(!svc.gps_recent_fix());
+
+    // Valid active fix with timestamp -> recent.
+    bus.state_push(
+        StateKey::Gps,
+        &[
+            ("latitude".into(), Val::Text("52.520000".into())),
+            ("longitude".into(), Val::Text("13.405000".into())),
+            ("active".into(), Val::Bool(true)),
+            ("fix".into(), Val::Text("3d".into())),
+            ("timestamp".into(), Val::Text("2026-11-30T14:00:00Z".into())),
+        ],
+    )
+    .unwrap();
+    svc.advance_to(1_000, &mut bus, &mut dev).unwrap();
+    assert!(svc.gps_recent_fix());
+
+    // Within staleness bound -> still recent.
+    svc.advance_to(1_000 + GPS_FIX_STALE_MS, &mut bus, &mut dev)
+        .unwrap();
+    assert!(svc.gps_recent_fix());
+
+    // Past staleness bound with unchanged timestamp -> stale!
+    svc.advance_to(1_000 + GPS_FIX_STALE_MS + 1, &mut bus, &mut dev)
+        .unwrap();
+    assert!(!svc.gps_recent_fix());
+
+    // Fresh timestamp arrives -> recent again.
+    bus.state_push(
+        StateKey::Gps,
+        &[("timestamp".into(), Val::Text("2026-11-30T14:00:17Z".into()))],
+    )
+    .unwrap();
+    svc.advance_to(18_000, &mut bus, &mut dev).unwrap();
+    assert!(svc.gps_recent_fix());
+
+    // Modem drops fix (`active=false`, `fix=none`) -> immediately not recent.
+    bus.state_push(
+        StateKey::Gps,
+        &[
+            ("active".into(), Val::Bool(false)),
+            ("fix".into(), Val::Text("none".into())),
+        ],
+    )
+    .unwrap();
+    svc.advance_to(18_500, &mut bus, &mut dev).unwrap();
+    assert!(!svc.gps_recent_fix());
+}
+
+#[test]
+fn state_driven_overlays_maintenance_hibernation_autolock_and_ble_pin_wire_live() {
+    use scootie_ui::Screen;
+
+    let (mut svc, mut bus, mut dev) = menu_service("state-overlays");
+    svc.set_wall_time_s(1_000);
+
+    // 1. Auto-lock countdown in final 60 s of parked idle timer.
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("auto-standby-deadline".into(), Val::Text("1045".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::AutoLock);
+    assert_eq!(svc.auto_lock_remaining_s(), 45);
+
+    // Cancel auto-standby deadline -> returns to Cluster.
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("auto-standby-deadline".into(), Val::Absent)],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Cluster);
+
+    // 2. Live BLE pairing PIN raises BluetoothPin overlay and clears when done.
+    bus.state_push(StateKey::Ble, &[("pin-code".into(), Val::Text("482910".into()))])
+        .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::BluetoothPin);
+    assert_eq!(svc.cluster().ble_pin.as_deref(), Some("482910"));
+    bus.state_push(StateKey::Ble, &[("pin-code".into(), Val::Text(String::new()))])
+        .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Cluster);
+
+    // 3. Hibernation prompt / seatbox warning / confirming states.
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("waiting-hibernation".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Hibernation);
+    assert_eq!(svc.hibernation_mode(), 0);
+
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("waiting-hibernation-seatbox".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.hibernation_mode(), 1);
+
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("waiting-hibernation-confirm".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.hibernation_mode(), 2);
+
+    park(&mut bus);
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Cluster);
+
+    // 4. Maintenance screen during active OTA install.
+    bus.state_push(
+        StateKey::Ota,
+        &[
+            ("status:dbc".into(), Val::Text("installing".into())),
+            ("install-progress:dbc".into(), Val::Int(62)),
+        ],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Maintenance);
+    assert_eq!(
+        svc.cluster().ota_maintenance_label().as_deref(),
+        Some("Updating DBC (62%)…")
+    );
+    bus.state_push(StateKey::Ota, &[("status:dbc".into(), Val::Text("idle".into()))])
+        .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert_eq!(svc.screen(), Screen::Cluster);
+}
+
+#[test]
+fn live_keycard_enroll_about_scroll_and_sysinfo_pages_work_end_to_end() {
+    use scootie_ui::consts::Q_KEYCARD;
+    use scootie_ui::Screen;
+
+    let (mut svc, mut bus, mut dev) = menu_service("live-pages");
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings");
+    menu_choose(&mut svc, &mut bus, &mut dev, "settings_keycards");
+    assert_eq!(svc.screen(), Screen::KeycardEnroll);
+    assert!(!svc.keycard_enrolling());
+
+    // Right tap starts enrollment (sends `learn:start` on `scooter:keycard`).
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right");
+    assert!(svc.keycard_enrolling());
+    let cmd = bus.queue_receive(Q_KEYCARD, 100).unwrap();
+    assert_eq!(cmd.as_deref(), Some(b"learn:start".as_slice()));
+
+    // Left hold stops enrollment and returns to Settings menu.
+    menu_back(&mut svc, &mut bus, &mut dev);
+    assert!(!svc.keycard_enrolling());
+    assert_eq!(svc.screen(), Screen::Menu);
+    let stop_cmd = bus.queue_receive(Q_KEYCARD, 100).unwrap();
+    assert_eq!(stop_cmd.as_deref(), Some(b"learn:stop".as_slice()));
+
+    // Info -> About: left tap scrolls smoothly instead of dismissing!
+    menu_back(&mut svc, &mut bus, &mut dev);
+    menu_choose(&mut svc, &mut bus, &mut dev, "info");
+    menu_choose(&mut svc, &mut bus, &mut dev, "about");
+    assert_eq!(svc.screen(), Screen::About);
+    assert_eq!(svc.about_scroll_px(), 0);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen(), Screen::About);
+    assert!(svc.about_scroll_px() > 0);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right");
+    assert_eq!(svc.screen(), Screen::Menu);
+
+    // Info -> Components (SystemInfo page 0), left tap cycles pages 0 -> 1 -> 2.
+    menu_choose(&mut svc, &mut bus, &mut dev, "info_components");
+    assert_eq!(svc.screen(), Screen::SystemInfo);
+    assert_eq!(svc.menu().page_index(), 0);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.menu().page_index(), 1);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.menu().page_index(), 2);
+}

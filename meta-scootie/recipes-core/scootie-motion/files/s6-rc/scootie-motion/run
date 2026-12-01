@@ -1,0 +1,12 @@
+#!/usr/bin/execlineb -P
+# The motion service — one longrun that owns the BMX055 IMU on /dev/i2c-3 and
+# publishes motion state plus the motion:interrupt/motion:sensors/motion:heading
+# topics. Restart policy is s6-supervise's default (restart with a backoff); a
+# service that keeps dying must not be silently dropped. Limits come from the
+# shared run wrapper, not the supervisor.
+foreground { mkdir -p /run/scootie /run/log/scootie-motion }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-motion }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-motion --cpu-weight 50 --memory-max 16M --
+  /usr/bin/scootie-motion --socket /run/scootie/bus.sock

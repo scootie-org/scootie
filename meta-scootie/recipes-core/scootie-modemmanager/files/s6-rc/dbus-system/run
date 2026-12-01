@@ -1,0 +1,10 @@
+#!/usr/bin/execlineb -P
+# Start only after vehicle initialization and critical longrun launches.
+# Nothing in the vehicle/dashboard startup path depends on this service.
+# System dbus-daemon (~4.5 MiB RSS) with headroom under a 16 MiB cgroup ceiling.
+foreground { mkdir -p /run/log/dbus-system }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/dbus-system }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name dbus-system --cpu-weight 10 --memory-max 16M --
+  /usr/bin/scootie-dbus-system

@@ -1,0 +1,10 @@
+[package]
+name = "scootie-map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-map — the maplibre-native-slint C++ FFI shim for the scootie-ui map screen"
+
+[lib]
+name = "scootie_map"
+path = "src/lib.rs"

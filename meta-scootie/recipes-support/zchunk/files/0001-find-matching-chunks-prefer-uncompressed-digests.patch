@@ -1,0 +1,38 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] find_matching_chunks: prefer the uncompressed digests
+
+zchunk's delta matching compares chunk digests of the compressed data when the
+two contexts use the same compressor, and only falls back to the uncompressed
+digests otherwise. For a `zck -u` source (flag 4: chunk digests over the
+uncompressed bytes) the compressed-data digests do not describe the slot's
+bytes, so comparing them finds almost nothing: measured on a 256 MiB slot pair
+built by our publisher, the compressed-digest overlap was 26.7 MB against
+267.1 MB for the uncompressed digests.
+
+When *both* sides carry uncompressed digests, those are the ones that describe
+the bytes, so prefer them. Every existing path is unchanged: a source scanned
+by SWUpdate's delta handler and a `-u` SWUpdate header both take the
+uncompressed branch already, and a pair without uncompressed digests still
+falls through to the compressed comparison.
+
+Upstream-Status: Pending
+
+---
+diff --git a/src/lib/dl/dl.c b/src/lib/dl/dl.c
+index c718401..445eaaf 100644
+--- a/src/lib/dl/dl.c
++++ b/src/lib/dl/dl.c
+@@ -282,10 +282,10 @@ bool ZCK_PUBLIC_API zck_find_matching_chunks(zckCtx *src, zckCtx *tgt) {
+          * Compare digest for compressed data if the same compressor
+          * was iused
+          */
+-        if (src->comp.type == tgt->comp.type) {
+-            HASH_FIND(hh, src_info->ht, tgt_idx->digest, tgt_idx->digest_size, f);
+-        } else if (src->has_uncompressed_source && tgt->has_uncompressed_source) {
++        if (src->has_uncompressed_source && tgt->has_uncompressed_source) {
+             HASH_FIND(hhuncomp, src_info->htuncomp, tgt_idx->digest_uncompressed, tgt_idx->digest_size, f);
++        } else if (src->comp.type == tgt->comp.type) {
++            HASH_FIND(hh, src_info->ht, tgt_idx->digest, tgt_idx->digest_size, f);
+         } else {
+ 
+         }

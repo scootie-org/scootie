@@ -1,0 +1,957 @@
+//! The PN7150 reader over its file descriptor.
+//!
+//! The device is an **NCI character device** (`/dev/pn5xx_i2c0..2` on the i.MX6
+//! MDB), not a raw i²c bus: a command is one `write` of a whole NCI packet and
+//! its answer is a 3-byte header plus payload read back after `poll` says the
+//! descriptor is readable.
+//!
+//! Each [`Pn7150`] instance is owned by a single caller (`&mut self`), so all
+//! controller state is kept in plain fields with no internal locking.
+
+use std::ffi::CString;
+use std::os::raw::c_int;
+use std::time::{Duration, Instant};
+
+use crate::codec::{self, Protocol, Tag};
+use crate::Error;
+
+// ---------------------------------------------------------------- constants
+
+const NCI_BUFFER_SIZE: usize = 256;
+const MAX_TAGS: usize = 10;
+const MAX_RETRIES: usize = 3;
+const READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// APDU exchanges wait longer than a register read: HCE may need to start an
+/// application process and sign with Keystore.
+const APDU_TIMEOUT: Duration = Duration::from_secs(2);
+
+const I2C_MAX_RETRIES: usize = 10;
+const I2C_RETRY_TIME_US: u64 = 1000; // microseconds
+const PARAM_CHECK_RETRIES: usize = 3;
+const MAX_TOTAL_DURATION: u16 = 2750; // ms
+
+/// PN5XX power-control ioctl (`_IO(0xE9, 0x01)` as the vendor driver numbers
+/// it); argument `1` powers on, `0` powers off.
+const PN5XX_SET_PWR: libc::c_ulong = 0xE901;
+
+/// Controller lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Uninitialized,
+    Initializing,
+    Idle,
+    Discovering,
+    Present,
+}
+
+// ------------------------------------------------------------- rf config
+
+// The RF transition table and init parameter set live in `codec` with the
+// commands that carry them, so the wire bytes and their fixtures stay together.
+
+// ------------------------------------------------------------------ device
+
+pub struct Pn7150 {
+    fd: c_int,
+    rx: Vec<u8>,
+    state: State,
+    tags: Vec<Tag>,
+    tag_selected: bool,
+    transition_table_sent: bool,
+}
+
+impl Pn7150 {
+    /// Open the reader's NCI character device. Does not touch the controller:
+    /// call [`Pn7150::initialize`].
+    pub fn open(path: &str) -> Result<Pn7150, Error> {
+        let c = CString::new(path).map_err(|_| Error::Hal)?;
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::Hal);
+        }
+        Ok(Pn7150::from_descriptor(fd))
+    }
+
+    /// Adopt an already-open NCI descriptor and take ownership of it (closed on
+    /// drop). The integration/test seam: a socket pair or FIFO stands in for
+    /// `/dev/pn5xx_i2c*`, so the ordinary transfer and framing paths run
+    /// unmodified.
+    ///
+    /// Note: the descriptor carries no pathname, so a HAL error here cannot
+    /// be logged with its device node; upgrade by threading the path into the
+    /// error if per-device diagnostics are ever needed.
+    pub fn from_descriptor(fd: c_int) -> Pn7150 {
+        Pn7150 {
+            fd,
+            rx: vec![0u8; NCI_BUFFER_SIZE],
+            state: State::Uninitialized,
+            tags: Vec::with_capacity(MAX_TAGS),
+            tag_selected: false,
+            transition_table_sent: false,
+        }
+    }
+
+    /// Power the controller through the vendor ioctl. Keeps the fd open.
+    fn set_power(&mut self, on: bool) -> Result<(), Error> {
+        if self.fd < 0 {
+            return Ok(());
+        }
+        let value: libc::c_ulong = if on { 1 } else { 0 };
+        let rc = unsafe { libc::ioctl(self.fd, PN5XX_SET_PWR, value) };
+        if rc != 0 {
+            return Err(Error::Hal);
+        }
+        Ok(())
+    }
+
+    /// `Initialize`: power on, reset/init the controller, apply the proprietary
+    /// activation, the power mode, the parameter set and the RF transition
+    /// table, then the RF discovery map. Idempotent retries are the caller's.
+    pub fn initialize(&mut self) -> Result<(), Error> {
+        if self.state != State::Uninitialized {
+            // Invalid call state, not a HAL failure.
+            return Err(Error::Transient);
+        }
+        self.state = State::Initializing;
+
+        self.set_power(true)?;
+
+        let mut last_err: Option<Error> = None;
+        for _ in 0..MAX_RETRIES {
+            if let Err(e) = self.transfer(Some(&codec::build_core_reset()), READ_TIMEOUT) {
+                last_err = Some(e);
+                continue;
+            }
+            match self.transfer(Some(&codec::build_core_init()), READ_TIMEOUT) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+
+        // Proprietary activation (PN7150 boot sequence).
+        let prop_act = [0x2F, codec::PROP_ACT, 0x00];
+        self.transfer(Some(&prop_act), READ_TIMEOUT)?;
+
+        // Enable standby power mode (0x01); both keycard and battery services
+        // always run with standby enabled.
+        let prop_power = [0x2F, codec::PROP_SET_POWER_MODE, 0x01, 0x01];
+        self.transfer(Some(&prop_power), READ_TIMEOUT)?;
+
+        // Verify the parameter set; write it only when something is off.
+        let needs_param_write = codec::INIT_PARAMS
+            .iter()
+            .any(|p| self.check_param(p.id, p.value).is_err());
+        if needs_param_write {
+            for param in codec::INIT_PARAMS {
+                let cmd = codec::build_set_config_cmd(param.id, param.value);
+                let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+                let parsed = codec::parse_response(&resp)?;
+                if !codec::is_success(&parsed) {
+                    return Err(Error::Hal);
+                }
+            }
+            for param in codec::INIT_PARAMS {
+                self.check_param(param.id, param.value)?;
+            }
+        }
+
+        if !self.transition_table_sent {
+            let all_correct = codec::RF_TRANSITIONS
+                .iter()
+                .all(|t| self.check_rf_transition(t.id, t.offset, t.value).is_ok());
+            if all_correct {
+                self.transition_table_sent = true;
+            } else {
+                let cmd = codec::build_rf_transitions_cmd();
+                let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+                let parsed = codec::parse_response(&resp)?;
+                if !codec::is_success(&parsed) {
+                    return Err(Error::Hal);
+                }
+                for t in codec::RF_TRANSITIONS {
+                    self.check_rf_transition(t.id, t.offset, t.value)?;
+                }
+                self.transition_table_sent = true;
+            }
+        }
+
+        let map_cmd = codec::build_rf_discover_map_cmd();
+        let resp = self.transfer(Some(&map_cmd), READ_TIMEOUT)?;
+        let parsed = codec::parse_response(&resp)?;
+        if !codec::is_success(&parsed) {
+            return Err(Error::Hal);
+        }
+
+        self.state = State::Idle;
+        Ok(())
+    }
+
+    /// `Deinitialize`: power the controller off, reset the cached state, keep
+    /// the descriptor open so [`Pn7150::initialize`] can run again.
+    pub fn deinitialize(&mut self) {
+        let _ = self.set_power(false);
+        self.state = State::Uninitialized;
+        self.tags.clear();
+        self.tag_selected = false;
+        self.transition_table_sent = false;
+    }
+
+    /// `StartDiscovery`.
+    pub fn start_discovery(&mut self, poll_period_ms: u16) -> Result<(), Error> {
+        if matches!(self.state, State::Uninitialized | State::Initializing) {
+            // Invalid call state, not a wedged reader.
+            return Err(Error::Transient);
+        }
+        if poll_period_ms > MAX_TOTAL_DURATION {
+            return Err(Error::Transient);
+        }
+
+        let resp = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)?;
+        let parsed = codec::parse_response(&resp)?;
+        let deactivation_started = codec::classify_rf_deactivate_response(&parsed)?;
+
+        self.state = State::Idle;
+        self.tags.clear();
+        self.tag_selected = false;
+
+        // A successful deactivate starts an asynchronous transition whose
+        // notification must be consumed before the next command. A
+        // semantic-error response means the controller was already idle and
+        // started no transition, so no notification is due.
+        if deactivation_started && self.await_readable(Duration::from_secs(1)).is_ok() {
+            let _ = self.transfer(None, READ_TIMEOUT);
+        }
+
+        // TOTAL_DURATION (0x0000), retried: the PN7150 rejects it on a cold
+        // boot.
+        let mut td_err: Option<Error> = None;
+        for retry in 0..MAX_RETRIES {
+            if retry > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let cmd = codec::build_set_total_duration_cmd(poll_period_ms);
+            match self.transfer(Some(&cmd), READ_TIMEOUT) {
+                Ok(resp) => match codec::parse_response(&resp) {
+                    Ok(parsed) if codec::is_success(&parsed) => {
+                        td_err = None;
+                        break;
+                    }
+                    Ok(_) => {
+                        // Non-success status is an NCI HAL error.
+                        td_err = Some(Error::Hal);
+                    }
+                    Err(e) => td_err = Some(e),
+                },
+                Err(e) => td_err = Some(e),
+            }
+        }
+        if let Some(e) = td_err {
+            return Err(e);
+        }
+
+        let cmd = codec::build_rf_discover_cmd();
+        let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+        let parsed = codec::parse_response(&resp)?;
+        if !codec::is_success(&parsed) {
+            return Err(Error::Hal);
+        }
+
+        self.state = State::Discovering;
+        self.tags.clear();
+        self.tag_selected = false;
+        Ok(())
+    }
+
+    /// `StopDiscovery`.
+    pub fn stop_discovery(&mut self) -> Result<(), Error> {
+        if !matches!(self.state, State::Discovering | State::Present) {
+            return Err(Error::Hal);
+        }
+        let resp = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)?;
+        let parsed = codec::parse_response(&resp)?;
+        if !codec::is_success(&parsed) {
+            return Err(Error::Hal);
+        }
+        self.state = State::Idle;
+        self.tags.clear();
+        self.tag_selected = false;
+        Ok(())
+    }
+
+    /// `DetectTags`: read one notification and update the tag cache. An empty
+    /// vector means "nothing this time".
+    pub fn detect_tags(&mut self) -> Result<Vec<Tag>, Error> {
+        let resp = self.transfer(None, READ_TIMEOUT)?;
+
+        // A single-tag RF_DISCOVER_NTF is auto-activated by the PN7150, which
+        // follows immediately with RF_INTF_ACTIVATED_NTF — read it now so no
+        // stale notification is left pending.
+        let mut activation = Vec::new();
+        if resp.len() >= 7 {
+            let mt = (resp[0] >> codec::MSG_TYPE_BIT) & 0x03;
+            let gid = resp[0] & 0x0F;
+            let oid = resp[1] & 0x3F;
+            if mt == codec::MSG_TYPE_NOTIFICATION
+                && gid == codec::GROUP_RF
+                && oid == codec::RF_DISCOVER
+                && resp[resp.len() - 1] != 0x02
+            {
+                activation = self.transfer(None, READ_TIMEOUT).unwrap_or_default();
+            }
+        }
+
+        if resp.is_empty() {
+            return Ok(self.cached_tags());
+        }
+        if resp.len() < 3 {
+            // Incomplete NCI header.
+            return Err(Error::Transient);
+        }
+
+        let mt = (resp[0] >> codec::MSG_TYPE_BIT) & 0x03;
+        let gid = resp[0] & 0x0F;
+        let oid = resp[1] & 0x3F;
+
+        if mt == codec::MSG_TYPE_NOTIFICATION && gid == codec::GROUP_STATUS {
+            return Ok(self.cached_tags());
+        }
+        if mt != codec::MSG_TYPE_NOTIFICATION || gid != codec::GROUP_RF {
+            return Ok(self.cached_tags());
+        }
+
+        match oid {
+            codec::RF_DISCOVER => {
+                if resp.len() < 7 {
+                    // Truncated RF_DISCOVER_NTF.
+                    return Err(Error::Transient);
+                }
+                if resp[5] != codec::RF_TECH_NFCA_PASSIVE_POLL {
+                    return Ok(Vec::new());
+                }
+                if self.tags.len() < MAX_TAGS {
+                    let tag = codec::parse_rf_discover_tag(&resp)?;
+                    self.tags.push(tag);
+                }
+                // Notification type 0x02 means more notifications follow.
+                if resp[resp.len() - 1] == 0x02 {
+                    return Ok(Vec::new());
+                }
+                if self.tags.len() > 1 {
+                    self.tags.clear();
+                    self.state = State::Discovering;
+                    self.tag_selected = false;
+                    return Err(Error::MultipleTags);
+                }
+                // Single tag: prefer the auto-activation notification.
+                if activation.len() >= 3 {
+                    let amt = (activation[0] >> codec::MSG_TYPE_BIT) & 0x03;
+                    let agid = activation[0] & 0x0F;
+                    let aoid = activation[1] & 0x3F;
+                    if amt == codec::MSG_TYPE_NOTIFICATION
+                        && agid == codec::GROUP_RF
+                        && aoid == codec::RF_INTF_ACTIVATED
+                    {
+                        if let Ok(tag) = codec::parse_rf_intf_activated_ntf(&activation) {
+                            self.state = State::Present;
+                            self.tag_selected = true;
+                            self.tags = vec![tag.clone()];
+                            return Ok(vec![tag]);
+                        }
+                    }
+                }
+                // Discovered but not activated.
+                self.state = State::Present;
+                self.tag_selected = false;
+                Ok(self.cached_tags())
+            }
+            codec::RF_INTF_ACTIVATED => {
+                let tag = codec::parse_rf_intf_activated_ntf(&resp)?;
+                self.state = State::Present;
+                self.tag_selected = true;
+                self.tags = vec![tag.clone()];
+                Ok(vec![tag])
+            }
+            codec::RF_DEACTIVATE => {
+                self.tags.clear();
+                self.state = State::Discovering;
+                self.tag_selected = false;
+                Ok(Vec::new())
+            }
+            _ => Ok(self.cached_tags()),
+        }
+    }
+
+    /// `SelectTag`, by index into the discovery cache.
+    pub fn select_tag(&mut self, index: usize) -> Result<(), Error> {
+        if index >= self.tags.len() {
+            // Out-of-range index, not a HAL failure.
+            return Err(Error::Transient);
+        }
+
+        // Deselect a currently-selected tag first (deactivate to sleep).
+        if self.tag_selected {
+            let cmd = codec::build_rf_deactivate_sleep_cmd();
+            self.transfer(Some(&cmd), READ_TIMEOUT)?;
+            self.await_notification(0x0106, Duration::from_millis(250))?;
+            self.tag_selected = false;
+        }
+
+        let protocol = self.tags[index].protocol;
+        let interface = if protocol == Protocol::ISODEP {
+            codec::RF_INTERFACE_ISODEP
+        } else {
+            codec::RF_INTERFACE_FRAME
+        };
+        let cmd = codec::build_rf_discover_select_cmd(index as u8, protocol.0, interface);
+        let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+        let parsed = codec::parse_response(&resp)?;
+        if !codec::is_success(&parsed) {
+            return Err(Error::Hal);
+        }
+        self.await_notification(0x0105, Duration::from_millis(250))?;
+        self.tag_selected = true;
+        self.state = State::Present;
+        Ok(())
+    }
+
+    /// `ExchangeAPDU`: one short ISO-7816 APDU with an activated ISO-DEP target.
+    ///
+    /// Discovery/selection must be complete first; when the tag is present but
+    /// not selected this selects it automatically. The controller may
+    /// notify connection credits before the DATA answer, so those are skipped
+    /// rather than parsed as an APDU response.
+    pub fn exchange_apdu(&mut self, apdu: &[u8]) -> Result<Vec<u8>, Error> {
+        if apdu.len() < 4 || apdu.len() > 255 {
+            return Err(Error::Transient);
+        }
+        let present = self.state == State::Present
+            && self.tags.len() == 1
+            && self.tags[0].protocol == Protocol::ISODEP;
+        if !present {
+            return Err(Error::Hal);
+        }
+        if !self.tag_selected {
+            self.select_tag(0)?;
+        }
+
+        let packet = codec::build_data_packet(apdu);
+        let mut resp = self.transfer(Some(&packet), APDU_TIMEOUT)?;
+        while resp.len() >= 3 && resp[0] == 0x60 && resp[1] == codec::CORE_CONN_CREDITS {
+            resp = self.transfer(None, APDU_TIMEOUT)?;
+        }
+        codec::parse_apdu_data(&resp)
+    }
+
+    /// `ReadBinary` for a Type 2 Tag. The ISO-DEP READ BINARY branch is not
+    /// ported (see the crate docs).
+    pub fn read_binary(&mut self, address: u16) -> Result<Vec<u8>, Error> {
+        // If discovery is running, stop it so a caller's reinit starts clean.
+        if self.state == State::Discovering {
+            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)
+            {
+                if let Ok(parsed) = codec::parse_response(&resp) {
+                    if codec::is_success(&parsed) || parsed.status == codec::STATUS_SEMANTIC_ERROR {
+                        self.state = State::Idle;
+                    }
+                }
+            }
+        }
+        if self.state != State::Present {
+            return Err(Error::Hal);
+        }
+        if self.tags.is_empty() || !self.tag_selected {
+            return Err(Error::Hal);
+        }
+        let protocol = self.tags[0].protocol;
+        if protocol != Protocol::T2T {
+            return Err(Error::Hal);
+        }
+
+        // T2T READ: 0x30 then the block number (4 bytes per block).
+        let cmd = codec::build_t2t_read_cmd(address);
+        let resp = self.data_exchange(&cmd)?;
+        if resp.len() < 3 {
+            // Incomplete NCI header.
+            return Err(Error::Transient);
+        }
+        // Only a DATA message is a tag answer. A notification here is the tag
+        // leaving the field; anything else did not complete the exchange.
+        let mt = (resp[0] >> codec::MSG_TYPE_BIT) & 0x03;
+        if mt == codec::MSG_TYPE_NOTIFICATION {
+            let gid = resp[0] & 0x0F;
+            let oid = resp[1] & 0x3F;
+            if gid == codec::GROUP_RF && oid == codec::RF_DEACTIVATE {
+                return Err(Error::TagDeparted);
+            }
+            return Err(Error::Hal);
+        }
+        if mt != codec::MSG_TYPE_DATA {
+            // Unexpected response type is transient; the notification branch
+            // above remains a HAL error.
+            return Err(Error::Transient);
+        }
+        codec::parse_t2t_read_payload(&resp[3..])
+    }
+
+    /// `WriteBinary` for a Type 2 Tag.
+    pub fn write_binary(&mut self, address: u16, data: &[u8]) -> Result<(), Error> {
+        if self.state == State::Discovering {
+            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)
+            {
+                if let Ok(parsed) = codec::parse_response(&resp) {
+                    if codec::is_success(&parsed) || parsed.status == codec::STATUS_SEMANTIC_ERROR {
+                        self.state = State::Idle;
+                    }
+                }
+            }
+        }
+        if self.state != State::Present {
+            return Err(Error::Hal);
+        }
+        if self.tags.is_empty() || !self.tag_selected {
+            return Err(Error::Hal);
+        }
+        if self.tags[0].protocol != Protocol::T2T {
+            return Err(Error::Hal);
+        }
+
+        let cmd = codec::build_t2t_write_cmd(address, data);
+        let resp = self.data_exchange(&cmd)?;
+
+        // A T2T WRITE is answered by a single ACK/NAK byte plus the trailing
+        // status byte, so the result code is only at resp[3] for that length.
+        if resp.len() == 3 + 2 {
+            match resp[3] {
+                codec::T2T_ACK => return Ok(()),
+                codec::T2T_NAK_ARBITER => return Err(Error::ArbiterBusy),
+                _ => {}
+            }
+        }
+        // Invalid write response (neither ACK nor arbiter NAK).
+        Err(Error::Transient)
+    }
+
+    /// Wait for the descriptor to become readable.
+    pub fn await_readable(&mut self, timeout: Duration) -> Result<(), Error> {
+        if self.fd < 0 {
+            return Err(Error::Transient);
+        }
+        let mut fds = [libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let n = poll_until_deadline(&mut fds, timeout, sys_poll).map_err(|_| Error::Hal)?;
+        if n == 0 {
+            return Err(Error::Timeout);
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(Error::Hal);
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            return Err(Error::Hal);
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- internals
+
+    fn cached_tags(&self) -> Vec<Tag> {
+        if self.state == State::Present && !self.tags.is_empty() {
+            self.tags.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Send one DATA packet and return the controller's answer, following
+    /// `CORE_CONN_CREDITS_NTF` through to the next message.
+    ///
+    /// `EINTR`/`EAGAIN` retries are handled inside [`Self::transfer`].
+    fn data_exchange(&mut self, cmd: &[u8]) -> Result<Vec<u8>, Error> {
+        let packet = codec::build_data_packet(cmd);
+        let mut resp = self.transfer(Some(&packet), READ_TIMEOUT)?;
+        while resp.len() >= 3 && resp[0] == 0x60 && resp[1] == codec::CORE_CONN_CREDITS {
+            resp = self.handle_credit_notification()?;
+        }
+        Ok(resp)
+    }
+
+    /// Wait up to the register-read timeout for the message that follows a
+    /// credit notification. Silence here means the tag left mid-exchange.
+    fn handle_credit_notification(&mut self) -> Result<Vec<u8>, Error> {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            if Instant::now() > deadline {
+                return Err(Error::TagDeparted);
+            }
+            let resp = self.transfer(None, READ_TIMEOUT)?;
+            if !resp.is_empty() {
+                return Ok(resp);
+            }
+        }
+    }
+
+    fn await_notification(&mut self, msg_id: u16, timeout: Duration) -> Result<(), Error> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::TagDeparted);
+            }
+            let resp = self.transfer(None, remaining)?;
+            if resp.len() >= 3 {
+                let mt = (resp[0] >> codec::MSG_TYPE_BIT) & 0x03;
+                if mt == codec::MSG_TYPE_NOTIFICATION {
+                    let gid = resp[0] & 0x0F;
+                    let oid = resp[1] & 0x3F;
+                    if (u16::from(gid) << 8 | u16::from(oid)) == msg_id {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send `tx`, then read one NCI message back. `None` means "read
+    /// notifications only": the empty vector is a wait timeout, not an error.
+    fn transfer(&mut self, tx: Option<&[u8]>, timeout: Duration) -> Result<Vec<u8>, Error> {
+        let expecting_response = tx.is_some();
+        if let Some(tx) = tx {
+            self.write_packet(tx)?;
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut fds = [libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+
+        loop {
+            if Instant::now() > deadline {
+                return if expecting_response {
+                    Err(Error::Timeout)
+                } else {
+                    Ok(Vec::new())
+                };
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // Floor the remaining time and clamp to at least 1 ms.
+            let timeout_ms = (remaining.as_millis().min(i32::MAX as u128) as i32).max(1);
+            let n = match sys_poll(&mut fds, timeout_ms) {
+                Ok(n) => n,
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(_) => return Err(Error::Hal),
+            };
+            if n == 0 {
+                if !expecting_response {
+                    return Ok(Vec::new());
+                }
+                continue;
+            }
+
+            // Header first, with retries for a NACKed read. Zero-length reads
+            // are retried; persistent zeros fall through as "no data".
+            let mut header_read = 0isize;
+            let mut header_err: Option<Error> = None;
+            for retry in 0..=I2C_MAX_RETRIES {
+                let n = unsafe { libc::read(self.fd, self.rx.as_mut_ptr() as *mut libc::c_void, 3) };
+                if n > 0 {
+                    header_read = n;
+                    break;
+                }
+                if n < 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if errno == libc::EINTR {
+                        continue;
+                    }
+                    if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
+                        sleep_us(I2C_RETRY_TIME_US);
+                        continue;
+                    }
+                    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                        if !expecting_response {
+                            return Ok(Vec::new());
+                        }
+                        continue;
+                    }
+                    header_err = Some(Error::Hal);
+                    break;
+                }
+            }
+            if let Some(e) = header_err {
+                return Err(e);
+            }
+            if header_read == 0 {
+                if !expecting_response {
+                    return Ok(Vec::new());
+                }
+                continue;
+            }
+            if header_read != 3 {
+                return Err(Error::Hal);
+            }
+
+            // Header validation.
+            let mt = (self.rx[0] >> codec::MSG_TYPE_BIT) & 0x03;
+            let pbf = self.rx[0] & 0x10;
+            if mt == codec::MSG_TYPE_COMMAND || pbf != 0 {
+                self.flush_read_buffer();
+                return Err(Error::Hal);
+            }
+            if mt == codec::MSG_TYPE_DATA {
+                if self.rx[1] != 0 {
+                    self.flush_read_buffer();
+                    return Err(Error::Hal);
+                }
+            } else if self.rx[1] & !0x3F != 0 {
+                self.flush_read_buffer();
+                return Err(Error::Hal);
+            }
+
+            let payload_len = self.rx[2] as usize;
+            if payload_len > 0 {
+                // A header with no payload available is invalid.
+                let mut probe = [libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // A header whose payload never becomes available is invalid.
+                // A probe error is non-fatal and proceeds to the read.
+                if let Ok(0) = sys_poll(&mut probe, 0) {
+                    return Err(Error::Hal);
+                }
+
+                let mut payload_read_err: Option<Error> = None;
+                for retry in 0..=I2C_MAX_RETRIES {
+                    let n = unsafe {
+                        libc::read(
+                            self.fd,
+                            self.rx[3..].as_mut_ptr() as *mut libc::c_void,
+                            payload_len,
+                        )
+                    };
+                    if n == payload_len as isize {
+                        payload_read_err = None;
+                        break;
+                    }
+                    if n < 0 {
+                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
+                            sleep_us(I2C_RETRY_TIME_US);
+                            continue;
+                        }
+                        payload_read_err = Some(Error::Hal);
+                        break;
+                    }
+                    if retry < I2C_MAX_RETRIES {
+                        sleep_us(I2C_RETRY_TIME_US);
+                        continue;
+                    }
+                    payload_read_err = Some(Error::Hal);
+                    break;
+                }
+                if let Some(e) = payload_read_err {
+                    self.flush_read_buffer();
+                    return Err(e);
+                }
+            }
+
+            let total = 3 + payload_len;
+            // An unexpected controller reset is fatal for this exchange.
+            if mt == codec::MSG_TYPE_NOTIFICATION {
+                let gid = self.rx[0] & 0x0F;
+                let oid = self.rx[1] & 0x3F;
+                if gid == codec::GROUP_CORE && oid == codec::CORE_RESET {
+                    return Err(Error::Hal);
+                }
+            }
+
+            // While a DATA packet is outstanding, only credit notifications are
+            // returned; stale notifications (e.g. a leftover activation) are
+            // skipped so the caller never parses them as register data.
+            if expecting_response
+                && mt == codec::MSG_TYPE_NOTIFICATION
+                && tx.is_some_and(|t| !t.is_empty() && (t[0] & 0xE0) == 0)
+            {
+                let gid = self.rx[0] & 0x0F;
+                let oid = self.rx[1] & 0x3F;
+                if gid == codec::GROUP_CORE && oid == codec::CORE_CONN_CREDITS {
+                    return Ok(self.rx[..total].to_vec());
+                }
+                continue;
+            }
+
+            if expecting_response && mt == codec::MSG_TYPE_RESPONSE {
+                return Ok(self.rx[..total].to_vec());
+            }
+            if mt == codec::MSG_TYPE_NOTIFICATION {
+                if !expecting_response {
+                    return Ok(self.rx[..total].to_vec());
+                }
+                continue;
+            }
+            if mt == codec::MSG_TYPE_DATA {
+                return Ok(self.rx[..total].to_vec());
+            }
+        }
+    }
+
+    fn write_packet(&mut self, tx: &[u8]) -> Result<(), Error> {
+        let mut last_err: Option<Error> = None;
+        for i in 0..=I2C_MAX_RETRIES {
+            let n = unsafe { libc::write(self.fd, tx.as_ptr() as *const libc::c_void, tx.len()) };
+            if n == tx.len() as isize {
+                return Ok(());
+            }
+            if n < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if (errno == libc::ENXIO || errno == libc::EAGAIN) && i < I2C_MAX_RETRIES {
+                    sleep_us(I2C_RETRY_TIME_US);
+                    continue;
+                }
+                return Err(Error::Hal);
+            }
+            // Incomplete write.
+            last_err = Some(Error::Hal);
+            if i < I2C_MAX_RETRIES {
+                sleep_us(I2C_RETRY_TIME_US);
+            }
+        }
+        Err(last_err.unwrap_or(Error::Hal))
+    }
+
+    /// Read and discard anything pending on the descriptor.
+    fn flush_read_buffer(&mut self) {
+        let mut buf = [0u8; NCI_BUFFER_SIZE];
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            let mut fds = [libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            match sys_poll(&mut fds, 0) {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            }
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Verify a configuration parameter through `CORE_GET_CONFIG`.
+    ///
+    /// A format or value mismatch reports [`Error::Transient`] rather than a
+    /// HAL failure.
+    fn check_param(&mut self, param_id: u16, expected: &[u8]) -> Result<(), Error> {
+        for _ in 0..PARAM_CHECK_RETRIES {
+            let cmd = codec::build_core_get_config_cmd(param_id);
+            let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+            if resp.len() < 8 + expected.len() {
+                return Err(Error::Transient);
+            }
+            if resp[4] != 1
+                || resp[5] != (param_id >> 8) as u8
+                || resp[6] != (param_id & 0xFF) as u8
+                || resp[7] != expected.len() as u8
+            {
+                return Err(Error::Transient);
+            }
+            if &resp[8..8 + expected.len()] == expected {
+                return Ok(());
+            }
+        }
+        Err(Error::Transient)
+    }
+
+    /// Verify one RF transition entry through the proprietary
+    /// `RF_GET_TRANSITION`.
+    fn check_rf_transition(&mut self, id: u8, offset: u8, expected: &[u8]) -> Result<(), Error> {
+        for _ in 0..PARAM_CHECK_RETRIES {
+            let cmd = codec::build_rf_get_transition_cmd(id, offset);
+            let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
+            if resp.len() < 5 + expected.len() {
+                return Err(Error::Transient);
+            }
+            if resp[4] != expected.len() as u8 {
+                return Err(Error::Transient);
+            }
+            if &resp[5..5 + expected.len()] == expected {
+                return Ok(());
+            }
+        }
+        Err(Error::Transient)
+    }
+}
+
+impl Drop for Pn7150 {
+    fn drop(&mut self) {
+        let _ = self.set_power(false);
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+fn sleep_us(us: u64) {
+    std::thread::sleep(Duration::from_micros(us));
+}
+
+/// Poll with a millisecond timeout; `-1` blocks forever.
+fn sys_poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<i32> {
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n)
+    }
+}
+
+/// Retry a `poll` across `EINTR` until its deadline elapses.
+///
+/// Sets a deadline `timeout` from now; an interrupted poll that crosses it
+/// returns `Ok(0)` without extending the deadline.
+fn poll_until_deadline(
+    fds: &mut [libc::pollfd],
+    timeout: Duration,
+    mut poll: impl FnMut(&mut [libc::pollfd], i32) -> std::io::Result<i32>,
+) -> std::io::Result<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        match poll(fds, timeout_ms) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= deadline {
+            return Ok(0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/hal.rs"]
+mod tests;

@@ -1,0 +1,1283 @@
+use super::*;
+use crate::client::{decode_notify, decode_response, Notification, Response};
+use std::time::Duration;
+
+fn drive<F>(broker: &Broker, conn: ConnId, f: F)
+where
+    F: FnOnce(&mut cap::request::Builder<'_>),
+{
+    let bytes = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(1);
+        f(&mut r);
+    });
+    let msg = wire::read(&mut bytes.as_slice()).unwrap().unwrap();
+    broker.dispatch(conn, &msg);
+}
+
+fn recv_response(rx: &Outbound) -> Response {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no response");
+        let bytes = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("no response");
+        let msg = wire::read(&mut bytes.as_slice()).unwrap().unwrap();
+        let root = msg.get_root::<cap::envelope::Reader>().unwrap();
+        if let Ok(cap::envelope::Which::Response(r)) = root.which() {
+            return decode_response(r.unwrap());
+        }
+    }
+}
+
+fn recv_notification(rx: &Outbound) -> Option<Notification> {
+    let bytes = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    let msg = wire::read(&mut bytes.as_slice()).unwrap().unwrap();
+    let root = msg.get_root::<cap::envelope::Reader>().unwrap();
+    match root.which() {
+        Ok(cap::envelope::Which::Notify(n)) => decode_notify(n.unwrap()).ok(),
+        _ => None,
+    }
+}
+
+fn set_text_field(mut f: cap::field::Builder<'_>, name: &str, value: &str) {
+    f.set_name(name);
+    let mut v = f.init_value();
+    v.set_text(value);
+}
+
+fn broker() -> Broker {
+    Broker::new(
+        Schema::load(),
+        std::env::temp_dir().join("scootie-unit-settings.toml"),
+    )
+}
+
+#[test]
+fn durable_settings_fail_without_publishing_and_survive_restart_after_retry() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-durable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = b.connect();
+    // This fails even when the test runner is root, without damaging the
+    // settings file containing the last acknowledged credentials.
+    let blocked = path.with_extension("toml.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    for key in [
+        "keycard.phone-keys",
+        "keycard.masters",
+        "internal.trip-counter",
+    ] {
+        let before = b.inner.lock().state[&StateKey::Settings].get(key).cloned();
+        drive(&b, conn, |r| {
+            let mut push = r.reborrow().init_state_push();
+            push.set_key(StateKey::Settings);
+            set_text_field(push.init_fields(1).get(0), key, "0401");
+        });
+        assert!(!recv_response(&rx).ok, "{key} acknowledged a failed save");
+        assert_eq!(
+            b.inner.lock().state[&StateKey::Settings].get(key).cloned(),
+            before
+        );
+    }
+    std::fs::remove_dir(&blocked).unwrap();
+    drive(&b, conn, |r| {
+        let mut push = r.reborrow().init_state_push();
+        push.set_key(StateKey::Settings);
+        set_text_field(
+            push.init_fields(1).get(0),
+            "keycard.phone-keys",
+            "public-key-record",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    let restarted = Broker::new(Schema::load(), path.clone());
+    restarted.seed_settings().unwrap();
+    assert_eq!(
+        restarted.inner.lock().state[&StateKey::Settings]["keycard.phone-keys"],
+        Val::Text("public-key-record".into())
+    );
+    assert_eq!(
+        restarted.inner.lock().state[&StateKey::System]["settings-store-health"],
+        Val::Text("healthy".into())
+    );
+    assert!(path.with_extension("toml.provisioned").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn credential_transaction_does_not_apply_other_ops_when_persistence_fails() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-durable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+    let (conn, rx) = b.connect();
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(2);
+        let mut other = ops.reborrow().get(0).init_push();
+        other.set_key(StateKey::Vehicle);
+        set_text_field(
+            other.init_fields(1).get(0),
+            "transaction-marker",
+            "must-not-appear",
+        );
+        let mut credential = ops.reborrow().get(1).init_push();
+        credential.set_key(StateKey::Settings);
+        set_text_field(
+            credential.init_fields(1).get(0),
+            "keycard.phone-keys",
+            "public-key-record",
+        );
+    });
+    assert!(!recv_response(&rx).ok);
+    assert!(b
+        .inner
+        .lock()
+        .state
+        .get(&StateKey::Vehicle)
+        .and_then(|v| v.get("transaction-marker"))
+        .is_none());
+    assert!(!b.inner.lock().state[&StateKey::Settings].contains_key("keycard.phone-keys"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn waiting_for_settings_storage_does_not_block_live_vehicle_state() {
+    let dir = std::env::temp_dir().join(format!("scootie-storage-gate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let b = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
+    b.seed_settings().unwrap();
+    let (writer_conn, writer_rx) = b.connect();
+    let gate = b.settings_writer.lock();
+    let worker = b.clone();
+    let writing = std::thread::spawn(move || {
+        drive(&worker, writer_conn, |r| {
+            let mut p = r.reborrow().init_state_push();
+            p.set_key(StateKey::Settings);
+            set_text_field(
+                p.init_fields(1).get(0),
+                "internal.trip-counter",
+                "checkpoint",
+            );
+        });
+    });
+    let (live_conn, live_rx) = b.connect();
+    let live = b.clone();
+    let reading = std::thread::spawn(move || {
+        drive(&live, live_conn, |r| {
+            let mut p = r.reborrow().init_state_push();
+            p.set_key(StateKey::Vehicle);
+            set_text_field(p.init_fields(1).get(0), "state", "ready-to-drive");
+        });
+    });
+    let live_reply = live_rx.recv_timeout(Duration::from_secs(1));
+    let writer_pending = writer_rx.recv_timeout(Duration::from_millis(10)).is_err();
+    drop(gate); // Release before assertions so a failing test cannot strand threads.
+    writing.join().unwrap();
+    reading.join().unwrap();
+    assert!(
+        live_reply.is_ok(),
+        "vehicle state waited for settings storage"
+    );
+    assert!(
+        writer_pending,
+        "checkpoint acknowledged before storage was available"
+    );
+    assert!(recv_response(&writer_rx).ok);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn trip_checkpoint_does_not_persist_service_overlay_values() {
+    let dir = std::env::temp_dir().join(format!("scootie-checkpoint-overlay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let before = b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"].clone();
+    b.apply_overlay_locked(&mut b.inner.lock()).unwrap();
+    let (conn, rx) = b.connect();
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "internal.trip-counter",
+            "checkpoint",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into())
+    );
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(stored["scooter.auto-standby-seconds"], before.to_string());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn barrier_read_before_seed_is_refused() {
+    let b = broker();
+    let (conn, rx) = b.connect();
+    drive(&b, conn, |r| {
+        r.reborrow().init_state_get().set_key(StateKey::Settings);
+    });
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert_eq!(resp.error, "settings not ready");
+    // ...and a non-settings key reads fine before seeding.
+    drive(&b, conn, |r| {
+        r.reborrow().init_state_get().set_key(StateKey::Vehicle);
+    });
+    assert!(recv_response(&rx).ok);
+}
+
+#[test]
+fn seeding_publishes_every_key() {
+    // At boot the broker seeds the settings state and publishes each key;
+    // a subscriber sees the whole seeded set as one delta.
+    let dir = std::env::temp_dir().join(format!("scootie-seed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let b = Broker::new(Schema::load(), dir.join("settings.toml"));
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        let mut k = r.reborrow().init_state_subscribe();
+        k.set_key(StateKey::Settings);
+        k.set_field("");
+    });
+    assert!(recv_response(&srx).ok);
+    let n = b.seed_settings().unwrap();
+    // 12 of the 69 revision-10 schema keys carry no default, so 57 are seeded.
+    assert_eq!(n, 57);
+    match recv_notification(&srx) {
+        Some(Notification::StateDelta { key, changed }) => {
+            assert_eq!(key, StateKey::Settings);
+            assert_eq!(changed.len(), 57, "every seeded key is published");
+        }
+        other => panic!("expected the seed delta, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fault_notifies_only_on_change() {
+    let b = broker();
+    let (a, arx) = b.connect();
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        r.reborrow().init_set_subscribe().set_set("battery:0:fault");
+    });
+    assert!(recv_response(&srx).ok);
+
+    drive(&b, a, |r| {
+        let mut f = r.reborrow().init_fault_raise();
+        f.set_group("battery:0");
+        f.set_code("E1");
+    });
+    assert!(recv_response(&arx).ok);
+    match recv_notification(&srx) {
+        Some(Notification::SetChange { set, member, added }) => {
+            assert_eq!(
+                (set.as_str(), member.as_str(), added),
+                ("battery:0:fault", "E1", true)
+            );
+        }
+        other => panic!("expected a set change, got {other:?}"),
+    }
+
+    // Raising the same fault again changes nothing, so nothing is emitted.
+    drive(&b, a, |r| {
+        let mut f = r.reborrow().init_fault_raise();
+        f.set_group("battery:0");
+        f.set_code("E1");
+    });
+    let resp = recv_response(&arx);
+    assert!(matches!(resp.body, crate::client::Body::Changed(ref c) if c.is_empty()));
+    assert!(
+        recv_notification(&srx).is_none(),
+        "unchanged fault emitted a notification"
+    );
+}
+
+/// A settings persist failure (the `/data` temp+rename) raises one
+/// `system`/`data-store-unwritable` fault — not one per write — and the next
+/// successful persist clears it. The broker keeps serving.
+#[test]
+fn settings_persist_failure_raises_one_system_fault_and_clears_on_success() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("scootie-data-store-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Boot with a normal (absent) settings file, then make the store
+    // unwritable by replacing its parent directory with a file. A read-only
+    // directory would not work here: this test may run as root.
+    let settings_file = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), settings_file.clone());
+    b.seed_settings().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocked").unwrap();
+
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        r.reborrow().init_set_subscribe().set_set("system:fault");
+    });
+    assert!(recv_response(&srx).ok);
+    drive(&b, s, |r| {
+        let mut t = r.reborrow().init_topic_subscribe();
+        t.set_topic("events:faults");
+        t.set_from_seq(0);
+    });
+    assert!(recv_response(&srx).ok);
+
+    let (c, crx) = b.connect();
+    let push_standby = |value: &str| {
+        drive(&b, c, |r| {
+            let mut p = r.reborrow().init_state_push();
+            p.set_key(StateKey::Settings);
+            let mut l = p.init_fields(1);
+            set_text_field(l.reborrow().get(0), "scooter.auto-standby-seconds", value);
+        });
+        assert!(recv_response(&crx).ok, "the write stays accepted");
+    };
+
+    push_standby("1200");
+    match recv_notification(&srx) {
+        Some(Notification::SetChange { set, member, added }) => {
+            assert_eq!(
+                (set.as_str(), member.as_str(), added),
+                ("system:fault", "data-store-unwritable", true)
+            );
+        }
+        other => panic!("expected the fault set change, got {other:?}"),
+    }
+    match recv_notification(&srx) {
+        Some(Notification::TopicEntry { topic, payload, .. }) => {
+            assert_eq!(topic, "events:faults");
+            assert_eq!(payload, b"+\tdata-store-unwritable\tsystem");
+        }
+        other => panic!("expected the fault stream entry, got {other:?}"),
+    }
+
+    // A second failure while already faulted is silent: one transition, one
+    // fault, one log line, no bus traffic.
+    push_standby("1300");
+    assert!(
+        recv_notification(&srx).is_none(),
+        "a repeated failure must not re-raise the fault"
+    );
+
+    // The store becomes writable: the next successful persist clears it.
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    push_standby("1400");
+    match recv_notification(&srx) {
+        Some(Notification::SetChange { set, member, added }) => {
+            assert_eq!(
+                (set.as_str(), member.as_str(), added),
+                ("system:fault", "data-store-unwritable", false)
+            );
+        }
+        other => panic!("expected the fault clear, got {other:?}"),
+    }
+    match recv_notification(&srx) {
+        Some(Notification::TopicEntry { topic, payload, .. }) => {
+            assert_eq!(topic, "events:faults");
+            assert_eq!(payload, b"-\tdata-store-unwritable\tsystem");
+        }
+        other => panic!("expected the fault-clear stream entry, got {other:?}"),
+    }
+
+    // The write reached the (now writable) store.
+    let saved = std::fs::read_to_string(&settings_file).unwrap();
+    assert!(
+        saved.contains("auto-standby-seconds = 1400"),
+        "settings were not persisted after recovery: {saved:?}"
+    );
+
+    // The latch re-arms: a later failure is a fresh transition and raises
+    // the same one fault again (still one per transition, not per write).
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocked").unwrap();
+    push_standby("1500");
+    match recv_notification(&srx) {
+        Some(Notification::SetChange { set, member, added }) => {
+            assert_eq!(
+                (set.as_str(), member.as_str(), added),
+                ("system:fault", "data-store-unwritable", true)
+            );
+        }
+        other => panic!("expected the re-raised fault, got {other:?}"),
+    }
+    let _ = recv_notification(&srx); // its events:faults entry
+    let _ = std::fs::remove_dir_all(&dir);
+    // `dir` is a file now; remove it too.
+    let _ = std::fs::remove_file(&dir);
+}
+
+/// The QEMU boot case: `/data` is absent (or read-only), so the settings
+/// directory does not exist. Seeding must still succeed in memory and the
+/// broker must be able to bind; the first accepted write raises the store
+/// fault instead of the process exiting.
+#[test]
+fn seed_settings_degrades_with_a_missing_store_directory() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    // `/proc` is the host stand-in for the QEMU/DBC condition: the directory
+    // does not exist *and cannot be created* (no writable parent), exactly
+    // like a board whose `/data` partition failed to mount.
+    let settings_file = std::path::PathBuf::from(format!(
+        "/proc/scootie-missing-store-{}-{nanos}/data/settings.toml",
+        std::process::id()
+    ));
+    let b = Broker::new(Schema::load(), settings_file);
+    let seeded = b
+        .seed_settings()
+        .expect("a missing store must not abort boot");
+    assert!(seeded > 0, "the schema defaults were not seeded");
+    assert!(b.settings_ready(), "the settings barrier never opened");
+    assert!(
+        !b.inner.lock().data_store_fault,
+        "an absent store is 'no overrides', not an unreadable-store fault"
+    );
+
+    // The first real write is where the failure becomes visible.
+    let (c, crx) = b.connect();
+    drive(&b, c, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), "scooter.auto-standby-seconds", "1200");
+    });
+    assert!(recv_response(&crx).ok);
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        r.reborrow().init_set_subscribe().set_set("system:fault");
+    });
+    assert!(recv_response(&srx).ok);
+    // (The seed-time set change predates the subscriber; assert membership.)
+    let members = {
+        let inner = b.inner.lock();
+        inner.sets.get("system:fault").cloned().unwrap_or_default()
+    };
+    assert!(
+        members.contains("data-store-unwritable"),
+        "the first failed persist did not raise the store fault: {members:?}"
+    );
+}
+
+/// A store path that exists but cannot be read (here: it is a directory)
+/// degrades at seeding *with* the fault raised, rather than the broker
+/// exiting.
+#[test]
+fn an_unreadable_present_store_seeds_defaults_and_raises_the_fault() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-unreadable-store-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The settings path *is* the directory: reading it is a real
+    // "present but unreadable" error (EISDIR), not absence.
+    let b = Broker::new(Schema::load(), dir.clone());
+    let seeded = b
+        .seed_settings()
+        .expect("an unreadable store must not abort boot");
+    assert!(seeded > 0);
+    assert!(b.settings_ready());
+    let inner = b.inner.lock();
+    assert!(
+        inner.data_store_fault,
+        "the unreadable store was not flagged"
+    );
+    assert!(
+        inner
+            .sets
+            .get("system:fault")
+            .is_some_and(|s| s.contains("data-store-unwritable")),
+        "the fault was not raised"
+    );
+    drop(inner);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seed_if_absent_is_atomic_and_change_only() {
+    let b = broker();
+    let (a, arx) = b.connect();
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        let mut k = r.reborrow().init_state_subscribe();
+        k.set_key(StateKey::Vehicle);
+        k.set_field("");
+    });
+    assert!(recv_response(&srx).ok);
+
+    drive(&b, a, |r| {
+        let mut p = r.reborrow().init_state_seed_if_absent();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(2);
+        for (i, (n, v)) in [("speed", "10"), ("mode", "parked")].iter().enumerate() {
+            set_text_field(l.reborrow().get(i as u32), n, v);
+        }
+    });
+    assert!(recv_response(&arx).ok);
+    match recv_notification(&srx) {
+        Some(Notification::StateDelta { changed, .. }) => assert_eq!(changed.len(), 2),
+        other => panic!("expected a delta, got {other:?}"),
+    }
+
+    // Second seed: `speed` exists (not empty) so only `mode` would be
+    // considered, and it is non-empty too — nothing changes, nothing emits.
+    drive(&b, a, |r| {
+        let mut p = r.reborrow().init_state_seed_if_absent();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(2);
+        for (i, (n, v)) in [("speed", "99"), ("mode", "moving")].iter().enumerate() {
+            set_text_field(l.reborrow().get(i as u32), n, v);
+        }
+    });
+    assert!(recv_response(&arx).ok);
+    assert!(
+        recv_notification(&srx).is_none(),
+        "seedIfAbsent overwrote an existing value"
+    );
+}
+
+#[test]
+fn every_write_path_advances_the_field_generation() {
+    let b = broker();
+    let (a, arx) = b.connect();
+    let gen_of = |broker: &Broker, field: &str| -> u64 {
+        broker
+            .inner
+            .lock()
+            .gens
+            .get(&StateKey::Vehicle)
+            .and_then(|g| g.get(field).copied())
+            .unwrap_or(0)
+    };
+    let push = |r: &mut cap::request::Builder<'_>, key: StateKey, name: &str, v: &str| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(key);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), name, v);
+    };
+
+    drive(&b, a, |r| push(r, StateKey::Vehicle, "speed", "10"));
+    assert!(recv_response(&arx).ok);
+    let first = gen_of(&b, "speed");
+    assert!(first > 0, "a push assigns a generation");
+
+    // The same value again is still a write: the generation moves.
+    drive(&b, a, |r| push(r, StateKey::Vehicle, "speed", "10"));
+    assert!(recv_response(&arx).ok);
+    let second = gen_of(&b, "speed");
+    assert!(second > first, "an equal push must advance the generation");
+
+    // seedIfAbsent on an existing non-empty field writes nothing.
+    drive(&b, a, |r| {
+        let mut p = r.reborrow().init_state_seed_if_absent();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), "speed", "99");
+    });
+    assert!(recv_response(&arx).ok);
+    assert_eq!(gen_of(&b, "speed"), second, "a skipped seed is not a write");
+
+    // ...but on an absent field it does.
+    drive(&b, a, |r| {
+        let mut p = r.reborrow().init_state_seed_if_absent();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), "mode", "parked");
+    });
+    assert!(recv_response(&arx).ok);
+    assert!(gen_of(&b, "mode") > second);
+
+    // A transaction op is a write too.
+    let before = gen_of(&b, "speed");
+    drive(&b, a, |r| {
+        let mut t = r.reborrow().init_transaction();
+        let mut ops = t.reborrow().init_ops(1);
+        let mut p = ops.reborrow().get(0).init_push();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), "speed", "10");
+    });
+    assert!(recv_response(&arx).ok);
+    assert!(
+        gen_of(&b, "speed") > before,
+        "a transaction push advances the generation"
+    );
+}
+
+#[test]
+fn retired_update_opcode_never_mutates_state() {
+    let b = broker();
+    let (conn, rx) = b.connect();
+    drive(&b, conn, |r| {
+        let mut ticket = r.reborrow().init_update_check_and_mark();
+        ticket.set_version("");
+        ticket.set_status("update-available");
+    });
+    let response = recv_response(&rx);
+    assert!(!response.ok);
+    assert_eq!(response.error, "updateCheckAndMark has been retired");
+    drive(&b, conn, |r| {
+        r.reborrow().init_state_get().set_key(StateKey::Ota)
+    });
+    assert!(matches!(recv_response(&rx).body, crate::client::Body::Hash(h) if h.is_empty()));
+}
+
+/// An identical push still advances the generation (so two writes stay
+/// distinguishable when read back) but publishes no delta and reports an
+/// empty `changed` list.
+#[test]
+fn unchanged_push_bumps_generation_but_emits_no_notification() {
+    let b = broker();
+    let (a, arx) = b.connect();
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        let mut k = r.reborrow().init_state_subscribe();
+        k.set_key(StateKey::Vehicle);
+        k.set_field("");
+    });
+    assert!(recv_response(&srx).ok);
+
+    let push_speed = |r: &mut cap::request::Builder<'_>| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Vehicle);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), "speed", "10");
+    };
+    drive(&b, a, push_speed);
+    assert!(recv_response(&arx).ok);
+    let gen_first = b
+        .inner
+        .lock()
+        .gens
+        .get(&StateKey::Vehicle)
+        .and_then(|g| g.get("speed").copied())
+        .unwrap();
+    match recv_notification(&srx) {
+        Some(Notification::StateDelta { changed, .. }) => assert_eq!(changed.len(), 1),
+        other => panic!("expected the first delta, got {other:?}"),
+    }
+
+    drive(&b, a, push_speed);
+    let resp = recv_response(&arx);
+    assert!(
+        matches!(&resp.body, crate::client::Body::Changed(c) if c.is_empty()),
+        "equal push reported changed={:?}",
+        resp.body
+    );
+    assert!(
+        recv_notification(&srx).is_none(),
+        "an unchanged push emitted a state notification"
+    );
+    let gen_second = b
+        .inner
+        .lock()
+        .gens
+        .get(&StateKey::Vehicle)
+        .and_then(|g| g.get("speed").copied())
+        .unwrap();
+    assert!(
+        gen_second > gen_first,
+        "an equal push must still advance the generation"
+    );
+}
+
+/// An expired hash must be recreated by the next push and removed on
+/// subscribe, not silently merged with its stale fields.
+#[test]
+fn expiry_is_applied_on_push_and_subscribe() {
+    let b = broker();
+    let (a, arx) = b.connect();
+    let key = StateKey::Vehicle;
+
+    let push = |r: &mut cap::request::Builder<'_>, name: &str| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(key);
+        let mut l = p.init_fields(1);
+        set_text_field(l.reborrow().get(0), name, "1");
+    };
+    let expire = |r: &mut cap::request::Builder<'_>| {
+        let mut x = r.reborrow().init_state_expire();
+        x.set_key(key);
+        x.set_ttl_millis(1);
+    };
+
+    drive(&b, a, |r| push(r, "a"));
+    assert!(recv_response(&arx).ok);
+    drive(&b, a, expire);
+    assert!(recv_response(&arx).ok);
+    std::thread::sleep(Duration::from_millis(10));
+    drive(&b, a, |r| push(r, "b"));
+    assert!(recv_response(&arx).ok);
+    {
+        let inner = b.inner.lock();
+        let hash = inner.state.get(&key).expect("recreated hash");
+        assert_eq!(
+            hash.len(),
+            1,
+            "push merged into an expired hash instead of recreating it: {hash:?}"
+        );
+        assert_eq!(hash.get("b"), Some(&Val::Text("1".into())));
+    }
+
+    drive(&b, a, expire);
+    assert!(recv_response(&arx).ok);
+    std::thread::sleep(Duration::from_millis(10));
+    drive(&b, a, |r| {
+        let mut k = r.reborrow().init_state_subscribe();
+        k.set_key(key);
+        k.set_field("");
+    });
+    assert!(recv_response(&arx).ok);
+    assert!(
+        !b.inner.lock().state.contains_key(&key),
+        "subscribe did not expire the key"
+    );
+}
+
+/// A subscriber that never drains its outbound channel is flagged for
+/// disconnect once the bound is crossed, so broker memory stays bounded.
+#[test]
+fn slow_client_over_the_outbound_bound_is_flagged_for_disconnect() {
+    let b = broker();
+    let (s, srx) = b.connect();
+    drive(&b, s, |r| {
+        let mut t = r.reborrow().init_topic_subscribe();
+        t.set_topic("flood");
+        t.set_from_seq(0);
+    });
+    assert!(recv_response(&srx).ok);
+
+    let (a, arx) = b.connect();
+    let payload = vec![0u8; 64 * 1024];
+    let publish = |r: &mut cap::request::Builder<'_>| {
+        let mut t = r.reborrow().init_topic_publish();
+        t.set_topic("flood");
+        t.set_payload(&payload);
+        t.set_max_len(0);
+    };
+    let mut sent = 0;
+    while !srx.overflowed() && sent < 1000 {
+        drive(&b, a, publish);
+        assert!(recv_response(&arx).ok, "the publisher must never block");
+        sent += 1;
+    }
+    assert!(
+        srx.overflowed(),
+        "slow client was not flagged after {sent} msgs"
+    );
+    assert!(sent <= OUTBOUND_MAX_BYTES / payload.len() + 2);
+
+    // Once flagged, messages are dropped instead of queued: the broker
+    // keeps serving the publisher without growing this connection.
+    drive(&b, a, publish);
+    assert!(recv_response(&arx).ok);
+    assert!(srx.overflowed());
+}
+
+/// End-to-end slow-client test: over a real socket, the writer side closes a
+/// client that stopped reading, and the broker drops the connection.
+#[test]
+fn slow_client_connection_is_torn_down() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("scootie-bus-slow-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let b = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
+    let listener = crate::broker::bind(&socket).unwrap();
+    let server = b.clone();
+    std::thread::spawn(move || {
+        let _ = crate::broker::serve(server, listener);
+    });
+
+    let mut slow = crate::client::Client::connect(&socket).unwrap();
+    slow.topic_subscribe("flood", 0).unwrap();
+    let mut publisher = crate::client::Client::connect(&socket).unwrap();
+    let payload = vec![0u8; 64 * 1024];
+    for _ in 0..300 {
+        publisher.topic_publish("flood", &payload, 0).unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while b.inner.lock().conns.len() > 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        b.inner.lock().conns.len(),
+        1,
+        "the slow client's connection was not torn down"
+    );
+    drop(slow);
+    drop(publisher);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("scootie-overlay-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_file = dir.join("settings.toml");
+    let socket = dir.join("bus.sock");
+    let b = Arc::new(Broker::new(Schema::load(), settings_file.clone()));
+    b.seed_settings().unwrap();
+    let listener = crate::broker::bind(&socket).unwrap();
+    let server = b.clone();
+    std::thread::spawn(move || {
+        let _ = crate::broker::serve(server, listener);
+    });
+    let mut c = crate::client::Client::connect(&socket).unwrap();
+    let settings =
+        |c: &mut crate::client::Client| c.state_get(StateKey::Settings).expect("settings state");
+    let before = settings(&mut c);
+    let before_key = |m: &Hash, k: &str| m.get(k).map(|v| v.to_string()).unwrap_or_default();
+
+    c.rpc_call(
+        settings::OVERLAY_METHOD,
+        settings::OVERLAY_APPLY.as_bytes(),
+        500,
+    )
+    .expect("apply returns ok");
+    let applied = settings(&mut c);
+    assert_eq!(
+        before_key(&applied, settings::OVERLAY_STATUS),
+        "true",
+        "apply must set the internal status key"
+    );
+    for (key, forced) in settings::OVERLAY_FIELDS {
+        assert_eq!(before_key(&applied, key), forced, "{key} not forced");
+        assert_ne!(
+            before_key(&before, key),
+            forced,
+            "{key} was already at its overlay value"
+        );
+    }
+
+    c.rpc_call(
+        settings::OVERLAY_METHOD,
+        settings::OVERLAY_CLEAR.as_bytes(),
+        500,
+    )
+    .expect("clear returns ok");
+    let restored = settings(&mut c);
+    assert_eq!(before_key(&restored, settings::OVERLAY_STATUS), "false");
+    for (key, _) in settings::OVERLAY_FIELDS {
+        assert_eq!(
+            before_key(&restored, key),
+            before_key(&before, key),
+            "{key} was not restored"
+        );
+    }
+
+    let err = c
+        .rpc_call(settings::OVERLAY_METHOD, b"explode", 500)
+        .expect_err("invalid overlay payload must be rejected");
+    assert!(err.contains("unknown service overlay command"), "{err}");
+
+    let external = c.state_push(
+        StateKey::Settings,
+        &[(
+            settings::OVERLAY_STATUS.to_string(),
+            Val::Text("true".to_string()),
+        )],
+    );
+    assert!(external.is_err(), "status must stay unwritable externally");
+    assert!(external.unwrap_err().contains("read-only"));
+
+    let toml = std::fs::read_to_string(&settings_file).unwrap_or_default();
+    assert!(
+        !toml.contains("auto-standby-seconds = 0"),
+        "forced overlay values must not be persisted:\n{toml}"
+    );
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_overlay_reapplies_after_a_boot() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("scootie-overlay-boot-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_file = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), settings_file.clone());
+    b.seed_settings().unwrap();
+    // Mark service mode active as the sidecar would after apply+reboot; the
+    // TOML still holds the user's base because apply never persists forced
+    // values.
+    save_overlay_active(&dir.join("service-mode.json"), true).unwrap();
+    let second = Broker::new(Schema::load(), settings_file);
+    second.seed_settings().unwrap();
+    let state = second.inner.lock();
+    let hash = state.state.get(&StateKey::Settings).cloned().unwrap();
+    assert_eq!(
+        hash.get(settings::OVERLAY_STATUS).map(|v| v.to_string()).as_deref(),
+        Some("true"),
+        "boot re-apply must set service-mode-active"
+    );
+    assert_eq!(
+        hash.get("scooter.auto-standby-seconds")
+            .map(|v| v.to_string())
+            .as_deref(),
+        Some("0"),
+        "boot re-apply must force the overlay values"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Encode the same request with two distinct StateKeys, locate the exact u16
+/// discriminant offset by diffing, and overwrite it with an out-of-range u16.
+fn encode_with_invalid_state_key<F>(build: F) -> Vec<u8>
+where
+    F: Fn(&mut cap::request::Builder<'_>, StateKey),
+{
+    let a = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(1);
+        build(&mut r, StateKey::Vehicle);
+    });
+    let b = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(1);
+        build(&mut r, StateKey::Alarm);
+    });
+    assert_eq!(a.len(), b.len());
+    let diffs: Vec<usize> = a
+        .iter()
+        .zip(b.iter())
+        .enumerate()
+        .filter_map(|(i, (x, y))| (x != y).then_some(i))
+        .collect();
+    assert!(!diffs.is_empty(), "StateKey discriminant did not differ");
+    let pos = diffs[0] & !1;
+    let mut corrupt = a;
+    corrupt[pos] = 0xFF;
+    corrupt[pos + 1] = 0xFF;
+    corrupt
+}
+
+#[test]
+fn malformed_state_key_discriminants_return_error_instead_of_panicking() {
+    let b = broker();
+    let (conn, rx) = b.connect();
+
+    // 1. StateExpire with invalid StateKey.
+    let raw = encode_with_invalid_state_key(|r, k| {
+        let mut x = r.reborrow().init_state_expire();
+        x.set_key(k);
+        x.set_ttl_millis(100);
+    });
+    let msg = wire::read(&mut raw.as_slice()).unwrap().unwrap();
+    b.dispatch(conn, &msg);
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert_eq!(resp.error, "bad key");
+
+    // 2. Transaction Push with invalid StateKey (preceded by a valid op that
+    // must NOT be applied because validation runs before mutation).
+    let raw = encode_with_invalid_state_key(|r, k| {
+        let mut ops = r.reborrow().init_transaction().init_ops(2);
+        let mut valid = ops.reborrow().get(0).init_set_add();
+        valid.set_set("tx:guard");
+        valid.set_member("should-not-commit");
+        let mut bad = ops.reborrow().get(1).init_push();
+        bad.set_key(k);
+        set_text_field(bad.init_fields(1).get(0), "x", "1");
+    });
+    let msg = wire::read(&mut raw.as_slice()).unwrap().unwrap();
+    b.dispatch(conn, &msg);
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert_eq!(resp.error, "bad key");
+    assert!(
+        b.inner.lock().sets.get("tx:guard").is_none(),
+        "transaction mutated state despite bad key"
+    );
+
+    // 3. Transaction SeedIfAbsent with invalid StateKey.
+    let raw = encode_with_invalid_state_key(|r, k| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut bad = ops.reborrow().get(0).init_seed_if_absent();
+        bad.set_key(k);
+        set_text_field(bad.init_fields(1).get(0), "x", "1");
+    });
+    let msg = wire::read(&mut raw.as_slice()).unwrap().unwrap();
+    b.dispatch(conn, &msg);
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert_eq!(resp.error, "bad key");
+
+    // 4. Transaction Expire with invalid StateKey.
+    let raw = encode_with_invalid_state_key(|r, k| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut bad = ops.reborrow().get(0).init_expire();
+        bad.set_key(k);
+        bad.set_ttl_millis(100);
+    });
+    let msg = wire::read(&mut raw.as_slice()).unwrap().unwrap();
+    b.dispatch(conn, &msg);
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert_eq!(resp.error, "bad key");
+}
+
+#[test]
+fn wire_read_rejects_frames_over_traversal_limit() {
+    // Cap'n Proto stream header: segment_count - 1 = 0 (1 segment),
+    // segment_0_words = MAX_TRAVERSAL_WORDS + 1.
+    let mut header = Vec::new();
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&((wire::MAX_TRAVERSAL_WORDS as u32) + 1).to_le_bytes());
+    let err = wire::read(&mut header.as_slice())
+        .err()
+        .expect("oversized frame must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn queue_and_topic_bounds_prevent_unbounded_growth() {
+    let b = broker();
+    let (conn, rx) = b.connect();
+
+    // Oversized queue payload is rejected.
+    let huge = vec![0u8; MAX_PAYLOAD_BYTES + 1];
+    drive(&b, conn, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:huge");
+        q.set_payload(&huge);
+    });
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert!(resp.error.contains("too large"), "{}", resp.error);
+
+    // Queue item cap is enforced.
+    for _ in 0..QUEUE_MAX_ITEMS {
+        drive(&b, conn, |r| {
+            let mut q = r.reborrow().init_queue_send();
+            q.set_queue("q:cap");
+            q.set_payload(b"x");
+        });
+        assert!(recv_response(&rx).ok);
+    }
+    drive(&b, conn, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:cap");
+        q.set_payload(b"overflow");
+    });
+    let resp = recv_response(&rx);
+    assert!(!resp.ok);
+    assert!(resp.error.contains("full"), "{}", resp.error);
+
+    // Topic with max_len == 0 applies TOPIC_DEFAULT_MAX_LEN instead of unbounded growth.
+    for i in 0..(TOPIC_DEFAULT_MAX_LEN + 50) {
+        drive(&b, conn, |r| {
+            let mut t = r.reborrow().init_topic_publish();
+            t.set_topic("t:default-cap");
+            t.set_payload(format!("m{i}").as_bytes());
+            t.set_max_len(0);
+        });
+        assert!(recv_response(&rx).ok);
+    }
+    {
+        let inner = b.inner.lock();
+        let tp = inner.topics.get("t:default-cap").expect("topic");
+        assert_eq!(tp.entries.len(), TOPIC_DEFAULT_MAX_LEN as usize);
+        assert_eq!(tp.entries.front().unwrap().0, 51);
+    }
+}
+
+#[test]
+fn duplicate_subscriptions_are_deduplicated() {
+    let b = broker();
+    let (sub, srx) = b.connect();
+    let (pub_, prx) = b.connect();
+
+    for _ in 0..3 {
+        drive(&b, sub, |r| {
+            let mut s = r.reborrow().init_state_subscribe();
+            s.set_key(StateKey::Vehicle);
+            s.set_field("speed");
+        });
+        assert!(recv_response(&srx).ok);
+
+        drive(&b, sub, |r| {
+            let mut t = r.reborrow().init_topic_subscribe();
+            t.set_topic("dup:topic");
+            t.set_from_seq(0);
+        });
+        assert!(recv_response(&srx).ok);
+
+        drive(&b, sub, |r| {
+            r.reborrow().init_set_subscribe().set_set("dup:set");
+        });
+        assert!(recv_response(&srx).ok);
+    }
+
+    assert_eq!(
+        b.inner.lock().subs.len(),
+        3,
+        "repeated subscribes must not grow inner.subs"
+    );
+
+    // Each mutation yields exactly one notification.
+    drive(&b, pub_, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Vehicle);
+        set_text_field(p.init_fields(1).get(0), "speed", "55");
+    });
+    assert!(recv_response(&prx).ok);
+    assert!(matches!(
+        recv_notification(&srx),
+        Some(Notification::StateDelta { .. })
+    ));
+    assert!(
+        srx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "duplicate state notification delivered"
+    );
+
+    drive(&b, pub_, |r| {
+        let mut t = r.reborrow().init_topic_publish();
+        t.set_topic("dup:topic");
+        t.set_payload(b"hi");
+        t.set_max_len(10);
+    });
+    assert!(recv_response(&prx).ok);
+    assert!(matches!(
+        recv_notification(&srx),
+        Some(Notification::TopicEntry { .. })
+    ));
+    assert!(
+        srx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "duplicate topic notification delivered"
+    );
+
+    drive(&b, pub_, |r| {
+        let mut s = r.reborrow().init_set_add();
+        s.set_set("dup:set");
+        s.set_member("a");
+    });
+    assert!(recv_response(&prx).ok);
+    assert!(matches!(
+        recv_notification(&srx),
+        Some(Notification::SetChange { .. })
+    ));
+    assert!(
+        srx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "duplicate set notification delivered"
+    );
+}
+
+#[test]
+fn dead_client_unblocks_infinite_queue_receive_and_rpc_call() {
+    let b = Arc::new(broker());
+
+    // 1. Direct disconnect unblocks on_queue_receive(deadline_ms = 0).
+    let (qconn, _qrx) = b.connect();
+    let bq = b.clone();
+    let q_thread = std::thread::spawn(move || {
+        drive(&bq, qconn, |r| {
+            let mut q = r.reborrow().init_queue_receive();
+            q.set_queue("q:never");
+            q.set_deadline_millis(0);
+        });
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    b.disconnect(qconn);
+    q_thread.join().expect("queue receive thread did not exit");
+
+    // 2. Direct disconnect unblocks on_rpc_call(deadline_ms = 0) and cleans pending.
+    let (hconn, hrx) = b.connect();
+    drive(&b, hconn, |r| {
+        r.set_rpc_register("slow.op");
+    });
+    assert!(recv_response(&hrx).ok);
+
+    let (cconn, _crx) = b.connect();
+    let bc = b.clone();
+    let c_thread = std::thread::spawn(move || {
+        drive(&bc, cconn, |r| {
+            let mut c = r.reborrow().init_rpc_call();
+            c.set_method("slow.op");
+            c.set_payload(b"req");
+            c.set_deadline_millis(0);
+        });
+    });
+    // Wait until handler receives the invoke so we know caller is parked in the wait loop.
+    let _invoke = hrx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("handler invoke");
+    assert_eq!(b.inner.lock().pending.len(), 1);
+    b.disconnect(cconn);
+    c_thread.join().expect("rpc call thread did not exit");
+    assert!(
+        b.inner.lock().pending.is_empty(),
+        "pending RPC call leaked after caller disconnect"
+    );
+
+    // 3. Over a real Unix socket, closing the client peer unblocks serve_conn
+    // even while blocked in QueueReceive(deadline_ms = 0).
+    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    let bs = b.clone();
+    let srv_thread = std::thread::spawn(move || serve_conn(bs, server_sock));
+    let mut client_sock = client_sock;
+    let req = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(1);
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:sock-never");
+        q.set_deadline_millis(0);
+    });
+    client_sock.write_all(&req).unwrap();
+    client_sock.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(client_sock);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        srv_thread.join().unwrap();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("serve_conn leaked threads after client closed socket during infinite QueueReceive");
+}

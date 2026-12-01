@@ -1,0 +1,5 @@
+#!/usr/bin/execlineb -P
+# Publishes board version metadata once on startup.
+# entry point of the link binary and one oneshot running after the bus, which is
+# the only thing it needs.
+/usr/bin/scootie-link version --socket /run/scootie/bus.sock

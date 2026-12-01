@@ -1,0 +1,1203 @@
+// Designer dashboard at the native 480×480 panel size. Geometry follows the
+// final boards; dynamic values come from the runtime or capture.
+
+import { DesignTokens as T } from "tokens.slint";
+
+import "../../assets/fonts/Roboto-Regular.ttf";
+import "../../assets/fonts/Roboto-Thin.ttf";
+import "../../assets/fonts/Roboto-Light.ttf";
+import "../../assets/fonts/Roboto-Bold.ttf";
+
+// Path coordinates are plain floats (not lengths); these convert the measured
+// length tokens once so every trigonometric expression stays readable.
+global Geo {
+    out property <float> cx: T.dial-cx / 1px;
+    out property <float> cy: T.dial-cy / 1px;
+    out property <float> track-r: T.track-r / 1px;
+    out property <float> hairline-r: T.hairline-r / 1px;
+    out property <float> tick-r0: T.tick-r0 / 1px;
+    out property <float> tick-r1: T.tick-r1 / 1px;
+    out property <float> bcx: T.ring-cx / 1px;
+    out property <float> bcy: T.ring-cy / 1px;
+    out property <float> soc-r: T.soc-r / 1px;
+    out property <float> reku-r: T.reku-r / 1px;
+}
+
+// The energy-output scale, in screen degrees. `design_arc.rs` is the source of
+// truth; `refs.py::verify_scale_sources` fails the harness if these numbers
+// drift from `KNOT_ANGLE`. It lives here because Slint cannot call into Rust
+// and the view must map the value itself.
+global Arc {
+    public pure function angle(p: float) -> float {
+        p <= 0 ? 91.13
+        : p >= 100 ? 326.47
+        : p <= 10 ? 91.13 + p * 3.930
+        : p <= 25 ? 130.43 + (p - 10) * 2.594667
+        : p <= 50 ? 169.35 + (p - 25) * 1.5524
+        : p <= 75 ? 208.16 + (p - 50) * 1.56
+        : p <= 90 ? 247.16 + (p - 75) * 2.627333
+        : 286.57 + (p - 90) * 3.99
+    }
+}
+
+export global DesignState {
+    // Energy output %, 0..100 (the ring's value, §2.3). S3 drives the blue arc
+    // end and the caption from it; the boot self-test sweep writes it too.
+    in property <float> energy-pct: 0;
+    // Live telemetry eases only the continuous arcs; captures stay deterministic.
+    in property <bool> animate-telemetry: false;
+    // Speed digits without the unit (§2.2). S2.
+    in property <string> speed-text: "21";
+    in property <bool> speed-unit-visible: true;
+    // Road row (§1.2). S6.
+    in property <string> road-name: "";
+    in property <string> speed-limit: "";
+    // Turn indicators. `indicator-mode` is the static state
+    // ("off" | "left" | "right" | "hazard"); `indicator-level` is the
+    // envelope value 0..1 the arrows and the turn/hazard halo share. The
+    // harness advances the level from the simulated clock; the app drives the
+    // same two fields. `ambient-halo` keeps the finals' static green spill
+    // (`halo-ambient.svg`) in `driving`/`driving-street`; the video's blink has
+    // no such spill, so the indicator states switch it off and draw the
+    // measured turn/hazard profile instead.
+    in property <string> indicator-mode: "off";
+    in property <float> indicator-level: 0;
+    in property <bool> ambient-halo: true;
+    // Battery cluster (S4). `battery-pct` is the pack the ring shows; the
+    // small run is the second pack or the capacity reference the references
+    // show. `dual` draws the `²` (§1.2). Green normally, orange from
+    // 30 %, red from 20 %.
+    in property <bool> battery-present: true;
+    in property <float> battery-pct: 80;
+    // The rendered runs. Slint cannot format a float without a trailing ".0"
+    // guarantee, so the caller supplies the strings (the finals' `80`, the
+    // video's `100`).
+    in property <string> battery-big-text: "80%";
+    in property <string> battery-small-text: "80%";
+    in property <bool> battery-dual: true;
+    in property <bool> charging: false;
+    // Power readout (M8): the finals show `0.8 KW »`, the video `+0.8 KW`.
+    in property <string> power-text: "0.8 KW";
+    in property <bool> power-chevron: true;
+    // Reku bar (M9/PDF): fills from the top down with the recuperation value;
+    // the thin white accent bar is what remains when no reku happens.
+    in property <float> reku-pct: 100;
+    in property <bool> reku-active: true;
+    // Top strip (S5). The clock is the finals' `11:30`; the weather run is the
+    // measured `7°` (snowflake + digit + degree, no `C` in the reference).
+    // The AUX/CBB battery glyphs and the fault lamp are conditional: the PDF
+    // (p.1) shows them only when a problem exists, so they default off and
+    // only the `fault-aux` state seeds them on.
+    in property <string> clock-text: "11:30";
+    in property <string> temperature-text: "7°";
+    in property <bool> temperature-visible: true;
+    in property <bool> cold: true;
+    in property <bool> bluetooth-visible: true;
+    in property <bool> bluetooth-connected: true;
+    in property <bool> cloud-visible: true;
+    in property <bool> cloud-connected: true;
+    in property <bool> modem-visible: true;
+    // 0 off, 1 disconnected, 2..6 = zero through four signal bars.
+    in property <int> modem-state: 5;
+    in property <string> access-tech: "4G";
+    in property <bool> aux-visible: false;
+    in property <bool> cbb-visible: false;
+    in property <bool> fault-visible: false;
+    // Bottom row + road row (S6). The layout axis is the PDF's
+    // "Layout bei Straßennamen" (p.2): `street` draws the pill + two-line
+    // range, `limit` the sign alone + one-line range, `overspeed` the same
+    // upper layout with the sign shown only above the limit, `none` no road
+    // row at all. `Final_Street` seeds `street`, `Final_Nostreet` `none`.
+    in property <string> road-layout: "none";
+    in property <bool> overspeed: false;
+    in property <string> range-text: "86 KM";
+    in property <string> trip-text: "34.0";
+    in property <string> total-text: "13120.0 KM";
+    // The control-lamp layer is an independent export layer in the designer's
+    // AEP: `Final_Street` has it on, `Final_Nostreet` off.
+    in property <bool> lamps-visible: false;
+    in property <bool> engine-visible: false;
+    in property <bool> hazard-visible: false;
+    in property <bool> turtle-visible: false;
+}
+
+// Bottom-row / road-row layout selection (PDF p.2). One place decides, so the
+// two layouts, the lamp side and the pill/sign presence cannot drift apart.
+global Layout {
+    out property <bool> street: DesignState.road-layout == "street";
+    out property <bool> upper: DesignState.road-layout != "street";
+    // street+limit always; limit-only always; overspeed only above the limit.
+    out property <bool> sign: DesignState.speed-limit != "" && (
+        DesignState.road-layout == "street" || DesignState.road-layout == "limit"
+        || (DesignState.road-layout == "overspeed" && DesignState.overspeed));
+    out property <bool> pill: DesignState.road-layout == "street"
+        && DesignState.road-name != "";
+    // The upper layout puts the lamps above the range line at the left edge
+    // (PDF p.2 upper board, measured at 480: engine x 16.3 = the range line's
+    // left edge); the street layout keeps the measured right-hand slot.
+    out property <length> lamp-dx: DesignState.road-layout == "street"
+        ? 0px : -299.5px;
+}
+
+// Status slots collapse to the right when a source is unavailable.
+global Status {
+    out property <length> cloud-dx: DesignState.modem-visible ? 0px : 28px;
+    out property <length> bt-dx: cloud-dx + (DesignState.cloud-visible ? 0px : 28px);
+    out property <length> temp-dx: bt-dx + (DesignState.bluetooth-visible ? 0px : 28px) + 28px;
+    // A 64px weather run fits signed temperatures at the clock size.
+    // Cold weather adds one icon slot; absent weather releases the whole run.
+    out property <length> fault-dx: temp-dx + (DesignState.temperature-visible
+        ? -28px - (DesignState.cold ? 28px : 0px) : 40px);
+    out property <length> cbb-dx: fault-dx + (DesignState.fault-visible ? 0px : 28px);
+    out property <length> aux-dx: cbb-dx + (DesignState.cbb-visible ? 0px : 28px);
+}
+
+// The battery ring's measured geometry.
+global Battery {
+    // SoC fill path: anchored at the measured end, growing backwards with the
+    // value. `soc-end - soc-deg-per-pct*p` at 80 % is 303.66 deg, whose round
+    // cap puts the visible leading edge at the measured 299.86 deg.
+    public pure function soc-start(p: float) -> angle {
+        (T.soc-end-deg - T.soc-deg-per-pct * p) * 1deg
+    }
+    public pure function soc-sweep(p: float) -> float {
+        T.soc-deg-per-pct * p
+    }
+    // Reku bar: 237.62 deg of path from the measured top cap to the measured
+    // bottom end at 100 % (266.59 -> 144.21).
+    public pure function reku-end(p: float) -> angle {
+        (T.reku-start-deg + (T.reku-end-deg + 360 - T.reku-start-deg) * p / 100) * 1deg
+    }
+    public pure function reku-sweep(p: float) -> float {
+        (T.reku-end-deg + 360 - T.reku-start-deg) * p / 100
+    }
+    public pure function soc-colour(p: float) -> color {
+        p <= 20 ? T.soc-red : p <= 30 ? T.soc-orange : T.soc-green
+    }
+}
+
+// One short tick dash, radial at `angle`, between the §2.2 radii.
+component Tick inherits Path {
+    in property <angle> at;
+    in property <bool> major: false;
+    fit: ImageFit.preserve;
+    stroke: T.tick;
+    stroke-width: major ? 2.5px : T.tick-w;
+    stroke-line-cap: butt;
+    MoveTo {
+        x: Geo.cx + Geo.tick-r0 * (at).cos();
+        y: Geo.cy + Geo.tick-r0 * (at).sin();
+    }
+    LineTo {
+        x: Geo.cx + Geo.tick-r1 * (at).cos();
+        y: Geo.cy + Geo.tick-r1 * (at).sin();
+    }
+}
+
+// One dial label, centred on the measured glyph box (the six tick labels and
+// the `0 %` caption). The labels are upright (not rotated): measured from the
+// finals, they sit along the inner radius.
+component DialLabel inherits Text {
+    in property <length> cx;
+    in property <length> cy;
+    // The export downsamples Thin text. Light at native 480px preserves
+    // its visible stroke coverage without renderer-specific adjustments.
+    in property <length> size: 17px;
+    width: 56px;
+    height: 32px;
+    x: cx - self.width / 2;
+    y: cy - self.height / 2;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    color: T.label;
+    font-family: "Roboto Light";
+    font-size: size;
+    font-weight: 300;
+}
+
+// Regular-weight speed figures keep the measured face and cap geometry.
+component SpeedLayer inherits Text {
+    in property <string> txt;
+    // A single glyph sits slightly right of the advance-box centre in the
+    // reference motion (+3.5 px for digits, +1.5 px for parked `P`); two or
+    // more glyphs use the advance centre.
+    out property <length> single-dx: txt.character-count == 1
+        ? (txt == "P" ? T.parked-dx : T.single-dx)
+        : 0px;
+    visible: txt != "";
+    text: txt;
+    // `letter-spacing` also advances the last glyph, and centre alignment uses
+    // that trailing gap as part of the run width; half of it shifts the ink.
+    x: T.text-cx + T.digit-dx + self.single-dx + T.digit-tracking / 2
+        - self.width / 2;
+    y: T.speed-box-top;
+    width: 240px;
+    height: 160px;
+    horizontal-alignment: center;
+    vertical-alignment: top;
+    color: T.text-primary;
+    font-family: "Roboto";
+    font-weight: 400;
+    font-size: T.speed-size;
+    letter-spacing: T.digit-tracking;
+}
+
+
+// Primary charge uses Regular; supporting runs use Thin.
+component BatteryText inherits Text {
+    in property <length> size;
+    in property <color> ink;
+    in property <float> op: 1;
+    in property <int> weight: 100;
+    width: 160px;
+    height: 60px;
+    opacity: op;
+    color: ink;
+    font-family: "Roboto";
+    font-weight: weight;
+    font-size: size;
+    horizontal-alignment: left;
+    vertical-alignment: top;
+}
+
+// One bottom-row run. Left aligned so the tokens carry the measured ink-left;
+// top aligned with the box top = measured cap top - (ascent - cap).
+component BottomText inherits Text {
+    in property <int> weight: 100;
+    in property <length> spacing: 0px;
+    in property <color> ink;
+    in property <length> size;
+    in property <length> box-w: 210px;
+    width: box-w;
+    height: 40px;
+    horizontal-alignment: left;
+    vertical-alignment: top;
+    color: ink;
+    font-family: weight == 300 ? "Roboto Light" : "Roboto";
+    font-weight: weight;
+    font-size: size;
+    letter-spacing: spacing;
+}
+
+// Shared by the dial and the menu: keep live status in its measured position.
+export component DesignHeader inherits Rectangle {
+    x: 0px; y: 0px;
+    width: 480px; height: 40px;
+    background: transparent;
+    // --- top strip ---------------------------------------------------------------
+    // Clock `11:30` at the measured ink box (480 x16..80, y10..30). Roboto
+    // Light 27 px; the box top carries the measured cap top minus the
+    // (ascent - cap) gap (0.2168 em), the same rule as the speed readout.
+    Text {
+        x: T.clock-x;
+        y: T.clock-top;
+        width: 120px;
+        height: 40px;
+        text: DesignState.clock-text;
+        horizontal-alignment: left;
+        vertical-alignment: top;
+        color: T.top-white;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: T.clock-size;
+    }
+
+    // Cold-weather snowflake at the measured 20 px status slot.
+    Path {
+        visible: DesignState.temperature-visible && DesignState.cold;
+        x: Status.temp-dx - 55.5px;
+        fit: ImageFit.preserve;
+        stroke: T.top-snow;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 338.20; y: 20.00; }
+        MoveTo { x: 334.30; y: 20.00; } LineTo { x: 336.50; y: 17.80; }
+        MoveTo { x: 334.30; y: 20.00; } LineTo { x: 336.50; y: 22.20; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 335.65; y: 26.15; }
+        MoveTo { x: 332.89; y: 23.39; } LineTo { x: 336.01; y: 23.39; }
+        MoveTo { x: 332.89; y: 23.39; } LineTo { x: 332.89; y: 26.51; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 329.50; y: 28.70; }
+        MoveTo { x: 329.50; y: 24.80; } LineTo { x: 331.70; y: 27.00; }
+        MoveTo { x: 329.50; y: 24.80; } LineTo { x: 327.30; y: 27.00; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 323.35; y: 26.15; }
+        MoveTo { x: 326.11; y: 23.39; } LineTo { x: 326.11; y: 26.51; }
+        MoveTo { x: 326.11; y: 23.39; } LineTo { x: 322.99; y: 23.39; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 320.80; y: 20.00; }
+        MoveTo { x: 324.70; y: 20.00; } LineTo { x: 322.50; y: 22.20; }
+        MoveTo { x: 324.70; y: 20.00; } LineTo { x: 322.50; y: 17.80; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 323.35; y: 13.85; }
+        MoveTo { x: 326.11; y: 16.61; } LineTo { x: 322.99; y: 16.61; }
+        MoveTo { x: 326.11; y: 16.61; } LineTo { x: 326.11; y: 13.49; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 329.50; y: 11.30; }
+        MoveTo { x: 329.50; y: 15.20; } LineTo { x: 327.30; y: 13.00; }
+        MoveTo { x: 329.50; y: 15.20; } LineTo { x: 331.70; y: 13.00; }
+        MoveTo { x: 329.50; y: 20.00; } LineTo { x: 335.65; y: 13.85; }
+        MoveTo { x: 332.89; y: 16.61; } LineTo { x: 332.89; y: 13.49; }
+        MoveTo { x: 332.89; y: 16.61; } LineTo { x: 336.01; y: 16.61; }
+    }
+
+    // `7°`
+    Rectangle {
+        y: 0px; width: 480px; height: 40px;
+        background: transparent;
+        visible: DesignState.temperature-visible;
+        x: Status.temp-dx;
+    // Match the clock font and baseline; reserve space for signed values.
+    Text {
+        x: 290px;
+        y: T.clock-top;
+        width: 64px;
+        height: 40px;
+        text: DesignState.temperature-text;
+        horizontal-alignment: right;
+        vertical-alignment: top;
+        color: T.top-temp;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: T.clock-size;
+    }
+
+    }
+
+    // Bluetooth rune
+    Rectangle {
+        y: 0px; width: 480px; height: 40px;
+        background: transparent;
+        visible: DesignState.bluetooth-visible;
+        x: Status.bt-dx;
+        opacity: DesignState.bluetooth-connected ? 1 : 0.35;
+    // + the two side dots (measured ink 392..406 x 12..28).
+    Path {
+        fit: ImageFit.preserve;
+        stroke: T.top-bt;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        MoveTo { x: 395.0; y: 16.0; }
+        LineTo { x: 403.0; y: 24.0; }
+        LineTo { x: 399.0; y: 27.6; }
+        LineTo { x: 399.0; y: 12.4; }
+        LineTo { x: 403.0; y: 16.0; }
+        LineTo { x: 395.0; y: 24.0; }
+    }
+    Rectangle {
+        x: 391.4px; y: 18.6px; width: 2.8px; height: 2.8px;
+        border-radius: 1.4px; background: T.top-bt;
+    }
+    Rectangle {
+        x: 403.8px; y: 18.6px; width: 2.8px; height: 2.8px;
+        border-radius: 1.4px; background: T.top-bt;
+    }
+
+    }
+
+    // Cloud outline, using the existing vector symbol at the measured slot.
+    Image {
+        visible: DesignState.cloud-visible;
+        x: 415px + Status.cloud-dx; y: 8px; width: 24px; height: 24px;
+        opacity: DesignState.cloud-connected ? 1 : 0.35;
+        colorize: T.top-cloud;
+        image-fit: contain;
+        source: @image-url("../../assets/icons/scootie-internet-cloud-connected.svg");
+    }
+
+    // Modem:
+    Rectangle {
+        y: 0px; width: 480px; height: 40px;
+        background: transparent;
+        visible: DesignState.modem-visible;
+    // `4G` + the measured signal triangle (connected-3 even-odd geometry
+    // scaled to the 17.4 x 17.5 px triangle).
+    Text {
+        x: 443.45px;
+        y: 9.15px;
+        width: 30px;
+        height: 20px;
+        text: DesignState.access-tech;
+        horizontal-alignment: left;
+        vertical-alignment: top;
+        color: T.top-white;
+        font-family: "Roboto";
+        font-weight: 400;
+        font-size: 14px;
+    }
+    Path {
+        visible: DesignState.modem-state == 5;
+        fit: ImageFit.preserve;
+        fill: T.top-white;
+        // The software renderer implements the nonzero rule only (it ignores
+        // `fill-rule: evenodd`), so the hole sub-path is wound the opposite
+        // way to produce the connected-3 band geometry.
+        MoveTo { x: 447.0; y: 29.0; }
+        LineTo { x: 464.4; y: 29.0; }
+        LineTo { x: 464.4; y: 11.5; }
+        MoveTo { x: 458.44; y: 19.33; }
+        LineTo { x: 463.09; y: 14.65; }
+        LineTo { x: 463.09; y: 27.69; }
+        LineTo { x: 458.44; y: 27.69; }
+    }
+
+    }
+
+    Image {
+        visible: DesignState.modem-visible && DesignState.modem-state != 5;
+        x: 445px; y: 9px; width: 21px; height: 22px;
+        image-fit: contain;
+        colorize: T.top-white;
+        source: DesignState.modem-state == 0 ? @image-url("../../assets/icons/scootie-internet-modem-off.svg")
+            : DesignState.modem-state == 1 ? @image-url("../../assets/icons/scootie-internet-modem-disconnected.svg")
+            : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0.svg")
+            : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1.svg")
+            : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2.svg")
+            : @image-url("../../assets/icons/scootie-internet-modem-connected-4.svg");
+    }
+
+    // Conditional CBB/Aux glyphs + fault lamp (shown only on a problem).
+    // The SIM row is right aligned, so these slots grow leftward from the
+    // weather icon.
+    Image {
+        visible: DesignState.aux-visible;
+        x: 234px + Status.aux-dx; y: 8px; width: 24px; height: 24px;
+        image-fit: contain;
+        colorize: T.top-white;
+        source: @image-url("../../assets/icons/scootie-aux-battery-level-25.svg");
+    }
+    Image {
+        visible: DesignState.cbb-visible;
+        x: 262px + Status.cbb-dx; y: 8px; width: 24px; height: 24px;
+        image-fit: contain;
+        colorize: T.top-white;
+        source: @image-url("../../assets/icons/scootie-cb-battery-level-25.svg");
+    }
+    Image {
+        visible: DesignState.fault-visible;
+        x: 290px + Status.fault-dx; y: 8px; width: 24px; height: 24px;
+        image-fit: contain;
+        colorize: T.dark ? transparent : T.lamp-orange;
+        source: @image-url("../../assets/icons/scootie-propulsion-battery-fault.svg");
+    }
+
+}
+
+// One persistent set of instrument geometry, shared by cluster, map and menu.
+// Content surfaces may fade; these native paths move between their positions.
+export component DesignChrome inherits Rectangle {
+    in property <int> mode: 0; // 0 cluster, 1 navigation, 2 menu
+    in property <bool> menu-root: true;
+    in property <int> menu-index: 0;
+    in property <int> menu-count: 1;
+    in property <bool> animate: false;
+    x: 0px; y: 0px; width: 480px; height: 480px; background: transparent;
+
+    property <float> cx: mode == 0 ? Geo.cx : 240;
+    property <float> cy: mode == 0 ? Geo.cy : mode == 1 ? 224 : 220;
+    property <float> radius: mode == 0 ? Geo.track-r : mode == 1 ? 159 : 106;
+    property <length> band: mode == 0 ? T.track-w : mode == 1 ? 8px : 3px;
+    property <float> rim-radius: mode == 2 ? 106 : Geo.hairline-r;
+    property <length> rim-width: mode == 2 ? 1px : T.hairline-w;
+    property <color> rim-color: mode == 2 ? T.panel-border : T.hairline;
+    property <float> rim-sweep: mode == 2 ? 359.99 : (T.hairline-end - T.hairline-start) / 1deg;
+    property <float> menu-amount: mode == 2 ? 1 : 0;
+    property <float> nav-amount: mode == 1 ? 1 : 0;
+    property <float> cluster-amount: mode == 0 ? 1 : 0;
+    animate cx, cy, radius, band, rim-radius, rim-width, rim-color, rim-sweep, menu-amount, nav-amount, cluster-amount {
+        duration: root.animate ? 220ms : 0ms; easing: ease-in-out;
+    }
+    property <float> shown-energy: DesignState.energy-pct;
+    property <float> shown-reku: DesignState.reku-pct;
+    animate shown-energy, shown-reku { duration: DesignState.animate-telemetry ? 80ms : 0ms; easing: linear; }
+    property <float> power: shown-energy * (1 - nav-amount) + (DesignState.reku-active ? shown-reku : shown-energy) * nav-amount;
+    property <float> accent-sweep: (Arc.angle(power) - 91.13) * (1 - menu-amount) + 48 * menu-amount;
+    property <color> accent-color: mode == 1 && DesignState.reku-active ? T.soc-green : T.accent;
+    animate accent-color { duration: root.animate ? 220ms : 0ms; }
+
+    property <int> arc-index: -1;
+    property <int> arc-count: 0;
+    property <int> previous-mode: -1;
+    property <angle> menu-angle: -90deg;
+    property <angle> start-target: T.arc-start;
+    property <angle> start: start-target;
+    animate start { duration: root.animate ? (root.mode == 2 ? 120ms : 220ms) : 0ms; easing: ease-out; }
+    property <string> scene-key: mode + "/" + (menu-root ? "root" : "nested") + "/" + menu-index + "/" + menu-count;
+    changed scene-key => {
+        if root.mode == 2 && root.menu-root && root.menu-count > 0 {
+            if root.previous-mode != 2 || root.arc-count != root.menu-count || root.arc-index < 0 {
+                root.menu-angle = -90deg + root.menu-index * 360deg / root.menu-count;
+                root.menu-angle = root.menu-angle + round((root.start - (root.menu-angle - 24deg)) / 360deg) * 360deg;
+            } else {
+                root.menu-angle = root.menu-angle + mod(root.menu-index - root.arc-index + root.menu-count, root.menu-count) * 360deg / root.menu-count;
+            }
+            root.arc-index = root.menu-index;
+            root.arc-count = root.menu-count;
+            // Keep the menu's accumulated phase near the visible instrument
+            // when entering; repeated Next taps still advance clockwise.
+            root.start-target = root.menu-angle - 24deg;
+        } else if root.mode != 2 {
+            root.start-target = T.arc-start + round((root.start - T.arc-start) / 360deg) * 360deg;
+        }
+        root.previous-mode = root.mode;
+    }
+
+    Rectangle {
+        x: 0px; y: 0px; width: 480px; height: 480px; background: transparent;
+        // A nested panel owns this area; never draw a departing dial over it.
+        visible: root.mode != 2 || root.menu-root;
+        Path {
+            opacity: 1 - root.menu-amount;
+            fit: ImageFit.preserve; stroke: T.track; stroke-width: root.band; stroke-line-cap: butt;
+            MoveTo { x: root.cx + root.radius * T.arc-start.cos(); y: root.cy + root.radius * T.arc-start.sin(); }
+            ArcTo { x: root.cx + root.radius * T.track-end.cos(); y: root.cy + root.radius * T.track-end.sin(); radius-x: root.radius; radius-y: root.radius; large-arc: true; sweep: true; }
+        }
+        Rectangle {
+            opacity: 1 - root.menu-amount;
+            x: (root.cx + root.radius * T.track-end.cos()) * 1px - self.width / 2;
+            y: (root.cy + root.radius * T.track-end.sin()) * 1px - self.height / 2;
+            width: root.band; height: root.band; border-radius: root.band / 2; background: T.track;
+        }
+        Rectangle {
+            opacity: root.nav-amount;
+            x: (root.cx + root.radius * T.arc-start.cos()) * 1px - self.width / 2;
+            y: (root.cy + root.radius * T.arc-start.sin()) * 1px - self.height / 2;
+            width: root.band; height: root.band; border-radius: root.band / 2; background: T.track;
+        }
+        Path {
+            fit: ImageFit.preserve; stroke: root.rim-color; stroke-width: root.rim-width; stroke-line-cap: butt;
+            MoveTo { x: root.cx + root.rim-radius * T.hairline-start.cos(); y: root.cy + root.rim-radius * T.hairline-start.sin(); }
+            ArcTo { x: root.cx + root.rim-radius * (T.hairline-start + root.rim-sweep * 1deg).cos(); y: root.cy + root.rim-radius * (T.hairline-start + root.rim-sweep * 1deg).sin(); radius-x: root.rim-radius; radius-y: root.rim-radius; large-arc: root.rim-sweep > 180; sweep: true; }
+        }
+        Path {
+            visible: root.accent-sweep > 0.001;
+            fit: ImageFit.preserve; stroke: root.accent-color; stroke-width: root.band; stroke-line-cap: butt;
+            MoveTo { x: root.cx + root.radius * root.start.cos(); y: root.cy + root.radius * root.start.sin(); }
+            ArcTo { x: root.cx + root.radius * (root.start + root.accent-sweep * 1deg).cos(); y: root.cy + root.radius * (root.start + root.accent-sweep * 1deg).sin(); radius-x: root.radius; radius-y: root.radius; large-arc: root.accent-sweep > 180; sweep: true; }
+        }
+        Rectangle {
+            visible: root.accent-sweep > 0.001;
+            x: (root.cx + root.radius * (root.start + root.accent-sweep * 1deg).cos()) * 1px - self.width / 2;
+            y: (root.cy + root.radius * (root.start + root.accent-sweep * 1deg).sin()) * 1px - self.height / 2;
+            width: root.band; height: root.band; border-radius: root.band / 2; background: root.accent-color;
+        }
+        Rectangle {
+            visible: root.accent-sweep > 0.001;
+            opacity: 1 - root.cluster-amount;
+            x: (root.cx + root.radius * root.start.cos()) * 1px - self.width / 2;
+            y: (root.cy + root.radius * root.start.sin()) * 1px - self.height / 2;
+            width: root.band; height: root.band; border-radius: root.band / 2; background: root.accent-color;
+        }
+        // The cluster's measured 0% capsule remains exact at its endpoint.
+        Rectangle {
+            opacity: root.cluster-amount;
+            x: 215.5px + (root.cx - Geo.cx) * 1px;
+            y: 385.3px + (root.cy - Geo.cy) * 1px;
+            width: 29.4px * (root.band / T.track-w); height: 19.4px * (root.band / T.track-w);
+            border-radius: self.height / 2; background: T.accent;
+        }
+    }
+
+    property <length> speed-center: mode == 0 ? T.text-cx : mode == 1 ? 62px : 42px;
+    property <length> speed-top: mode == 0 ? T.speed-box-top : mode == 1 ? 330px : 346px;
+    property <length> speed-width: mode == 0 ? 240px : mode == 1 ? 100px : 74px;
+    property <length> speed-size: mode == 0 ? T.speed-size : mode == 1 ? 56px : 52px;
+    property <length> caption-center: mode == 0 ? T.text-cx + T.unit-dx : mode == 1 ? 62px : 42px;
+    property <length> caption-top: mode == 0 ? T.unit-box-top : mode == 1 ? 314px : 333px;
+    property <length> caption-size: mode == 0 ? T.unit-size : mode == 1 ? 12px : 11px;
+    animate speed-center, speed-top, speed-width, speed-size, caption-center, caption-top, caption-size { duration: root.animate ? 220ms : 0ms; easing: ease-in-out; }
+    SpeedLayer {
+        txt: DesignState.speed-text;
+        x: root.speed-center + (T.digit-dx + self.single-dx + T.digit-tracking / 2) * root.cluster-amount - self.width / 2;
+        y: root.speed-top; width: root.speed-width; height: 160px; font-size: root.speed-size;
+    }
+    Text {
+        visible: root.mode == 2 || DesignState.speed-unit-visible;
+        x: root.caption-center - 60px; y: root.caption-top; width: 120px; height: 32px;
+        horizontal-alignment: center; vertical-alignment: top;
+        text: root.mode == 2 ? "PARKED" : "KM/H";
+        font-family: root.mode == 0 ? "Roboto" : "Roboto Light";
+        font-weight: root.mode == 0 ? 100 : 300;
+        font-size: root.caption-size; color: root.mode == 0 ? T.text-primary : T.map-caption;
+    }
+
+    property <length> battery-x: mode == 0 ? T.ring-cx : mode == 1 ? 380px : 420px;
+    property <length> battery-y: mode == 0 ? T.ring-cy : mode == 1 ? 330px : 370px;
+    property <float> battery-scale: mode == 0 ? 1 : 0.65;
+    animate battery-x, battery-y, battery-scale { duration: root.animate ? 220ms : 0ms; easing: ease-in-out; }
+    property <float> bcx: battery-x / 1px;
+    property <float> bcy: battery-y / 1px;
+    property <float> soc-r: Geo.soc-r * battery-scale;
+    property <float> reku-r: Geo.reku-r * battery-scale;
+    // --- battery cluster ---------------------------------------------------------
+    // Ring centre/radius from a fresh Kasa fit of the finals' blue reku bar
+    // (359.41, 310.51, r 67.82); the SoC band is concentric at r 60.24, w 8.
+    // Both strokes have round caps: the finals' leading edges are semicircles.
+    // Track: the empty remainder under the SoC fill (grey, §3.3 #424242).
+    Path {
+        fit: ImageFit.preserve;
+        stroke: T.track;
+        stroke-width: T.soc-w * root.battery-scale;
+        stroke-line-cap: round;
+        MoveTo {
+            x: root.bcx + root.soc-r * (T.track-start-deg * 1deg).cos();
+            y: root.bcy + root.soc-r * (T.track-start-deg * 1deg).sin();
+        }
+        ArcTo {
+            x: root.bcx + root.soc-r * (T.track-end-deg * 1deg).cos();
+            y: root.bcy + root.soc-r * (T.track-end-deg * 1deg).sin();
+            radius-x: root.soc-r;
+            radius-y: root.soc-r;
+            large-arc: true;
+            sweep: true;
+            x-rotation: 0;
+        }
+    }
+    // SoC fill colours: green normally, orange from 30 %, red from 20 %.
+    // The fill is anchored at the measured end (146.02 deg path) and grows
+    // backwards with the value; 80 % => path start 303.66 deg, visible rise
+    // 299.86 deg (measured 299.86).
+    Path {
+        visible: DesignState.battery-present && DesignState.battery-pct > 0.4;
+        fit: ImageFit.preserve;
+        stroke: Battery.soc-colour(DesignState.battery-pct);
+        stroke-width: T.soc-w * root.battery-scale;
+        stroke-line-cap: round;
+        MoveTo {
+            x: root.bcx + root.soc-r * (Battery.soc-start(DesignState.battery-pct)).cos();
+            y: root.bcy + root.soc-r * (Battery.soc-start(DesignState.battery-pct)).sin();
+        }
+        ArcTo {
+            x: root.bcx + root.soc-r * (T.soc-end-deg * 1deg).cos();
+            y: root.bcy + root.soc-r * (T.soc-end-deg * 1deg).sin();
+            radius-x: root.soc-r;
+            radius-y: root.soc-r;
+            large-arc: Battery.soc-sweep(DesignState.battery-pct) > 180;
+            sweep: true;
+            x-rotation: 0;
+        }
+    }
+    // The passive accent stays white; recuperation fills over it from the top.
+    Path {
+        visible: DesignState.battery-present;
+        fit: ImageFit.preserve;
+        stroke: T.text-primary;
+        stroke-width: T.accent-w * root.battery-scale;
+        stroke-line-cap: round;
+        MoveTo {
+            x: root.bcx + root.reku-r * (T.reku-start-deg * 1deg).cos();
+            y: root.bcy + root.reku-r * (T.reku-start-deg * 1deg).sin();
+        }
+        ArcTo {
+            x: root.bcx + root.reku-r * (Battery.reku-end(100)).cos();
+            y: root.bcy + root.reku-r * (Battery.reku-end(100)).sin();
+            radius-x: root.reku-r;
+            radius-y: root.reku-r;
+            large-arc: Battery.reku-sweep(100) > 180;
+            sweep: true;
+            x-rotation: 0;
+        }
+    }
+    Path {
+        visible: DesignState.battery-present && DesignState.reku-active && root.shown-reku > 0.4;
+        fit: ImageFit.preserve;
+        stroke: T.accent;
+        stroke-width: T.reku-w * root.battery-scale;
+        stroke-line-cap: round;
+        MoveTo {
+            x: root.bcx + root.reku-r * (T.reku-start-deg * 1deg).cos();
+            y: root.bcy + root.reku-r * (T.reku-start-deg * 1deg).sin();
+        }
+        ArcTo {
+            x: root.bcx + root.reku-r * (Battery.reku-end(root.shown-reku)).cos();
+            y: root.bcy + root.reku-r * (Battery.reku-end(root.shown-reku)).sin();
+            radius-x: root.reku-r;
+            radius-y: root.reku-r;
+            large-arc: Battery.reku-sweep(root.shown-reku) > 180;
+            sweep: true;
+            x-rotation: 0;
+        }
+    }
+    // Charging lightning (M7): the video's bolt silhouette, measured at
+    // f686 as spans 351-363 x 265-287; a filled Path, white as in the video.
+    Path {
+        visible: DesignState.charging;
+        fit: ImageFit.preserve;
+        fill: T.text-primary;
+        MoveTo { x: root.bcx + (359.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (265.0 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (363.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (266.0 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (356.5 - Geo.bcx) * root.battery-scale; y: root.bcy + (273.0 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (363.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (273.5 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (352.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (287.0 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (355.5 - Geo.bcx) * root.battery-scale; y: root.bcy + (278.5 - Geo.bcy) * root.battery-scale; }
+        LineTo { x: root.bcx + (351.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (278.0 - Geo.bcy) * root.battery-scale; }
+    }
+
+    // Percentage runs (§1.2): big pack + `²` for dual, small second pack.
+    primary-battery-text := BatteryText {
+        weight: 400;
+        width: self.preferred-width;
+        x: root.battery-x - self.width / 2;
+        y: T.pct-big-top + (root.battery-y - T.ring-cy) + (T.pct-big-top - T.ring-cy) * (root.battery-scale - 1);
+        size: T.pct-big-size * root.battery-scale;
+        ink: T.text-primary;
+        text: DesignState.battery-big-text;
+    }
+    BatteryText {
+        visible: DesignState.battery-dual;
+        x: primary-battery-text.x + primary-battery-text.width + 1px;
+        y: T.pct-sup-top + (root.battery-y - T.ring-cy) + (T.pct-sup-top - T.ring-cy) * (root.battery-scale - 1);
+        size: T.pct-sup-size * root.battery-scale;
+        weight: 100;
+        ink: T.pct-sup-grey;
+        text: "2";
+    }
+    BatteryText {
+        visible: root.mode == 0 || DesignState.battery-dual;
+        width: self.preferred-width;
+        x: T.pct-small-x + (root.battery-x - T.ring-cx) + (T.pct-small-x - T.ring-cx) * (root.battery-scale - 1)
+            + ((T.ring-cx - T.pct-small-x) * root.battery-scale - self.width / 2) * (1 - root.cluster-amount);
+        y: T.pct-small-top + (root.battery-y - T.ring-cy) + (T.pct-small-top - T.ring-cy) * (root.battery-scale - 1);
+        size: T.pct-small-size * root.battery-scale;
+        weight: 100;
+        ink: T.pct-grey;
+        text: DesignState.battery-small-text;
+    }
+    // Power readout (M8): the finals `0.8 KW »`, the video `+0.8 KW`; the
+    // chevron fades when the value is non-zero (mid-fade in both finals).
+    BatteryText {
+        visible: root.mode == 0 && !DesignState.charging;
+        x: T.power-x + (root.battery-x - T.ring-cx) + (T.power-x - T.ring-cx) * (root.battery-scale - 1);
+        y: T.power-top + (root.battery-y - T.ring-cy) + (T.power-top - T.ring-cy) * (root.battery-scale - 1);
+        size: T.power-size * root.battery-scale;
+        weight: 100;
+        ink: T.power-green;
+        text: DesignState.power-text;
+    }
+    BatteryText {
+        visible: root.mode == 0 && !DesignState.charging;
+        x: T.chevron-x + (root.battery-x - T.ring-cx) + (T.chevron-x - T.ring-cx) * (root.battery-scale - 1);
+        y: T.chevron-top + (root.battery-y - T.ring-cy) + (T.chevron-top - T.ring-cy) * (root.battery-scale - 1);
+        size: T.chevron-size * root.battery-scale;
+        ink: T.power-green;
+        op: DesignState.power-chevron ? T.chevron-opacity : 0;
+        animate op { duration: 180ms; easing: ease-in-out; }
+        text: DesignState.reku-active && !DesignState.ambient-halo ? "«" : "»";
+    }
+
+}
+
+export component DesignCluster inherits Rectangle {
+    in property <bool> shared-chrome: false;
+    // Navigation borrows the cluster chrome; the map screen supplies its
+    // image and marker inside this circular viewport.
+    in property <bool> navigation-mode: false;
+    property <length> dial-center-x: navigation-mode ? 240px : T.dial-cx;
+    property <length> dial-center-y: navigation-mode ? 224px : T.dial-cy;
+    width: T.canvas;
+    height: T.canvas;
+    background: T.background;
+
+
+    Rectangle {
+        visible: root.navigation-mode;
+        x: root.dial-center-x - T.nav-map-size / 2;
+        y: root.dial-center-y - T.nav-map-size / 2;
+        width: T.nav-map-size;
+        height: T.nav-map-size;
+        border-radius: self.width / 2;
+        clip: true;
+        background: T.map-background;
+        @children
+    }
+
+    // Software rendering ignores rounded clipping. A single winding path
+    // covers the square corners on both backends, without an image-mask pass.
+    // One pixel of padding covers the image edge's antialiasing seam.
+    Path {
+        visible: root.navigation-mode;
+        x: root.dial-center-x - T.nav-map-size / 2 - 1px;
+        y: root.dial-center-y - T.nav-map-size / 2 - 1px;
+        width: T.nav-map-size + 2px; height: T.nav-map-size + 2px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 302; viewbox-height: 302;
+        fill: T.background;
+        commands: "M 0 0 H 302 V 302 H 0 Z M 151 1 A 150 150 0 0 0 1 151 A 150 150 0 0 0 151 301 A 150 150 0 0 0 301 151 A 150 150 0 0 0 151 1 Z";
+    }
+    // Rasterised once from the adjacent SVG sources. Slint's software renderer
+    // rerasterises an SVG on every paint; PNGs reuse the decoded pixel buffer.
+    // The static reference spill is separate from live turn indicators.
+    // Draw above the map and its square-corner cover so the glow stays
+    // continuous across the navigation dial instead of stopping at x391.
+    Image {
+        width: T.canvas; height: T.canvas;
+        source: @image-url("halo-ambient.png");
+        // Reference-only spill is an opaque black-backed asset; live indicators
+        // below have alpha masks and work on both backgrounds.
+        visible: DesignState.ambient-halo && T.dark;
+    }
+    Image {
+        width: T.canvas; height: T.canvas;
+        source: @image-url("halo-left.png");
+        colorize: DesignState.indicator-mode == "hazard" ? T.halo-hazard : T.halo-turn;
+        opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+    }
+    Image {
+        width: T.canvas; height: T.canvas;
+        source: @image-url("halo-right.png");
+        colorize: DesignState.indicator-mode == "hazard" ? T.halo-hazard : T.halo-turn;
+        opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+    }
+
+    if !root.shared-chrome: DesignChrome {
+        mode: root.navigation-mode ? 1 : 0;
+        animate: DesignState.animate-telemetry;
+    }
+
+    // --- turn arrows (S7) -----------------------------------------------
+    // Left slot: the finals' arrow exactly, measured on both 480 references
+    // (bbox 40..89 x 67..115; head 25 x 49, shaft 25 x 19). Right slot: the
+    // video's measured arrow (bbox 396..445 x 66..114), i.e. the left shape
+    // mirrored about x = 242.5 and 1.42 px up — the video's two arrows are
+    // asymmetric by that much, and the hazard frame is the oracle here.
+    // Opacity is the M5/M6 envelope level; `off`/the other side are invisible.
+    Path {
+        fit: ImageFit.preserve;
+        fill: T.arrow-ink;
+        opacity: (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+        MoveTo { x: 39.5; y: 91.0; }
+        LineTo { x: 64.5; y: 66.5; }
+        LineTo { x: 64.5; y: 81.5; }
+        LineTo { x: 89.5; y: 81.5; }
+        LineTo { x: 89.5; y: 100.5; }
+        LineTo { x: 64.5; y: 100.5; }
+        LineTo { x: 64.5; y: 115.5; }
+        LineTo { x: 39.5; y: 91.0; }
+    }
+    Path {
+        fit: ImageFit.preserve;
+        fill: T.arrow-ink;
+        opacity: (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+        MoveTo { x: 445.5; y: 89.58; }
+        LineTo { x: 420.5; y: 65.08; }
+        LineTo { x: 420.5; y: 80.08; }
+        LineTo { x: 395.5; y: 80.08; }
+        LineTo { x: 395.5; y: 99.08; }
+        LineTo { x: 420.5; y: 99.08; }
+        LineTo { x: 420.5; y: 114.08; }
+        LineTo { x: 445.5; y: 89.58; }
+    }
+
+    Rectangle {
+        x: 0px; y: 0px; width: 480px; height: 480px;
+        background: transparent;
+        visible: !root.navigation-mode;
+    // --- ticks (§2.2 measured radial dashes) ----------------------------
+    Tick { at: 91.13deg; major: true; }
+    Tick { at: 130.43deg; }
+    Tick { at: 169.35deg; }
+    Tick { at: 208.16deg; major: true; }
+    Tick { at: 247.16deg; }
+    Tick { at: 286.57deg; }
+    Tick { at: 326.47deg; major: true; }
+
+    // --- tick labels, at their measured centres -------------------------
+    // Centres are the measured ink bboxes of both finals (union centre,
+    // 480 px); the first pass had them up to 19 px off (the labels were
+    // outside every scored region, so the diff could not see it). "10" is
+    // nudged 1.13 px up and 0.33 px left so its intensity centroid
+    // (`label_centre`) lands within ±0.2 px of the reference.
+    DialLabel { cx: 169.17px; cy: 326.87px; text: "10"; }
+    DialLabel { cx: 132px; cy: 264px; text: "25"; }
+    DialLabel { cx: 142px; cy: 193px; text: "50"; }
+    DialLabel { cx: 197.5px; cy: 145.5px; text: "75"; }
+    DialLabel { cx: 267.5px; cy: 142px; text: "90"; }
+    DialLabel { cx: 321px; cy: 189.5px; text: "100"; }
+
+    // --- energy-output text (S3) ----------------------------------------
+    // `ENERGY OUTPUT` curves along the ring at r ≈ 129.5 (text-on-path: 31°
+    // over 12 glyphs, cap ≈ 6 px); see `tools/design/arc_text.py`.
+    Image {
+        x: T.caption-x;
+        y: T.caption-y;
+        width: T.caption-w;
+        height: T.caption-h;
+        source: @image-url("energy-output.png");
+        colorize: T.energy-caption;
+    }
+    // `0 %` — the 0 % value caption at the 0 tick, upright (§2.2).
+    DialLabel { cx: T.zero-pct-cx; cy: T.zero-pct-cy; text: "0 %"; }
+
+
+    }
+
+    DesignHeader {}
+
+    Rectangle {
+        x: 0px; y: 0px; width: 480px; height: 480px;
+        background: transparent;
+        visible: !root.navigation-mode;
+    // --- bottom row --------------------------------------------------------------
+    // Street layout: `RANGE` caption + value on two lines (measured ink
+    // 43.7-98.2 x 384.6-396.9 and 37.0-103.1 x 404.9-422.7). Upper layout:
+    // one line `RANGE: 86 KM` (ink 16.1-170.1 x 438.4-456.6). `TRIP`/`TOTAL`
+    // and their values are the same in both layouts (the two references
+    // differ by 0.7 px vertically, inside the ±1 px gate).
+    BottomText {
+        visible: Layout.street;
+        x: T.range-caption-x;
+        y: T.range-caption-top;
+        size: T.range-caption-size;
+        weight: 300;
+        ink: T.bottom-caption-ink;
+        box-w: 100px;
+        text: "RANGE";
+    }
+    BottomText {
+        visible: Layout.street;
+        x: T.range-value-x;
+        y: T.range-value-top;
+        size: T.range-value-size;
+        ink: T.bottom-value-ink;
+        box-w: 120px;
+        text: DesignState.range-text;
+    }
+    BottomText {
+        visible: Layout.upper;
+        x: T.range-line-x;
+        y: T.range-line-top;
+        size: T.range-line-size;
+        spacing: T.range-line-tracking;
+        ink: T.bottom-value-ink;
+        // Fixed caption advance at this font size and tracking.
+        box-w: 90.2px;
+        weight: 300;
+        text: "RANGE: ";
+    }
+    BottomText {
+        visible: Layout.upper;
+        x: T.range-line-x + 90.2px;
+        y: T.range-line-top;
+        size: T.range-line-size;
+        spacing: T.range-line-tracking;
+        ink: T.bottom-value-ink;
+        box-w: 100px;
+        text: DesignState.range-text;
+    }
+    BottomText {
+        x: T.trip-column-x;
+        y: T.bottom-caption-top;
+        size: T.bottom-caption-size;
+        spacing: T.bottom-caption-tracking;
+        weight: 300;
+        ink: T.bottom-caption-ink;
+        box-w: T.trip-column-w;
+        horizontal-alignment: center;
+        text: "TRIP";
+    }
+    BottomText {
+        x: T.total-column-x;
+        y: T.bottom-caption-top;
+        size: T.bottom-caption-size;
+        spacing: T.bottom-caption-tracking;
+        weight: 300;
+        ink: T.bottom-caption-ink;
+        box-w: T.total-column-w;
+        horizontal-alignment: center;
+        text: "TOTAL";
+    }
+    BottomText {
+        x: T.trip-column-x;
+        y: T.bottom-value-top;
+        size: min(T.bottom-value-size, self.box-w / max(1, self.text.character-count) / 0.56);
+        ink: T.bottom-value-ink;
+        box-w: T.trip-column-w;
+        horizontal-alignment: center;
+        text: DesignState.trip-text;
+    }
+    BottomText {
+        x: T.total-column-x;
+        y: T.bottom-value-top;
+        size: min(T.bottom-value-size, self.box-w / max(1, self.text.character-count) / 0.56);
+        ink: T.bottom-value-ink;
+        box-w: T.total-column-w;
+        horizontal-alignment: center;
+        text: DesignState.total-text;
+    }
+
+    }
+
+    Rectangle {
+        x: root.navigation-mode ? -Layout.lamp-dx - 126px : 0px;
+        y: 0px; width: 480px; height: 480px;
+        background: transparent;
+    // --- warning lamps (S6, measured ink boxes and colours) --------------
+    // Engine, hazard triangle and turtle-mode lamp: each is drawn as the
+    // measured silhouette with a 1.9 px stroke. The upper layout moves the
+    // group above the range line at the left edge.
+    Path {
+        visible: DesignState.lamps-visible || DesignState.engine-visible;
+        x: Layout.lamp-dx;
+        y: 1.2px;
+        fit: ImageFit.preserve;
+        stroke: T.lamp-orange;
+        stroke-width: T.lamp-stroke;
+        stroke-line-cap: round;
+        // engine block: body, raised centre roof, lower-left chamfer
+        MoveTo { x: 316.8; y: 404.6; }
+        LineTo { x: 319.4; y: 404.6; }
+        LineTo { x: 319.4; y: 401.6; }
+        LineTo { x: 322.4; y: 401.6; }
+        LineTo { x: 325.2; y: 398.4; }
+        LineTo { x: 331.6; y: 398.4; }
+        LineTo { x: 334.2; y: 401.6; }
+        LineTo { x: 337.8; y: 401.6; }
+        LineTo { x: 337.8; y: 416.6; }
+        LineTo { x: 322.6; y: 416.6; }
+        LineTo { x: 319.4; y: 412.4; }
+        LineTo { x: 316.8; y: 412.4; }
+        LineTo { x: 316.8; y: 404.6; }
+        // exhaust manifold at the right
+        MoveTo { x: 337.8; y: 404.4; }
+        LineTo { x: 340.8; y: 404.4; }
+        LineTo { x: 341.8; y: 402.4; }
+        LineTo { x: 344.5; y: 402.4; }
+        LineTo { x: 344.5; y: 411.8; }
+        LineTo { x: 341.8; y: 411.8; }
+        LineTo { x: 340.8; y: 409.6; }
+    }
+    Path {
+        visible: DesignState.lamps-visible || DesignState.hazard-visible;
+        x: Layout.lamp-dx;
+        y: 1.5px;
+        fit: ImageFit.preserve;
+        stroke: T.lamp-red;
+        stroke-width: T.lamp-stroke;
+        stroke-line-cap: round;
+        // hazard triangle: outer and inner
+        MoveTo { x: 369.75; y: 395.9; }
+        LineTo { x: 382.25; y: 416.4; }
+        LineTo { x: 357.25; y: 416.4; }
+        LineTo { x: 369.75; y: 395.9; }
+        MoveTo { x: 369.75; y: 405.4; }
+        LineTo { x: 377.3; y: 413.7; }
+        LineTo { x: 362.2; y: 413.7; }
+        LineTo { x: 369.75; y: 404.9; }
+    }
+    // Turtle-mode lamp: shell (circle + hexagonal plates + six spokes), head,
+    // four flippers and the tail, at the measured 21 x 23 px.
+    Rectangle {
+        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        x: 406.3px + Layout.lamp-dx - 7.4px;
+        y: 398.6px;
+        width: 14.8px;
+        height: 14.8px;
+        border-radius: 7.4px;
+        border-width: T.lamp-stroke;
+        border-color: T.lamp-orange;
+        background: transparent;
+    }
+    Rectangle {
+        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        x: 406.3px + Layout.lamp-dx - 2.5px;
+        y: 394.9px;
+        width: 5px;
+        height: 5px;
+        border-radius: 2.5px;
+        border-width: T.lamp-stroke;
+        border-color: T.lamp-orange;
+        background: transparent;
+    }
+    Path {
+        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        x: Layout.lamp-dx;
+        fit: ImageFit.preserve;
+        stroke: T.lamp-orange;
+        stroke-width: T.lamp-stroke;
+        stroke-line-cap: round;
+        // inner hexagonal shell plate
+        MoveTo { x: 410.6; y: 406.0; }
+        LineTo { x: 408.45; y: 409.72; }
+        LineTo { x: 404.15; y: 409.72; }
+        LineTo { x: 402.0; y: 406.0; }
+        LineTo { x: 404.15; y: 402.28; }
+        LineTo { x: 408.45; y: 402.28; }
+        LineTo { x: 410.6; y: 406.0; }
+        // six spokes out to the shell rim
+        MoveTo { x: 410.6; y: 406.0; } LineTo { x: 413.7; y: 406.0; }
+        MoveTo { x: 408.45; y: 409.72; } LineTo { x: 409.95; y: 412.4; }
+        MoveTo { x: 404.15; y: 409.72; } LineTo { x: 402.65; y: 412.4; }
+        MoveTo { x: 402.0; y: 406.0; } LineTo { x: 398.9; y: 406.0; }
+        MoveTo { x: 404.15; y: 402.28; } LineTo { x: 402.65; y: 399.6; }
+        MoveTo { x: 408.45; y: 402.28; } LineTo { x: 409.95; y: 399.6; }
+        // four flippers
+        MoveTo { x: 400.9; y: 401.0; } LineTo { x: 397.2; y: 397.3; }
+        MoveTo { x: 411.7; y: 401.0; } LineTo { x: 415.4; y: 397.3; }
+        MoveTo { x: 400.9; y: 411.0; } LineTo { x: 397.2; y: 414.7; }
+        MoveTo { x: 411.7; y: 411.0; } LineTo { x: 415.4; y: 414.7; }
+        // tail
+        MoveTo { x: 404.9; y: 414.4; } LineTo { x: 406.3; y: 417.1; }
+        LineTo { x: 407.7; y: 414.4; }
+    }
+
+    }
+
+    Rectangle {
+        x: 0px; y: 0px; width: 480px; height: 480px;
+        background: transparent;
+        visible: !root.navigation-mode;
+    // --- road row (S6): pill, address, speed-limit sign -------------------
+    // `street`: subdued dark pill (x 17.8-281.2, y 443.7-464.3, r = h/2)
+    // with the address and the sign inside its right end. `limit`/`overspeed`:
+    // the same sign alone in the measured slot (PDF p.2 uses the upper layout
+    // for both; the sign is the only road element then).
+    Rectangle {
+        visible: Layout.pill;
+        x: T.pill-x;
+        y: T.pill-y;
+        width: T.pill-w;
+        height: T.pill-h;
+        border-radius: T.pill-h / 2;
+        background: T.pill-ink;
+    }
+    BottomText {
+        visible: Layout.pill;
+        x: T.pill-text-x;
+        y: T.pill-text-top;
+        size: T.pill-text-size;
+        weight: 300;
+        ink: T.pill-text-ink;
+        spacing: -0.3px;
+        box-w: Layout.sign ? T.sign-cx - T.sign-r - T.pill-text-x - 2px
+            : T.pill-x + T.pill-w - T.pill-text-x - 6px;
+        overflow: elide;
+        text: DesignState.road-name;
+    }
+    Rectangle {
+        visible: Layout.sign;
+        x: T.sign-cx - T.sign-r;
+        y: T.sign-cy - T.sign-r;
+        width: T.sign-r * 2;
+        height: T.sign-r * 2;
+        border-radius: T.sign-r;
+        border-width: T.sign-ring-w;
+        border-color: T.sign-ring;
+        background: #FFFFFF;
+    }
+    Text {
+        visible: Layout.sign;
+        x: T.sign-cx - 20px;
+        y: T.sign-digits-top;
+        width: 40px;
+        height: 20px;
+        text: DesignState.speed-limit;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+        color: T.sign-digits-ink;
+        font-family: "Roboto";
+        font-weight: 700;
+        font-size: T.sign-digits-size;
+    }
+
+
+    }
+
+}

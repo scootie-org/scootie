@@ -1,0 +1,15 @@
+# MDB — the full image .
+header:
+  version: 14
+  # kas 5.5 moved the include list under header.
+  includes:
+    - scootie.yml
+
+machine: scootie-mdb
+distro: scootie
+
+target:
+  # The full image (its OS squashfs is installed into the rootfs slot)
+  # and the initramfs stub the slot boots from — the same pair the DBC builds.
+  - scootie-mdb-image
+  - scootie-ramdisk-image

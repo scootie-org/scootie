@@ -1,0 +1,27 @@
+// The dashboard theme.
+// One knob — `dark` — drives every derived colour across both the cluster and
+// secondary screens, calibrated for crisp OLED dark mode and high-contrast
+// daylight readability.
+
+export global Theme {
+    in property <bool> dark: true;
+
+    // Primary and secondary ink (high-contrast daylight in light mode)
+    out property <color> text: dark ? #FFFFFF : #0B0E14;
+    out property <color> text-secondary: dark ? #A9ADB2 : #3C4656;
+
+    // Canvas and hairline border
+    out property <color> bg: dark ? #000000 : #FFFFFF;
+    out property <color> border: dark ? #1F2A38 : #D0D7E2;
+
+    // Status icon tint
+    out property <color> icon: dark ? #FFFFFF : #0B0E14;
+
+    // Type scale, in px
+    out property <length> font-title: 20px;
+    out property <length> font-micro: 10px;
+
+    // Surface radii
+    out property <length> radius-card: 12px;
+    out property <length> radius-modal: 18px;
+}

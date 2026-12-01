@@ -1,0 +1,305 @@
+// Measured tokens for the cluster dashboard.
+//
+// Colours sampled from Display-profile PNGs are converted to sRGB before use.
+// Sampling untagged RGB bytes desaturates the blue and green artwork on the
+// panel. Video halo colours are already sRGB.
+//
+// Geometry starts from the 480px final references (BOX filter), with
+// deliberate readability refinements for live values. The `dashboard.theme`
+// setting selects the matching light palette without changing instrument
+// geometry or the measured dark palette.
+//
+// Geometry is in panel pixels (480×480), 1:1. Angles are screen degrees:
+// 0° = +x, increasing clockwise because y points down.
+
+import { Theme } from "../theme.slint";
+
+export global DesignTokens {
+    out property <bool> dark: Theme.dark;
+    // --- canvas ---------------------------------------------------------
+    in property <length> canvas: 480px;
+
+    // --- colours (§3.3, sampled) ---------------------------------------
+    in property <color> background: dark ? #000000 : #FFFFFF;
+    in property <color> track: dark ? #424242 : #CBD3D9;          // rgb(66,66,66)
+    in property <color> hairline: dark ? #FFFFFF : #18232D;
+    in property <color> accent: dark ? #038FFF : #0066DD;
+    in property <color> tick: dark ? #FFFFFF : #18232D;           // white 2 px dashes
+    in property <color> label: dark ? #848484 : #4A5564;          // native Light coverage matched to downsampled export
+    in property <color> text-primary: dark ? #FFFFFF : #0B0E14;   // speed digits / KM/H (§3.3)
+    // Turn/hazard indicators (measured at the panel edge): white arrow ink;
+    // the live halo uses the clean left/right SVG profiles.
+    in property <color> arrow-ink: dark ? #FFFFFF : #0B0E14;
+    in property <color> halo-turn: #008744;      // (0,135,68) video f272
+    in property <color> halo-hazard: #6E3800;    // (110,56,0) video f582
+
+    // Shared content surfaces, scrims, and semantic accents (dark OLED + crisp daylight).
+    out property <color> text-secondary: dark ? #A9ADB2 : #3C4656;
+    out property <color> text-muted: dark ? #78828E : #525E6E;
+    out property <color> text-body: dark ? #D0D6DE : #1F2937;
+    out property <color> panel: dark ? #0D1117 : #F3F5F8;
+    out property <color> panel-elevated: dark ? #141922 : #FFFFFF;
+    out property <color> panel-border: dark ? #1F2A38 : #D0D7E2;
+    out property <color> divider: dark ? #232B35 : #D0D7E2;
+    out property <color> selection: dark ? #038FFF1A : #0066DD14;
+    out property <color> selection-border: dark ? #038FFF66 : #0066DD58;
+    out property <color> scrim: dark ? #000000E0 : #EEF2F7EB;
+    out property <color> modal-bg: dark ? #0D1117F2 : #FFFFFFF7;
+    out property <color> modal-border: dark ? #243244 : #C6D0DC;
+    out property <color> accent-ui: dark ? #038FFF : #0066DD;
+    out property <color> accent-soft: dark ? #038FFF1F : #0066DD14;
+    out property <color> accent-border: dark ? #038FFF66 : #0066DD55;
+    out property <color> ok: dark ? #21DF82 : #0A7B48;
+    out property <color> ok-soft: dark ? #21DF821A : #0A7B4814;
+    out property <color> ok-border: dark ? #21DF8255 : #0A7B484F;
+    out property <color> warn: dark ? #FF9F1A : #B85800;
+    out property <color> warn-soft: dark ? #FF9F1A1C : #B8580014;
+    out property <color> warn-border: dark ? #FF9F1A58 : #B8580052;
+    out property <color> danger: dark ? #FF453A : #C92030;
+    out property <color> danger-soft: dark ? #FF453A1E : #C9203014;
+    out property <color> danger-border: dark ? #FF453A60 : #C9203055;
+    out property <color> map-background: dark ? #101010 : #EDF1F4;
+    out property <color> map-caption: dark ? #9AA8B2 : #3C4656;
+    out property <color> energy-caption: dark ? #B4B4B4 : #4A5564;
+
+    // --- dial geometry (§2.2) ------------------------------------------
+    // Centre and hairline radius from an algebraic circle fit to the white
+    // outer stroke of both finals (7751/7745 px, residual < 0.3 px @1374).
+    in property <length> dial-cx: 238.79px;
+    in property <length> dial-cy: 244.50px;
+    // Map renderer viewport; kept square so circular clipping never stretches it.
+    in property <length> nav-map-size: 300px;
+    in property <length> track-r: 150.75px;
+    in property <length> track-w: 19px;
+    in property <length> hairline-r: 167.29px;
+    // A modestly stronger outline preserves the continuous dial appearance.
+    in property <length> hairline-w: 2.8px;
+
+    // Arc sweep: the start is the 0 % tick and the end is the 100 % tick,
+    // both measured from the tick dashes (see `design_arc.rs`). The track's
+    // round end and the hairline continue a little past the 100 % tick.
+    in property <angle> arc-start: 91.13deg;
+    in property <angle> arc-end: 326.47deg;
+    in property <angle> track-end: 329.3deg;
+    in property <angle> hairline-start: 91.24deg;
+    in property <angle> hairline-end: 329.21deg;
+
+    // Ticks: short dashes inside the track, 2 px wide. The outer radius matches
+    // the measured bright-core length of both finals: a crisp 7 px dash
+    // rasterises a 6.0–6.7 px core at 480, longer than any reference dash
+    // (4.07–5.82 px), so the drawn dash is 6 px to match the measurement.
+    in property <length> tick-r0: 121.5px;
+    in property <length> tick-r1: 127.5px;
+    in property <length> tick-w: 2px;
+
+    // The final-board spill is the measured ellipse in halo-ambient.svg.
+
+    // --- speed readout --------------------------------------------------
+    // The reference's ink, measured on both pinned 480 px finals (min channel
+    // >= 140): digits 95 x 85 px with the cap top at y 197, `KM/H` 44 x 14 px
+    // with its top at y 299; both are laid out centred on the dial's x (the
+    // advance-box centre — the digits' ink centre is 228.5 because of their
+    // side bearings).
+    //
+    // Sizes derive from Roboto's metrics (cap 1456/2048 em): 85 px of "0"
+    // ink (1497 units incl. overshoot) is 116.3 px and `KM/H`'s 13-14 px cap
+    // 18.4 px. Slint's line box top sits one (ascent - cap) = 0.2168 em above
+    // the cap, so the box tops below are the measured cap tops minus that gap.
+    in property <length> speed-size: 116.3px;
+    in property <length> speed-box-top: 173.8px;
+    in property <length> unit-size: 18.4px;
+    in property <length> unit-box-top: 295.1px;
+    in property <length> text-cx: 238.79px;
+    // Sub-pixel calibration of the two runs against the measured ink bboxes
+    // (the centre is the advance-box centre; the rasteriser's hinting shifts
+    // the ink by up to 1.25 px).
+    in property <length> digit-dx: -0.75px;
+    in property <length> unit-dx: 1px;
+    // A one-glyph speed state sits right of the advance-centred run in the
+    // reference motion: digits +3.5 px, parked `P` +1.5 px.
+    in property <length> single-dx: 3.5px;
+    in property <length> parked-dx: 1.5px;
+    // The measured two-glyph runs are 1 px wider than Roboto Thin's advances
+    // in the reference frames.
+    in property <length> digit-tracking: 1px;
+
+    // --- energy-output text ---------------------------------------------
+    // `0 %` is an upright run; its ink box measured on both finals at 1374 px
+    // is x 233.4–257.1, y 344.5–356.7 @480 (cap 12.2 px, i.e. 17 px Roboto
+    // Thin in the export). `cx`/`cy` are the ink centre; the
+    // component centres its line box there and the harness calibrates it.
+    in property <length> zero-pct-cx: 246.33px;
+    in property <length> zero-pct-cy: 351.25px;
+    // `ENERGY OUTPUT` is set on the arc (text-on-path). The software renderer
+    // has no item rotation (`ItemRenderer::rotate` is a TODO no-op and
+    // `supports_transformations()` is false), so the 12 rotated glyphs are
+    // baked once from the embedded Roboto Light by
+    // `tools/design/arc_text.py` and blitted 1:1. The box is the measured ink
+    // box (1374 px, union of both finals) at 480 units; x is 1 px left of the
+    // box so the intensity centroid lands inside the ±1 px gate (the render's
+    // glyph weights differ slightly from the BOX-downscaled reference).
+    in property <length> caption-x: 161px;
+    in property <length> caption-y: 347px;
+    in property <length> caption-w: 66px;
+    in property <length> caption-h: 30px;
+
+    // --- battery cluster (measured) -------------------------------------
+    // Fresh Kasa fit of the outer blue reku bar on both 1374 finals: centre
+    // (359.32, 310.85 Nostreet / 310.15 Street), r 67.81 (residual max
+    // 0.52 px @480). The render uses the mean cy, 0.35 px from either view.
+    // The SoC band is concentric: 50%-crossing edges r 56.32..64.34, i.e. mid
+    // radius 60.33 and stroke 8.02. The 480 BOX reference measures the band at
+    // 56.06..63.98 (mid 60.02), so the tokens below carry the +0.4 px edge
+    // calibration that makes the *render* measure the same at 480.
+    in property <length> ring-cx: 359.41px;
+    in property <length> ring-cy: 310.51px;
+    in property <length> soc-r: 60.62px;
+    in property <length> soc-w: 7.82px;
+    in property <length> reku-r: 67.82px;
+    in property <length> reku-w: 3.18px;
+    in property <length> accent-w: 2px;
+
+    // Measured arc geometry at 80 % (50% crossings). Native 1374: SoC rise
+    // 300.28, fall 149.36; reku 265.32..145.46. The 480 BOX bytes (the gate's
+    // oracle) measure SoC 300.02/149.56 and reku 265.08/145.58; the path
+    // constants below are calibrated to the 480 oracle (delta <= 0.6 deg).
+    // Both SoC and track strokes have round caps (the leading edge is a
+    // semicircle); a cap extends the visible arc by w/2/r = 3.80 deg at r 60.24
+    // and 1.34 deg at r 67.82. The path constants below subtract that, so the
+    // *visible* 50% support is what the gate measures.
+    //   SoC path end = 149.82 - 3.80  = 146.02
+    //   SoC path start(80%) = 299.86 + 3.80 = 303.66
+    //   => 202.36 deg over 80 % = 2.5295 deg/% (path length, caps excluded).
+    in property <float> soc-end-deg: 145.22;
+    in property <float> soc-deg-per-pct: 2.5103;
+    // Track: round start cap visible at 265.25 => path 269.05; the far end is
+    // hidden under the SoC end cap.
+    in property <float> track-start-deg: 269.05;
+    in property <float> track-end-deg: 146.02;
+    // Reku bar: round start cap visible at 265.25 => path 266.6; the measured
+    // visible end is 145.55 => path 144.2 (half stroke 1.59 px = 1.34 deg).
+    in property <float> reku-start-deg: 266.59;
+    in property <float> reku-end-deg: 143.81;
+
+    // Colours (§3.3). The SoC green is the measured band median (52,120,97);
+    // the token is §3.3's #307860 (ΔE76 1.24, chroma ΔE 1.23). The low-band
+    // orange is calibrated from V5/V6 (the designer's 25 % boards): their arc
+    // core is (237,113,46) = #ED712E, identical in all warm pixels of V1-V6.
+    // No red arc exists in any supplied reference (all 759 video frames and
+    // V1-V9 are green or orange), so the red token is the orange at the same
+    // HSV saturation/value with hue 0 (#ED2E2E) — the red end of the same
+    // calibrated ramp rather than the warning-lamp red.
+    in property <color> soc-green: #007A5E;
+    in property <color> soc-orange: dark ? #FF6701 : #BC4D00;
+    in property <color> soc-red: dark ? #FF001B : #D00020;
+
+    // Battery text geometry. Primary charge uses Regular; supporting runs
+    // keep Thin. Both faces share Roboto's cap-height metrics.
+    in property <length> pct-big-size: 39.5px;
+    in property <length> pct-big-top: 287.94px;
+    in property <length> pct-sup-size: 9.7px;
+    in property <length> pct-sup-top: 289.95px;
+    // The second percentage has a 33×15 px ink box in Final_Street.
+    in property <length> pct-small-size: 19px;
+    in property <length> pct-small-x: 341.3px;
+    in property <length> pct-small-top: 331.35px;
+    in property <length> power-size: 16.3px;
+    in property <length> power-x: 329.9px;
+    in property <length> power-top: 270.39px;
+    // The chevron is a separate run (M8): measured ink 7.0 x 8.4 px at
+    // x 385.9, y 275.9; its peak is 0.58 of the text's, i.e. mid-fade.
+    in property <length> chevron-size: 18px;
+    in property <length> chevron-x: 385.9px;
+    in property <length> chevron-top: 267.47px;
+    in property <float> chevron-opacity: 0.8;
+    in property <color> power-green: dark ? #21DF82 : #007A4C;
+    in property <color> pct-grey: dark ? #C3C3C3 : #43515C;       // small % core (195,195,195)
+    in property <color> pct-sup-grey: dark ? #979797 : #56616B;   // superscript core (151,151,151)
+
+    // --- top strip (measured) -------------------------------------------
+    // Clock `11:30`: ink box measured on the 1374 px finals (both agree),
+    // 480 x16..80 / y10..30. Cap height 19.6 px => Roboto Regular 27 px
+    // (cap 0.7107 em). The box top is the measured cap top minus
+    // (ascent - cap) = 0.2168 em, as in the speed readout.
+    in property <length> clock-size: 27px;
+    in property <length> clock-x: 14.6px;
+    in property <length> clock-top: 4.55px;
+    // Icon ink tokens are the p99 core of the 1374 px runs: snow (252,253,252),
+    // the `7°` run (171,176,166 — the secondary grey, not white), compass and
+    // modem white, bluetooth (249,249,249), cloud (210,210,210).
+    in property <color> top-snow: dark ? #FCFDFC : #243742;
+    in property <color> top-temp: dark ? #AAB0A5 : #4A5746;
+    in property <color> top-white: dark ? #FFFFFF : #15202B;
+    in property <color> top-bt: dark ? #F9F9F9 : #15202B;
+    in property <color> top-cloud: dark ? #D2D2D2 : #43515C;
+
+    // --- bottom row (S6, measured on both 1374 finals, ÷2.8625) ----------
+    // Two layouts (PDF p.2): the street layout (`Final_Street`) draws a
+    // two-line `RANGE` + value, the upper layout (`Final_Nostreet`) one line
+    // `RANGE: 86 KM`. Roboto Light for the captions (cap 10.5/12.2 px),
+    // Roboto Thin for the values (cap 15.4/17.8/18.2 px), including the
+    // value portion of the mixed-weight one-line range.
+    // Box tops are the measured cap tops minus (ascent - cap) = 0.2168 em.
+    in property <length> bottom-caption-size: 15.2px;
+    in property <length> bottom-caption-top: 434.5px;
+    // The two captions are 2-3 px narrower than the reference at 15.2 px;
+    // +0.6 px tracking brings TRIP to 31.8 and TOTAL to 44.4 px against the
+    // measured 31.1 / 45.1 px without changing the 10.5 px cap height.
+    in property <length> bottom-caption-tracking: 0.6px;
+    // Shared caption/value columns keep live numbers centered beneath labels.
+    in property <length> trip-column-x: 284px;
+    in property <length> trip-column-w: 72px;
+    in property <length> total-column-x: 360px;
+    in property <length> total-column-w: 108px;
+    in property <length> bottom-value-size: 21.7px;
+    in property <length> bottom-value-top: 452.2px;
+    in property <length> range-caption-size: 17.2px;
+    in property <length> range-caption-x: 42.7px;
+    in property <length> range-caption-top: 380.9px;
+    in property <length> range-value-size: 25px;
+    in property <length> range-value-x: 36px;
+    in property <length> range-value-top: 399.5px;
+    in property <length> range-line-size: 25.6px;
+    in property <length> range-line-x: 14.1px;
+    in property <length> range-line-top: 432.9px;
+    // The one-line run is 6 px wider than the reference at 25.6 px Roboto
+    // Thin; -0.55 px tracking brings its measured ink width to the 154 px
+    // measured on both finals without changing the cap height.
+    in property <length> range-line-tracking: -0.55px;
+    // Caption grey: the measured core of `RANGE` / `TRIP` / `TOTAL` is
+    // (103-111) grey, i.e. the darker secondary token (the dial labels use
+    // #B4B4B4). The values are the design's white.
+    in property <color> bottom-caption-ink: dark ? #6A6A6A : #56616B;
+    in property <color> bottom-value-ink: dark ? #FFFFFF : #15202B;
+
+    // --- road row (S6, `Final_Street`) ----------------------------------
+    // Pill: measured x 17.8..281.2, y 443.7..464.3, fully rounded.
+    in property <length> pill-x: 17px;
+    in property <length> pill-y: 444.5px;
+    in property <length> pill-w: 265px;
+    in property <length> pill-h: 21px;
+    in property <color> pill-ink: dark ? #182127 : #E6EDF1;
+    // Address run: cap 9.43 px => Roboto Regular 13.3 px; ink (27.2, 449.3)
+    // .. (240.7, 458.7); light ink keeps the subdued street row readable.
+    in property <length> pill-text-size: 13.3px;
+    in property <length> pill-text-x: 26.2px;
+    in property <length> pill-text-top: 447.4px;
+    in property <color> pill-text-ink: dark ? #D4DCE0 : #344652;
+    // Speed-limit sign: centre (260.79, 454.50), outer r 14.9, ring 3.2 px
+    // (measured 50 % crossings 11.6..14.9 at 480), red #EA3E32, white disc.
+    // `50` ink 15.0 x 10.1 px => Roboto Regular 14.2 px, core #2E2E2E.
+    in property <length> sign-cx: 260.79px;
+    in property <length> sign-cy: 455.5px;
+    in property <length> sign-r: 14.9px;
+    in property <length> sign-ring-w: 3.2px;
+    in property <color> sign-ring: #FF2121;
+    in property <length> sign-digits-size: 14.6px;
+    in property <length> sign-digits-top: 447.9px;
+    in property <color> sign-digits-ink: #2E2E2E;
+    // Warning lamps: measured ink boxes 29.7x19.9 (engine), 26.9x23.8
+    // (hazard triangle), 21.0x23.0 (turtle), 1.9 px strokes. Colours are the
+    // 1374 px p99 cores: warning orange #E88A35, hazard red #BD2920.
+    in property <color> lamp-orange: dark ? #F7840B : #AD4D00;
+    in property <color> lamp-red: #CE060D;
+    in property <length> lamp-stroke: 1.9px;
+}

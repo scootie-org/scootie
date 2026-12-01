@@ -1,0 +1,19 @@
+#!/usr/bin/execlineb -P
+# Serial console login on ttymxc0 — out-of-band console access when ssh is not
+# yet reachable (every other service logs to its own s6-log ring under /run/log).
+#
+# It ships on production images too, deliberately. It adds no access the image
+# does not already have: both images carry `allow-root-login` +
+# `empty-root-password` for the USB-link ssh path, so the same passwordless root
+# is reachable over ssh as over the console — and the console header is a
+# physical connector on the board, which a rider cannot reach. Omitting it on
+# production builds would remove the only out-of-band way to read a board whose
+# failure is *before* ssh, which is the state this service exists for.
+#
+# busybox's getty (CONFIG_GETTY) opens the tty itself, makes it the controlling
+# terminal and execs /bin/login, so it does not care that s6-supervise hands it
+# /dev/null on stdin. 115200 is the console's own rate (console=ttymxc0,115200);
+# -L is CLOCAL, because a console has no carrier to detect. It has no dependency
+# on purpose: /dev/ttymxc0 comes from devtmpfs, which the kernel has up before
+# any service, so the login comes up as early as anything can.
+exec /sbin/getty -L 115200 ttymxc0 vt100

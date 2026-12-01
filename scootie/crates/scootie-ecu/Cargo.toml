@@ -1,0 +1,23 @@
+[package]
+name = "scootie-ecu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-ecu — Bosch/Votol CAN decoder at 125 kbit/s on can0, publishing engine-ecu state on the typed bus"
+
+[lib]
+name = "scootie_ecu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-ecu"
+path = "src/bin/scootie-ecu.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-log = { workspace = true }
+libc.workspace = true
+scootie-bus = { workspace = true }
+
+[dev-dependencies]
+scootie-harness = { path = "../scootie-harness", default-features = false }

@@ -1,0 +1,22 @@
+#!/usr/bin/execlineb -P
+# Coldplug once, after the daemon is up and before anything reads a device
+# (the WWAN link name is set from a .link file, so the network step must run
+# after this). `udevadm settle` bounds the wait on the events actually queued.
+#
+# `foreground` is load-bearing, not decoration: an execlineb script is *one*
+# command line, so two bare commands are not a sequence — the second becomes
+# arguments to the first, and `udevadm trigger /usr/bin/udevadm settle` is a
+# request to trigger the device "/usr/bin/udevadm". The oneshot then died with
+#
+#   unable to open the device '/usr/bin/udevadm'
+#   s6-rc: warning: unable to start service scootie-udev-trigger: command exited 2
+#
+# which stops the default bundle before scootie-netcfg, and with it the bus. Seen
+# on the MDB's emulated boot (2026-10-15) once the compiled database stopped
+# pointing at the build host; every other service fragment in this layer uses a
+# combinator (`foreground`/`pipeline`/`exec`) and this was the one that did not.
+# Replay add events for devices that appeared before udevd started. The default
+# action is change, which skips add-only rules: in particular the built-in UDC
+# never loads g_ether, so the MDB has no usb0 even though the module is installed.
+foreground { /usr/bin/udevadm trigger --action=add }
+exec /usr/bin/udevadm settle

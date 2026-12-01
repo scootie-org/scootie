@@ -1,0 +1,18 @@
+#!/usr/bin/execlineb -P
+# The network step (LNK-01, LNK-04, LNK-06, SET-05). It replaces the two
+# netconfig scripts and systemd-networkd's *.network files: addresses, link
+# parameters and the router rules, applied directly with `ip`/`iptables`, plus
+# the WireGuard interfaces the configs in /data/wireguard describe (`wg-quick`/`ip`).
+#
+# It runs on the device manager alone — not on a network daemon and not on the
+# clock. Ordering after either is what made the link late enough that the
+# dashboard painted its first frame with an empty cache (LNK-04).
+#
+# `scootie-early` is the one extra dependency, and it is for SET-05: the step reads
+# /data/wireguard, so the persistence store has to be mounted first. Neither a
+# network daemon nor the clock — a local mount — so LNK-04's ordering rule holds.
+#
+# The board's role comes from /etc/scootie/netcfg, which the supervisor bakes per
+# machine; the step reads it rather than repeating it here.
+# The modem owner uses wwan0; the firewall also preserves eth0/end0 uplinks.
+/usr/bin/scootie-link netcfg --wan-iface wwan0

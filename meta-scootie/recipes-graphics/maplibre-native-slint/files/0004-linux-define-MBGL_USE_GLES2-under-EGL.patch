@@ -1,0 +1,40 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] linux: build the EGL platform for OpenGL ES 2 when asked
+
+`platform/linux/linux.cmake`'s `MLN_WITH_EGL` branch only does
+`find_package(OpenGL REQUIRED EGL)` and links `OpenGL::EGL`. Upstream's Linux
+EGL build is aimed at *desktop* GL over EGL (the NVIDIA story), so nothing tells
+the GL wrapper or the core GL state code that the board is GLES2:
+
+  * `platform/linux/src/gl_functions.cpp` compiles
+    `#ifndef MBGL_USE_GLES2` -> `<GL/gl.h>` and instantiates the desktop-only
+    wrapper pointers (`glDrawPixels`, `glRasterPos4d`, `glPixelTransferf`,
+    `glPixelZoom`, `glPointSize`, `glGetDoublev`), which no GLES2 driver
+    provides. The `scootie-ui` link then dies with undefined `glDrawPixels` etc.;
+  * `src/mbgl/gl/{defines,value,context}.hpp` take the `#if !MBGL_USE_GLES2`
+    branch, i.e. desktop GL enum values and state handling, on a GLES2-only
+    board (the DBC's GC880/etnaviv).
+
+The other platform backends already scope this: `android.cmake`, `qt.cmake`,
+`ios.cmake` and `windows.cmake` all put `MBGL_USE_GLES2` on the target. Give the
+Linux EGL branch the same switch — a PUBLIC define on `mbgl-core`, so
+`mbgl-slint` (and anything else consuming the headers) sees it too.
+
+Upstream-Status: Inappropriate [configuration-specific: affects a desktop-GL-over-EGL EGL build]
+---
+ vendor/maplibre-native/platform/linux/linux.cmake | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/vendor/maplibre-native/platform/linux/linux.cmake b/vendor/maplibre-native/platform/linux/linux.cmake
+--- a/vendor/maplibre-native/platform/linux/linux.cmake
++++ b/vendor/maplibre-native/platform/linux/linux.cmake
+@@ -62,5 +62,9 @@
+ if(MLN_WITH_EGL)
+     find_package(OpenGL REQUIRED EGL)
++    # The board this is built for is GLES2 (the same reason `OPENGL_USE_GLES2`
++    # is set): the GL wrapper and the core GL state code must compile the ES2
++    # API path, not the desktop one.
++    target_compile_definitions(mbgl-core PUBLIC MBGL_USE_GLES2=1)
+     target_sources(
+         mbgl-core
+         PRIVATE

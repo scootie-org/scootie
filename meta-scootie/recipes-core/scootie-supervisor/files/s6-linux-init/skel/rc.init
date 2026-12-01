@@ -1,0 +1,40 @@
+#!/bin/sh
+# s6-linux-init stage 2 — bring the service set up from the shipped, compiled
+# s6-rc database.
+#
+# The database is compiled at image build time from the union of every installed
+# service fragment (scootie-s6-rc.inc), so boot does no database work at all: it
+# is a pure function of the source tree the layer ships. This replaces what an
+# init system's unit graph used to do — ordering lives in s6-rc, and readiness
+# lives on the bus (§7.3).
+set -e
+
+rl="$1"
+shift
+
+# TMPFS=/run and SCANDIR=service are configured into the init binary; the
+# scandir is therefore /run/service.
+#   $1 = the runlevel. `s6-rc-init` builds the supervision tree in the scandir
+#   from /etc/s6-rc/compiled, then runlevel brings the "default" bundle up.
+#
+# Everything this stage and s6-rc say is readable on the serial console as it
+# happens, not only in a ring on a filesystem nobody can read yet. That is by
+# construction, and it is worth writing down because it is invisible in this
+# file: s6-linux-init's stage 1 runs this script with fd 1 *and* fd 2 on the
+# catch-all logger's fifo (it opens the fifo on fd 1 and copies it to fd 2), and
+# the run-image's logger both rings the lines in /run/uncaught-logs and copies
+# them to /dev/console — the `1` directive in its s6-log invocation, which
+# s6-linux-init-maker writes because scootie-supervisor.bb invokes it with `-1`,
+# fed by the `-X consoleholder` fd s6-svscan keeps for the catch-all logger
+# alone. Two shipping decisions, then, are load-bearing for a diagnosis: drop
+# either and a failed boot says nothing at all, which is the state this check
+# exists to end.
+echo "scootie: rc.init: bringing up the '$rl' runlevel (/etc/s6-rc/compiled)"
+s6-rc-init -c /etc/s6-rc/compiled /run/service
+
+# Not `exec`: a bring-up that fails has to say so, with its status, and an exec
+# would lose the shell that could report it. s6-rc prints its own reasons
+# (unable to bring up service X, and why) on stderr, which is the logger; this
+# line is the summary that says the runlevel is incomplete.
+/etc/s6-linux-init/current/scripts/runlevel "$rl" \
+    || echo "scootie: rc.init: the '$rl' runlevel did not come up (s6-rc exited $?)" >&2

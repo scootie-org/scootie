@@ -1,0 +1,90 @@
+#!/bin/sh
+# scootie-run-limits — apply per-service resource limits and then exec the
+# service. s6 has no native per-service cgroup control, so this one wrapper is
+# used by every service run script (§7.3) rather than assuming the supervisor
+# does it.
+#
+# scootie-early mounts cgroup v2 and enables cpu/memory in both ancestors.
+# Failure is reported, but must not prevent essential hardware owners starting.
+set -e
+
+# The cgroup v2 mount is overridable so the self-test can drive a scratch tree;
+# on target this is always the real mount.
+cgroup_root="${SCOOTIE_CGROUP_ROOT:-/sys/fs/cgroup}"
+
+if [ "${1:-}" = "--self-test" ]; then
+    tmp=$(mktemp -d) || { echo "scootie-run-limits --self-test: mktemp failed" >&2; exit 1; }
+    trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+    # A service that runs must land in its cgroup. Run oneself in the background
+    # so the child's PID (which is the exec'd command's PID) is known.
+    SCOOTIE_CGROUP_ROOT="$tmp" "$0" --name self-test --cpu-weight 100 \
+        --memory-max 1M --cpu-max 100000/100000 true &
+    child=$!
+    if ! wait "$child"; then
+        echo "scootie-run-limits --self-test: service run failed" >&2
+        exit 1
+    fi
+    got=$(cat "$tmp/scootie/self-test/cgroup.procs" 2>/dev/null || true)
+    if [ "$got" != "$child" ]; then
+        echo "scootie-run-limits --self-test: cgroup.procs=$got, want $child" >&2
+        exit 1
+    fi
+    [ "$(cat "$tmp/scootie/self-test/cpu.max")" = "100000 100000" ] || exit 1
+    [ "$(cat "$tmp/scootie/self-test/memory.max")" = "1M" ] || exit 1
+    [ "$(cat "$tmp/scootie/self-test/cpu.weight")" = "100" ] || exit 1
+
+    # No cgroup v2 tree: the service still starts, limits are skipped.
+    if ! SCOOTIE_CGROUP_ROOT="$tmp/absent" "$0" --name self-test true; then
+        echo "scootie-run-limits --self-test: service failed without cgroups" >&2
+        exit 1
+    fi
+    echo "scootie-run-limits: self-test ok"
+    exit 0
+fi
+
+name=""
+weight=""
+memmax=""
+cpumax=""
+affinity=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --name)       name="$2";     shift 2 ;;
+        --cpu-weight) weight="$2";   shift 2 ;;
+        --memory-max) memmax="$2";   shift 2 ;;
+        --cpu-max)    cpumax=$(printf '%s' "$2" | tr / ' '); shift 2 ;;
+        --affinity)   affinity="$2"; shift 2 ;;
+        --)           shift; break ;;
+        *)            break ;;
+    esac
+done
+
+limit_write() {
+    if ! printf '%s\n' "$2" > "$1"; then
+        echo "scootie-run-limits: $name cannot apply $1=$2" >&2
+    fi
+}
+
+if [ -n "$name" ] && [ -d "$cgroup_root" ]; then
+    cg="$cgroup_root/scootie/$name"
+    if mkdir -p "$cg" 2>/dev/null; then
+        [ -z "$weight" ] || limit_write "$cg/cpu.weight" "$weight"
+        [ -z "$memmax" ] || limit_write "$cg/memory.max" "$memmax"
+        [ -z "$cpumax" ] || limit_write "$cg/cpu.max" "$cpumax"
+        # Actually join the cgroup before exec, or the limits above apply to
+        # nobody. A refused write must not cost the service: an unenforced
+        # limit is better than an unstarted service.
+        limit_write "$cg/cgroup.procs" "$$"
+    else
+        echo "scootie-run-limits: $name cannot create $cg; limits unavailable" >&2
+    fi
+elif [ -n "$name" ]; then
+    echo "scootie-run-limits: $name has no cgroup hierarchy; limits unavailable" >&2
+fi
+
+if [ -n "$affinity" ]; then
+    exec taskset -c "$affinity" "$@"
+fi
+exec "$@"

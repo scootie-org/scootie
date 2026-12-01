@@ -1,0 +1,27 @@
+# Build output and coverage
+target/
+scootie/target/
+**/target/
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+
+# Local caches / logs / one-off tool output
+cache.sqlite
+scootie/cache.sqlite
+aqtinstall.log
+*.log
+scootie/controls.log
+
+# Large design reference material (pre-existing, not source)
+design-template/
+
+# Local scratch output (audit/parity runs); keep the markdown, ignore run artifacts
+scratch/**/harness-records.jsonl
+scratch/**/*.log
+
+# Flashed/copied board images (build artifacts, never tracked)
+artifacts/
+
+__pycache__/

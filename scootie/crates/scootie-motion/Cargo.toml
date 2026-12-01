@@ -1,0 +1,16 @@
+[package]
+name = "scootie-motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-motion — BMX055 IMU driver, chip profiles, and motion interrupt service over the typed bus"
+
+[lib]
+name = "scootie_motion"
+path = "src/lib.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-bus = { workspace = true }
+# i2c-dev/SMBus ioctls and the gpio-keys evdev read for the BMX055 backend.
+libc.workspace = true

@@ -1,0 +1,45 @@
+#!/bin/sh
+# dropbear is a long-running service under s6-supervise. It replaces the one
+# .socket unit the old line had (§7.3): ssh is wanted anyway, so there is
+# nothing to activate on demand.
+#
+# The host keys live on the persistence store. This is the fix for the boot that
+# ended here: the script used to `mkdir -p /etc/dropbear`, and on the DBC /etc is
+# on the read-only OS image. What that cost was not the mkdir — dropbear's
+# package ships that directory, so `mkdir -p` on it is a no-op even on the shipped
+# image — but the *host key*: with no writable key directory dropbear cannot
+# create one, and its first client connection kills it ("Couldn't read or
+# generate hostkey", measured in the harness with a real client and a real
+# server). So the key directory has to move, and two things have to be true at
+# once:
+#
+#   * it must be writable, so it is not under /etc at all. /run and /var/volatile
+#     would be writable and are the wrong answer: they are tmpfs, wiped every
+#     boot, so the host key would be regenerated every boot and every client's
+#     known_hosts would break with it. /data survives reboot and OTA (§7.5), and
+#     scootie-early has mounted it before this service starts (scootie-ssh ->
+#     scootie-netcfg -> scootie-early), so /data/dropbear is the one home that is both
+#     writable and stable.
+#   * nothing may write to /etc on the way past, and nothing needs to: dropbear's
+#     key directory is a compile-time constant (DROPBEAR_RSAKEY_DIR, /etc/dropbear),
+#     so `-r` is the only way to name the key files at run time — which takes the
+#     /etc write out of the picture rather than working around it.
+#
+# The key is generated here, once, rather than by `-R`: `-R` creates a missing host
+# key *in the compiled-in directory*, i.e. on the read-only image, so it cannot be
+# combined with `-r`. `dropbearkey` writes the same file format into
+# /data/dropbear, and the guard means a key survives every restart and reboot with
+# the same fingerprint. ed25519 alone: dropbear 2025.89 and its dbclient (the
+# installer's client) both speak it, and one key is one thing to keep.
+#
+# A shell script, not execline like its neighbours: it needs a conditional, and
+# execline's `ifelse` corrupts argv when its else part is a brace block — the
+# words arrive with a leading space (" /usr/sbin/dropbearkey") and the exec dies
+# with ENOENT, measured in the harness. The file is four executable lines
+# either way, so the shell is the smaller, obvious thing.
+set -e
+
+/usr/bin/mkdir -p /data/dropbear
+[ -s /data/dropbear/dropbear_ed25519_host_key ] \
+    || /usr/sbin/dropbearkey -t ed25519 -f /data/dropbear/dropbear_ed25519_host_key
+exec /usr/sbin/dropbear -F -E -r /data/dropbear/dropbear_ed25519_host_key

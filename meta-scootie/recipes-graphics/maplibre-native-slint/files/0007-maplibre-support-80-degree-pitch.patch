@@ -1,0 +1,156 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] maplibre: support 80 degree pitch with a finite horizon
+
+Allow an 80 degree camera, including the dashboard rider padding. The
+previous inset cap protected the far-plane denominator, which becomes
+negative when the horizon enters the viewport. Backport the finite 0.99
+tanMultiple bound from upstream MapLibre Native commit
+c14d96fb6ce6bf59c9197941432a2df52db610c2 (src/mln/map/transform_state.cpp).
+The pinned engine already uses coarse distant tile LOD above 60 degrees.
+
+Upstream-Status: Inappropriate [dashboard native backend integration]
+
+diff --git a/vendor/maplibre-native/include/mbgl/util/constants.hpp b/vendor/maplibre-native/include/mbgl/util/constants.hpp
+--- a/vendor/maplibre-native/include/mbgl/util/constants.hpp
++++ b/vendor/maplibre-native/include/mbgl/util/constants.hpp
+@@ -36,7 +36,7 @@
+ constexpr double LONGITUDE_MAX = 180;
+ constexpr double DEGREES_MAX = 360;
+ constexpr double PITCH_MIN = 0.0;
+-constexpr double PITCH_MAX = M_PI / 3;
++constexpr double PITCH_MAX = M_PI * 80.0 / 180.0;
+ constexpr double MIN_ZOOM = 0.0;
+ constexpr double MAX_ZOOM = 25.5;
+ constexpr float MIN_ZOOM_F = MIN_ZOOM;
+diff --git a/vendor/maplibre-native/src/mbgl/map/transform_state.cpp b/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
+--- a/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
++++ b/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
+@@ -116,7 +116,9 @@
+     // See https://github.com/mapbox/mapbox-gl-native/pull/15195 for details.
+     // See TransformState::fov description: fov = 2 * arctan((height / 2) / (height * 1.5)).
+     const double tanFovAboveCenter = (size.height * 0.5 + offset.y) / (size.height * 1.5);
+-    const double tanMultiple = tanFovAboveCenter * std::tan(getPitch());
++    // A visible horizon must not produce an infinite or negative far plane.
++    // Same finite horizon bound used by current upstream MapLibre Native.
++    const double tanMultiple = util::clamp(tanFovAboveCenter * std::tan(getPitch()), 0.0, 0.99);
+     assert(tanMultiple < 1);
+     // Calculate z distance of the farthest fragment that should be rendered.
+     const double furthestDistance = cameraToCenterDistance / (1 - tanMultiple);
+diff --git a/vendor/maplibre-native/src/mbgl/map/transform.cpp b/vendor/maplibre-native/src/mbgl/map/transform.cpp
+--- a/vendor/maplibre-native/src/mbgl/map/transform.cpp
++++ b/vendor/maplibre-native/src/mbgl/map/transform.cpp
+@@ -629,20 +629,11 @@
+     return state.screenCoordinateToLatLng(flippedPoint, wrapMode);
+ }
+
+-double Transform::getMaxPitchForEdgeInsets(const EdgeInsets& insets) const {
+-    double centerOffsetY = 0.5 * (insets.top() - insets.bottom()); // See TransformState::getCenterOffset.
+-
+-    const auto height = state.getSize().height;
+-    assert(height);
+-    // For details, see description at https://github.com/mapbox/mapbox-gl-native/pull/15195
+-    // The definition of half of TransformState::fov with no inset, is: fov = arctan((height / 2) / (height * 1.5)).
+-    // We use half of fov, as it is field of view above perspective center.
+-    // With inset, this angle changes and tangentOfFovAboveCenterAngle = (h/2 + centerOffsetY) / (height * 1.5).
+-    // 1.03 is a bit extra added to prevent parallel ground to viewport clipping plane.
+-    const double tangentOfFovAboveCenterAngle = 1.03 * (height / 2.0 + centerOffsetY) / (1.5 * height);
+-    const double fovAboveCenter = std::atan(tangentOfFovAboveCenterAngle);
+-    return M_PI * 0.5 - fovAboveCenter;
+-    // e.g. Maximum pitch of 60 degrees is when perspective center's offset from the top is 84% of screen height.
++double Transform::getMaxPitchForEdgeInsets(const EdgeInsets&) const {
++    // getProjMatrix bounds the far plane when padding brings the horizon
++    // into view. Preserve the requested pitch instead of silently flattening
++    // the camera to keep the horizon above the viewport.
++    return state.getMaxPitch();
+ }
+
+ FreeCameraOptions Transform::getFreeCameraOptions() const {
+diff --git a/vendor/maplibre-native/test/map/transform.test.cpp b/vendor/maplibre-native/test/map/transform.test.cpp
+--- a/vendor/maplibre-native/test/map/transform.test.cpp
++++ b/vendor/maplibre-native/test/map/transform.test.cpp
+@@ -5,6 +5,8 @@
+ #include <mbgl/map/transform.hpp>
+ #include <mbgl/util/geo.hpp>
+ #include <mbgl/util/quaternion.hpp>
++#include <mbgl/util/tile_cover.hpp>
++#include <mbgl/util/tile_coordinate.hpp>
+
+ using namespace mbgl;
+
+@@ -832,13 +834,13 @@
+
+     transform.jumpTo(CameraOptions().withZoom(1.0).withPitch(60));
+     ASSERT_DOUBLE_EQ(1, transform.getZoom());
+-    ASSERT_DOUBLE_EQ(transform.getState().getMaxPitch(), transform.getPitch());
++    ASSERT_DOUBLE_EQ(80 * util::DEG2RAD_D, transform.getState().getMaxPitch());
+     ASSERT_DOUBLE_EQ(60 * util::DEG2RAD_D, transform.getPitch());
+
+     transform.setMaxPitch(70);
+     transform.jumpTo(CameraOptions().withPitch(70));
+     ASSERT_DOUBLE_EQ(transform.getState().getMaxPitch(), transform.getPitch());
+-    ASSERT_DOUBLE_EQ(60 * util::DEG2RAD_D, transform.getPitch());
++    ASSERT_DOUBLE_EQ(70 * util::DEG2RAD_D, transform.getPitch());
+
+     transform.setMaxPitch(45);
+     transform.jumpTo(CameraOptions().withPitch(60));
+@@ -1008,8 +1010,8 @@
+     EXPECT_DOUBLE_EQ(util::PITCH_MAX, transform.getState().getPitch());
+     std::tie(right, up, forward) = rotatedFrame(transform.getFreeCameraOptions().orientation.value());
+     EXPECT_THAT(right, Vec3NearEquals1E5(vec3{{1.0, 0.0, 0.0}}));
+-    EXPECT_THAT(up, Vec3NearEquals1E5(vec3{{0, -0.5, 0.866025}}));
+-    EXPECT_THAT(forward, Vec3NearEquals1E5(vec3{{0, -0.866025, -0.5}}));
++    EXPECT_THAT(up, Vec3NearEquals1E5(vec3{{0, -0.173648, 0.984808}}));
++    EXPECT_THAT(forward, Vec3NearEquals1E5(vec3{{0, -0.984808, -0.173648}}));
+ }
+
+ TEST(Transform, FreeCameraOptionsClampToBounds) {
+@@ -1106,8 +1108,45 @@
+
+     transform.jumpTo(CameraOptions().withPitch(85.0).withBearing(0.0).withCenter(LatLng{-80.0, 0.0}));
+     std::tie(right, up, forward) = rotatedFrame(transform.getFreeCameraOptions().orientation.value());
+-    EXPECT_THAT(transform.getFreeCameraOptions().position.value(), Vec3NearEquals1E5(vec3{{0.5, 1.14146, 0.146484}}));
++    EXPECT_THAT(transform.getFreeCameraOptions().position.value(), Vec3NearEquals1E5(vec3{0.5, 1.176258498, 0.050873490}));
+     EXPECT_THAT(right, Vec3NearEquals1E5(vec3{{1.0, 0.0, 0.0}}));
+-    EXPECT_THAT(up, Vec3NearEquals1E5(vec3{{0, -0.5, 0.866025}}));
+-    EXPECT_THAT(forward, Vec3NearEquals1E5(vec3{{0, -0.866025, -0.5}}));
+-}
++    EXPECT_THAT(up, Vec3NearEquals1E5(vec3{{0, -0.173648, 0.984808}}));
++    EXPECT_THAT(forward, Vec3NearEquals1E5(vec3{{0, -0.984808, -0.173648}}));
++}
++
++TEST(Transform, HighPitchPaddedViewport) {
++    Transform transform;
++    transform.resize({300, 300});
++    const LatLng rider{52.50993, 13.305006};
++    for (double offset : {0.0, 60.0, -60.0}) {
++        for (double bearing = 0; bearing < 360; bearing += 15) {
++            SCOPED_TRACE(::testing::Message() << "offset=" << offset << " bearing=" << bearing);
++            transform.jumpTo(CameraOptions().withCenter(rider).withZoom(16).withPitch(80)
++                                 .withBearing(bearing)
++                                 .withPadding(EdgeInsets{std::max(2 * offset, 0.0), 0,
++                                                         std::max(-2 * offset, 0.0), 0}));
++            EXPECT_NEAR(80 * util::DEG2RAD_D, transform.getPitch(), 1e-12);
++            const auto pixel = transform.latLngToScreenCoordinate(rider);
++            EXPECT_NEAR(150, pixel.x, 1e-5);
++            EXPECT_NEAR(150 + offset, pixel.y, 1e-5);
++            const auto& state = transform.getState();
++            for (double value : state.getProjectionMatrix()) EXPECT_TRUE(std::isfinite(value));
++            for (double value : state.getInvProjectionMatrix()) EXPECT_TRUE(std::isfinite(value));
++            const auto tiles = util::tileCover(state, 16);
++            EXPECT_FALSE(tiles.empty());
++            EXPECT_LT(tiles.size(), 1000u);
++            EXPECT_TRUE(std::any_of(tiles.begin(), tiles.end(), [&](const auto& tile) {
++                const auto coordinate = TileCoordinate::fromLatLng(tile.canonical.z, rider).p;
++                return tile.wrap == 0 && tile.canonical.x == std::floor(coordinate.x)
++                    && tile.canonical.y == std::floor(coordinate.y);
++            }));
++        }
++    }
++    // Returning to north-up must clear both pitch and rider padding.
++    transform.jumpTo(CameraOptions().withCenter(rider).withPitch(0).withBearing(0)
++                         .withPadding(EdgeInsets{0, 0, 0, 0}));
++    EXPECT_DOUBLE_EQ(0, transform.getPitch());
++    const auto pixel = transform.latLngToScreenCoordinate(rider);
++    EXPECT_NEAR(150, pixel.x, 1e-5);
++    EXPECT_NEAR(150, pixel.y, 1e-5);
++}

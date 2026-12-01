@@ -1,0 +1,22 @@
+[package]
+name = "scootie-pm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-pm — power management service: suspend/hibernate guards and power:inhibits protocol"
+
+[lib]
+name = "scootie_pm"
+path = "src/lib.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-bus = { workspace = true }
+libc.workspace = true
+serde_json.workspace = true
+
+[features]
+test-support = []
+
+[dev-dependencies]
+tempfile = "3"

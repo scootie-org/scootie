@@ -1,0 +1,133 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] headless: start offline and keep frame rendering quiet
+
+The dashboard supplies its local style after initialization. Starting a remote
+style request races that load and forces an unnecessary startup delay. Remove
+per-frame debug dumps and their full-image pixel scan for sustained rendering.
+
+Upstream-Status: Inappropriate [dashboard supplies its offline style]
+
+--- a/cpp/src/slint_maplibre_headless.cpp
++++ b/cpp/src/slint_maplibre_headless.cpp
+@@ -149,9 +149,9 @@
+             }
+         ]
+     })JSON";
+-    // Try remote MapLibre demo style first; fall back to local JSON on error
+-    std::cout << "Loading remote MapLibre style..." << std::endl;
+-    map->getStyle().loadURL("https://demotiles.maplibre.org/style.json");
++    // The application supplies its offline style immediately after initialization.
++    // Do not start a remote request which can race it or block startup.
++    map->getStyle().loadJSON(simple_style);
+
+     // Set initial display position (around Tokyo)
+     // std::cout << "Setting initial map position..." << std::endl;
+@@ -179,7 +179,6 @@
+ }
+
+ void SlintMapLibre::onDidBecomeIdle() {
+-    std::cout << "[MapObserver] Did become idle" << std::endl;
+     map_idle = true;
+ }
+
+@@ -232,89 +231,17 @@
+
+ slint::Image SlintMapLibre::render_map() {
+     mbgl_slint::HostGLContextGuard gl_context_guard;
+-
+-    std::cout << "render_map() called" << std::endl;
+-
+-    if (!map || !frontend) {
+-        std::cout << "ERROR: map or frontend is null" << std::endl;
+-        return {};
+-    }
+-
+-    // Wait for style to finish loading
+-    if (!style_loaded.load()) {
+-        std::cout << "Style not loaded yet, returning empty image" << std::endl;
+-        return {};  // Return an empty image
+-    }
+-
+-    std::cout << "Style loaded, proceeding with rendering..." << std::endl;
+-
+-    // Use the exact same rendering method as mbgl-render
+-    std::cout << "Using frontend.render(map) like mbgl-render..." << std::endl;
+-    // Ensure a valid backend scope is active for rendering (required on some
+-    // platforms/drivers, notably Windows) to make the GL context current.
+-    if (auto* backend = frontend->getBackend()) {
+-        mbgl::gfx::BackendScope scope{*backend};
+-        frontend->renderOnce(*map);
+-        std::cout << "Rendered one frame, reading still image..." << std::endl;
+-        mbgl::PremultipliedImage rendered_image = frontend->readStillImage();
+-        std::cout << "Image size: " << rendered_image.size.width << "x"
+-                  << rendered_image.size.height << std::endl;
+-        std::cout << "Image data pointer: "
+-                  << (rendered_image.data.get() ? "valid" : "null")
+-                  << std::endl;
+-
+-        if (rendered_image.data == nullptr || rendered_image.size.isEmpty()) {
+-            std::cout << "ERROR: frontend->render() returned empty data"
+-                      << std::endl;
+-            return {};
+-        }
+-
+-        std::cout << "Converting from premultiplied to unpremultiplied..."
+-                  << std::endl;
+-        mbgl::UnassociatedImage unpremult_image =
+-            mbgl::util::unpremultiply(std::move(rendered_image));
+-
+-        std::cout << "Creating Slint pixel buffer..." << std::endl;
+-        auto pixel_buffer = slint::SharedPixelBuffer<slint::Rgba8Pixel>(
+-            unpremult_image.size.width, unpremult_image.size.height);
+-
+-        std::cout << "Copying unpremultiplied pixel data..." << std::endl;
+-        memcpy(pixel_buffer.begin(), unpremult_image.data.get(),
+-               unpremult_image.size.width * unpremult_image.size.height *
+-                   sizeof(slint::Rgba8Pixel));
+-
+-        const uint8_t* raw_data = unpremult_image.data.get();
+-        std::cout << "Pixel samples (RGBA): ";
+-        for (int i = 0; i < 20 && i < unpremult_image.size.width *
+-                                          unpremult_image.size.height;
+-             i += 5) {
+-            int offset = i * 4;
+-            std::cout << "(" << (int)raw_data[offset] << ","
+-                      << (int)raw_data[offset + 1] << ","
+-                      << (int)raw_data[offset + 2] << ","
+-                      << (int)raw_data[offset + 3] << ") ";
+-        }
+-        std::cout << std::endl;
+-
+-        int non_transparent_count = 0;
+-        for (int i = 0;
+-             i < unpremult_image.size.width * unpremult_image.size.height;
+-             i++) {
+-            if (raw_data[i * 4 + 3] > 0) {
+-                non_transparent_count++;
+-            }
+-        }
+-        std::cout << "Non-transparent pixels: " << non_transparent_count
+-                  << " / "
+-                  << (unpremult_image.size.width * unpremult_image.size.height)
+-                  << std::endl;
+-
+-        std::cout << "Image created successfully" << std::endl;
+-        return slint::Image(pixel_buffer);
+-    } else {
+-        std::cout << "ERROR: frontend->getBackend() returned null" << std::endl;
+-        return {};
+-    }
++    if (!map || !frontend || !style_loaded.load()) return {};
++    auto* backend = frontend->getBackend();
++    if (!backend) return {};
++    mbgl::gfx::BackendScope scope{*backend};
++    frontend->renderOnce(*map);
++    auto rendered = frontend->readStillImage();
++    if (!rendered.data || rendered.size.isEmpty()) return {};
++    auto image = mbgl::util::unpremultiply(std::move(rendered));
++    auto pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>(image.size.width, image.size.height);
++    memcpy(pixels.begin(), image.data.get(), image.size.width * image.size.height * 4);
++    return slint::Image(pixels);
+ }
+
+ void SlintMapLibre::resize(int w, int h) {

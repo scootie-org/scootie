@@ -1,0 +1,4 @@
+#!/bin/sh
+# pppd's link-down hook: withdraw the backup routes (LNK-03), so a dead link
+# never black-holes traffic to the other board.
+exec /usr/bin/scootie-link link-route down "$@"

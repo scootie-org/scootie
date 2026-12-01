@@ -1,0 +1,123 @@
+// Motion/debug screen.
+//
+// A dense, scrollable read-out on a black background: a blue title bar, then
+// one block per section (a darker blue header over alternating rows) driven
+// from bus telemetry.
+//
+// Layout: a 28px header at #1565C0, 22px section headers at #0D47A1, 20px rows
+// alternating #0A0A0A/black with an 8px margin, an 11px bold grey label at 40%
+// and an 11px white value filling the rest.
+
+import { ControlHints } from "control_hints.slint";
+
+// A section header (`header`) or one row of a section (`alt` = even row).
+export struct DebugLine {
+    header: bool,
+    label: string,
+    value: string,
+    alt: bool,
+}
+
+export global DebugInfo {
+    in property <[DebugLine]> lines: [];
+}
+
+export component DebugScreen inherits Rectangle {
+    background: black;
+    width: 100%;
+    height: 100%;
+
+    Rectangle {
+        y: 0;
+        width: parent.width;
+        height: 28px;
+        background: #1565c0;
+
+        Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "DEBUG MODE";
+            color: white;
+            font-size: 11px;
+            font-weight: 700;
+        }
+    }
+
+    private property <length> footer-height: 53px;
+
+    // Content viewport: clipped above the footer.
+    Rectangle {
+        x: 0;
+        y: 28px;
+        width: parent.width;
+        height: parent.height - 28px - root.footer-height;
+        clip: true;
+        background: transparent;
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            spacing: 0px;
+
+            for line[i] in DebugInfo.lines: Rectangle {
+                width: parent.width;
+                height: line.header ? 22px : 20px;
+                background: line.header ? #0d47a1 : (line.alt ? #0a0a0a : black);
+
+                Text {
+                    visible: line.header;
+                    x: 8px;
+                    y: 0;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: line.label;
+                    color: #90caf9;
+                    font-size: 10px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    visible: !line.header;
+                    x: 8px;
+                    y: 0;
+                    width: (parent.width - 16px) * 0.4;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: line.label;
+                    color: #9e9e9e;
+                    font-size: 11px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    visible: !line.header;
+                    x: 8px + (parent.width - 16px) * 0.4 + 4px;
+                    y: 0;
+                    width: parent.width - 20px - (parent.width - 16px) * 0.4;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: line.value;
+                    color: white;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    footer := ControlHints {
+        x: 0;
+        y: parent.height - root.footer-height;
+        width: parent.width;
+        reserved-rows: 2;
+        is-dark: true;
+        left-tap: "Scroll down";
+        left-hold: "Back";
+    }
+}

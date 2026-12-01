@@ -1,0 +1,21 @@
+[package]
+name = "scootie-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-cli — the scootie bus CLI client"
+
+[lib]
+name = "scootie_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-cli"
+path = "src/main.rs"
+
+[dependencies]
+scootie-bus = { workspace = true }
+scootie-log = { workspace = true }
+# A local `.zck`/`.swu` digest is verified by the CLI before dispatching to
+# the update service.
+sha2 = "0.10"

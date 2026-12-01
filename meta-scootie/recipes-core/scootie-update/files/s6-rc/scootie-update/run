@@ -1,0 +1,27 @@
+#!/usr/bin/execlineb -P
+# The OTA update service (OTA-01…OTA-23). One longrun that serves the board it
+# runs on: it resolves its component (mdb/dbc) from /etc/scootie/netcfg — the same
+# per-board role the network step reads — so the DBC announces its own lifecycle
+# and the MDB orchestrates. Restart policy is s6-supervise's default (restart
+# with a backoff): an updater that keeps dying must not be silently dropped.
+# Limits come from the shared run wrapper, not the supervisor.
+# Check the packaged U-Boot against the boot region after startup. The updater
+# owns the parked-state, settled-rootfs and acknowledged power guards; this is
+# background work and must not become a dashboard readiness dependency.
+foreground { mkdir -p /run/scootie /data/ota /data/ota/tmp /run/log/scootie-update }
+# SWUpdate temporarily extracts the cpio members it does not stream
+# ("installed-directly") into $TMPDIR. /tmp is a tmpfs on these boards, so a
+# 256 MiB slot image extracted there would be a RAM copy; keep every extraction
+# on the /data partition instead. The daemon inherits this and passes it to the
+# `swupdate -i` child. Created above, before the directories could be needed.
+export TMPDIR /data/ota/tmp
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-update }
+fdmove -c 2 1
+# The cgroup ceiling covers scootie-update AND its child `swupdate` / `zck`
+# processes (libcurl + OpenSSL + zstd decode window + zchunk chunk index over a
+# 256 MiB slot). RangeCache is disk-backed and swupdate streams its log to
+# /data/ota/tmp/swupdate.log, keeping daemon RSS low while 96M gives real delta
+# installs safe headroom without OOM-kills.
+exec /usr/bin/scootie-run-limits
+  --name scootie-update --cpu-weight 50 --memory-max 96M --
+  /usr/bin/scootie-update --socket /run/scootie/bus.sock --boot-update

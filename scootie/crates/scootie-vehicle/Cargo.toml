@@ -1,0 +1,34 @@
+[package]
+name = "scootie-vehicle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-vehicle — vehicle hub state machine, GPIO/LED control, trip counter, and usb0 gate on the typed bus"
+
+[lib]
+name = "scootie_vehicle"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-vehicle"
+path = "src/bin/scootie-vehicle.rs"
+
+[dependencies]
+scootie-bus = { workspace = true }
+scootie-access = { workspace = true }
+log = { workspace = true }
+scootie-log = { workspace = true }
+# GPIO uAPI v1 ioctls, EVIOCGKEY and the PWM LED ioctls.
+libc.workspace = true
+# The folded trip counter's internal broker checkpoint and command wire format
+# and its local-day reset policy, moved from the deleted scootie-trip crate.
+serde.workspace = true
+serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+scootie-harness = { path = "../scootie-harness", default-features = false }
+tempfile = "3"
+
+[features]
+test-support = []

@@ -1,0 +1,33 @@
+From: Danylo Storozhev <office@storozhev.net>
+Subject: [PATCH] linux: gate the GLFW example behind MLN_WITH_GLFW
+
+The pinned pre-ES3 revision (`b50faeb9`, upstream's `opengl-2` head) adds
+`platform/glfw` unconditionally in `platform/linux/linux.cmake`, and that
+subdirectory does `pkg_search_module(GLFW glfw3 REQUIRED)`. A cross build for
+the DBC then dies at configure with
+
+    None of the required 'glfw3' found
+
+GLFW is a desktop windowing library: the kiosk dashboard has no X11/Wayland and
+never runs the `mbgl-glfw` example. Upstream added exactly this `MLN_WITH_GLFW`
+guard later (mainline `linux.cmake`), so backport it rather than pull a
+windowing stack into the image.
+
+Upstream-Status: Backport
+---
+ vendor/maplibre-native/platform/linux/linux.cmake | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/vendor/maplibre-native/platform/linux/linux.cmake b/vendor/maplibre-native/platform/linux/linux.cmake
+--- a/vendor/maplibre-native/platform/linux/linux.cmake
++++ b/vendor/maplibre-native/platform/linux/linux.cmake
+@@ -141,7 +141,9 @@
+ add_subdirectory(${PROJECT_SOURCE_DIR}/bin)
+ add_subdirectory(${PROJECT_SOURCE_DIR}/expression-test)
+-add_subdirectory(${PROJECT_SOURCE_DIR}/platform/glfw)
++if(MLN_WITH_GLFW)
++    add_subdirectory(${PROJECT_SOURCE_DIR}/platform/glfw)
++endif()
+ if(MLN_WITH_NODE)
+     add_subdirectory(${PROJECT_SOURCE_DIR}/platform/node)
+ endif()

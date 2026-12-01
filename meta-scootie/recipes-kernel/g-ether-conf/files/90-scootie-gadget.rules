@@ -1,0 +1,9 @@
+# Load the MDB's USB Ethernet gadget when the UDC appears.
+#
+# g_ether (CONFIG_USB_ETH=m) has no device modalias, so eudev's 80-drivers.rules
+# cannot load it from MODALIAS the way it loads opt3001/imx_pwm_led. The UDC
+# itself is built in (CONFIG_USB_CHIPIDEA=y), so this fires during
+# scootie-udev-trigger's coldplug before scootie-netcfg, bringing up usb0.
+# `kmod load` runs in-process and honours /etc/modprobe.d/g_ether.conf (the
+# stable MACs).
+ACTION=="add", SUBSYSTEM=="udc", RUN{builtin}+="kmod load g_ether"

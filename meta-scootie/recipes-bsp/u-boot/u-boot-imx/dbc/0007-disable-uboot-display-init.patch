@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000007 Mon Sep 17 00:00:00 2001
+From: Danylo Storozhev <office@storozhev.net>
+Date: Sun, 18 Oct 2026 14:00:00 +0000
+Subject: [PATCH] disable U-Boot display init on the DBC
+
+U-Boot does not light the panel (the PWM1 backlight patch was reverted), so
+its display bring-up - the AUO panel probe over ECSPI, IPU clocks and the
+cfb console - has nothing visible to do and only costs early-init time.  The
+kernel's own display bring-up draws the splash and is untouched.
+
+Compile-time, not a runtime skip:
+  * CONFIG_VIDEO off in the board defconfig drops CFB_CONSOLE (it depends on
+    VIDEO) and, with it, drv_video_init() -> board_video_skip().
+  * mx6sabre_common.h defines CONFIG_VIDEO_IPUV3 and CONFIG_IMX_VIDEO_SKIP
+    unconditionally; both are removed so the IPU driver and
+    arch/arm/imx-common/video.c are not built and setup_display() compiles
+    out.
+  * board_init()'s unconditional enable_rgb() call was the early panel probe;
+    with no display path left to call it, it is removed.
+
+CONFIG_MXC_SPI is kept: the board file's custom LCD SPI helpers are still
+compiled (they are now unreachable) and reference the non-DM spi_setup_slave
+API that mxc_spi.o provides.  CONFIG_VIDEO_LOGO / CONFIG_VIDEO_BMP_LOGO /
+CONFIG_SPLASH_SCREEN and the 0006 version-string patch are kept and are
+inert: their users (cfb_console, video_bmp, cmd/bmp) are not built.
+
+Upstream-Status: Inappropriate [embedded platform config]
+---
+ configs/mx6solosabresd_defconfig | 2 +-
+ include/configs/mx6sabre_common.h | 2 --
+ board/freescale/mx6sabresd/mx6sabresd.c | 2 --
+ 3 files changed, 1 insertion(+), 5 deletions(-)
+
+--- a/configs/mx6solosabresd_defconfig
++++ b/configs/mx6solosabresd_defconfig
+@@ -1,7 +1,7 @@
+ CONFIG_ARM=y
+ CONFIG_ARCH_MX6=y
+ CONFIG_TARGET_MX6SABRESD=y
+-CONFIG_VIDEO=y
++# CONFIG_VIDEO is not set
+ CONFIG_SYS_EXTRA_OPTIONS="IMX_CONFIG=board/freescale/mx6sabresd/mx6solo_4x_mt41j128.cfg,MX6S"
+ CONFIG_BOOTDELAY=0
+ # CONFIG_CONSOLE_MUX is not set
+--- a/include/configs/mx6sabre_common.h
++++ b/include/configs/mx6sabre_common.h
+@@ -427,7 +427,6 @@
+ #endif
+ 
+ /* Framebuffer */
+-#define CONFIG_VIDEO_IPUV3
+ #define CONFIG_VIDEO_BMP_RLE8
+ #define CONFIG_SPLASH_SCREEN
+ #define CONFIG_SPLASH_SCREEN_ALIGN
+@@ -441,7 +440,6 @@
+ #define CONFIG_IPUV3_CLK 264000000
+ #endif
+ #define CONFIG_IMX_HDMI
+-#define CONFIG_IMX_VIDEO_SKIP
+ 
+ #if defined(CONFIG_ANDROID_SUPPORT)
+ #include "mx6sabreandroid_common.h"
+--- a/board/freescale/mx6sabresd/mx6sabresd.c
++++ b/board/freescale/mx6sabresd/mx6sabresd.c
+@@ -760,8 +760,6 @@
+ 	imx_iomux_set_gpr_register(1, 13, 1, 0);
+ #endif
+ #endif
+-        enable_rgb();
+-
+ 	return 0;
+ }
+ 
+-- 
+2.34.1

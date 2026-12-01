@@ -1,0 +1,8 @@
+#!/bin/sh
+# Power policy belongs to scootie-link; this service only owns the UART process.
+# Redirect stdout/stderr to s6-log via execline `pipeline -w` so pppd stays the
+# supervised PID (receiving SIGTERM directly) and never leaks onto /dev/console.
+if command -v execlineb >/dev/null 2>&1 && command -v s6-log >/dev/null 2>&1 && mkdir -p /run/log/scootie-ppp 2>/dev/null; then
+    exec execlineb -Pc 'pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-ppp } fdmove -c 2 1 exec pppd call uart-link nodetach'
+fi
+exec pppd call uart-link nodetach
