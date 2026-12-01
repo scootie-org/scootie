@@ -849,7 +849,14 @@ fn free_port() -> u16 {
 fn real_zck(dir: &std::path::Path) -> PathBuf {
     let binary = std::env::var("ZCK")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/zchunk-build/prefix/bin/zck"));
+        .unwrap_or_else(|_| {
+            let candidate = PathBuf::from("/tmp/zchunk-build/prefix/bin/zck");
+            if candidate.is_file() {
+                candidate
+            } else {
+                PathBuf::from("zck")
+            }
+        });
     let source = dir.join("slot.img");
     let mut image = Vec::with_capacity(300_000);
     let mut state = 0x2545_f491_4f6c_dd1du64;

@@ -152,10 +152,43 @@ jobs:
             libdbus-1-dev \
             libfontconfig1-dev \
             libfreetype-dev \
+            libssl-dev \
+            libzstd-dev \
+            meson \
+            ninja-build \
             pkg-config \
             e2fsprogs \
-            s6 \
-            zchunk
+            s6
+
+      - name: Cache patched zchunk host binary
+        id: zchunk-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zchunk-build/prefix
+          key: zchunk-1.5.5-${{ runner.os }}-${{ hashFiles('meta-scootie/recipes-support/zchunk/files/*.patch') }}
+
+      - name: Build patched zchunk (with --header-only)
+        if: steps.zchunk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/zchunk-build
+          mkdir -p /tmp/zchunk-build
+          git clone --depth 1 --branch 1.5.5 https://github.com/zchunk/zchunk.git /tmp/zchunk-build/src
+          for patch in meta-scootie/recipes-support/zchunk/files/*.patch; do
+            git -C /tmp/zchunk-build/src apply "${PWD}/${patch}"
+          done
+          meson setup /tmp/zchunk-build/build /tmp/zchunk-build/src \
+            --prefix=/tmp/zchunk-build/prefix \
+            --libdir=lib \
+            -Dwith-openssl=enabled \
+            -Dwith-curl=disabled
+          ninja -C /tmp/zchunk-build/build install
+
+      - name: Export patched zchunk environment
+        run: |
+          echo "/tmp/zchunk-build/prefix/bin" >> "$GITHUB_PATH"
+          echo "ZCK=/tmp/zchunk-build/prefix/bin/zck" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/tmp/zchunk-build/prefix/lib" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

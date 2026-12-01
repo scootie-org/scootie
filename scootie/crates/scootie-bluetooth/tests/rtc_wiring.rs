@@ -133,6 +133,8 @@ impl Rig {
 
         let mut svc = Service::new(Config::default());
         svc.set_epoch_source(|| TEST_NOW);
+        // Hermetic default: tests never read the build host's live `chronyd`.
+        svc.set_ntp_probe(|| false);
         let clock = Rc::new(RefCell::new(Vec::new()));
         let sink = clock.clone();
         svc.set_clock_setter(move |epoch| {

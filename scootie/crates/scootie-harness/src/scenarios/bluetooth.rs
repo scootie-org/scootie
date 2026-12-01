@@ -822,7 +822,7 @@ fn ble_01(ctx: &mut Ctx) -> Result<(), Fail> {
             "hello role: {p:?}"
         );
         check!(
-            p.u16_field("scopes") == Some(SCOPE_VIEW),
+            p.u16_field("scopes") == Some(0),
             "anonymous scopes: {p:?}"
         );
         check!(p.u16_field("mtu") == Some(247), "hello mtu: {p:?}");
@@ -844,8 +844,8 @@ fn ble_01(ctx: &mut Ctx) -> Result<(), Fail> {
             challenge.len()
         );
         check!(
-            svc.session().role == Role::Anonymous && svc.session().scopes == SCOPE_VIEW,
-            "session is not anonymous/VIEW: {:?} {:#x}",
+            svc.session().role == Role::Anonymous && svc.session().scopes == 0,
+            "session is not anonymous/unscoped: {:?} {:#x}",
             svc.session().role,
             svc.session().scopes
         );
@@ -861,25 +861,16 @@ fn ble_01(ctx: &mut Ctx) -> Result<(), Fail> {
         );
         steps.push("anonymous HELLO answered with 32-byte challenge".into());
 
-        // The registry's defaults follow the HELLO on TELEM.
+        // Unauthenticated SHARE sessions have zero scopes and receive no
+        // telemetry until a grant is redeemed.
         let now = svc.now_ms() + 100;
         advance(&mut svc, &mut bus, &mut nrf, &mut phone, now)?;
         check!(
-            !phone.telem.is_empty(),
-            "no TELEM snapshot followed the HELLO"
-        );
-        check!(
-            phone.telemetry_full(),
-            "the first TELEM batch is not a full snapshot"
-        );
-        let values = phone.telemetry_values();
-        check!(
-            values.get(&0x0101) == Some(&BVal::Text("parked".into())),
-            "snapshot vehicle.state: {:?}",
-            values.get(&0x0101)
+            phone.telem.is_empty(),
+            "unauthenticated SHARE session must not receive TELEM frames"
         );
         no_fragment_exceeds(&phone, 244, "BLE-01")?;
-        steps.push("default telemetry snapshot (f=true) followed on TELEM".into());
+        steps.push("unauthenticated SHARE session received zero telemetry frames".into());
         observed.push(("ble", "hello", "share/anonymous".into()));
     }
     for step in steps {
@@ -1388,7 +1379,7 @@ fn ble_05(ctx: &mut Ctx) -> Result<(), Fail> {
             "bad proof redeem error {code}, want {E_DENIED}"
         );
         check!(
-            svc.session().role == Role::Anonymous && svc.session().scopes == SCOPE_VIEW,
+            svc.session().role == Role::Anonymous && svc.session().scopes == 0,
             "a failed redeem changed the session"
         );
 
@@ -2012,7 +2003,7 @@ fn ble_09(ctx: &mut Ctx) -> Result<(), Fail> {
             "DISCONNECTED left the session established"
         );
         check!(
-            svc.session().role == Role::Anonymous && svc.session().scopes == SCOPE_VIEW,
+            svc.session().role == Role::Anonymous && svc.session().scopes == 0,
             "DISCONNECTED left the session scoped"
         );
         check!(

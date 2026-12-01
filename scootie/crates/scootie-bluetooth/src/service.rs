@@ -185,6 +185,9 @@ pub struct Service {
     rtc_token: Option<u64>,
     /// The wall clock, injectable so plausibility is testable.
     epoch_source: Box<dyn Fn() -> i64>,
+    /// NTP trust probe (`chronyc tracking` on target), injectable in tests so
+    /// host `chronyd` state never leaks into virtual-clock tests.
+    ntp_probe: Box<dyn FnMut() -> bool>,
     /// How the wall clock is moved; unprivileged tests record instead.
     clock_setter: Option<ClockSetter>,
     /// Last GPS confirmation and NTP trust seen by the trusted-time monitor.
@@ -361,6 +364,7 @@ impl Service {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0)
             }),
+            ntp_probe: Box::new(ntp_trusted),
             clock_setter: None,
             last_gps_sync: None,
             last_ntp_trusted: false,
@@ -1223,7 +1227,8 @@ impl Service {
         }
         while self.now_ms >= next {
             let gps_sync = Self::gps_clock_sync(bus);
-            self.sync_trusted_time(gps_sync.as_deref(), ntp_trusted(), link);
+            let ntp_ok = (self.ntp_probe)();
+            self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
             next = next.saturating_add(TRUSTED_TIME_POLL_MS);
         }
         self.trusted_time_next_ms = Some(next);
@@ -3404,6 +3409,13 @@ impl Service {
         probe: impl FnMut(&mut dyn NrfLink) -> Result<u32, String> + 'static,
     ) {
         self.bootloader_probe = Some(Box::new(probe));
+    }
+
+    /// Replace the NTP trust probe (`chronyc tracking`); tests disable or
+    /// script it so host `chronyd` state never leaks into deterministic runs.
+    #[doc(hidden)]
+    pub fn set_ntp_probe(&mut self, probe: impl FnMut() -> bool + 'static) {
+        self.ntp_probe = Box::new(probe);
     }
 
     fn version_mdb(&mut self, bus: &mut Client) -> Option<String> {

@@ -304,6 +304,16 @@ impl BoardModem {
         }
     }
 
+    /// Explicit D-Bus address for isolated unit tests that must not touch the
+    /// host's live system ModemManager daemon.
+    pub fn with_bus_address(node: &str, address: &str) -> BoardModem {
+        let inner = MmControl::with_bus_address(address);
+        BoardModem {
+            inner: Rc::new(RefCell::new(inner)),
+            node: node.to_string(),
+        }
+    }
+
     /// Attach or clear the cancellation flag on the shared ModemManager client.
     pub fn set_cancel(&self, cancel: Option<Arc<AtomicBool>>) {
         self.inner.borrow_mut().set_cancel(cancel);

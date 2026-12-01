@@ -88,21 +88,38 @@ const LIVE_PPP: &str = "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; d
 
 #[test]
 fn native_supervisor_keeps_five_second_holdoff_and_respects_power_off() {
-    let rig = Rig::new("respawn", "#!/bin/sh\nexit 5\n");
+    let log = std::env::temp_dir().join(format!(
+        "scootie-s6-ppp-{}-respawn.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log);
+    let rig = Rig::new(
+        "respawn",
+        &format!("#!/bin/sh\necho x >> '{}'\nexit 5\n", log.display()),
+    );
+    let launches = || {
+        std::fs::read_to_string(&log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
     assert_eq!(rig.ppp.observed(), "stopped");
     assert!(rig.ppp.set_desired(true));
-    let service = &rig.supervisor.path;
-    // Finishing means the first invocation exited and holdoff is in progress.
-    until(|| Command::new("s6-svstat").args(["-o", "up,ready"]).arg(service)
-        .output().is_ok_and(|o| o.stdout == b"false false\n"), 3);
-    let first = std::fs::metadata(service.join("supervise/status")).unwrap().modified().unwrap();
+    // Wait for the first invocation to run and exit so the 5 s finish holdoff starts.
+    until(|| launches() >= 1, 3);
     let since = Instant::now();
-    until(|| std::fs::metadata(service.join("supervise/status")).unwrap().modified().unwrap() > first, 8);
-    assert!(since.elapsed() >= Duration::from_millis(4800), "pppd restarted without holdoff");
+    until(|| launches() >= 2, 8);
+    assert!(
+        since.elapsed() >= Duration::from_millis(4800),
+        "pppd restarted without holdoff ({:?})",
+        since.elapsed()
+    );
     assert!(rig.ppp.set_desired(false));
     until(|| rig.ppp.observed() == "stopped", 3);
+    let after_stop = launches();
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(rig.ppp.observed(), "stopped");
+    assert_eq!(launches(), after_stop, "pppd restarted after power-off");
+    let _ = std::fs::remove_file(&log);
 }
 
 #[test]

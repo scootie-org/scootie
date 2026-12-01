@@ -51,7 +51,10 @@ fn temp_node(tag: &str) -> PathBuf {
 
 #[test]
 fn absent_node_is_reported_as_no_modem_and_every_call_is_unavailable() {
-    let mut dev = BoardModem::new("/nonexistent/scootie-cdc-wdm0");
+    let mut dev = BoardModem::with_bus_address(
+        "/nonexistent/scootie-cdc-wdm0",
+        "unix:path=/nonexistent/scootie-test-dbus",
+    );
     let snap = dev.snapshot().unwrap();
     assert!(!snap.present);
     assert_eq!(snap.power, "on");
@@ -90,7 +93,10 @@ fn absent_node_is_reported_as_no_modem_and_every_call_is_unavailable() {
 fn a_present_node_requires_modemmanager() {
     let node = temp_node("modem");
     std::fs::write(&node, b"").unwrap();
-    let mut dev = BoardModem::new(node.to_str().unwrap());
+    let mut dev = BoardModem::with_bus_address(
+        node.to_str().unwrap(),
+        "unix:path=/nonexistent/scootie-test-dbus",
+    );
     // Physical enumeration alone is not modem readiness: MM must also
     // expose the device on its D-Bus interface.
     assert_eq!(dev.snapshot(), Err(ModemError::Unavailable));
