@@ -20,12 +20,14 @@
 //! the view-model, the state machine and the bus/device interactions — see
 //! `tests/unit.rs` and `crates/scootie-harness/src/scenarios/bot.rs`.
 
+pub mod address_search;
 pub mod backdrop;
 pub mod backlight;
 pub mod design_arc;
 pub mod bus;
 pub mod consts;
 pub mod device;
+pub mod geocoder;
 pub mod hopon;
 pub mod input;
 #[cfg(feature = "map")]
@@ -47,6 +49,7 @@ pub mod viewmodel;
 mod applet;
 pub use applet::applet_main;
 
+pub use address_search::{AddressAction, AddressListItem, AddressSearch, AddressView};
 pub use bus::Q_HOP_ON;
 pub use device::{Display, DisplayError};
 pub use hopon::{Action, HopOn, HopOnMode, HopOnResult, Inputs, Token};

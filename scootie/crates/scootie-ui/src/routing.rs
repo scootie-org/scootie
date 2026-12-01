@@ -16,8 +16,27 @@ use serde_json::{json, Value};
 
 /// Default on-device Valhalla HTTP route endpoint.
 pub const DEFAULT_VALHALLA_URL: &str = "http://127.0.0.1:8002/route";
-/// On-device Valhalla tile archive (presence gates `scootie-valhalla` startup).
+/// Mounted `.scootiemap` Valhalla `tile_dir` (level 2 local tiles).
+pub const VALHALLA_TILE_DIR: &str = "/run/maps/valhalla/2";
+/// Legacy on-device Valhalla tile archive fallback.
 pub const VALHALLA_TILES_PATH: &str = "/data/valhalla/tiles.tar";
+
+/// True when either the mounted `.scootiemap` `tile_dir` or legacy `tiles.tar` is present.
+pub fn valhalla_tiles_present() -> bool {
+    std::fs::metadata(VALHALLA_TILE_DIR)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+        || std::fs::metadata(VALHALLA_TILES_PATH)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+}
+
+/// Minimum movement (m) before re-querying Valhalla `/locate` for road/speed context.
+const LOCATE_MIN_MOVE_M: f64 = 15.0;
+/// Minimum interval between Valhalla `/locate` requests.
+const LOCATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// Backoff when `/locate` fails (e.g. no maps installed -> Valhalla gated down).
+const LOCATE_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Distance off the active route polyline before requesting a reroute.
 pub const OFF_ROUTE_THRESHOLD_M: f64 = 50.0;
@@ -111,6 +130,13 @@ pub struct RouteProgress {
     pub arrived: bool,
 }
 
+/// Road name + speed limit snapped from local Valhalla `/locate`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoadContext {
+    pub road_name: Option<String>,
+    pub speed_limit: Option<String>,
+}
+
 /// Live navigation snapshot consumed by the UI and map worker.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavState {
@@ -124,6 +150,8 @@ pub struct NavState {
     pub arrived: bool,
     pub routing_unavailable: bool,
     pub routing_status: String,
+    pub current_road_name: Option<String>,
+    pub current_speed_limit: Option<String>,
 }
 
 /// Input fed into [`RoutingWorker::submit`] whenever GPS or destination changes.
@@ -554,15 +582,80 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Query Valhalla `/route` over local HTTP/1.1 with strict connect & I/O timeouts.
-pub fn query_valhalla(
+/// Derive Valhalla's `/locate` URL from a `/route` endpoint URL.
+pub fn locate_url_from_route_url(route_url: &str) -> String {
+    if let Some(prefix) = route_url.strip_suffix("/route") {
+        format!("{prefix}/locate")
+    } else {
+        format!("{}/locate", route_url.trim_end_matches('/'))
+    }
+}
+
+/// Build the Valhalla `/locate` JSON request payload (`motor_scooter`, verbose).
+pub fn build_locate_request(pos: LatLng, heading: Option<f64>) -> Value {
+    let mut loc = json!({
+        "lat": pos.lat,
+        "lon": pos.lon,
+        "radius": 25,
+    });
+    if let Some(h) = heading.filter(|h| h.is_finite() && *h >= 0.0) {
+        loc["heading"] = json!(h.rem_euclid(360.0));
+        loc["heading_tolerance"] = json!(45);
+    }
+    json!({
+        "costing": "motor_scooter",
+        "verbose": true,
+        "locations": [loc],
+    })
+}
+
+/// Parse a verbose Valhalla `/locate` response into road name and speed limit.
+pub fn parse_locate_response(data: &[u8]) -> Result<RoadContext, String> {
+    let root: Value = serde_json::from_slice(data).map_err(|e| format!("invalid json: {e}"))?;
+    let first = root
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "missing locate result array".to_string())?;
+    let edge_entry = match first.get("edges").and_then(Value::as_array).and_then(|a| a.first()) {
+        Some(e) => e,
+        None => return Ok(RoadContext::default()),
+    };
+
+    let road_name = edge_entry
+        .get("edge_info")
+        .and_then(|ei| ei.get("names"))
+        .and_then(Value::as_array)
+        .and_then(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
+
+    let speed_limit = edge_entry
+        .get("edge")
+        .and_then(|e| e.get("speed_limit"))
+        .and_then(Value::as_u64)
+        .and_then(|v| match v {
+            1..=130 => Some(v.to_string()),
+            255 => Some("none".to_string()),
+            _ => None,
+        });
+
+    Ok(RoadContext {
+        road_name,
+        speed_limit,
+    })
+}
+
+fn post_valhalla_json(
     endpoint_url: &str,
-    from: LatLng,
-    to: LatLng,
-    heading: Option<f64>,
+    payload: &str,
     connect_timeout: Duration,
     io_timeout: Duration,
-) -> Result<Route, String> {
+) -> Result<Vec<u8>, String> {
     let (host_port, host_header, path) = parse_http_url(endpoint_url)?;
     let addr = host_port
         .to_socket_addrs()
@@ -575,7 +668,6 @@ pub fn query_valhalla(
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
 
-    let payload = build_route_request(from, to, heading).to_string();
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
@@ -610,11 +702,37 @@ pub fn query_valhalla(
     });
     let body = &raw[header_end + 4..];
     if chunked {
-        let decoded = decode_chunked(body)?;
-        parse_route_response(&decoded)
+        decode_chunked(body)
     } else {
-        parse_route_response(body)
+        Ok(body.to_vec())
     }
+}
+
+/// Query Valhalla `/route` over local HTTP/1.1 with strict connect & I/O timeouts.
+pub fn query_valhalla(
+    endpoint_url: &str,
+    from: LatLng,
+    to: LatLng,
+    heading: Option<f64>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<Route, String> {
+    let payload = build_route_request(from, to, heading).to_string();
+    let body = post_valhalla_json(endpoint_url, &payload, connect_timeout, io_timeout)?;
+    parse_route_response(&body)
+}
+
+/// Query Valhalla `/locate` over local HTTP/1.1 for current road name & speed limit.
+pub fn query_valhalla_locate(
+    locate_url: &str,
+    pos: LatLng,
+    heading: Option<f64>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<RoadContext, String> {
+    let payload = build_locate_request(pos, heading).to_string();
+    let body = post_valhalla_json(locate_url, &payload, connect_timeout, io_timeout)?;
+    parse_locate_response(&body)
 }
 
 /// Non-blocking background Valhalla routing worker.
@@ -676,12 +794,17 @@ fn routing_loop(
     shared_state: Arc<Mutex<NavState>>,
     on_update: impl Fn(NavState) + Send + 'static,
 ) {
+    let locate_url = locate_url_from_route_url(&endpoint_url);
     let mut current_dest: Option<(LatLng, String)> = None;
     let mut active_route: Option<Route> = None;
     let mut last_reroute_at: Option<Instant> = None;
     let mut next_retry_at: Option<Instant> = None;
     let mut retry_backoff = RETRY_BACKOFF_MIN;
     let mut last_input: Option<RoutingInput> = None;
+    let mut road_ctx = RoadContext::default();
+    let mut last_locate_pos: Option<LatLng> = None;
+    let mut last_locate_at: Option<Instant> = None;
+    let mut locate_backoff_until: Option<Instant> = None;
 
     let publish = |next: NavState| {
         let changed = {
@@ -720,6 +843,40 @@ fn routing_loop(
             continue;
         };
 
+        // Update live road name + speed limit via Valhalla `/locate` when GPS
+        // has a recent fix (works both while free-riding and while navigating).
+        // Degrades silently with 30 s backoff when Valhalla is gated down (no maps).
+        if let Some(pos) = input.position.filter(|p| p.is_valid() && input.has_fix) {
+            let moved_enough = last_locate_pos
+                .is_none_or(|prev| prev.distance_m(pos) >= LOCATE_MIN_MOVE_M);
+            let interval_ok =
+                last_locate_at.is_none_or(|t| t.elapsed() >= LOCATE_MIN_INTERVAL);
+            let not_backed_off =
+                locate_backoff_until.is_none_or(|until| Instant::now() >= until);
+            if moved_enough && interval_ok && not_backed_off {
+                last_locate_at = Some(Instant::now());
+                match query_valhalla_locate(
+                    &locate_url,
+                    pos,
+                    input.heading,
+                    CONNECT_TIMEOUT,
+                    IO_TIMEOUT,
+                ) {
+                    Ok(ctx) => {
+                        road_ctx = ctx;
+                        last_locate_pos = Some(pos);
+                        locate_backoff_until = None;
+                    }
+                    Err(_) => {
+                        locate_backoff_until = Some(Instant::now() + LOCATE_FAILURE_BACKOFF);
+                    }
+                }
+            }
+        } else {
+            road_ctx = RoadContext::default();
+            last_locate_pos = None;
+        }
+
         // Destination cleared: drop active route and reset backoff.
         let Some((dest_pos, dest_label)) = input.destination.filter(|(p, _)| p.is_valid()) else {
             current_dest = None;
@@ -729,6 +886,8 @@ fn routing_loop(
             publish(NavState {
                 active: false,
                 routing_status: "Idle".into(),
+                current_road_name: road_ctx.road_name.clone(),
+                current_speed_limit: road_ctx.speed_limit.clone(),
                 ..NavState::default()
             });
             continue;
@@ -756,6 +915,8 @@ fn routing_loop(
                     dest_label.clone()
                 },
                 routing_status: "Waiting for GPS".into(),
+                current_road_name: road_ctx.road_name.clone(),
+                current_speed_limit: road_ctx.speed_limit.clone(),
                 ..NavState::default()
             });
             continue;
@@ -804,6 +965,8 @@ fn routing_loop(
                             arrived: direct_m <= ARRIVAL_THRESHOLD_M as i64,
                             routing_unavailable: true,
                             routing_status: "Unavailable".into(),
+                            current_road_name: road_ctx.road_name.clone(),
+                            current_speed_limit: road_ctx.speed_limit.clone(),
                         });
                         continue;
                     }
@@ -837,6 +1000,8 @@ fn routing_loop(
                 arrived: prog.arrived,
                 routing_unavailable: false,
                 routing_status: "Ready".into(),
+                current_road_name: road_ctx.road_name.clone(),
+                current_speed_limit: road_ctx.speed_limit.clone(),
             });
         }
     }

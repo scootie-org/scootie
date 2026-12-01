@@ -50,6 +50,11 @@ export struct DbgLine {
     small: bool,
 }
 
+export struct AddressItem {
+    label: string,
+    subtitle: string,
+}
+
 export global S4 {
     // --- faults -----------------------------------------------------------
     in property <string> faults-count-text: "0 active";
@@ -65,8 +70,19 @@ export global S4 {
     in property <string> nav-action: "Download";
 
     // --- address selection ------------------------------------------------
+    in property <string> addr-mode: "unavailable";
+    in property <string> addr-eyebrow: "DESTINATION";
     in property <string> addr-title: "Destination";
-    in property <string> addr-error: "Map file not found.";
+    in property <string> addr-prefix: "";
+    in property <string> addr-match-hint: "";
+    in property <[string]> addr-chars: [];
+    in property <int> addr-char-index: 0;
+    in property <[AddressItem]> addr-items: [];
+    in property <int> addr-list-index: 0;
+    in property <string> addr-confirm-primary: "";
+    in property <string> addr-confirm-secondary: "";
+    in property <string> addr-confirm-distance: "";
+    in property <string> addr-error: "No map pack installed.";
 
     // --- update channel ---------------------------------------------------
     in property <string> ch-caption: "SWITCH RELEASE CHANNEL";
@@ -535,19 +551,25 @@ export component NavSetupScreen inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// address selection (error state)
+// address selection (offline handlebar destination picker)
 // ---------------------------------------------------------------------------
 export component AddressSelectionScreen inherits Rectangle {
     width: 480px;
     height: 480px;
     background: T.background;
 
+    private property <int> char-count: max(1, S4.addr-chars.length);
+    private property <int> list-count: S4.addr-items.length;
+    private property <int> list-first: clamp(S4.addr-list-index - 1, 0, max(0, list-count - 4));
+
     TopBar { x: 0px; y: 0px; width: parent.width; }
 
+    // --- unavailable state (no .scootiemap installed) ----------------------
     DesignCard {
-        x: 28px;
+        visible: S4.addr-mode == "unavailable";
+        x: 34px;
         y: 112px;
-        width: parent.width - 56px;
+        width: parent.width - 68px;
         height: 244px;
         rim: T.danger-border;
 
@@ -592,11 +614,264 @@ export component AddressSelectionScreen inherits Rectangle {
         }
     }
 
+    // --- character / digit carousel entry ----------------------------------
+    DesignCard {
+        visible: S4.addr-mode == "chars";
+        x: 30px;
+        y: 74px;
+        width: parent.width - 60px;
+        height: 296px;
+
+        VerticalLayout {
+            x: 20px;
+            y: 18px;
+            width: parent.width - 40px;
+            spacing: 12px;
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-eyebrow;
+                font-family: "Roboto Medium";
+                font-size: 10px;
+                font-weight: 500;
+                letter-spacing: 1.5px;
+                color: T.accent;
+                overflow: elide;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-title;
+                font-family: "Roboto Light";
+                font-size: 22px;
+                font-weight: 300;
+                color: T.text-primary;
+            }
+
+            // Typed prefix readout
+            Rectangle {
+                width: parent.width;
+                height: 44px;
+                border-radius: 10px;
+                background: T.panel;
+                border-width: 1px;
+                border-color: T.divider;
+
+                BodyText {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: S4.addr-prefix == "" ? "_" : (S4.addr-prefix + "_");
+                    font-family: "Roboto Medium";
+                    font-size: 22px;
+                    letter-spacing: 2px;
+                    color: T.text-primary;
+                    overflow: elide;
+                }
+            }
+
+            // 5-slot horizontal wheel centered on S4.addr-char-index
+            Rectangle {
+                width: parent.width;
+                height: 82px;
+                background: transparent;
+
+                HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    alignment: center;
+                    spacing: 8px;
+
+                    for offset in [-2, -1, 0, 1, 2]: Rectangle {
+                        private property <int> idx: mod(S4.addr-char-index + offset + root.char-count * 4, root.char-count);
+                        private property <bool> active: offset == 0;
+                        private property <bool> show: S4.addr-chars.length > 0 && (offset == 0 || S4.addr-chars.length > 1);
+                        width: active ? 68px : 52px;
+                        height: active ? 76px : 58px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: active ? 14px : 10px;
+                        background: active ? T.accent : T.panel;
+                        opacity: !show ? 0 : active ? 1 : (offset == -1 || offset == 1) ? 0.72 : 0.35;
+
+                        BodyText {
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            text: S4.addr-chars.length > 0 ? S4.addr-chars[parent.idx] : "";
+                            font-family: active ? "Roboto Bold" : "Roboto Medium";
+                            font-size: active ? 28px : 20px;
+                            color: active ? #FFFFFF : T.text-primary;
+                        }
+                    }
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-match-hint;
+                font-size: 13px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
+    // --- scrollable list selection (cities / streets / house numbers) ------
+    DesignCard {
+        visible: S4.addr-mode == "list";
+        x: 30px;
+        y: 74px;
+        width: parent.width - 60px;
+        height: 296px;
+
+        VerticalLayout {
+            x: 16px;
+            y: 14px;
+            width: parent.width - 32px;
+            spacing: 6px;
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-eyebrow;
+                font-family: "Roboto Medium";
+                font-size: 10px;
+                font-weight: 500;
+                letter-spacing: 1.5px;
+                color: T.accent;
+                overflow: elide;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                text: S4.addr-prefix == "" ? S4.addr-title : (S4.addr-title + " · " + S4.addr-prefix);
+                font-family: "Roboto Light";
+                font-size: 19px;
+                font-weight: 300;
+                color: T.text-primary;
+                overflow: elide;
+            }
+
+            Rectangle { width: parent.width; height: 2px; background: transparent; }
+
+            for row-slot in [0, 1, 2, 3]: Rectangle {
+                private property <int> idx: root.list-first + row-slot;
+                private property <bool> has-row: idx < root.list-count;
+                private property <bool> selected: has-row && idx == S4.addr-list-index;
+                visible: has-row;
+                width: parent.width;
+                height: 48px;
+                border-radius: 10px;
+                background: selected ? T.panel : transparent;
+                border-width: selected ? 1.5px : 0px;
+                border-color: selected ? T.accent : transparent;
+
+                Rectangle {
+                    visible: selected;
+                    x: 4px;
+                    y: 10px;
+                    width: 4px;
+                    height: parent.height - 20px;
+                    border-radius: 2px;
+                    background: T.accent;
+                }
+
+                BodyText {
+                    x: 16px;
+                    y: 0px;
+                    width: (has-row && S4.addr-items[idx].subtitle != "") ? (parent.width - 108px) : (parent.width - 28px);
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: has-row ? S4.addr-items[idx].label : "";
+                    font-family: selected ? "Roboto Medium" : "Roboto";
+                    font-size: 16px;
+                    color: selected ? T.text-primary : T.text-secondary;
+                    overflow: elide;
+                }
+
+                BodyText {
+                    visible: has-row && S4.addr-items[idx].subtitle != "";
+                    x: parent.width - 88px;
+                    y: 0px;
+                    width: 76px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    text: has-row ? S4.addr-items[idx].subtitle : "";
+                    font-size: 13px;
+                    color: selected ? T.accent : T.text-muted;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // --- confirm destination & start guidance ------------------------------
+    DesignCard {
+        visible: S4.addr-mode == "confirm";
+        x: 34px;
+        y: 104px;
+        width: parent.width - 68px;
+        height: 256px;
+        rim: T.accent;
+
+        VerticalLayout {
+            x: 24px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - 48px;
+            height: self.preferred-height;
+            spacing: 12px;
+
+            Rectangle {
+                width: parent.width;
+                height: 24px;
+                background: transparent;
+
+                StatusPill {
+                    x: (parent.width - self.width) / 2;
+                    y: 0px;
+                    label: S4.addr-confirm-distance == "" ? "DESTINATION" : ("DESTINATION · " + S4.addr-confirm-distance);
+                    tone: "ok";
+                }
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: S4.addr-confirm-primary;
+                font-family: "Roboto Medium";
+                font-size: 22px;
+                color: T.text-primary;
+            }
+
+            BodyText {
+                width: parent.width;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: S4.addr-confirm-secondary;
+                font-size: 16px;
+                color: T.text-secondary;
+            }
+        }
+    }
+
     footer := BrakeFooter {
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;
-        right-tap: "Back";
+        left-tap: (S4.addr-mode == "chars" || S4.addr-mode == "list") ? "Next" : "";
+        left-hold: S4.addr-mode == "unavailable" ? "" : "Back";
+        right-tap: S4.addr-mode == "unavailable" ? "Back"
+            : S4.addr-mode == "chars" ? "Pick"
+            : S4.addr-mode == "list" ? "Select"
+            : "Navigate";
     }
 }
 

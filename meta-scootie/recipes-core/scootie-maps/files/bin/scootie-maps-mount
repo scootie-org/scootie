@@ -1,0 +1,39 @@
+#!/bin/sh
+# scootie-maps-mount — mount the active .scootiemap SquashFS bundle at /run/maps.
+#
+# Runs once at boot after scootie-early (so /data is mounted) and before
+# scootie-ui and scootie-valhalla. Non-fatal when absent so the scooter boots
+# cleanly without offline maps.
+set -eu
+
+BUNDLE="${SCOOTIE_MAP_BUNDLE:-/data/maps/region.scootiemap}"
+MOUNTPOINT="${SCOOTIE_MAP_MOUNT:-/run/maps}"
+
+mkdir -p "$MOUNTPOINT"
+
+if grep -qs " $MOUNTPOINT " /proc/mounts; then
+    exit 0
+fi
+
+if [ ! -f "$BUNDLE" ]; then
+    # Fallback: pick the newest *.scootiemap dropped directly in /data/maps/.
+    for candidate in /data/maps/*.scootiemap; do
+        if [ -f "$candidate" ]; then
+            BUNDLE="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ ! -f "$BUNDLE" ]; then
+    echo "scootie-maps: no .scootiemap bundle found in /data/maps; continuing without map mount" >&2
+    exit 0
+fi
+
+if mount -t squashfs -o loop,ro "$BUNDLE" "$MOUNTPOINT"; then
+    echo "scootie-maps: mounted $BUNDLE at $MOUNTPOINT" >&2
+    exit 0
+fi
+
+echo "scootie-maps: failed to mount $BUNDLE at $MOUNTPOINT; continuing degraded" >&2
+exit 0

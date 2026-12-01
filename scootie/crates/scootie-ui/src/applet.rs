@@ -17,10 +17,12 @@ use scootie_bus::client::{Client, Inbound, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
 use slint::{ModelRc, VecModel};
 
+use crate::address_search::AddressView;
 use crate::backlight::{Service as Backlight, ServiceConfig as BacklightConfig};
+use crate::geocoder::{Geocoder, DEFAULT_GEOCODER_BIN};
 use crate::routing::{
-    format_distance_m, format_duration_s, LatLng, NavState, RoutingInput, RoutingWorker,
-    DEFAULT_VALHALLA_URL, VALHALLA_TILES_PATH,
+    format_distance_m, format_duration_s, valhalla_tiles_present, LatLng, NavState, RoutingInput,
+    RoutingWorker, DEFAULT_VALHALLA_URL,
 };
 use crate::viewmodel::Blinker;
 use crate::{Display, DisplayError, Notice, Phase, Screen, Service, ShortcutItem};
@@ -39,7 +41,43 @@ extern "C" fn on_sigterm(_sig: libc::c_int) {
 
 const RECONNECT_START: Duration = Duration::from_millis(200);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
-const DEFAULT_MBTILES: &str = "/data/maps/map.mbtiles";
+const DEFAULT_MAP_DIR: &str = "/run/maps";
+const DEFAULT_MBTILES: &str = "/run/maps/map.mbtiles";
+const LEGACY_MBTILES: &str = "/data/maps/map.mbtiles";
+
+fn resolve_mbtiles_path() -> String {
+    if let Ok(p) = std::env::var("SCOOTIE_MAP_MBTILES") {
+        if std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+            return p;
+        }
+    }
+    if std::fs::metadata(DEFAULT_MBTILES)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return DEFAULT_MBTILES.into();
+    }
+    if std::fs::metadata(LEGACY_MBTILES)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return LEGACY_MBTILES.into();
+    }
+    std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| DEFAULT_MBTILES.into())
+}
+
+fn resolve_geocoder_path() -> PathBuf {
+    std::env::var("SCOOTIE_GEOCODER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_GEOCODER_BIN))
+}
+
+fn read_map_manifest() -> Option<serde_json::Value> {
+    let dir = std::env::var("SCOOTIE_MAP_DIR").unwrap_or_else(|_| DEFAULT_MAP_DIR.into());
+    let path = PathBuf::from(dir).join("manifest.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
 
 /// Events delivered from the bus reader thread to the background bus worker.
 enum WorkerEvent {
@@ -111,6 +149,7 @@ struct UiSnapshot {
     hopon_has_combo: bool,
     hopon_learn_tokens: i32,
     hopon_learn_seconds: i32,
+    address: AddressView,
     nav: NavState,
 }
 
@@ -170,6 +209,7 @@ impl UiSnapshot {
             hopon_has_combo: svc.hop_on().has_combo(),
             hopon_learn_tokens: svc.hop_on().captured().len() as i32,
             hopon_learn_seconds: svc.hopon_learn_seconds(),
+            address: svc.address_view(),
             nav,
         }
     }
@@ -182,6 +222,8 @@ struct UiCache {
     shortcut_actions: Vec<ShortcutItem>,
     fault_items: Vec<String>,
     about_versions: Vec<(String, String)>,
+    addr_chars: Vec<String>,
+    addr_items: Vec<crate::address_search::AddressListItem>,
     sysinfo_signature: Option<Vec<(String, String)>>,
 }
 
@@ -308,6 +350,26 @@ fn bus_worker_loop(
     };
 
     let mut svc = Service::new();
+    let gc_path = resolve_geocoder_path();
+    match Geocoder::open(&gc_path) {
+        Ok(gc) => {
+            eprintln!(
+                "scootie-ui: loaded geocoder {} ({} places, {} streets, {} addresses)",
+                gc_path.display(),
+                gc.place_count(),
+                gc.street_count(),
+                gc.address_count()
+            );
+            svc.set_geocoder(Some(Arc::new(gc)));
+        }
+        Err(e) => {
+            eprintln!(
+                "scootie-ui: geocoder {} unavailable ({e}); address search disabled",
+                gc_path.display()
+            );
+            svc.set_geocoder(None);
+        }
+    }
     let mut dev = WorkerDisplay;
     if let Err(e) = svc.start(&mut bus, &mut dev, started.elapsed().as_millis() as u64) {
         eprintln!("scootie-ui: start: {e}");
@@ -720,8 +782,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
         }
         let (w, h) = crate::mapstate::VIEWPORT_PX;
         let mut renderer = None;
-        let mbtiles =
-            std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| DEFAULT_MBTILES.into());
+        let mbtiles = resolve_mbtiles_path();
         let mut style_key = None;
         let mut style_file: Option<PathBuf> = None;
         let mut style_url = String::new();
@@ -1196,6 +1257,41 @@ fn apply_snapshot(
     s4.set_learn_tokens(snap.hopon_learn_tokens);
     s4.set_learn_seconds(snap.hopon_learn_seconds);
 
+    // Offline address search screen (`AddressSelectionScreen`, screen 15).
+    let addr = &snap.address;
+    s4.set_addr_mode(addr.mode.into());
+    s4.set_addr_eyebrow(addr.eyebrow.as_str().into());
+    s4.set_addr_title(addr.title.as_str().into());
+    s4.set_addr_prefix(addr.prefix.as_str().into());
+    s4.set_addr_match_hint(addr.match_hint.as_str().into());
+    s4.set_addr_char_index(addr.char_index as i32);
+    s4.set_addr_list_index(addr.list_index as i32);
+    s4.set_addr_confirm_primary(addr.confirm_primary.as_str().into());
+    s4.set_addr_confirm_secondary(addr.confirm_secondary.as_str().into());
+    s4.set_addr_confirm_distance(addr.confirm_distance.as_str().into());
+    s4.set_addr_error(addr.error.as_str().into());
+    if cache.addr_chars != addr.chars {
+        cache.addr_chars = addr.chars.clone();
+        s4.set_addr_chars(ModelRc::from(Rc::new(VecModel::from(
+            addr.chars
+                .iter()
+                .map(|s| slint::SharedString::from(s.as_str()))
+                .collect::<Vec<_>>(),
+        ))));
+    }
+    if cache.addr_items != addr.items {
+        cache.addr_items = addr.items.clone();
+        s4.set_addr_items(ModelRc::from(Rc::new(VecModel::from(
+            addr.items
+                .iter()
+                .map(|it| AddressItem {
+                    label: it.label.as_str().into(),
+                    subtitle: it.subtitle.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        ))));
+    }
+
     // SystemInfo screen (only populate/rebuild models when SystemInfo is open).
     if snap.screen == Screen::SystemInfo {
         refresh_system_info(ui, snap, cache);
@@ -1274,14 +1370,27 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
     let si = ui.global::<SystemInfo>();
     si.set_page(snap.system_info_page);
 
-    let mbtiles_path =
-        std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| DEFAULT_MBTILES.into());
+    let mbtiles_path = resolve_mbtiles_path();
     let map_tiles_installed = std::fs::metadata(&mbtiles_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
-    let valhalla_tiles_installed = std::fs::metadata(VALHALLA_TILES_PATH)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
+    let valhalla_tiles_installed = valhalla_tiles_present();
+    let manifest = read_map_manifest();
+    let pack_region = manifest
+        .as_ref()
+        .and_then(|m| m.get("region"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let pack_version = manifest
+        .as_ref()
+        .and_then(|m| m.get("version"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let pack_addrs = manifest
+        .as_ref()
+        .and_then(|m| m.get("geocoder"))
+        .and_then(|g| g.get("addresses"))
+        .and_then(|v| v.as_u64());
 
     let sig: Vec<(String, String)> = vec![
         ("page".into(), snap.system_info_page.to_string()),
@@ -1414,6 +1523,8 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
         _ => "—".into(),
     };
     si.set_region(rows_model(vec![
+        info_row("Map Pack:", pack_region.as_deref().unwrap_or("Not installed")),
+        info_row("Version:", pack_version.as_deref().unwrap_or("—")),
         info_row("GPS Fix:", c.gps_fix.as_deref().unwrap_or("None")),
         info_row("Satellites:", sats),
     ]));
@@ -1422,11 +1533,17 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
             "Map Tiles:",
             if map_tiles_installed { "Installed" } else { "Not installed" },
         ),
+        info_row(
+            "Addresses:",
+            pack_addrs
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| if snap.address.mode == "unavailable" { "Not installed".into() } else { "Ready".into() }),
+        ),
         info_row("View:", if snap.map_view_2d { "2D North-Up" } else { "3D Follow" }),
     ]));
     si.set_routing(rows_model(vec![
         info_row(
-            "Valhalla Tiles:",
+            "Routing Tiles:",
             if valhalla_tiles_installed { "Installed" } else { "Not installed" },
         ),
         info_row(
@@ -1516,16 +1633,27 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
     d.set_modem_visible(c.internet_status.is_some());
     d.set_modem_state(modem_state);
     d.set_access_tech(c.access_tech.clone().unwrap_or_default().into());
-    d.set_road_name(c.road_name.clone().unwrap_or_default().into());
-    d.set_speed_limit(
-        c.speed_limit
-            .clone()
-            .filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
-            .unwrap_or_default()
-            .into(),
-    );
+    let effective_road_name = c
+        .road_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(snap.nav.current_road_name.as_deref())
+        .unwrap_or("");
+    let effective_speed_limit = c
+        .speed_limit
+        .as_deref()
+        .filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
+        .or_else(|| {
+            snap.nav
+                .current_speed_limit
+                .as_deref()
+                .filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
+        })
+        .unwrap_or("");
+    d.set_road_name(effective_road_name.into());
+    d.set_speed_limit(effective_speed_limit.into());
     d.set_road_layout(
-        if snap.road_display == "street" && c.road_name.as_deref().is_none_or(str::is_empty) {
+        if snap.road_display == "street" && effective_road_name.is_empty() {
             "limit"
         } else {
             snap.road_display.as_str()

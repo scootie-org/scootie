@@ -63,6 +63,7 @@ impl Item {
     pub fn presentation(&self) -> (&'static str, &'static str, &'static str) {
         match self.id {
             "hop_on_activate" => ("Hop-on", "Unlock with brakes", "hop"),
+            "navigate" => ("Navigate", "Enter destination", "navigation"),
             "stop_navigation" => ("Stop guidance", "Clear destination", "navigation"),
             "switch_map" => ("Map view", "Navigation map", "map"),
             "switch_cluster" => ("Dashboard", "Vehicle status", "cluster"),
@@ -133,6 +134,11 @@ fn level(id: &'static str, ctx: Ctx) -> (&'static str, Vec<Item>) {
                     Target::Verb(Verb::StopNavigation),
                 ));
             }
+            items.push(row(
+                "navigate",
+                "Navigate",
+                Target::Screen(Screen::AddressSelection),
+            ));
             if ctx.on_map {
                 items.push(row(
                     "switch_cluster",

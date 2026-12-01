@@ -928,3 +928,115 @@ fn live_keycard_enroll_about_scroll_and_sysinfo_pages_work_end_to_end() {
     menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
     assert_eq!(svc.menu().page_index(), 2);
 }
+
+#[test]
+fn address_search_degrades_without_maps_and_starts_navigation_with_geocoder() {
+    use std::sync::Arc;
+    use scootie_ui::geocoder::{crc32_ieee, normalize, Geocoder};
+    use scootie_ui::Screen;
+
+    let (mut svc, mut bus, mut dev) = menu_service("addr-nav");
+
+    // 1. No maps installed: Menu -> Navigate opens Unavailable card and exits cleanly.
+    assert!(svc.open_menu());
+    menu_choose(&mut svc, &mut bus, &mut dev, "navigate");
+    assert_eq!(svc.screen(), Screen::AddressSelection);
+    assert_eq!(svc.address_view().mode, "unavailable");
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right");
+    assert_eq!(svc.screen(), Screen::Menu);
+
+    // 2. Load a minimal valid SMGC v1 geocoder fixture (Berlin -> Alexanderplatz 1).
+    let mut strings = Vec::new();
+    let mut intern = |s: &str| -> (u32, usize) {
+        let off = strings.len() as u32;
+        strings.extend_from_slice(s.as_bytes());
+        (off, s.len())
+    };
+    let (p_no, p_nl) = intern("Berlin");
+    let (a_no, a_nl) = intern(&normalize("Berlin"));
+    let (s_no, s_nl) = intern(&normalize("Alexanderplatz"));
+    let (s_do, s_dl) = intern("Alexanderplatz");
+    let (s_po, s_pl) = intern("10178");
+    let strings_len = strings.len() as u32;
+    while strings.len() % 4 != 0 {
+        strings.push(0);
+    }
+
+    let mut houses = vec![1u8, 1u8, b'1'];
+    houses.extend_from_slice(&0i16.to_le_bytes());
+    houses.extend_from_slice(&0i16.to_le_bytes());
+
+    let mut places = Vec::new();
+    places.extend_from_slice(&p_no.to_le_bytes());
+    places.extend_from_slice(&(p_nl as u16).to_le_bytes());
+    places.extend_from_slice(&[4u8, 0]);
+    places.extend_from_slice(&3_700_000u32.to_le_bytes());
+    places.extend_from_slice(&1u32.to_le_bytes());
+    places.extend_from_slice(&52_520_008i32.to_le_bytes());
+    places.extend_from_slice(&13_404_954i32.to_le_bytes());
+    places.extend_from_slice(&0u32.to_le_bytes());
+    places.extend_from_slice(&1u32.to_le_bytes());
+
+    let mut aliases = Vec::new();
+    aliases.extend_from_slice(&a_no.to_le_bytes());
+    aliases.extend_from_slice(&(a_nl as u16).to_le_bytes());
+    aliases.extend_from_slice(&(p_nl as u16).to_le_bytes());
+    aliases.extend_from_slice(&p_no.to_le_bytes());
+    aliases.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut streets = Vec::new();
+    streets.extend_from_slice(&s_no.to_le_bytes());
+    streets.extend_from_slice(&(s_nl as u16).to_le_bytes());
+    streets.extend_from_slice(&(s_dl as u16).to_le_bytes());
+    streets.extend_from_slice(&s_do.to_le_bytes());
+    streets.extend_from_slice(&s_po.to_le_bytes());
+    streets.extend_from_slice(&[s_pl as u8, 0, 0, 0]);
+    streets.extend_from_slice(&52_521_900i32.to_le_bytes());
+    streets.extend_from_slice(&13_413_200i32.to_le_bytes());
+    streets.extend_from_slice(&0u32.to_le_bytes());
+    streets.extend_from_slice(&(houses.len() as u32).to_le_bytes());
+
+    let strings_off = 64u32;
+    let places_off = strings_off + strings.len() as u32;
+    let aliases_off = places_off + places.len() as u32;
+    let streets_off = aliases_off + aliases.len() as u32;
+    let houses_off = streets_off + streets.len() as u32;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&strings);
+    payload.extend_from_slice(&places);
+    payload.extend_from_slice(&aliases);
+    payload.extend_from_slice(&streets);
+    payload.extend_from_slice(&houses);
+    let crc = crc32_ieee(&payload);
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"SMGC");
+    for w in [
+        1u32, 0, crc, 1, 1, 1, 1, strings_off, strings_len, places_off, aliases_off, streets_off,
+        houses_off, houses.len() as u32, 0,
+    ] {
+        blob.extend_from_slice(&w.to_le_bytes());
+    }
+    blob.extend_from_slice(&payload);
+
+    svc.set_geocoder(Some(Arc::new(Geocoder::from_bytes(blob).unwrap())));
+
+    // Menu -> Navigate -> CityList (Berlin) -> StreetList (Alexanderplatz) -> HouseList -> "1" -> Confirm -> Map!
+    menu_choose(&mut svc, &mut bus, &mut dev, "navigate");
+    assert_eq!(svc.screen(), Screen::AddressSelection);
+    assert_eq!(svc.address_view().mode, "list");
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right"); // Berlin
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right"); // Alexanderplatz
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");  // House "1"
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right"); // Confirm
+    assert_eq!(svc.address_view().mode, "confirm");
+    assert_eq!(svc.address_view().confirm_primary, "Alexanderplatz 1");
+
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:right"); // Start guidance!
+    assert_eq!(svc.screen(), Screen::Map);
+    assert!(svc.cluster().navigating());
+    let nav = bus.state_get(StateKey::Navigation).unwrap();
+    assert_eq!(
+        nav.get("address").map(|v| v.to_string()).as_deref(),
+        Some("Alexanderplatz 1, 10178 Berlin")
+    );
+}

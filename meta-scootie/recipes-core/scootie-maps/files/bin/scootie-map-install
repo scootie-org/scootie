@@ -1,0 +1,76 @@
+#!/bin/sh
+# scootie-map-install — validate and atomically activate a .scootiemap bundle.
+#
+# Usage: scootie-map-install /path/to/<region>.scootiemap
+set -eu
+
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 FILE.scootiemap" >&2
+    exit 2
+fi
+
+SRC="$1"
+DEST_DIR="/data/maps"
+DEST="$DEST_DIR/region.scootiemap"
+MOUNTPOINT="/run/maps"
+
+if [ ! -f "$SRC" ] || [ ! -s "$SRC" ]; then
+    echo "scootie-map-install: missing or empty bundle: $SRC" >&2
+    exit 1
+fi
+
+PROBE_DIR=$(mktemp -d /run/scootie-map-probe.XXXXXX)
+cleanup() {
+    if grep -qs " $PROBE_DIR " /proc/mounts; then
+        umount "$PROBE_DIR" 2>/dev/null || true
+    fi
+    rmdir "$PROBE_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# 1. Verify SquashFS image and required payload files via read-only probe mount.
+if ! mount -t squashfs -o loop,ro "$SRC" "$PROBE_DIR"; then
+    echo "scootie-map-install: $SRC is not a valid SquashFS .scootiemap image" >&2
+    exit 1
+fi
+
+for req in manifest.json map.mbtiles geocoder.bin valhalla/2; do
+    if [ ! -e "$PROBE_DIR/$req" ]; then
+        echo "scootie-map-install: bundle missing required entry: $req" >&2
+        exit 1
+    fi
+done
+
+umount "$PROBE_DIR"
+
+# 2. Stage alongside destination on /data so the final mv is atomic.
+mkdir -p "$DEST_DIR" "$MOUNTPOINT"
+STAGED="$DEST_DIR/.region.scootiemap.new.$$"
+cp "$SRC" "$STAGED"
+sync "$STAGED" 2>/dev/null || sync
+
+# 3. Quiesce Valhalla, swap bundle, remount /run/maps, and restart services.
+VALHALLA_SVC="/run/service/scootie-valhalla"
+UI_SVC="/run/service/scootie-ui"
+
+if [ -d "$VALHALLA_SVC" ] && command -v s6-svc >/dev/null 2>&1; then
+    s6-svc -wd -d "$VALHALLA_SVC" 2>/dev/null || true
+fi
+
+if grep -qs " $MOUNTPOINT " /proc/mounts; then
+    # Lazy unmount keeps any open fd in scootie-ui safe until UI reloads.
+    umount -l "$MOUNTPOINT" || true
+fi
+
+mv -f "$STAGED" "$DEST"
+mount -t squashfs -o loop,ro "$DEST" "$MOUNTPOINT"
+rm -f /run/scootie/valhalla-gated
+
+if [ -d "$VALHALLA_SVC" ] && command -v s6-svc >/dev/null 2>&1; then
+    s6-svc -u "$VALHALLA_SVC" 2>/dev/null || true
+fi
+if [ -d "$UI_SVC" ] && command -v s6-svc >/dev/null 2>&1; then
+    s6-svc -t "$UI_SVC" 2>/dev/null || true
+fi
+
+echo "scootie-map-install: activated $DEST at $MOUNTPOINT"

@@ -239,3 +239,73 @@ fn formatting_helpers_match_compact_hud() {
     assert_eq!(format_duration_s(840), "14 min");
     assert_eq!(format_duration_s(4320), "1 h 12 m");
 }
+
+#[test]
+fn locate_url_and_response_parse_road_name_and_speed_limit() {
+    assert_eq!(
+        locate_url_from_route_url("http://127.0.0.1:8002/route"),
+        "http://127.0.0.1:8002/locate"
+    );
+
+    let body = serde_json::json!([{
+        "edges": [{
+            "edge_info": { "names": ["Schillerstraße", "B 2"] },
+            "edge": { "speed_limit": 30, "speed": 30 }
+        }]
+    }])
+    .to_string();
+    let ctx = parse_locate_response(body.as_bytes()).expect("valid locate response");
+    assert_eq!(ctx.road_name.as_deref(), Some("Schillerstraße"));
+    assert_eq!(ctx.speed_limit.as_deref(), Some("30"));
+
+    // Unlimited (255) maps to "none", 0 (untagged) maps to None.
+    let unlim = serde_json::json!([{ "edges": [{ "edge_info": { "names": [] }, "edge": { "speed_limit": 255 } }] }]).to_string();
+    let ctx_u = parse_locate_response(unlim.as_bytes()).unwrap();
+    assert_eq!(ctx_u.road_name, None);
+    assert_eq!(ctx_u.speed_limit.as_deref(), Some("none"));
+
+    let untagged = serde_json::json!([{ "edges": [{ "edge_info": { "names": ["Torstraße"] }, "edge": { "speed_limit": 0 } }] }]).to_string();
+    let ctx_0 = parse_locate_response(untagged.as_bytes()).unwrap();
+    assert_eq!(ctx_0.road_name.as_deref(), Some("Torstraße"));
+    assert_eq!(ctx_0.speed_limit, None);
+}
+
+#[test]
+fn query_valhalla_locate_talks_to_local_mock_server() {
+    let response_json = serde_json::json!([{
+        "edges": [{
+            "edge_info": { "names": ["Unter den Linden"] },
+            "edge": { "speed_limit": 50 }
+        }]
+    }])
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("POST /locate HTTP/1.1"));
+        assert!(req.contains("\"verbose\":true"));
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+        stream.write_all(http.as_bytes()).unwrap();
+    });
+
+    let ctx = query_valhalla_locate(
+        &format!("http://{addr}/locate"),
+        LatLng::new(52.5170, 13.3888),
+        Some(90.0),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .expect("mock locate succeeds");
+    server.join().unwrap();
+    assert_eq!(ctx.road_name.as_deref(), Some("Unter den Linden"));
+    assert_eq!(ctx.speed_limit.as_deref(), Some("50"));
+}

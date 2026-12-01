@@ -7,15 +7,14 @@
 //! and parse overhead at startup; the four variants are embedded strings.
 //!
 //! Style structure:
-//! * the vector source uses `mbtiles://<path>` with `maxzoom: 14` (offline
-//!   tiles, no network dependency);
-//! * traffic raster sources/layers and sprites are omitted;
-//! * no glyph directory is shipped on the device, so `symbol` layers are
-//!   omitted;
-//! * the 2-D variants flatten `fill-extrusion` layers to `fill`, while the 3-D
-//!   variants keep building extrusions;
+//! * the vector source uses `mbtiles://<path>` with `maxzoom: 13` (lean
+//!   `.scootiemap` tiles overzoomed smoothly to z17.5, no network dependency);
+//! * buildings, land/forests, ditches/streams, traffic rasters, sprites and
+//!   glyphs are omitted so the GC880 renders only roads, rivers/lakes and the
+//!   active route;
+//! * motorways and trunks stay drawn as visual orientation landmarks;
 //! * the route is a `geojson` source with `route-border`/`route-fill` layers
-//!   inserted before the buildings layer so extrusions occlude it.
+//!   drawn above the road stack.
 
 const DARK_3D: &str = include_str!("../assets/styles/mapdark-3d.json");
 const DARK_2D: &str = include_str!("../assets/styles/mapdark-2d.json");

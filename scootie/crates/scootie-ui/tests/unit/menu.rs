@@ -18,6 +18,7 @@ fn the_root_matches_the_clean_rider_rows() {
         titles,
         vec![
             "Activate Hop-on",
+            "Navigate",
             "Switch to Map View",
             "Lock Scooter",
             "Toggle Hazard Lights",

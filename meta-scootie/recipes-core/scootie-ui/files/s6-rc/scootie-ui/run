@@ -14,8 +14,10 @@ export MESA_SHADER_CACHE_DIR /data/cache/mesa
 # `t` stamps each line TAI64N so `s6-tai64nlocal` produces wall-clock times.
 pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-ui }
 fdmove -c 2 1
-# Offline vector map MBTiles path on /data.
-export SCOOTIE_MAP_MBTILES /data/maps/map.mbtiles
+# Offline .scootiemap bundle mountpoint (falls back to /data/maps/map.mbtiles in scootie-ui).
+export SCOOTIE_MAP_DIR /run/maps
+export SCOOTIE_MAP_MBTILES /run/maps/map.mbtiles
+export SCOOTIE_GEOCODER_BIN /run/maps/geocoder.bin
 # Explicit renderer selection: `linuxkms-femtovg` for GLES2/etnaviv over
 # DRM/KMS (no software fallback).
 export SLINT_BACKEND linuxkms-femtovg

@@ -33,10 +33,9 @@ IMAGE_INSTALL:append = " scootie-ui scootie-drm-holder"
 # are folded into scootie-ui (task-21): both were DBC-only and owned the same
 # panel, so there is no separate backlight package or s6 unit any more.
 
-# Offline routing, DBC-only (`valhalla`, `prime-server`, and the `scootie-valhalla`
-# s6 supervision contract — tile gate, working directory, concurrency argument,
-# CPU pinning, restart policy).
-IMAGE_INSTALL:append = " valhalla prime-server scootie-valhalla"
+# Offline maps & routing, DBC-only (`scootie-maps` mounts `/data/maps/region.scootiemap`
+# at `/run/maps`; `valhalla`, `prime-server`, and `scootie-valhalla` serve `tile_dir`).
+IMAGE_INSTALL:append = " scootie-maps valhalla prime-server scootie-valhalla"
 
 # The DBC boots a read-only zstd squashfs inside the A/B rootfs slot as
 # `/os.squashfs`:

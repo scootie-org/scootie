@@ -10,10 +10,13 @@
 //! a virtual millisecond reading and fires every deadline up to it, so timers
 //! are exercised deterministically with no sleep.
 
+use std::sync::Arc;
+
 use scootie_bus::broker::Val;
 use scootie_bus::client::{Client, Inbound, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
 
+use crate::address_search::{AddressAction, AddressSearch, AddressView};
 use crate::bus::Q_HOP_ON;
 use crate::consts::{
     AUTO_LOCK_OVERLAY_WINDOW_SECS, DEFAULT_SHORTCUT_ITEMS, FAULT_BATTERY0, FAULT_BATTERY1,
@@ -23,9 +26,11 @@ use crate::consts::{
     STATE_WAITING_HIBERNATION_SEATBOX, TOPIC_BUTTONS, VERSION_HOLD_MS,
 };
 use crate::device::{Display, DisplayError};
+use crate::geocoder::Geocoder;
 use crate::hopon::{Action, HopOn, HopOnMode, Inputs};
 use crate::input::{Detector, Event, Gesture};
 use crate::menu::{Ctx, Menu, Selected, Verb};
+use crate::routing::LatLng;
 use crate::settings::{
     ALARM_ENABLED, BACKLIGHT_MODE, HOP_ON_COMBO, MAP_VIEW_MODE, ROAD_DISPLAY,
     SHORTCUT_MENU_ITEMS, THEME,
@@ -54,6 +59,7 @@ pub enum Screen {
     Hibernation,
     AutoLock,
     Faults,
+    AddressSelection,
     KeycardEnroll,
     HopOnInfo,
     HopOnLearn,
@@ -76,6 +82,7 @@ impl Screen {
             Screen::Hibernation => 11,
             Screen::AutoLock => 12,
             Screen::Faults => 13,
+            Screen::AddressSelection => 15,
             Screen::KeycardEnroll => 18,
             Screen::HopOnInfo => 19,
             Screen::HopOnLearn => 20,
@@ -168,6 +175,8 @@ pub struct Service {
     bt_pin_auto_shown: bool,
     /// Whether `HopOnLearn` has seen `HopOnMode::Learning` so completion can auto-dismiss.
     hopon_learning_active: bool,
+    /// Handlebar-driven offline address search state machine.
+    address_search: AddressSearch,
 }
 
 impl Default for Service {
@@ -216,7 +225,20 @@ impl Service {
             state_overlay_return: None,
             bt_pin_auto_shown: false,
             hopon_learning_active: false,
+            address_search: AddressSearch::new(None),
         }
+    }
+
+    pub fn set_geocoder(&mut self, geocoder: Option<Arc<Geocoder>>) {
+        self.address_search.set_geocoder(geocoder);
+    }
+
+    pub fn address_view(&self) -> AddressView {
+        let gps = match (self.cluster.gps_lat, self.cluster.gps_lon) {
+            (Some(lat), Some(lon)) if self.gps_recent_fix() => Some(LatLng::new(lat, lon)),
+            _ => None,
+        };
+        self.address_search.view(gps)
     }
 
     pub fn phase(&self) -> Phase {
@@ -906,6 +928,9 @@ impl Service {
                             self.about_scroll_px + 140
                         };
                         note!(self, format!("about:scroll={}", self.about_scroll_px));
+                    } else if self.screen == Screen::AddressSelection {
+                        self.address_search.on_left_tap();
+                        note!(self, "addr:next");
                     } else if self.screen == Screen::SystemInfo {
                         self.menu.cycle_page_index(4);
                         note!(self, format!("sysinfo:page={}", self.menu.page_index()));
@@ -928,6 +953,12 @@ impl Service {
                             self.menu_from
                         };
                         note!(self, "menu:back");
+                    } else if self.screen == Screen::AddressSelection {
+                        if matches!(self.address_search.on_left_long_tap(), AddressAction::Close) {
+                            self.dismiss_page();
+                        } else {
+                            note!(self, "addr:back");
+                        }
                     } else if self.screen == Screen::KeycardEnroll {
                         if self.keycard_enrolling {
                             let _ = bus.queue_send(Q_KEYCARD, b"learn:stop");
@@ -946,6 +977,14 @@ impl Service {
                 ("brake:right", Gesture::Tap) => {
                     if self.menu.open() {
                         self.menu_select(bus, dev)?;
+                    } else if self.screen == Screen::AddressSelection {
+                        match self.address_search.on_right_tap() {
+                            AddressAction::None => note!(self, "addr:select"),
+                            AddressAction::Close => self.dismiss_page(),
+                            AddressAction::StartNavigation { lat, lon, label } => {
+                                self.start_navigation(bus, lat, lon, &label);
+                            }
+                        }
                     } else if self.screen == Screen::KeycardEnroll {
                         if self.keycard_enrolling {
                             let _ = bus.queue_send(Q_KEYCARD, b"learn:stop");
@@ -1013,6 +1052,8 @@ impl Service {
                 self.screen = s;
                 if s == Screen::About {
                     self.about_scroll_px = 0;
+                } else if s == Screen::AddressSelection {
+                    self.address_search.reset();
                 } else if s == Screen::HopOnLearn {
                     self.hop_on_learn(bus, dev)?;
                 }
@@ -1108,6 +1149,25 @@ impl Service {
             &[(ALARM_ENABLED.to_string(), Val::Text(val.into()))],
         );
         note!(self, format!("settings:{ALARM_ENABLED}={val}"));
+    }
+
+    fn start_navigation(&mut self, bus: &mut Client, lat: f64, lon: f64, label: &str) {
+        let payload = serde_json::json!({
+            "lat": lat,
+            "lon": lon,
+            "label": label,
+        })
+        .to_string();
+        let _ = bus.rpc_call("navigation.destination.set", payload.as_bytes(), 1_000);
+        self.cluster.nav_active = true;
+        self.cluster.nav_dest_lat = Some(lat);
+        self.cluster.nav_dest_lon = Some(lon);
+        self.cluster.nav_dest_address = Some(label.to_string());
+        self.route_overview = false;
+        let ctx = self.menu_ctx();
+        self.menu.close(ctx);
+        self.screen = Screen::Map;
+        note!(self, format!("nav:start={label}"));
     }
 
     fn stop_navigation(&mut self, bus: &mut Client) {
