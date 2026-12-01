@@ -54,6 +54,11 @@ require scootie-slot-payload.inc
 
 IMAGE_INSTALL:append = " libubootenv-bin"
 
+# `fastboot` client (`/usr/bin/fastboot`, from meta-oe's `android-tools` split
+# into `android-tools-fastboot`) so the MDB can act as the USB trampoline host
+# flashing sparse images to the DBC in U-Boot Fastboot mode.
+IMAGE_INSTALL:append = " android-tools-fastboot"
+
 # `wireguard-tools` for `scootie-link`'s netcfg: brings imported
 # `/data/wireguard/*.conf` profiles up with `wg-quick`/`ip`.
 # and `wg` on PATH; the recipes live in meta-networking, which is already a layer.

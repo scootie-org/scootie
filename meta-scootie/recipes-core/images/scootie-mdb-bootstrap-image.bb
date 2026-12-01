@@ -29,7 +29,7 @@ IMAGE_FEATURES = " \
 # libdbus or Slint/GL/seat/xkb/input dependencies). Normal images are unchanged:
 # they install `scootie-applets` with the board preset.
 IMAGE_INSTALL = "packagegroup-scootie-base"
-IMAGE_INSTALL:append = " libubootenv-bin bmap-writer zstd"
+IMAGE_INSTALL:append = " libubootenv-bin bmap-writer zstd android-tools-fastboot"
 IMAGE_INSTALL:append = " scootie-applets-bootstrap"
 # Required on MDB so the nRF52 2-minute boot-up watchdog does not power-cycle
 # the board mid-install (BLE-02).
