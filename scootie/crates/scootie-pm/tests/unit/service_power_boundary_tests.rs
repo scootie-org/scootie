@@ -25,10 +25,11 @@ impl Bus {
         std::thread::spawn(move || {
             let _ = broker::serve(Arc::new(broker), listener);
         });
-        Self {
-            _root: root,
-            client: Client::connect(&path).unwrap(),
-        }
+        let mut client = Client::connect(&path).unwrap();
+        // `Bus::safe()` writes settings (`fsync` on settings.toml); give CI
+        // runners headroom under parallel test I/O contention.
+        client.set_io_timeout(Duration::from_secs(3));
+        Self { _root: root, client }
     }
     fn state(&mut self, key: StateKey, values: &[(&str, &str)]) {
         self.client

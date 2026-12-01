@@ -200,7 +200,7 @@ jobs:
 
       - name: Run Rust workspace tests
         run: |
-          cargo test --workspace --locked --no-fail-fast --manifest-path scootie/Cargo.toml
+          cargo test --workspace --locked --no-fail-fast --manifest-path scootie/Cargo.toml -- --test-threads=2
 
       - name: Run scootie-harness oracle-free scenarios
         run: |
