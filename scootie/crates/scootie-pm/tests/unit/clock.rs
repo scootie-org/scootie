@@ -179,6 +179,7 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 #[test]
 fn tracking_probe_handles_success_failure_and_timeout() {
+    let _guard = crate::TEST_SCRIPT_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("tempdir");
     let ok = script(
         dir.path(),

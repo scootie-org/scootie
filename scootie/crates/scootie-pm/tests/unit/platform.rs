@@ -85,6 +85,7 @@ fn missing_suspend_state_is_reported_not_swallowed() {
 
 #[test]
 fn poweroff_and_reboot_run_the_s6_command_under_the_sysroot() {
+    let _guard = crate::TEST_SCRIPT_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = fake_root();
     let sbin = under(root.path(), "/sbin");
     fs::create_dir_all(&sbin).expect("sbin");
@@ -119,6 +120,7 @@ fn power_script(root: &Path, name: &str, body: &str) {
 
 #[test]
 fn nonzero_power_request_status_is_an_error_for_both_commands() {
+    let _guard = crate::TEST_SCRIPT_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (name, cmd) in [
         ("poweroff", PowerCmd::PowerOff),
         ("reboot", PowerCmd::Reboot),
@@ -133,6 +135,7 @@ fn nonzero_power_request_status_is_an_error_for_both_commands() {
 
 #[test]
 fn hung_power_request_times_out_and_reaps_its_child() {
+    let _guard = crate::TEST_SCRIPT_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = fake_root();
     let pidfile = root.path().join("request.pid");
     // `exec` replaces the script; the timeout must kill/reap the actual

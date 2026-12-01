@@ -148,7 +148,14 @@ jobs:
       - name: Install host test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config e2fsprogs
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            pkg-config \
+            e2fsprogs \
+            s6 \
+            zchunk
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -174,6 +181,7 @@ jobs:
           python3 ./tools/test-build-version.py -v
           python3 ./tools/test-mkfs-slot.py -v
           python3 ./tools/test-update-release-index.py -v
+          python3 ./meta-scootie/recipes-support/chrony/tests/test_chrony_conf.py -v
           python3 ./meta-scootie/recipes-support/swupdate/test-swupdate-config.py -v
 
   build-images:

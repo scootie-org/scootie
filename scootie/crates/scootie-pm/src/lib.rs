@@ -25,6 +25,12 @@ pub mod service;
 pub use clock::ClockSources;
 pub use service::{Service, ServiceConfig};
 
+/// Serializes temp-script write + exec across parallel unit test threads so
+/// one thread's `fork()` cannot briefly inherit another thread's writable
+/// script FD and trigger `ETXTBSY` (`os error 26`) on Linux.
+#[cfg(test)]
+pub(crate) static TEST_SCRIPT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // ---------------------------------------------------------------------------
 // Applet entry point
 //
