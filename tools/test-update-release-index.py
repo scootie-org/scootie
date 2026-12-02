@@ -17,8 +17,10 @@ def make_assets(directory: Path, tag: str) -> dict[str, str]:
     files = {
         f"scootie-dbc-{tag}.swu": b"dbc-swu-" + tag.encode(),
         f"scootie-dbc-{tag}.img.zck": b"dbc-zck-" + tag.encode(),
+        f"scootie-dbc-{tag}.sdimg.sparse": b"dbc-sparse-" + tag.encode(),
         f"scootie-mdb-{tag}.swu": b"mdb-swu-" + tag.encode(),
         f"scootie-mdb-{tag}.img.zck": b"mdb-zck-" + tag.encode(),
+        f"scootie-mdb-{tag}.sdimg.sparse": b"mdb-sparse-" + tag.encode(),
         f"scootie-mdb-{tag}.sdimg.zst": b"mdb-sdimg-" + tag.encode(),
     }
     for name, body in files.items():
@@ -96,7 +98,10 @@ class UpdateReleaseIndexTests(unittest.TestCase):
 
         assets_by_name = {a["name"]: a for a in latest["testing"]["assets"]}
         swu_name = "scootie-mdb-testing-20261201T110000.swu"
+        sparse_name = "scootie-mdb-testing-20261201T110000.sdimg.sparse"
         self.assertIn(swu_name, assets_by_name)
+        self.assertIn(sparse_name, assets_by_name)
+        self.assertEqual(assets_by_name[sparse_name]["sha256"], tsums[sparse_name])
         self.assertNotIn("scootie-mdb-testing-20261201T110000.sdimg.zst", assets_by_name)
         self.assertEqual(
             assets_by_name[swu_name]["url"],

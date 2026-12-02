@@ -21,7 +21,7 @@ from pathlib import Path
 import sys
 
 CHANNELS = ("stable", "testing", "nightly")
-INDEXED_SUFFIXES = (".swu", ".img.zck")
+INDEXED_SUFFIXES = (".swu", ".img.zck", ".sdimg.sparse")
 
 
 def die(msg: str) -> None:
