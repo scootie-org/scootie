@@ -319,6 +319,12 @@ impl CommandRunner for SystemRunner {
     ) -> Result<(), String> {
         let mut cmd = Command::new(program);
         cmd.args(args);
+        // Supply an explicit empty password to Dropbear's dbclient so it never
+        // falls back to getpass() on stdin (which under s6 has no /dev/tty and
+        // would eat leading bytes of the piped bundle file, truncating the upload).
+        if std::env::var_os("DROPBEAR_PASSWORD").is_none() {
+            cmd.env("DROPBEAR_PASSWORD", "");
+        }
         match stdin_file {
             Some(path) => {
                 let file = File::open(path)

@@ -1046,3 +1046,39 @@ fn cdn_delta_logs_the_estimate_before_and_the_actual_after() {
     assert_eq!(stats.total, plan.total, "the plan total, not the file size");
     assert!(plan.total < std::fs::metadata(&zck_path).unwrap().len());
 }
+
+#[test]
+fn serve_and_install_resets_exhausted_range_cache_instead_of_bricking_ota() {
+    let data = payload(64 * 1024);
+    let cdn = fixture(data.clone(), Mode::Ranges);
+    let root = scratch("reset-budget");
+
+    // Exhaust all MAX_FETCH_ATTEMPTS with failing installs.
+    for _ in 0..scootie_update::range::cache::MAX_FETCH_ATTEMPTS {
+        let mut req = DeltaInstall::new(Component::Mdb, cdn.url("/x.zck"), &root);
+        req.bind = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        req.budget = Budget::unlimited();
+        let err = backends::serve_and_install(req, &mut |_| {
+            Err(scootie_update::device::DeviceError::InstallFailed(
+                "simulated transient failure".into(),
+            ))
+        })
+        .expect_err("simulated failure");
+        assert_eq!(err.trigger, Some(backends::Trigger::NonTransportDeltaFailure));
+    }
+
+    // The next attempt must clear the exhausted cache and succeed cleanly
+    // without requiring SSH intervention.
+    let bind = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let mut req = DeltaInstall::new(Component::Mdb, cdn.url("/x.zck"), &root);
+    req.bind = bind;
+    req.budget = Budget::unlimited();
+    let stats = backends::serve_and_install(req, &mut |_| {
+        let (status, body) = http_get(bind, "0-4095");
+        assert_eq!(status, 206);
+        assert_eq!(body, &data[..4096]);
+        Ok(())
+    })
+    .expect("exhausted cache should auto-clear and allow install");
+    assert_eq!(stats.fetched, 4096);
+}

@@ -74,14 +74,18 @@ impl Put {
     }
 
     fn ssh_with_stdin(&self, tools: &Tools, remote: &str, stdin: Stdio) -> bool {
-        match Command::new(tools.resolve("ssh"))
-            .args(SSH_FLAGS)
+        let mut cmd = Command::new(tools.resolve("ssh"));
+        cmd.args(SSH_FLAGS)
             .arg(&self.host)
             .arg(remote)
             .stdin(stdin)
-            .stdout(Stdio::null())
-            .status()
-        {
+            .stdout(Stdio::null());
+        // Supply an explicit empty password to Dropbear's dbclient so it never
+        // falls back to getpass() on stdin when run without a TTY under s6.
+        if std::env::var_os("DROPBEAR_PASSWORD").is_none() {
+            cmd.env("DROPBEAR_PASSWORD", "");
+        }
+        match cmd.status() {
             Ok(s) => s.success(),
             Err(e) => {
                 log::error!("cannot launch SSH file transfer: {e}");

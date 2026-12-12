@@ -455,3 +455,21 @@ fn ssh_transfer_rejects_unsafe_remote_paths() {
         assert!(runner.calls.is_empty(), "must reject before running ssh");
     }
 }
+
+#[test]
+fn system_runner_supplies_empty_dropbear_password_env() {
+    use scootie_bluetooth::ota::dbc_handoff::SystemRunner;
+    let mut runner = SystemRunner;
+    // Dropbear dbclient checks getenv("DROPBEAR_PASSWORD") != NULL; verify
+    // SystemRunner defines it (even empty) so dbclient never calls getpass()
+    // against a piped bundle on stdin.
+    let res = runner.run(
+        "/bin/sh",
+        &[
+            "-c".to_owned(),
+            "[ \"${DROPBEAR_PASSWORD+set}\" = set ]".to_owned(),
+        ],
+        None,
+    );
+    assert!(res.is_ok(), "DROPBEAR_PASSWORD must be set: {res:?}");
+}

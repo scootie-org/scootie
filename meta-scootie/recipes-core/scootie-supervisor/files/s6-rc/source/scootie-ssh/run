@@ -42,4 +42,4 @@ set -e
 /usr/bin/mkdir -p /data/dropbear
 [ -s /data/dropbear/dropbear_ed25519_host_key ] \
     || /usr/sbin/dropbearkey -t ed25519 -f /data/dropbear/dropbear_ed25519_host_key
-exec /usr/sbin/dropbear -F -E -r /data/dropbear/dropbear_ed25519_host_key
+exec /usr/sbin/dropbear -F -E -B -r /data/dropbear/dropbear_ed25519_host_key

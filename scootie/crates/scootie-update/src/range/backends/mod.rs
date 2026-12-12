@@ -379,15 +379,29 @@ fn serve(
         Ok(cache) => cache,
         Err(e) => return Err(DeltaFailure::failed(format!("range cache: {e}"))),
     };
+    match cache.begin_attempt() {
+        Ok(_) => {}
+        Err(crate::range::cache::CacheError::BudgetExhausted { attempts }) => {
+            // There is no full-image fallback and an end user must never need
+            // SSH to recover from failed OTA attempts. Clear the range cache
+            // (dropping any stale/corrupt blocks and resetting the counter)
+            // and continue cleanly instead of locking out future installs.
+            log::warn!(
+                "OTA {} range cache exceeded retry budget ({attempts} attempts); clearing cache and starting fresh",
+                request.component.wire()
+            );
+            if let Err(e) = cache.clear() {
+                return Err(DeltaFailure::failed(format!("range cache clear: {e}")));
+            }
+            if let Err(e) = cache.begin_attempt() {
+                return Err(DeltaFailure::failed(format!("range cache: {e}")));
+            }
+        }
+        Err(e) => return Err(DeltaFailure::failed(format!("range cache: {e}"))),
+    }
     let estimate = plan
         .as_ref()
         .map(|plan| plan.estimate_with_source(&cache, source_digests.as_ref()));
-    if let Err(e) = cache.begin_attempt() {
-        return Err(DeltaFailure::refused(
-            Trigger::RetryBudgetExhausted,
-            e.to_string(),
-        ));
-    }
     drop(cache);
     match &estimate {
         Some(estimate) => log::info!(
