@@ -7,7 +7,7 @@
 // 5 about, 6 system-info, 8 map, plus the state-driven surfaces
 // 9 maintenance, 10 version, 11 hibernation, 12 auto-lock, 13 faults,
 // 15 address-selection, 18 keycard-enroll, 19 hop-on-info, 20 hop-on-learn,
-// 24 bluetooth-pin, 28 onboarding (and 27 capture design-state).
+// 24 bluetooth-pin, 28 onboarding.
 
 // Bundled dashboard typefaces, embedded so rendering does not depend on system
 // font installation.
@@ -33,7 +33,7 @@ import {
 import {
     FaultsScreen, AddressSelectionScreen, KeycardEnrollScreen,
     HopOnInfoScreen, HopOnLearnOverlay, BluetoothPinOverlay,
-} from "screens4.slint";
+} from "secondary_screens.slint";
 
 // Re-exported so the globals are part of the compiled API and reachable from
 // Rust (`ui.global::<Theme>()`, `ui.global::<Cluster>()`).
@@ -46,7 +46,7 @@ export { SystemInfo } from "system_info.slint";
 export { ShortcutMenu } from "shortcut_menu.slint";
 export { Map } from "map.slint";
 export { Maintenance, VersionInfo, AutoLock, Hibernation, MessageOverlay } from "overlays.slint";
-export { S4, AddressItem } from "screens4.slint";
+export { SecondaryScreens, AddressItem } from "secondary_screens.slint";
 
 export component Dashboard inherits Window {
     title: "Scootie dashboard";
@@ -68,8 +68,7 @@ export component Dashboard inherits Window {
     in property <bool> shortcut-visible: false;
 
     // The attention/notification dock: one card at the top of the cluster
-    // screen, exposed here so both live notices and offscreen captures can
-    // render each severity level.
+    // screen, displaying live notices by severity level.
     in property <bool> notification-visible: false;
     in property <string> notification-title: "";
     in property <string> notification-body: "";
@@ -80,10 +79,10 @@ export component Dashboard inherits Window {
     // (`Theme`/`Cluster` singletons): the theme comes from `dashboard.theme`,
     // the cluster fields from the bus (see `service.rs`).
 
-    // The same designer dial is used by the live app and capture harness.
+    // The live cluster dial.
     DesignCluster {
         shared-chrome: true;
-        visible: root.screen == 1 || root.screen == 27 || (root.screen == 2 && Menu.background-screen != 8);
+        visible: root.screen == 1 || (root.screen == 2 && Menu.background-screen != 8);
     }
 
     LockScreen { visible: root.screen == 3; }
@@ -104,7 +103,7 @@ export component Dashboard inherits Window {
     }
 
     // State-driven overlays and the maintenance screen. In the app they appear
-    // from vehicle state, not navigation; each has a screen id for direct capture.
+    // from vehicle state, not navigation.
     MaintenanceScreen { visible: root.screen == 9; }
     VersionOverlay { visible: root.screen == 10; }
     HibernationOverlay { visible: root.screen == 11; }
@@ -130,7 +129,7 @@ export component Dashboard inherits Window {
     // One instance changes geometry between main views. Its visibility is
     // immediate so a lock, shutdown or maintenance screen always takes over.
     DesignChrome {
-        visible: root.screen == 1 || root.screen == 2 || root.screen == 8 || root.screen == 27;
+        visible: root.screen == 1 || root.screen == 2 || root.screen == 8;
         mode: root.screen == 2 ? 2 : root.screen == 8 ? 1 : 0;
         menu-root: Menu.parent-title == "";
         menu-index: Menu.selected;

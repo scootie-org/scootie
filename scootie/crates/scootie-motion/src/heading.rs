@@ -1,7 +1,8 @@
 //! Magnetometer calibration, tilt-compensated heading, and heading EMAs.
 //!
 //! Pure arithmetic on the calibrated µT vector, so a unit test pins the heading
-//! a scenario asserts — the raw i²c framing is the H3 seam.
+//! a scenario asserts — the raw i²c framing stays behind the [`crate::device::Imu`]
+//! hardware boundary.
 
 use crate::consts::{
     AXIS_ORDER, AXIS_SIGN, BASE_ACCURACY_DEG, HARD_IRON_OFFSET, HEADING_EMA_FAST, HEADING_EMA_MED,

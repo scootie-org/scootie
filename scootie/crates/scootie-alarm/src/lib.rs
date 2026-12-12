@@ -36,7 +36,7 @@ pub use service::{is_hibernating_imminent, Service, ServiceConfig};
 // watched-hash diff, the command queue and every timer — runs in the main loop,
 // so the horn pattern keeps its cadence while no bus message is in flight.
 
-use crate::bus::LiveBus;
+use crate::bus::live_bus_builder;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
@@ -103,7 +103,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     });
 
     let path = std::path::PathBuf::from(&socket);
-    let mut bus = match LiveBus::connect_with_wake(&path, mirror_wake) {
+    let mut bus = match live_bus_builder().wake(mirror_wake).connect(&path) {
         Ok(b) => b,
         Err(e) => {
             log::error!("scootie-alarm: cannot connect to {socket}: {e}");

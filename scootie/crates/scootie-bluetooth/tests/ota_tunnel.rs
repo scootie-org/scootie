@@ -751,3 +751,232 @@ fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_ser
         );
     }
 }
+
+#[test]
+fn tunnel_timeout_and_reconnect_release_inhibitors_range_session_and_deferred_waits() {
+    use scootie_bluetooth::ble_cbor::{self, Value};
+    use scootie_bluetooth::mux::SILENCE_TIMEOUT_MS;
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("tunnel-timeout-cleanup");
+    hello_owner(&mut svc, &mut bus.client, &mut link);
+
+    // 1. Open an OTA range session and OTA transfer so `ble-ota` inhibitor and
+    //    `ota.range-session:mdb` are armed.
+    let range_open = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_OPEN,
+        11,
+        ble_cbor::map([
+            ("tag", Value::Text("v9.9.9".into())),
+            ("size", Value::U64(1 << 20)),
+            ("sha256", Value::Bytes(vec![0x22; 32])),
+        ]),
+    );
+    assert_eq!(range_open.bool_field("o"), Some(true), "{range_open:?}");
+
+    let ota_start = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_START,
+        12,
+        ble_cbor::map([
+            ("component", Value::Text("mdb".into())),
+            ("bundle_id", Value::Text("scootie-mdb-v9.9.9.swu".into())),
+            ("size", Value::U64(4096)),
+            ("sha256", Value::Bytes(vec![0x33; 32])),
+        ]),
+    );
+    assert_eq!(ota_start.bool_field("o"), Some(true), "{ota_start:?}");
+    assert!(
+        bus.client.set_has("power:inhibits", "ble-ota").unwrap(),
+        "ble-ota inhibitor must be active during OTA receive"
+    );
+    let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota_hash.get("range-session:mdb"),
+        Some(&Val::Text("open".into()))
+    );
+
+    // 2. Open a bulk file upload so `ble-files` inhibitor is also armed.
+    let file_open = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_FILES_OPEN_WRITE,
+        13,
+        ble_cbor::map([
+            ("root", Value::Text("inbox".into())),
+            ("path", Value::Text("partial.bin".into())),
+            ("size", Value::U64(1024)),
+            ("sha256", Value::Bytes(vec![0x11; 32])),
+            ("intent", Value::Text("create".into())),
+        ]),
+    );
+    assert_eq!(file_open.bool_field("o"), Some(true), "{file_open:?}");
+    let t1 = svc.now_ms() + 50;
+    svc.advance_to(t1, &mut bus.client, &mut link);
+    assert!(
+        bus.client.set_has("power:inhibits", "ble-files").unwrap(),
+        "ble-files inhibitor must be active during open bulk session"
+    );
+
+    // 3. Arm both deferred waits: `dbc_wait` (on-wait) and `keycard_wait` (keycard.add).
+    for (req_id, method, p) in [
+        (
+            40u32,
+            M_SYSTEM_DBC_POWER,
+            ble_cbor::map([("action", Value::Text("on-wait".into()))]),
+        ),
+        (
+            41u32,
+            M_KEYCARD_ADD,
+            ble_cbor::map([("uid", Value::Text("04aabbcc".into()))]),
+        ),
+    ] {
+        let req = ble_cbor::map([
+            ("m", Value::U64(method as u64)),
+            ("i", Value::U64(req_id as u64)),
+            ("p", p),
+        ]);
+        send_message(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            CH_CTRL,
+            &ble_cbor::encode(&req),
+        );
+        svc.pump(&mut bus.client, &mut link).unwrap();
+        peer_ack(&mut svc, &mut bus.client, &mut link);
+    }
+    assert_eq!(
+        bus.client
+            .queue_receive_tagged("scooter:hardware", 500)
+            .unwrap()
+            .map(|(_, payload)| payload)
+            .as_deref(),
+        Some(b"dashboard:on".as_slice())
+    );
+    assert_eq!(
+        bus.client.queue_receive(Q_KEYCARD, 500).unwrap().as_deref(),
+        Some(b"add:04aabbcc".as_slice())
+    );
+
+    // 4. Advance past SILENCE_TIMEOUT_MS with no inbound peer traffic -> tunnel timeout.
+    let after_timeout = svc.now_ms() + SILENCE_TIMEOUT_MS + 100;
+    svc.advance_to(after_timeout, &mut bus.client, &mut link);
+
+    assert!(
+        !svc.session().hello_received,
+        "tunnel silence timeout must reset the session"
+    );
+    assert!(
+        !bus.client.set_has("power:inhibits", "ble-files").unwrap(),
+        "tunnel timeout must release ble-files inhibitor"
+    );
+    assert!(
+        !bus.client.set_has("power:inhibits", "ble-ota").unwrap(),
+        "tunnel timeout must release ble-ota inhibitor"
+    );
+    let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota_hash.get("range-session:mdb"),
+        Some(&Val::Text(String::new())),
+        "tunnel timeout must tear down ota.range-session:mdb"
+    );
+
+    // 5. Reconnect a fresh owner session and confirm neither `dbc_wait` nor
+    //    `keycard_wait` leaked from the timed-out session.
+    link.frames.clear();
+    link.next_msg.clear();
+    link.acked.clear();
+    link.parts.clear();
+    link.last_idx.clear();
+    hello_owner(&mut svc, &mut bus.client, &mut link);
+
+    // Completing the old dashboard/keycard state transitions must not emit stale replies 40/41.
+    bus.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("dashboard:power".to_string(), Val::Text("on".into()))],
+        )
+        .unwrap();
+    bus.client
+        .state_push(
+            StateKey::Dashboard,
+            &[("ready".to_string(), Val::Text("true".into()))],
+        )
+        .unwrap();
+    bus.client
+        .state_push(
+            StateKey::Keycard,
+            &[("command-result".to_string(), Val::Text("ok".into()))],
+        )
+        .unwrap();
+    svc.advance_to(svc.now_ms() + 500, &mut bus.client, &mut link);
+    let replies = ctrl_responses(&link);
+    assert!(
+        !replies
+            .iter()
+            .any(|v| matches!(v.u64_field("i"), Some(40 | 41))),
+        "stale deferred responses 40/41 must not fire after tunnel timeout: {replies:?}"
+    );
+
+    // A new keycard.add must be accepted (not rejected with E_UNAVAILABLE from a leaked keycard_wait).
+    let req = ble_cbor::map([
+        ("m", Value::U64(M_KEYCARD_ADD as u64)),
+        ("i", Value::U64(50)),
+        (
+            "p",
+            ble_cbor::map([("uid", Value::Text("04ddeeff".into()))]),
+        ),
+    ]);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_CTRL,
+        &ble_cbor::encode(&req),
+    );
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    assert_eq!(
+        bus.client.queue_receive(Q_KEYCARD, 500).unwrap().as_deref(),
+        Some(b"add:04ddeeff".as_slice()),
+        "keycard_wait must have been cleared by tunnel timeout"
+    );
+
+    // 6. LINK_EV_CONNECTED without a prior DISCONNECTED also cleans up stale inhibitors/waits.
+    let file_open2 = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_FILES_OPEN_WRITE,
+        51,
+        ble_cbor::map([
+            ("root", Value::Text("inbox".into())),
+            ("path", Value::Text("partial2.bin".into())),
+            ("size", Value::U64(512)),
+            ("sha256", Value::Bytes(vec![0x44; 32])),
+            ("intent", Value::Text("create".into())),
+        ]),
+    );
+    assert_eq!(file_open2.bool_field("o"), Some(true), "{file_open2:?}");
+    svc.advance_to(svc.now_ms() + 50, &mut bus.client, &mut link);
+    assert!(bus.client.set_has("power:inhibits", "ble-files").unwrap());
+
+    link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
+    assert!(
+        !bus.client.set_has("power:inhibits", "ble-files").unwrap(),
+        "LINK_EV_CONNECTED must release stale ble-files inhibitor"
+    );
+}

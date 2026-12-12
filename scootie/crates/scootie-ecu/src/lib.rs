@@ -59,6 +59,7 @@ pub mod odometer;
 pub mod service;
 pub mod watchdog;
 
+pub use bus::Bus;
 pub use can::{CanDevice, Frame, LinkCounters, LinkEvent, LinkLevel, LinkSample, LinkState};
 pub use decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
 pub use faults::{Diagnostics, Fault, FaultCfg};
@@ -90,7 +91,10 @@ pub use watchdog::{CommLostWatcher, WatchdogEvent};
 // ACK/bus-off, controller cold start and the suspend path stay board-only.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use scootie_bus::{DisconnectPolicy, MirroredClient};
 
 use crate::backend::reconnect::{ReconnectingCanDevice, SocketCanTransport};
 use crate::odometer::DEFAULT_ODOMETER_FILE;
@@ -226,7 +230,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         gear_ratios,
     };
     let mut service = Service::new(cfg, Box::new(FileStore::new(odometer_file)));
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut bus = match MirroredClient::builder(crate::bus::mirror_spec())
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .stop(Arc::clone(&stop))
+        .connect(&socket)
+    {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
@@ -241,7 +250,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         move || start.elapsed().as_millis() as u64
     });
 
-    bus.set_io_timeout(Duration::from_millis(10));
+    bus.client_mut().set_io_timeout(Duration::from_millis(10));
     service.use_realtime_motion_clock();
     let start = Instant::now();
     service.start(&mut bus, &mut dev, 0);
@@ -254,6 +263,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("shutting down ECU service");
             service.stop(&mut bus, &mut dev);
+            bus.stop();
             break;
         }
         let now = start.elapsed().as_millis() as u64;

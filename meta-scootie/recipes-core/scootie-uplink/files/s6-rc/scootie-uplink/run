@@ -14,10 +14,10 @@
 # Missing or unreadable: the service still starts and reports
 # `internet:unu-cloud=disconnected` until the file is provisioned.
 #
-# H3 CA probe: `ws::WsCloud` validates with the compiled webpki CA roots (the
-# image's ca-certificates package is not consulted). A public-CA `wss://`
-# endpoint works out of the box; a private CA needs a trust-store hook, which is
-# the remaining H3 item. Probe on target with:
+# On-target CA probe: `ws::WsCloud` validates with the compiled webpki CA roots
+# (the image's ca-certificates package is not consulted). A public-CA `wss://`
+# endpoint works out of the box; a private CA needs a trust-store hook, which
+# remains to be verified on target hardware. Probe on target with:
 #   openssl s_client -connect <host>:443 -servername <host> -CAfile \
 #     /etc/ssl/certs/ca-certificates.crt </dev/null
 foreground { mkdir -p /run/scootie /run/log/scootie-uplink }

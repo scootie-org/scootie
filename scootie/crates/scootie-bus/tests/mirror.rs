@@ -12,7 +12,7 @@ use scootie_bus::broker::{self, Broker, Val};
 use scootie_bus::client::Client;
 use scootie_bus::settings::Schema;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::StateMirror;
+use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror, WakePipe};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -286,5 +286,296 @@ fn mirror_reseeds_cleanly_after_broker_restart() {
     mirror.stop();
     let _ = broker2.kill();
     let _ = broker2.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mirrored_client_disconnect_policies_fail_closed_fallback_and_serve_cached() {
+    let dir = unique_dir("policies");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let mut peer = connect_retry(&socket);
+    peer.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("parked".into()))],
+    )
+    .unwrap();
+    peer.state_push(
+        StateKey::AuxBattery,
+        &[("voltage".into(), Val::Text("12500".into()))],
+    )
+    .unwrap();
+    peer.set_add("pm:inhibitors", "modem").unwrap();
+    peer.set_add("other:set", "x").unwrap();
+
+    let make_spec = || {
+        StateMirror::builder()
+            .state_all(StateKey::Vehicle)
+            .set("pm:inhibitors")
+            .build()
+    };
+
+    let mut fail_closed = MirroredClient::builder(make_spec())
+        .disconnect_policy(DisconnectPolicy::FailClosed)
+        .connect(&socket)
+        .unwrap();
+    let mut fallback = MirroredClient::builder(make_spec())
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .connect(&socket)
+        .unwrap();
+    let mut cached = MirroredClient::builder(make_spec())
+        .disconnect_policy(DisconnectPolicy::ServeCached)
+        .connect(&socket)
+        .unwrap();
+
+    // While connected, all three serve watched reads from the mirror.
+    for mc in [&mut fail_closed, &mut fallback, &mut cached] {
+        assert!(mc.is_mirror_connected());
+        assert!(mc.mirror().watches_state(StateKey::Vehicle));
+        assert!(!mc.mirror().watches_state(StateKey::AuxBattery));
+        assert!(mc.mirror().watches_set("pm:inhibitors"));
+        assert!(!mc.mirror().watches_set("other:set"));
+        assert_eq!(
+            mc.get_field(StateKey::Vehicle, "state").unwrap().as_deref(),
+            Some("parked")
+        );
+        assert_eq!(
+            mc.state_get(StateKey::Vehicle).unwrap().get("state"),
+            Some(&Val::Text("parked".into()))
+        );
+        assert!(mc.set_has("pm:inhibitors", "modem").unwrap());
+        assert_eq!(mc.set_all("pm:inhibitors").unwrap(), vec!["modem"]);
+        // Unwatched keys and sets go straight to the underlying client.
+        assert_eq!(
+            mc.get_field(StateKey::AuxBattery, "voltage")
+                .unwrap()
+                .as_deref(),
+            Some("12500")
+        );
+        assert!(mc.set_has("other:set", "x").unwrap());
+    }
+
+    // Disconnect all three mirrors while keeping their underlying Clients alive.
+    fail_closed.stop();
+    fallback.stop();
+    cached.stop();
+    assert!(!fail_closed.is_mirror_connected());
+    assert!(!fallback.is_mirror_connected());
+    assert!(!cached.is_mirror_connected());
+
+    // Mutate broker state while the mirrors are disconnected.
+    peer.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("driving".into()))],
+    )
+    .unwrap();
+    peer.set_add("pm:inhibitors", "ota").unwrap();
+
+    // 1. FailClosed rejects watched reads with BusError::Disconnected, while
+    //    state_get_fresh and unwatched reads still succeed.
+    assert!(matches!(
+        fail_closed.state_get(StateKey::Vehicle),
+        Err(BusError::Disconnected(_))
+    ));
+    assert!(matches!(
+        fail_closed.get_field(StateKey::Vehicle, "state"),
+        Err(BusError::Disconnected(_))
+    ));
+    assert!(matches!(
+        fail_closed.set_all("pm:inhibitors"),
+        Err(BusError::Disconnected(_))
+    ));
+    assert!(matches!(
+        fail_closed.set_has("pm:inhibitors", "modem"),
+        Err(BusError::Disconnected(_))
+    ));
+    assert_eq!(
+        fail_closed
+            .state_get_fresh(StateKey::Vehicle)
+            .unwrap()
+            .get("state"),
+        Some(&Val::Text("driving".into()))
+    );
+    assert_eq!(
+        fail_closed
+            .get_field(StateKey::AuxBattery, "voltage")
+            .unwrap()
+            .as_deref(),
+        Some("12500")
+    );
+
+    // 2. FallbackToClient falls back to direct broker RPCs and observes fresh state.
+    assert_eq!(
+        fallback.state_get(StateKey::Vehicle).unwrap().get("state"),
+        Some(&Val::Text("driving".into()))
+    );
+    assert_eq!(
+        fallback
+            .get_field(StateKey::Vehicle, "state")
+            .unwrap()
+            .as_deref(),
+        Some("driving")
+    );
+    assert!(fallback.set_has("pm:inhibitors", "ota").unwrap());
+    let mut fallback_members = fallback.set_all("pm:inhibitors").unwrap();
+    fallback_members.sort();
+    assert_eq!(fallback_members, vec!["modem", "ota"]);
+
+    // 3. ServeCached returns the pre-disconnect cached snapshot.
+    assert_eq!(
+        cached.state_get(StateKey::Vehicle).unwrap().get("state"),
+        Some(&Val::Text("parked".into()))
+    );
+    assert_eq!(
+        cached
+            .get_field(StateKey::Vehicle, "state")
+            .unwrap()
+            .as_deref(),
+        Some("parked")
+    );
+    assert!(cached.set_has("pm:inhibitors", "modem").unwrap());
+    assert!(!cached.set_has("pm:inhibitors", "ota").unwrap());
+    assert_eq!(cached.set_all("pm:inhibitors").unwrap(), vec!["modem"]);
+
+    // Verify from_parts works cleanly too.
+    let raw_client = connect_retry(&socket);
+    let stop = Arc::new(AtomicBool::new(false));
+    let shared_mirror = Arc::new(StateMirror::start(&socket, make_spec(), stop));
+    assert!(shared_mirror.wait_connected(Duration::from_secs(2)));
+    let mut assembled = MirroredClient::from_parts(
+        raw_client,
+        Arc::clone(&shared_mirror),
+        DisconnectPolicy::FailClosed,
+    );
+    assert_eq!(
+        assembled
+            .get_field(StateKey::Vehicle, "state")
+            .unwrap()
+            .as_deref(),
+        Some("driving")
+    );
+    assembled.stop();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mirrored_client_sync_own_writes_and_wake_pipe() {
+    let dir = unique_dir("sync-wake");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let wake_pipe = WakePipe::new().expect("create WakePipe");
+    let poll_readable = |fd: i32, timeout_ms: i32| -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    };
+
+    let spec = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .set("pm:inhibitors")
+        .build();
+    let mut mc = MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FailClosed)
+        .sync_own_writes(Duration::from_millis(500))
+        .wake(wake_pipe.wake_callback())
+        .connect(&socket)
+        .unwrap();
+
+    // Initial seed must have signaled the WakePipe.
+    assert!(
+        poll_readable(wake_pipe.raw_fd(), 100),
+        "WakePipe was not signaled on initial seed"
+    );
+    wake_pipe.drain();
+    assert!(
+        !poll_readable(wake_pipe.raw_fd(), 0),
+        "WakePipe remained readable after drain()"
+    );
+
+    // sync_own_writes guarantees our own state_push is immediately reflected in the mirror.
+    let changed = mc
+        .state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text("ready".into()))],
+        )
+        .unwrap();
+    assert_eq!(changed, vec!["state"]);
+    assert_eq!(
+        mc.get_field(StateKey::Vehicle, "state").unwrap().as_deref(),
+        Some("ready"),
+        "sync_own_writes did not wait for mirror update"
+    );
+    assert!(
+        poll_readable(wake_pipe.raw_fd(), 100),
+        "WakePipe was not signaled on state_push delta"
+    );
+    wake_pipe.drain();
+    assert!(!poll_readable(wake_pipe.raw_fd(), 0));
+
+    // A peer update also signals WakePipe promptly.
+    let mut peer = connect_retry(&socket);
+    peer.set_add("pm:inhibitors", "charging").unwrap();
+    assert!(
+        poll_readable(wake_pipe.raw_fd(), 500),
+        "WakePipe did not wake on peer set_add"
+    );
+    wake_pipe.drain();
+    assert!(mc.set_has("pm:inhibitors", "charging").unwrap());
+
+    // Drop MirroredClient before WakePipe so mirror thread exits while read_fd is open.
+    drop(mc);
+    drop(wake_pipe);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_mirror_stop_fd_exits_immediately_while_idle_or_backing_off() {
+    let dir = unique_dir("instant-stop");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    // 1. Idle connected mirror: stop() must wake poll(2) immediately via stop_fd
+    //    (nowhere near the old 100 ms IDLE_POLL_SLICE).
+    let stop = Arc::new(AtomicBool::new(false));
+    let mirror = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .start(&socket, stop);
+    assert!(mirror.wait_connected(Duration::from_secs(2)));
+    // Give the subscriber thread a moment to settle into wait_readable_or_stop.
+    thread::sleep(Duration::from_millis(15));
+    let started = Instant::now();
+    mirror.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "idle StateMirror::stop() took {elapsed:?} (expected instant eventfd wakeup)"
+    );
+
+    // 2. Reconnect-backoff mirror (missing socket): stop() must wake cvar immediately.
+    let missing = dir.join("does-not-exist.sock");
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let mirror2 = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .start(&missing, stop2);
+    // Let it fail connect once and enter reconnect backoff sleep.
+    thread::sleep(Duration::from_millis(20));
+    let started2 = Instant::now();
+    mirror2.stop();
+    let elapsed2 = started2.elapsed();
+    assert!(
+        elapsed2 < Duration::from_millis(50),
+        "backoff StateMirror::stop() took {elapsed2:?} (expected instant cvar wakeup)"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

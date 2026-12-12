@@ -47,7 +47,7 @@ export struct AddressItem {
     subtitle: string,
 }
 
-export global S4 {
+export global SecondaryScreens {
     // --- faults -----------------------------------------------------------
     in property <string> faults-count-text: "0 active";
     in property <string> faults-empty-text: "No active faults";
@@ -94,7 +94,7 @@ export component FaultsScreen inherits Rectangle {
     height: 480px;
     background: T.background;
 
-    private property <bool> has-faults: S4.faults-items.length > 0;
+    private property <bool> has-faults: SecondaryScreens.faults-items.length > 0;
 
     // Header: eyebrow + title left, semantic status pill right.
     Rectangle {
@@ -131,7 +131,7 @@ export component FaultsScreen inherits Rectangle {
         StatusPill {
             x: parent.width - 20px - self.width;
             y: 17px;
-            label: root.has-faults ? S4.faults-count-text : "ALL SYSTEMS NORMAL";
+            label: root.has-faults ? SecondaryScreens.faults-count-text : "ALL SYSTEMS NORMAL";
             tone: root.has-faults ? "warn" : "ok";
         }
 
@@ -201,7 +201,7 @@ export component FaultsScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.faults-empty-text;
+                text: SecondaryScreens.faults-empty-text;
                 font-size: 14px;
                 color: T.text-secondary;
             }
@@ -225,7 +225,7 @@ export component FaultsScreen inherits Rectangle {
             spacing: 8px;
             alignment: start;
 
-            for item[i] in S4.faults-items: DesignCard {
+            for item[i] in SecondaryScreens.faults-items: DesignCard {
                 width: parent.width;
                 height: 54px;
                 border-radius: 12px;
@@ -325,15 +325,15 @@ export component AddressSelectionScreen inherits Rectangle {
     height: 480px;
     background: T.background;
 
-    private property <int> char-count: max(1, S4.addr-chars.length);
-    private property <int> list-count: S4.addr-items.length;
-    private property <int> list-first: clamp(S4.addr-list-index - 1, 0, max(0, list-count - 4));
+    private property <int> char-count: max(1, SecondaryScreens.addr-chars.length);
+    private property <int> list-count: SecondaryScreens.addr-items.length;
+    private property <int> list-first: clamp(SecondaryScreens.addr-list-index - 1, 0, max(0, list-count - 4));
 
     TopBar { x: 0px; y: 0px; width: parent.width; }
 
     // --- unavailable state (no .scootiemap installed) ----------------------
     DesignCard {
-        visible: S4.addr-mode == "unavailable";
+        visible: SecondaryScreens.addr-mode == "unavailable";
         x: 34px;
         y: 112px;
         width: parent.width - 68px;
@@ -363,7 +363,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-title;
+                text: SecondaryScreens.addr-title;
                 font-family: "Roboto Light";
                 font-size: 24px;
                 font-weight: 300;
@@ -374,7 +374,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 wrap: word-wrap;
-                text: S4.addr-error;
+                text: SecondaryScreens.addr-error;
                 font-size: 15px;
                 color: T.danger;
             }
@@ -383,7 +383,7 @@ export component AddressSelectionScreen inherits Rectangle {
 
     // --- character / digit carousel entry ----------------------------------
     DesignCard {
-        visible: S4.addr-mode == "chars";
+        visible: SecondaryScreens.addr-mode == "chars";
         x: 30px;
         y: 74px;
         width: parent.width - 60px;
@@ -398,7 +398,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-eyebrow;
+                text: SecondaryScreens.addr-eyebrow;
                 font-family: "Roboto Medium";
                 font-size: 10px;
                 font-weight: 500;
@@ -410,7 +410,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-title;
+                text: SecondaryScreens.addr-title;
                 font-family: "Roboto Light";
                 font-size: 22px;
                 font-weight: 300;
@@ -432,7 +432,7 @@ export component AddressSelectionScreen inherits Rectangle {
                     height: parent.height;
                     vertical-alignment: center;
                     horizontal-alignment: center;
-                    text: S4.addr-prefix == "" ? "_" : (S4.addr-prefix + "_");
+                    text: SecondaryScreens.addr-prefix == "" ? "_" : (SecondaryScreens.addr-prefix + "_");
                     font-family: "Roboto Medium";
                     font-size: 22px;
                     letter-spacing: 2px;
@@ -441,7 +441,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 }
             }
 
-            // 5-slot horizontal wheel centered on S4.addr-char-index
+            // 5-slot horizontal wheel centered on SecondaryScreens.addr-char-index
             Rectangle {
                 width: parent.width;
                 height: 82px;
@@ -454,9 +454,9 @@ export component AddressSelectionScreen inherits Rectangle {
                     spacing: 8px;
 
                     for offset in [-2, -1, 0, 1, 2]: Rectangle {
-                        private property <int> idx: mod(S4.addr-char-index + offset + root.char-count * 4, root.char-count);
+                        private property <int> idx: mod(SecondaryScreens.addr-char-index + offset + root.char-count * 4, root.char-count);
                         private property <bool> active: offset == 0;
-                        private property <bool> show: S4.addr-chars.length > 0 && (offset == 0 || S4.addr-chars.length > 1);
+                        private property <bool> show: SecondaryScreens.addr-chars.length > 0 && (offset == 0 || SecondaryScreens.addr-chars.length > 1);
                         width: active ? 68px : 52px;
                         height: active ? 76px : 58px;
                         y: (parent.height - self.height) / 2;
@@ -469,7 +469,7 @@ export component AddressSelectionScreen inherits Rectangle {
                             height: parent.height;
                             horizontal-alignment: center;
                             vertical-alignment: center;
-                            text: S4.addr-chars.length > 0 ? S4.addr-chars[parent.idx] : "";
+                            text: SecondaryScreens.addr-chars.length > 0 ? SecondaryScreens.addr-chars[parent.idx] : "";
                             font-family: active ? "Roboto Bold" : "Roboto Medium";
                             font-size: active ? 28px : 20px;
                             color: active ? #FFFFFF : T.text-primary;
@@ -481,7 +481,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-match-hint;
+                text: SecondaryScreens.addr-match-hint;
                 font-size: 13px;
                 color: T.text-secondary;
             }
@@ -490,7 +490,7 @@ export component AddressSelectionScreen inherits Rectangle {
 
     // --- scrollable list selection (cities / streets / house numbers) ------
     DesignCard {
-        visible: S4.addr-mode == "list";
+        visible: SecondaryScreens.addr-mode == "list";
         x: 30px;
         y: 74px;
         width: parent.width - 60px;
@@ -505,7 +505,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-eyebrow;
+                text: SecondaryScreens.addr-eyebrow;
                 font-family: "Roboto Medium";
                 font-size: 10px;
                 font-weight: 500;
@@ -517,7 +517,7 @@ export component AddressSelectionScreen inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.addr-prefix == "" ? S4.addr-title : (S4.addr-title + " · " + S4.addr-prefix);
+                text: SecondaryScreens.addr-prefix == "" ? SecondaryScreens.addr-title : (SecondaryScreens.addr-title + " · " + SecondaryScreens.addr-prefix);
                 font-family: "Roboto Light";
                 font-size: 19px;
                 font-weight: 300;
@@ -530,7 +530,7 @@ export component AddressSelectionScreen inherits Rectangle {
             for row-slot in [0, 1, 2, 3]: Rectangle {
                 private property <int> idx: root.list-first + row-slot;
                 private property <bool> has-row: idx < root.list-count;
-                private property <bool> selected: has-row && idx == S4.addr-list-index;
+                private property <bool> selected: has-row && idx == SecondaryScreens.addr-list-index;
                 visible: has-row;
                 width: parent.width;
                 height: 48px;
@@ -552,10 +552,10 @@ export component AddressSelectionScreen inherits Rectangle {
                 BodyText {
                     x: 16px;
                     y: 0px;
-                    width: (has-row && S4.addr-items[idx].subtitle != "") ? (parent.width - 108px) : (parent.width - 28px);
+                    width: (has-row && SecondaryScreens.addr-items[idx].subtitle != "") ? (parent.width - 108px) : (parent.width - 28px);
                     height: parent.height;
                     vertical-alignment: center;
-                    text: has-row ? S4.addr-items[idx].label : "";
+                    text: has-row ? SecondaryScreens.addr-items[idx].label : "";
                     font-family: selected ? "Roboto Medium" : "Roboto";
                     font-size: 16px;
                     color: selected ? T.text-primary : T.text-secondary;
@@ -563,14 +563,14 @@ export component AddressSelectionScreen inherits Rectangle {
                 }
 
                 BodyText {
-                    visible: has-row && S4.addr-items[idx].subtitle != "";
+                    visible: has-row && SecondaryScreens.addr-items[idx].subtitle != "";
                     x: parent.width - 88px;
                     y: 0px;
                     width: 76px;
                     height: parent.height;
                     vertical-alignment: center;
                     horizontal-alignment: right;
-                    text: has-row ? S4.addr-items[idx].subtitle : "";
+                    text: has-row ? SecondaryScreens.addr-items[idx].subtitle : "";
                     font-size: 13px;
                     color: selected ? T.accent : T.text-muted;
                     overflow: elide;
@@ -581,7 +581,7 @@ export component AddressSelectionScreen inherits Rectangle {
 
     // --- confirm destination & start guidance ------------------------------
     DesignCard {
-        visible: S4.addr-mode == "confirm";
+        visible: SecondaryScreens.addr-mode == "confirm";
         x: 34px;
         y: 104px;
         width: parent.width - 68px;
@@ -603,7 +603,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 StatusPill {
                     x: (parent.width - self.width) / 2;
                     y: 0px;
-                    label: S4.addr-confirm-distance == "" ? "DESTINATION" : ("DESTINATION · " + S4.addr-confirm-distance);
+                    label: SecondaryScreens.addr-confirm-distance == "" ? "DESTINATION" : ("DESTINATION · " + SecondaryScreens.addr-confirm-distance);
                     tone: "ok";
                 }
             }
@@ -612,7 +612,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 wrap: word-wrap;
-                text: S4.addr-confirm-primary;
+                text: SecondaryScreens.addr-confirm-primary;
                 font-family: "Roboto Medium";
                 font-size: 22px;
                 color: T.text-primary;
@@ -622,7 +622,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 wrap: word-wrap;
-                text: S4.addr-confirm-secondary;
+                text: SecondaryScreens.addr-confirm-secondary;
                 font-size: 16px;
                 color: T.text-secondary;
             }
@@ -633,11 +633,11 @@ export component AddressSelectionScreen inherits Rectangle {
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;
-        left-tap: (S4.addr-mode == "chars" || S4.addr-mode == "list") ? "Next" : "";
-        left-hold: S4.addr-mode == "unavailable" ? "" : "Back";
-        right-tap: S4.addr-mode == "unavailable" ? "Back"
-            : S4.addr-mode == "chars" ? "Pick"
-            : S4.addr-mode == "list" ? "Select"
+        left-tap: (SecondaryScreens.addr-mode == "chars" || SecondaryScreens.addr-mode == "list") ? "Next" : "";
+        left-hold: SecondaryScreens.addr-mode == "unavailable" ? "" : "Back";
+        right-tap: SecondaryScreens.addr-mode == "unavailable" ? "Back"
+            : SecondaryScreens.addr-mode == "chars" ? "Pick"
+            : SecondaryScreens.addr-mode == "list" ? "Select"
             : "Navigate";
     }
 }
@@ -650,7 +650,7 @@ export component KeycardEnrollScreen inherits Rectangle {
     height: 480px;
     background: T.background;
 
-    private property <bool> enrolling: S4.kc-action == "Stop";
+    private property <bool> enrolling: SecondaryScreens.kc-action == "Stop";
 
     TopBar { x: 0px; y: 0px; width: parent.width; }
 
@@ -704,7 +704,7 @@ export component KeycardEnrollScreen inherits Rectangle {
             width: parent.width;
             horizontal-alignment: center;
             wrap: word-wrap;
-            text: S4.kc-title;
+            text: SecondaryScreens.kc-title;
             font-family: "Roboto Light";
             font-size: 23px;
             font-weight: 300;
@@ -722,7 +722,7 @@ export component KeycardEnrollScreen inherits Rectangle {
                 width: parent.width - 32px;
                 horizontal-alignment: center;
                 wrap: word-wrap;
-                text: S4.kc-body;
+                text: SecondaryScreens.kc-body;
                 font-size: 14px;
                 color: T.text-body;
             }
@@ -734,7 +734,7 @@ export component KeycardEnrollScreen inherits Rectangle {
         y: parent.height - self.height;
         width: parent.width;
         left-hold: "Back";
-        right-tap: S4.kc-action;
+        right-tap: SecondaryScreens.kc-action;
     }
 }
 
@@ -795,7 +795,7 @@ export component HopOnInfoScreen inherits Rectangle {
         BodyText {
             width: parent.width;
             horizontal-alignment: center;
-            text: S4.hopon-title;
+            text: SecondaryScreens.hopon-title;
             font-family: "Roboto Light";
             font-size: 23px;
             font-weight: 300;
@@ -817,7 +817,7 @@ export component HopOnInfoScreen inherits Rectangle {
                     width: parent.width;
                     horizontal-alignment: center;
                     wrap: word-wrap;
-                    text: S4.hopon-body1;
+                    text: SecondaryScreens.hopon-body1;
                     font-size: 13.5px;
                     color: T.text-primary;
                 }
@@ -832,7 +832,7 @@ export component HopOnInfoScreen inherits Rectangle {
                     width: parent.width;
                     horizontal-alignment: center;
                     wrap: word-wrap;
-                    text: S4.hopon-body2;
+                    text: SecondaryScreens.hopon-body2;
                     font-size: 13px;
                     color: T.text-secondary;
                 }
@@ -857,8 +857,8 @@ export component HopOnLearnOverlay inherits Rectangle {
     height: 480px;
     background: transparent;
 
-    private property <float> sec-frac: clamp(S4.learn-seconds / 5.0, 0.0, 1.0);
-    private property <bool> ready-to-save: S4.learn-tokens >= 2;
+    private property <float> sec-frac: clamp(SecondaryScreens.learn-seconds / 5.0, 0.0, 1.0);
+    private property <bool> ready-to-save: SecondaryScreens.learn-tokens >= 2;
 
     DesignCluster {}
 
@@ -931,7 +931,7 @@ export component HopOnLearnOverlay inherits Rectangle {
                         height: 52px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
-                        text: S4.learn-seconds;
+                        text: SecondaryScreens.learn-seconds;
                         font-family: "Roboto Light";
                         font-weight: 300;
                         font-size: 46px;
@@ -964,7 +964,7 @@ export component HopOnLearnOverlay inherits Rectangle {
                 alignment: center;
 
                 for slot in [0, 1, 2, 3, 4, 5, 6, 7]: Rectangle {
-                    private property <bool> filled: slot < S4.learn-tokens;
+                    private property <bool> filled: slot < SecondaryScreens.learn-tokens;
                     width: 34px;
                     height: 22px;
                     border-radius: 11px;
@@ -991,9 +991,9 @@ export component HopOnLearnOverlay inherits Rectangle {
             BodyText {
                 width: parent.width;
                 horizontal-alignment: center;
-                text: S4.learn-tokens == 0
+                text: SecondaryScreens.learn-tokens == 0
                     ? "Waiting for input (min 2 steps)"
-                    : S4.learn-tokens + (S4.learn-tokens == 1 ? " step captured" : " steps captured");
+                    : SecondaryScreens.learn-tokens + (SecondaryScreens.learn-tokens == 1 ? " step captured" : " steps captured");
                 font-family: "Roboto Medium";
                 font-weight: 500;
                 font-size: 13px;
@@ -1020,7 +1020,7 @@ export component BluetoothPinOverlay inherits Rectangle {
     height: 480px;
     background: transparent;
 
-    private property <bool> has-pin: S4.bt-pin != "";
+    private property <bool> has-pin: SecondaryScreens.bt-pin != "";
 
     DesignCluster {}
 
@@ -1124,7 +1124,7 @@ export component BluetoothPinOverlay inherits Rectangle {
                     height: parent.height - 2px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
-                    text: S4.bt-pin;
+                    text: SecondaryScreens.bt-pin;
                     font-family: "Roboto Light";
                     font-size: 48px;
                     font-weight: 300;

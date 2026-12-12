@@ -17,9 +17,8 @@ use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::Val;
-use scootie_bus::client::Client;
 
-use crate::bus::{self, Priority};
+use crate::bus::{self, Bus, Priority};
 use crate::device::CloudLink;
 use crate::json::{Json, JsonObject};
 use crate::protocol::{self, Inbound};
@@ -96,6 +95,8 @@ pub struct Service {
 
     /// Last observed bus state, for change detection (the monitor's baseline).
     seen_flat: Option<BTreeMap<String, String>>,
+    /// Mirror generation last processed by `start()` or `poll()`.
+    last_polled_gen: Option<u64>,
     /// Last state the cloud acknowledged, for delta computation.
     sent_flat: Option<BTreeMap<String, String>>,
     last_vehicle_state: String,
@@ -136,6 +137,7 @@ impl Service {
             next_attempt_at: 0,
             auth_deadline: None,
             seen_flat: None,
+            last_polled_gen: None,
             sent_flat: None,
             last_vehicle_state: String::new(),
             flushes_since_full: 0,
@@ -177,7 +179,7 @@ impl Service {
 
     /// Cold start. Reads settings through the broker's state-ready barrier
     /// and baselines the event detector so the first poll emits no event.
-    pub fn start(&mut self, bus: &mut Client) -> Result<u32, String> {
+    pub fn start(&mut self, bus: &mut impl Bus) -> Result<u32, String> {
         let (ready, seeded) = bus.status()?;
         if !ready {
             return Err("broker settings capability not ready".to_string());
@@ -189,9 +191,11 @@ impl Service {
         );
         self.now = 0;
         self.publish_status(bus, false);
+        let gen = bus.mirror_generation();
         let st = self.collect(bus);
         self.baseline_events(&st);
         self.seen_flat = Some(flat_quantized(&st));
+        self.last_polled_gen = gen;
         self.next_attempt_at = 0;
         note!(self, "barrier:settings-ready seeded={seeded}");
         Ok(seeded)
@@ -213,7 +217,7 @@ impl Service {
 
     /// Reflect cloud connectivity on `remote-access.uplink-service` and
     /// `internet.unu-cloud`.
-    fn publish_status(&mut self, bus: &mut Client, connected: bool) {
+    fn publish_status(&mut self, bus: &mut impl Bus, connected: bool) {
         let status = if connected {
             "connected"
         } else {
@@ -233,14 +237,14 @@ impl Service {
 
     /// Drain inbound frames and poll bus state for telemetry changes and events.
     /// Never sleeps.
-    pub fn pump(&mut self, bus: &mut Client, link: &mut dyn CloudLink) {
+    pub fn pump(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.drain_inbound(bus, link);
         if self.conn == Conn::Connected {
             self.poll(bus, link);
         }
     }
 
-    fn drain_inbound(&mut self, bus: &mut Client, link: &mut dyn CloudLink) {
+    fn drain_inbound(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         loop {
             match link.recv() {
                 Ok(Some(frame)) => self.on_frame(bus, link, &frame),
@@ -253,7 +257,7 @@ impl Service {
         }
     }
 
-    fn on_frame(&mut self, bus: &mut Client, link: &mut dyn CloudLink, frame: &str) {
+    fn on_frame(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, frame: &str) {
         match protocol::parse_inbound(frame) {
             Err(e) => {
                 log::warn!("invalid cloud protocol frame");
@@ -310,7 +314,7 @@ impl Service {
         }
     }
 
-    fn on_connected(&mut self, bus: &mut Client, link: &mut dyn CloudLink) {
+    fn on_connected(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.conn = Conn::Connected;
         self.auth_deadline = None;
         self.retry_ms = self.cfg.reconnect_initial_ms;
@@ -328,7 +332,7 @@ impl Service {
         self.flush_events(link);
     }
 
-    fn on_disconnect(&mut self, bus: &mut Client, link: &mut dyn CloudLink, why: &str) {
+    fn on_disconnect(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, why: &str) {
         if self.conn != Conn::Disconnected {
             self.conn = Conn::Disconnected;
             self.publish_status(bus, false);
@@ -388,7 +392,7 @@ impl Service {
     /// Advance the service to `now` and fire the time-driven work: the reconnect
     /// ladder, the periodic snapshot (which buffers while offline), the keepalive
     /// and the debounced flush.
-    pub fn advance_to(&mut self, now: u64, bus: &mut Client, link: &mut dyn CloudLink) {
+    pub fn advance_to(&mut self, now: u64, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.now = now;
         if self.conn == Conn::AwaitingAuth
             && self.auth_deadline.is_some_and(|deadline| now >= deadline)
@@ -429,7 +433,7 @@ impl Service {
 
     /// Read every collected hash, filter `settings` through its allowlist,
     /// cloudify the vehicle state and augment with `meta` (`Collector.CollectState`).
-    fn collect(&mut self, bus: &mut Client) -> Json {
+    fn collect(&mut self, bus: &mut impl Bus) -> Json {
         let mut root = Json::obj();
         for src in bus::COLLECTED {
             let Ok(h) = bus.state_get(src.key) else {
@@ -467,7 +471,7 @@ impl Service {
     /// snapshot is buffered (bounded); connected, a full snapshot is sent when
     /// forced, on a baseline reset, on a vehicle-state change or every
     /// `full_resync_every` flushes, otherwise a delta.
-    fn flush(&mut self, bus: &mut Client, link: &mut dyn CloudLink, force_full: bool) {
+    fn flush(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, force_full: bool) {
         let st = self.collect(bus);
         if self.conn != Conn::Connected {
             self.buffer_snapshot(st);
@@ -539,7 +543,12 @@ impl Service {
 
     /// Poll the bus: arm a priority flush for a changed field, and forward any
     /// state-derived event.
-    fn poll(&mut self, bus: &mut Client, link: &mut dyn CloudLink) {
+    fn poll(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
+        let gen = bus.mirror_generation();
+        if gen.is_some() && gen == self.last_polled_gen {
+            self.flush_events(link);
+            return;
+        }
         let st = self.collect(bus);
         let flat = flat_quantized(&st);
         if let Some(prev) = &self.seen_flat {
@@ -564,6 +573,7 @@ impl Service {
                 }
             }
         }
+        self.last_polled_gen = gen;
         self.seen_flat = Some(flat);
         self.detect_events(&st);
         // Events flow as soon as they are detected; the queue only holds them
@@ -844,7 +854,7 @@ impl Service {
     /// `command_response`.
     fn dispatch(
         &mut self,
-        bus: &mut Client,
+        bus: &mut impl Bus,
         link: &mut dyn CloudLink,
         request_id: &str,
         command: &str,

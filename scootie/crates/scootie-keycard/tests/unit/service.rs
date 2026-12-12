@@ -268,8 +268,8 @@ impl LedDevice for FakeLed {
     }
 }
 
-/// The PN7150 reader being unavailable is the one H3-adjacent path no KC row
-/// drives: it must raise the fault and clear it when the reader comes back.
+/// When the PN7150 reader is unavailable, the service must raise the
+/// reader-unavailable fault and clear it once the reader comes back.
 #[test]
 fn reader_unavailable_raises_and_clears_the_fault() {
     let mut bus = FakeBus::default();

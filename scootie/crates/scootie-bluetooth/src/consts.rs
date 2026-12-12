@@ -398,7 +398,7 @@ pub const M_VEHICLE_ALARM: u16 = 0x0204;
 pub const M_VEHICLE_HIBERNATE: u16 = 0x0205;
 pub const M_VEHICLE_WAKE: u16 = 0x0206;
 pub const M_VEHICLE_REBOOT: u16 = 0x0207;
-pub const M_VEHICLE_HARD_REBOOT: u16 = 0x0208;
+// 0x0208 (reserved)
 pub const M_VEHICLE_HIBERNATE_FOR: u16 = 0x0209;
 pub const M_VEHICLE_HIBERNATE_CANCEL: u16 = 0x020A;
 pub const M_SETTINGS_GET: u16 = 0x0300;
@@ -433,7 +433,7 @@ pub const M_SYSTEM_VERSION: u16 = 0x0800;
 pub const M_SYSTEM_RESET_INFO: u16 = 0x0801;
 pub const M_SYSTEM_TIME_SET: u16 = 0x0802;
 pub const M_SYSTEM_SERVICE_MODE: u16 = 0x0804;
-pub const M_SYSTEM_USB_MODE: u16 = 0x0805;
+// 0x0805 (reserved)
 pub const M_SYSTEM_LTC: u16 = 0x0806;
 pub const M_SYSTEM_DBC_POWER: u16 = 0x0807;
 pub const M_SYSTEM_FORGET_BOND: u16 = 0x0808;

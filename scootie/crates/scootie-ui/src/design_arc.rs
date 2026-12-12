@@ -11,14 +11,13 @@
 //! Screen angles: 0° is +x (right), increasing clockwise because y points down.
 //! The mapping is piecewise linear between the knots; [`angle`] and [`pct`] are
 //! exact inverses. Slint cannot call Rust functions directly, so
-//! `ui/design/cluster.slint` (`global Arc`) mirrors the same knot table and
-//! `tools/design/refs.py` verifies both stay in sync.
+//! `ui/design/cluster.slint` (`global Arc`) mirrors the same knot table.
 //!
-//! Used by the live cluster animation and offscreen reference captures.
+//! Used by the live cluster animation.
 
 /// Energy-output percentages at the scale knots.
 pub const KNOT_PCT: [f32; 7] = [0.0, 10.0, 25.0, 50.0, 75.0, 90.0, 100.0];
-/// Screen angles (degrees) at the knots, measured from `Final_*.png` (§2.2).
+/// Screen angles (degrees) at the knots, measured from the cluster reference art.
 ///
 /// Method: the seven white tick dashes are isolated at r 115–138 (480 px
 /// units) with a ≥ 185/255 brightness threshold, and each dash's angular
@@ -114,8 +113,8 @@ pub fn sweep_pct(ms: f32) -> f32 {
     pct(boot_angle(ms))
 }
 
-/// Turn indicator envelope measured from the supplied 25 fps video: 440 ms
-/// fade in, 120 ms hold, 440 ms fade out. Shared by runtime and capture.
+/// Turn indicator envelope measured from the 25 fps reference video: 440 ms
+/// fade in, 120 ms hold, 440 ms fade out.
 pub fn blink_level(ms: u64) -> f32 {
     let t = (ms % 1000) as f32;
     if t < 440.0 {

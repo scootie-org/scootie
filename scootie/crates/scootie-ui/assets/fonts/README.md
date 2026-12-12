@@ -10,7 +10,6 @@ These are the faces the dashboard embeds at compile time, imported from
 | `Roboto-Light.ttf` | `Roboto Light` | Google Roboto Light, Apache-2.0, subset; clock, road, and captions |
 | `Roboto-Medium.ttf` | `Roboto Medium` | Google Roboto Medium, Apache-2.0, subset |
 | `Roboto-Bold.ttf` | `Roboto` (bold) | Google Roboto Bold, Apache-2.0, subset |
-| `Roboto-Italic.ttf` | `Roboto` (italic) | Google Roboto Italic, Apache-2.0, subset |
 | `MaterialSymbolsOutlined-Filled.ttf` | `Material Symbols Outlined` | material-design-icons, Apache-2.0, subset |
 | `Roboto-Thin.ttf` | `Roboto Thin` | Google Roboto Thin, Apache-2.0; speed and numeric readouts |
 

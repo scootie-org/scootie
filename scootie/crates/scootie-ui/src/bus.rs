@@ -1,10 +1,10 @@
 //! The state keys, fault sets, queues, and bus abstraction the dashboard uses.
 //!
-//! In production (`applet.rs`), [`LiveBus`] pairs a [`Client`] for writes/RPCs
-//! with a push-based [`StateMirror`] subscribed to all 20 watched [`StateKey`]s
-//! and all 3 active-fault sets. Watched reads (`state_get`, `set_all`, and
-//! `backlight::Bus::get`) are served directly from `StateMirror` in memory with
-//! zero broker polling round-trips per `pump()`.
+//! In production (`applet/worker.rs`), [`MirroredClient`] pairs a [`Client`]
+//! for writes/RPCs with a push-based [`StateMirror`] subscribed to all 20
+//! watched [`StateKey`]s and all 3 active-fault sets. Watched reads
+//! (`state_get`, `set_all`, and `backlight::Bus::get`) are served directly from
+//! `StateMirror` in memory with zero broker polling round-trips per `pump()`.
 //!
 //! Unit and integration tests may pass `&mut Client` (which implements
 //! [`UiBus`] directly without a mirror) or a custom [`UiBus`] implementation.
@@ -18,7 +18,7 @@ use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::Client;
 use scootie_bus::mirror::{MirrorSpec, WakeCallback};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, StateMirror};
+use scootie_bus::{BusError, MirroredClient, StateMirror};
 
 use crate::consts::{FAULT_BATTERY0, FAULT_BATTERY1, FAULT_ENGINE_ECU};
 
@@ -53,16 +53,6 @@ pub const WATCHED_STATE_KEYS: [StateKey; 20] = [
 /// All 3 active-fault broker sets read by `Service::pump`.
 pub const WATCHED_FAULT_SETS: [&str; 3] = [FAULT_ENGINE_ECU, FAULT_BATTERY0, FAULT_BATTERY1];
 
-/// Whether `key` is mirrored in-memory by [`LiveBus`].
-pub fn is_watched_state_key(key: StateKey) -> bool {
-    WATCHED_STATE_KEYS.contains(&key)
-}
-
-/// Whether `set` is mirrored in-memory by [`LiveBus`].
-pub fn is_watched_fault_set(set: &str) -> bool {
-    WATCHED_FAULT_SETS.contains(&set)
-}
-
 /// Build the [`MirrorSpec`] covering all 20 watched [`StateKey`]s and 3 fault sets.
 pub fn mirror_spec(wake: Option<WakeCallback>) -> MirrorSpec {
     let mut builder = StateMirror::builder();
@@ -90,7 +80,7 @@ pub fn start_mirror(
 /// Bus operations required by [`crate::service::Service`].
 ///
 /// Implemented directly for [`Client`] (for synchronous tests and harness
-/// scenarios) and for [`LiveBus`] (which serves watched reads from a
+/// scenarios) and for [`MirroredClient`] (which serves watched reads from a
 /// push-based [`StateMirror`] in memory).
 pub trait UiBus {
     fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
@@ -158,37 +148,9 @@ impl UiBus for Client {
     }
 }
 
-/// Production dashboard bus: serves all 20 watched [`StateKey`]s and 3 fault
-/// sets directly from an in-memory [`StateMirror`] (zero broker polling
-/// round-trips per `pump()`), while forwarding writes, queues, and RPCs over
-/// the underlying [`Client`].
-pub struct LiveBus {
-    client: Client,
-    mirror: Arc<StateMirror>,
-}
-
-impl LiveBus {
-    pub fn new(client: Client, mirror: Arc<StateMirror>) -> Self {
-        Self { client, mirror }
-    }
-
-    pub fn mirror(&self) -> &Arc<StateMirror> {
-        &self.mirror
-    }
-
-    pub fn client_mut(&mut self) -> &mut Client {
-        &mut self.client
-    }
-}
-
-impl UiBus for LiveBus {
+impl UiBus for MirroredClient {
     fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        if is_watched_state_key(key) {
-            let fields = self.mirror.get_state(key);
-            Ok(fields.into_iter().map(|(k, v)| (k, Val::Text(v))).collect())
-        } else {
-            self.client.state_get(key)
-        }
+        MirroredClient::state_get(self, key)
     }
 
     fn state_push(
@@ -196,23 +158,19 @@ impl UiBus for LiveBus {
         key: StateKey,
         fields: &[(String, Val)],
     ) -> Result<Vec<String>, BusError> {
-        self.client.state_push(key, fields)
+        MirroredClient::state_push(self, key, fields)
     }
 
     fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
-        if is_watched_fault_set(set) {
-            Ok(self.mirror.get_set(set).into_iter().collect())
-        } else {
-            self.client.set_all(set)
-        }
+        MirroredClient::set_all(self, set)
     }
 
     fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        self.client.queue_send(queue, payload)
+        MirroredClient::queue_send(self, queue, payload)
     }
 
     fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-        self.client.topic_subscribe(topic, from_seq)
+        MirroredClient::topic_subscribe(self, topic, from_seq)
     }
 
     fn rpc_call(
@@ -221,32 +179,30 @@ impl UiBus for LiveBus {
         payload: &[u8],
         deadline_ms: u64,
     ) -> Result<Vec<u8>, BusError> {
-        self.client.rpc_call(method, payload, deadline_ms)
+        MirroredClient::rpc_call(self, method, payload, deadline_ms)
     }
 
     fn take_dirty(&mut self) -> Option<(BTreeSet<StateKey>, BTreeSet<String>)> {
-        Some(self.mirror.take_dirty())
+        Some(MirroredClient::take_dirty(self))
     }
 
     fn mirror_generation(&self) -> Option<u64> {
-        Some(self.mirror.generation())
+        Some(MirroredClient::generation(self))
     }
 }
 
-impl crate::backlight::Bus for LiveBus {
+impl crate::backlight::Bus for MirroredClient {
     fn get(&mut self, key: StateKey, field: &str) -> Result<Option<String>, String> {
-        if is_watched_state_key(key) {
-            Ok(self.mirror.get_field(key, field))
-        } else {
-            let hash = self.client.state_get(key)?;
-            Ok(hash.get(field).map(|v| v.to_string()))
-        }
+        MirroredClient::get_field(self, key, field).map_err(Into::into)
     }
 
     fn set(&mut self, key: StateKey, field: &str, value: &str) -> Result<(), String> {
-        self.client
-            .state_push(key, &[(field.to_string(), Val::Text(value.to_string()))])
-            .map(|_| ())
-            .map_err(Into::into)
+        MirroredClient::state_push(
+            self,
+            key,
+            &[(field.to_string(), Val::Text(value.to_string()))],
+        )
+        .map(|_| ())
+        .map_err(Into::into)
     }
 }

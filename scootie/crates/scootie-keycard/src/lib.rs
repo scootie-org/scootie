@@ -40,7 +40,6 @@ pub use service::{Mode, Service};
 // `ledcontrol.sh` for the learn-mode indicators.
 
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -441,8 +440,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     log::info!("keycard service starting");
     let mut service = Service::new();
-    let mirror_stop = Arc::new(AtomicBool::new(false));
-    let mut bus = match crate::bus::LiveBus::connect(&socket, mirror_stop) {
+    let mut bus = match crate::bus::connect_mirrored(&socket) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
@@ -457,7 +455,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("keycard service running");
 
     loop {
-        let mirror_gen = bus.mirror().generation();
+        let mirror_gen = bus.generation();
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus, &mut nfc, &mut led);
         let sleep = sleep_budget(
@@ -465,8 +463,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             start.elapsed().as_millis() as u64,
             service.reader_is_up(),
         );
-        bus.mirror()
-            .wait_change(mirror_gen, Duration::from_millis(sleep));
+        bus.wait_change(mirror_gen, Duration::from_millis(sleep));
     }
 }
 

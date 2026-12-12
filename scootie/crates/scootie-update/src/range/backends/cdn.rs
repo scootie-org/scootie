@@ -134,7 +134,7 @@ pub fn classify(err: &io::Error) -> Option<&SourceError> {
 }
 
 /// The published `.zck` that belongs to a `.swu` asset: publisher names them
-/// `scootie-<board>-<tag>.swu` and `scootie-<board>-<tag>.img.zck` (§1.2).
+/// `scootie-<board>-<tag>.swu` and `scootie-<board>-<tag>.img.zck`.
 pub fn zck_url(swu_url: &str) -> Option<String> {
     let base = swu_url.strip_suffix(".swu")?;
     Some(format!("{base}.img.zck"))

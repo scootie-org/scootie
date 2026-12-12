@@ -3,7 +3,7 @@
 //! under `/data/ota/<component>/ranges/`.
 //!
 //! SWUpdate's delta handler is given one fixed url
-//! (`http://127.0.0.1:9180/current.zck`, §1.2) and asks for zchunk chunk
+//! (`http://127.0.0.1:9180/current.zck`) and asks for zchunk chunk
 //! ranges. This module answers those requests from a [`FetchPlan`] [`Source`]:
 //! [`backends::ble::BleSource`] (phone BLE range session),
 //! [`backends::cdn::CdnSource`] (CDN HTTPS ranges and, opened with
@@ -40,7 +40,7 @@ use crate::swupdate::SourceKind;
 
 use cache::RangeCache;
 
-/// The port of the fixed loopback url in `sw-description` (§1.2).
+/// The port of the fixed loopback url in `sw-description`.
 pub const PORT: u16 = 9180;
 /// The read size of one source/cache block.
 pub const BLOCK: u64 = 64 * 1024;

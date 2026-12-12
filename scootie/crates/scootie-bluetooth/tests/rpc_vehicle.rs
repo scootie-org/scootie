@@ -46,7 +46,7 @@ fn rpc_vehicle_unlock_lands_on_the_state_queue_before_any_state_change() {
     assert_eq!(response.u64_field("e"), Some(0));
 
     // The command was queued, not applied: the service does not write the
-    // vehicle state itself. It travels tagged with the owner session (D5).
+    // vehicle state itself. It travels tagged with the owner session's origin.
     let (origin, queued) = bus
         .client
         .queue_receive_tagged(Q_STATE, 500)
@@ -74,6 +74,7 @@ fn rpc_vehicle_unlock_lands_on_the_state_queue_before_any_state_change() {
         (M_VEHICLE_LOCK, Q_STATE, b"lock".as_slice()),
         (M_VEHICLE_SEATBOX_OPEN, Q_SEATBOX, b"open".as_slice()),
         (M_VEHICLE_HIBERNATE, Q_POWER, b"hibernate".as_slice()),
+        (M_VEHICLE_WAKE, Q_POWER, b"run".as_slice()),
         (M_VEHICLE_REBOOT, Q_POWER, b"reboot".as_slice()),
     ] {
         let response = rpc(
@@ -168,4 +169,163 @@ fn a_guest_session_is_denied_ride_control() {
     );
     assert_eq!(denied.u64_field("e"), Some(E_DENIED as u64));
     assert!(bus.client.queue_receive(Q_STATE, 1).unwrap().is_none());
+}
+
+#[test]
+fn dropped_hard_reboot_and_usb_mode_are_rejected_as_unknown_methods() {
+    let (mut bus, mut svc, mut link) = start_service("rpc-dropped-methods");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    for (req_id, method, body) in [
+        (20u32, 0x0208u16, ble_cbor::map([])),
+        (
+            21u32,
+            0x0805u16,
+            ble_cbor::map([("mode", Value::Text("ums".into()))]),
+        ),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            method,
+            req_id,
+            body,
+        );
+        assert_eq!(
+            resp.bool_field("o"),
+            Some(false),
+            "method {method:#06x}: {resp:?}"
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_UNKNOWN_METHOD as u64),
+            "method {method:#06x}: {resp:?}"
+        );
+    }
+    assert!(
+        bus.client.queue_receive(Q_POWER, 50).unwrap().is_none(),
+        "dropped methods must not enqueue anything on scooter:power"
+    );
+}
+
+#[test]
+fn navigation_saved_delete_removes_all_slot_keys_from_broker_and_settings_toml() {
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("rpc-nav-saved-delete");
+    bus.seed_settings();
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    // Save a destination via BLE RPC.
+    let saved = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_SAVED_SAVE,
+        10,
+        ble_cbor::map([
+            ("lat", Value::Float(52.520008)),
+            ("lon", Value::Float(13.404954)),
+            ("label", Value::Text("Berlin".into())),
+        ]),
+    );
+    assert_eq!(saved.bool_field("o"), Some(true), "{saved:?}");
+    let uuid = saved
+        .get("p")
+        .and_then(|p| p.text_field("id"))
+        .expect("saved uuid")
+        .to_string();
+    assert!(!uuid.is_empty());
+
+    // Confirm broker state and persisted settings.toml contain the saved slot.
+    let settings = bus.client.state_get(StateKey::Settings).unwrap();
+    let slot_keys_before: Vec<String> = settings
+        .keys()
+        .filter(|k| k.starts_with("dashboard.saved-locations.0."))
+        .cloned()
+        .collect();
+    assert!(
+        slot_keys_before.len() >= 6,
+        "expected full saved-location record in slot 0, got {slot_keys_before:?}"
+    );
+    let toml_path = bus.dir.join("settings.toml");
+    let toml_before = std::fs::read_to_string(&toml_path).expect("settings.toml persisted");
+    assert!(
+        toml_before.contains(&uuid),
+        "settings.toml should persist saved uuid {uuid}"
+    );
+
+    // Delete the saved location via BLE RPC.
+    let deleted = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_SAVED_DELETE,
+        11,
+        ble_cbor::map([("id", Value::Text(uuid.clone()))]),
+    );
+    assert_eq!(deleted.bool_field("o"), Some(true), "{deleted:?}");
+
+    // Every `dashboard.saved-locations.0.*` key must be gone from broker state.
+    let settings_after = bus.client.state_get(StateKey::Settings).unwrap();
+    let slot_keys_after: Vec<String> = settings_after
+        .keys()
+        .filter(|k| k.starts_with("dashboard.saved-locations.0."))
+        .cloned()
+        .collect();
+    assert!(
+        slot_keys_after.is_empty(),
+        "saved_delete must remove all slot keys from broker state, remaining: {slot_keys_after:?}"
+    );
+
+    // Persisted settings.toml must also have the slot keys removed.
+    let toml_after = std::fs::read_to_string(&toml_path).expect("settings.toml after delete");
+    assert!(
+        !toml_after.contains("dashboard.saved-locations.0."),
+        "settings.toml must not retain deleted slot keys:\n{toml_after}"
+    );
+    assert!(
+        !toml_after.contains(&uuid),
+        "settings.toml must not retain deleted uuid {uuid}"
+    );
+
+    // Listing saved locations is now empty, and deleting the same uuid again is NOT_FOUND.
+    let listed = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_SAVED_LIST,
+        12,
+        ble_cbor::map([]),
+    );
+    assert_eq!(listed.bool_field("o"), Some(true), "{listed:?}");
+    let items = listed
+        .get("p")
+        .and_then(|p| p.get("items"))
+        .and_then(|v| match v {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .expect("items array");
+    assert!(items.is_empty(), "deleted location must not be listed");
+
+    let missing = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_SAVED_DELETE,
+        13,
+        ble_cbor::map([("id", Value::Text(uuid))]),
+    );
+    assert_eq!(
+        missing.u64_field("e"),
+        Some(E_NOT_FOUND as u64),
+        "{missing:?}"
+    );
 }

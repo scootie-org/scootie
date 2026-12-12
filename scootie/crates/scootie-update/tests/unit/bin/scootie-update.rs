@@ -696,7 +696,7 @@ fn install_with_first_ota_and_flip_failure_aborts_cleanly() {
         UpdatePhase::NoUpdate
     );
 
-    // C1 + C2 + C4: Successful first OTA records committed_version="v1.0.0",
+    // Successful first OTA records committed_version="v1.0.0",
     // flips both mender_boot_part + mender_boot_part_hex, resets bootcount=0,
     // and arms upgrade_available=1.
     let mut env = MemBootEnv::new("2");
@@ -734,7 +734,7 @@ fn install_with_first_ota_and_flip_failure_aborts_cleanly() {
     assert_eq!(rec.pending_version, "v2.0.0");
     assert_eq!(rec.pending_artifact, "scootie-mdb-v2.0.0.swu");
 
-    // C2: commit_with pins the booted slot, clears upgrade_available=0 and
+    // commit_with pins the booted slot, clears upgrade_available=0 and
     // bootcount=0 in U-Boot, and promotes pending -> committed in install-state.
     commit_with(&mut env, &store, "v2.0.0", Some("root=/dev/mmcblk1p3 ro")).expect("commit");
     assert_eq!(

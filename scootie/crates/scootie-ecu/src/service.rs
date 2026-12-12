@@ -11,10 +11,9 @@ use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::{field_text, Val};
-use scootie_bus::client::Client;
 use scootie_bus::sys::boottime_ms;
 
-use crate::bus::FAULT_GROUP;
+use crate::bus::{Bus, FAULT_GROUP};
 use crate::can::{CanDevice, Frame, LinkEvent, LinkWatcher, ID_STATUS1, ID_STATUS3};
 use crate::decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
 use crate::faults::{map_fault, DiagEvent, Diagnostics, Fault, FAULT_ECU_COMM_LOST, FAULT_NONE};
@@ -107,7 +106,6 @@ const S_BOOST: &str = "engine-ecu.boost";
 const S_KERS: &str = "engine-ecu.kers";
 const S_KERS_POWER: &str = "engine-ecu.kers-power";
 const S_KERS_POWER_DUAL: &str = "engine-ecu.kers-power-dual";
-const S_KERS_VOLTAGE: &str = "engine-ecu.kers-voltage";
 
 /// The `CommLostWatcher` tick interval, which also owns the `vehicle` power
 /// read so the transmit gate refreshes on this grid rather than per frame.
@@ -160,6 +158,7 @@ pub struct Service {
     realtime_motion: bool,
     last_pump_ms: Option<u64>,
     motion_batch_fresh: bool,
+    motion_cleared_published: bool,
     last_motion_poll_ms: Option<u64>,
     motion_batch_sample_ms: u64,
 }
@@ -202,6 +201,7 @@ impl Service {
             realtime_motion: false,
             last_pump_ms: None,
             motion_batch_fresh: false,
+            motion_cleared_published: false,
             last_motion_poll_ms: None,
             motion_batch_sample_ms: 0,
         }
@@ -271,19 +271,24 @@ impl Service {
 
     /// Start-up initialization: restore the cached odometer, clear stale config
     /// fields, load settings, and record the initial KERS reason.
-    pub fn start(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
-        let _ = bus.state_push(
-            StateKey::EngineEcu,
-            &[
-                (
-                    "motion:source".into(),
-                    Val::Text(self.motion_source.clone()),
-                ),
-                ("motion:sequence".into(), Val::Int(0)),
-                ("motion:stopped".into(), Val::Bool(false)),
-                ("motion:sample-boottime-ms".into(), Val::Absent),
-            ],
-        );
+    pub fn start(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
+        if bus
+            .state_push(
+                StateKey::EngineEcu,
+                &[
+                    (
+                        "motion:source".into(),
+                        Val::Text(self.motion_source.clone()),
+                    ),
+                    ("motion:sequence".into(), Val::Int(0)),
+                    ("motion:stopped".into(), Val::Bool(false)),
+                    ("motion:sample-boottime-ms".into(), Val::Absent),
+                ],
+            )
+            .is_ok()
+        {
+            self.motion_cleared_published = true;
+        }
         self.load_cached_odometer(bus);
         // Publishing a zero config clears any stale fields left by a previous
         // instance; real values reappear as soon as the ECU broadcasts them.
@@ -295,7 +300,7 @@ impl Service {
     /// Graceful stop: close the CAN socket and disarm the process-owned
     /// timers. No bus state is removed — the last published values (and any
     /// active E20 fault) remain in place.
-    pub fn stop(&mut self, _bus: &mut Client, dev: &mut dyn CanDevice) {
+    pub fn stop(&mut self, _bus: &mut impl Bus, dev: &mut dyn CanDevice) {
         // `sample_frame_summary` fires every 60 s; u64::MAX is the empty
         // schedule (`now >= deadline` never holds again).
         self.next_frame_summary_ms = u64::MAX;
@@ -307,7 +312,7 @@ impl Service {
     }
 
     /// Fire the timers whose deadline has elapsed by `now`, and sample the link.
-    pub fn advance_to(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    pub fn advance_to(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         // The 500 ms power tick, before anything that may transmit. It owns the
         // watchdog evaluation too so both act on the same `vehicle` read.
         if self.refresh_power(bus, dev, now) {
@@ -332,7 +337,7 @@ impl Service {
 
     /// Drain received CAN frames, then diff watched bus keys and dispatch any
     /// resulting state changes.
-    pub fn pump(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    pub fn pump(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         // If this task was stalled, discard this batch as motion evidence.
         // CAN's queued frames may predate the stall; only the next promptly
         // serviced batch can prove standstill again.
@@ -366,14 +371,19 @@ impl Service {
             self.motion_batch_fresh = false;
             self.last_motion_poll_ms = None;
         }
-        if !self.motion_batch_fresh {
-            let _ = bus.state_push(
-                StateKey::EngineEcu,
-                &[
-                    ("motion:stopped".into(), Val::Bool(false)),
-                    ("motion:sample-boottime-ms".into(), Val::Absent),
-                ],
-            );
+        if !self.motion_batch_fresh
+            && !self.motion_cleared_published
+            && bus
+                .state_push(
+                    StateKey::EngineEcu,
+                    &[
+                        ("motion:stopped".into(), Val::Bool(false)),
+                        ("motion:sample-boottime-ms".into(), Val::Absent),
+                    ],
+                )
+                .is_ok()
+        {
+            self.motion_cleared_published = true;
         }
         for frame in frames {
             // Raw traffic, including IDs the decoder does not consume: the
@@ -412,7 +422,7 @@ impl Service {
 
     // --------------------------------------------------------------------- frames
 
-    fn on_frame(&mut self, frame: Frame, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn on_frame(&mut self, frame: Frame, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         if !self.ecu.handle_frame(&frame, now, dev) {
             return;
         }
@@ -424,6 +434,7 @@ impl Service {
         if frame.id == ID_STATUS1 && frame.len >= 8 && self.motion_batch_fresh {
             self.motion_sequence = self.motion_sequence.saturating_add(1);
             let sample = self.motion_batch_sample_ms;
+            self.motion_cleared_published = false;
             let _ = bus.state_push(
                 StateKey::EngineEcu,
                 &[
@@ -538,7 +549,7 @@ impl Service {
     // ------------------------------------------------------------------- publish
 
     /// Publish changed `engine-ecu` state fields; the first call writes all fields.
-    fn send_status(&mut self, bus: &mut Client, s: &Status) -> Result<(), String> {
+    fn send_status(&mut self, bus: &mut impl Bus, s: &Status) -> Result<(), String> {
         let first = !self.tx_has_last;
         let l = &self.tx_last;
         let mut fields: Vec<(String, Val)> = Vec::new();
@@ -778,7 +789,7 @@ impl Service {
     /// Publish ECU config fields: any group whose canonical value is zero is
     /// published as `Absent`, so callers can distinguish "not reported" from a
     /// real zero.
-    fn send_ecu_config(&mut self, bus: &mut Client, c: EcuConfigStatus) -> Result<(), String> {
+    fn send_ecu_config(&mut self, bus: &mut impl Bus, c: EcuConfigStatus) -> Result<(), String> {
         let mut fields: Vec<(String, Val)> = Vec::new();
         let absent = Val::Absent;
         if c.over_voltage_threshold_mv != 0 {
@@ -831,7 +842,7 @@ impl Service {
     }
 
     /// Store the KERS inhibit reason; `Unknown` reports as `none` on the wire.
-    fn set_kers_reason_off(&self, reason: KersReason, bus: &mut Client) -> Result<(), String> {
+    fn set_kers_reason_off(&self, reason: KersReason, bus: &mut impl Bus) -> Result<(), String> {
         let wire = reason.wire();
         bus.state_push(
             StateKey::EngineEcu,
@@ -862,7 +873,7 @@ impl Service {
         !self.last_live_ok || odometer != self.last_live_odometer
     }
 
-    fn load_cached_odometer(&mut self, bus: &mut Client) {
+    fn load_cached_odometer(&mut self, bus: &mut impl Bus) {
         match self.store.load() {
             Ok(Some(odometer)) => {
                 self.odometer = odometer;
@@ -892,7 +903,7 @@ impl Service {
 
     /// Update the broker's fault state: a clear names the code being cleared, so
     /// both an A → B transition and an A → none clear retire A.
-    fn report_fault(&mut self, fault: Fault, bus: &mut Client) {
+    fn report_fault(&mut self, fault: Fault, bus: &mut impl Bus) {
         let prev = self.last_fault;
         self.last_fault = fault;
         let cleared = prev != FAULT_NONE && prev != fault;
@@ -924,7 +935,7 @@ impl Service {
     fn apply_kers_actions(
         &mut self,
         actions: KersActions,
-        bus: &mut Client,
+        bus: &mut impl Bus,
         dev: &mut dyn CanDevice,
         now: u64,
     ) {
@@ -947,7 +958,7 @@ impl Service {
     /// failed read is not an observation — the previous power state stands —
     /// but it still consumes the tick. Returns true when a read landed, which
     /// is when the watchdog evaluates (a read error skips evaluation).
-    fn refresh_power(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) -> bool {
+    fn refresh_power(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) -> bool {
         if let Some(last) = self.last_power_read_ms {
             if now.saturating_sub(last) < POWER_READ_TICK_MS {
                 return false;
@@ -975,7 +986,7 @@ impl Service {
     /// One comm-lost evaluation on the power tick. The watcher decides; the
     /// service sends its probe through the gated transmit path and owns the E20
     /// fault surface, so nothing here fabricates liveness.
-    fn watchdog_tick(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn watchdog_tick(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         self.watchdog.observe(
             self.ecu.last_frame_ms(),
             self.ecu.power_on_ms(),
@@ -1006,7 +1017,7 @@ impl Service {
 
     /// Handle comm-lost activation: invalidate the cached ECU fault, drop any
     /// pending debounce, and raise E20 once on the fault surface.
-    fn raise_comm_lost(&mut self, bus: &mut Client) {
+    fn raise_comm_lost(&mut self, bus: &mut impl Bus) {
         self.ecu.invalidate_fault();
         self.diag.reset();
         self.write_fault_fields(bus, FAULT_ECU_COMM_LOST);
@@ -1015,7 +1026,7 @@ impl Service {
 
     /// Handle comm-lost clear: republish whatever the ECU last reported (0
     /// clears) and hand the code back to the debounce.
-    fn clear_comm_lost(&mut self, bus: &mut Client, now: u64) {
+    fn clear_comm_lost(&mut self, bus: &mut impl Bus, now: u64) {
         let code = self.ecu.fault_code();
         self.write_fault_fields(bus, code);
         self.report_fault(FAULT_NONE, bus);
@@ -1025,7 +1036,7 @@ impl Service {
     /// Overwrite the `engine-ecu` fault fields while no frames are arriving, and
     /// keep the publish-on-change baseline consistent so the next status does
     /// not repeat them.
-    fn write_fault_fields(&mut self, bus: &mut Client, code: u32) {
+    fn write_fault_fields(&mut self, bus: &mut impl Bus, code: u32) {
         let desc = map_fault(code).1.description.into_owned();
         self.tx_last.fault_code = code;
         self.tx_last.fault_desc = desc.clone();
@@ -1038,7 +1049,7 @@ impl Service {
         );
     }
 
-    fn sync_vehicle(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn sync_vehicle(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         let Ok(vehicle) = bus.state_get(StateKey::Vehicle) else {
             return;
         };
@@ -1057,7 +1068,7 @@ impl Service {
         self.apply_kers_actions(actions, bus, dev, now);
     }
 
-    fn sync_batteries(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn sync_batteries(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         for (idx, key) in [StateKey::Battery0, StateKey::Battery1]
             .into_iter()
             .enumerate()
@@ -1078,15 +1089,9 @@ impl Service {
         }
     }
 
-    fn load_settings(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn load_settings(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         let settings = bus.state_get(StateKey::Settings).unwrap_or_default();
-        for key in [
-            S_BOOST,
-            S_KERS,
-            S_KERS_POWER,
-            S_KERS_POWER_DUAL,
-            S_KERS_VOLTAGE,
-        ] {
+        for key in [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL] {
             if let Some(v) = field_text(&settings, key) {
                 self.seen_settings.insert(key.to_string(), v);
             }
@@ -1107,26 +1112,13 @@ impl Service {
             dev,
             now,
         );
-        self.apply_setting(
-            S_KERS_VOLTAGE,
-            field_text(&settings, S_KERS_VOLTAGE),
-            bus,
-            dev,
-            now,
-        );
     }
 
-    fn sync_settings(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
+    fn sync_settings(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         let Ok(settings) = bus.state_get(StateKey::Settings) else {
             return;
         };
-        let watched = [
-            S_BOOST,
-            S_KERS,
-            S_KERS_POWER,
-            S_KERS_POWER_DUAL,
-            S_KERS_VOLTAGE,
-        ];
+        let watched = [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL];
         let mut changed: Vec<(&str, Option<String>)> = Vec::new();
         for key in watched {
             let v = field_text(&settings, key);
@@ -1145,7 +1137,7 @@ impl Service {
         &mut self,
         key: &str,
         value: Option<String>,
-        bus: &mut Client,
+        bus: &mut impl Bus,
         dev: &mut dyn CanDevice,
         now: u64,
     ) {
@@ -1183,10 +1175,6 @@ impl Service {
                     self.has_dual_power = false;
                 }
             },
-            S_KERS_VOLTAGE => {
-                let mv = parse_u16(value.as_deref()).unwrap_or(crate::can::DEFAULT_KERS_VOLTAGE_MV);
-                self.ecu.set_kers_voltage(mv);
-            }
             _ => {}
         }
     }

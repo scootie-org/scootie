@@ -232,7 +232,7 @@ fn sync_modem_clock(ch: &mut dyn AtChannel, clock_ms: i64) -> Result<(), String>
         .map_err(|e| format!("sync modem clock: {e}"))
 }
 
-/// `yy/mm/dd,hh:mm:ss+00` — the SIMCom clock format (`06/01/02,15:04:05+00`).
+/// SIMCom clock format: `YY/MM/DD,HH:MM:SS+TZ` (UTC, always `+00`).
 fn cclk_time(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);

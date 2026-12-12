@@ -1,18 +1,15 @@
 //! The narrow slice of the bus the service uses. Three implementations exist —
-//! [`LiveBus`] (the production adapter backed by a push-updated
-//! [`scootie_bus::StateMirror`] for zero-poll reads), bare
-//! [`scootie_bus::client::Client`] (harness/integration tests), and a recording
-//! double in unit tests.
+//! [`scootie_bus::MirroredClient`] (the production adapter opened via
+//! [`connect_mirrored`], backed by a push-updated [`scootie_bus::StateMirror`]
+//! for zero-poll reads), bare [`scootie_bus::client::Client`] (harness and
+//! integration tests), and a recording double in unit tests.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::Duration;
 
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::{Client, Op};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::StateMirror;
+use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror};
 
 use crate::service::{SET_AUTHORIZED, SET_MASTERS, SET_PHONES};
 
@@ -39,141 +36,84 @@ pub trait Bus {
     fn transaction(&mut self, ops: &[Op]) -> Result<(), String>;
 }
 
-impl Bus for Client {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        Ok(Client::state_get(self, key)?)
-    }
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
-        Ok(Client::state_push(self, key, fields)?)
-    }
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        Ok(Client::queue_receive(self, queue, deadline_ms)?)
-    }
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        Ok(Client::fault_raise(self, group, code, desc)?)
-    }
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-        Ok(Client::fault_clear(self, group, code)?)
-    }
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        Ok(Client::topic_publish(self, topic, payload, max_len)?)
-    }
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
-        Ok(Client::set_all(self, set)?)
-    }
-    fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
-        Ok(Client::transaction(self, ops)?)
-    }
-}
-
-/// Production bus adapter backed by a push-updated [`StateMirror`] for all
-/// watched state keys (`System`, `Settings`) and sets (`keycard:authorized`,
-/// `keycard:masters`, `keycard:phones`, `power:inhibits`), eliminating periodic
-/// `state_get` and `set_all` broker polling.
-pub struct LiveBus {
-    client: Client,
-    mirror: StateMirror,
-}
-
-impl LiveBus {
-    /// Connect to the broker at `socket` and start mirroring all watched state
-    /// keys and sets.
-    pub fn connect(socket: impl AsRef<Path>, stop: Arc<AtomicBool>) -> std::io::Result<Self> {
-        let path = socket.as_ref();
-        let client = Client::connect(path)?;
-        let mirror = StateMirror::builder()
-            .state_all(StateKey::System)
-            .state_all(StateKey::Settings)
-            .set(SET_AUTHORIZED)
-            .set(SET_MASTERS)
-            .set(SET_PHONES)
-            .set(SET_POWER_INHIBITS)
-            .start(path.to_path_buf(), stop);
-        mirror.wait_change(0, Duration::from_secs(2));
-        Ok(Self { client, mirror })
-    }
-
-    /// Borrow the underlying push-based state mirror.
-    pub fn mirror(&self) -> &StateMirror {
-        &self.mirror
-    }
-
-    fn is_mirrored_state(key: StateKey) -> bool {
-        matches!(key, StateKey::System | StateKey::Settings)
-    }
-
-    fn is_mirrored_set(set: &str) -> bool {
-        matches!(
-            set,
-            SET_AUTHORIZED | SET_MASTERS | SET_PHONES | SET_POWER_INHIBITS
-        )
-    }
-}
-
-impl Bus for LiveBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        if Self::is_mirrored_state(key) && self.mirror.is_connected() {
-            let fields = self
-                .mirror
-                .get_state(key)
-                .into_iter()
-                .map(|(k, v)| (k, Val::Text(v)))
-                .collect();
-            return Ok(fields);
+macro_rules! impl_bus {
+    ($ty:ty) => {
+        impl Bus for $ty {
+            fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
+                Ok(<$ty>::state_get(self, key)?)
+            }
+            fn state_push(
+                &mut self,
+                key: StateKey,
+                fields: &[(String, Val)],
+            ) -> Result<Vec<String>, String> {
+                Ok(<$ty>::state_push(self, key, fields)?)
+            }
+            fn queue_receive(
+                &mut self,
+                queue: &str,
+                deadline_ms: u64,
+            ) -> Result<Option<Vec<u8>>, String> {
+                Ok(<$ty>::queue_receive(self, queue, deadline_ms)?)
+            }
+            fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
+                Ok(<$ty>::fault_raise(self, group, code, desc)?)
+            }
+            fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
+                Ok(<$ty>::fault_clear(self, group, code)?)
+            }
+            fn topic_publish(
+                &mut self,
+                topic: &str,
+                payload: &[u8],
+                max_len: u32,
+            ) -> Result<u64, String> {
+                Ok(<$ty>::topic_publish(self, topic, payload, max_len)?)
+            }
+            fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
+                Ok(<$ty>::set_all(self, set)?)
+            }
+            fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
+                Ok(<$ty>::transaction(self, ops)?)
+            }
         }
-        Ok(self.client.state_get(key)?)
-    }
+    };
+}
 
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
-        Ok(self.client.state_push(key, fields)?)
-    }
+impl_bus!(Client);
+impl_bus!(MirroredClient);
 
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.client.queue_receive(queue, deadline_ms)?)
-    }
-
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        Ok(self.client.fault_raise(group, code, desc)?)
-    }
-
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-        Ok(self.client.fault_clear(group, code)?)
-    }
-
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        Ok(self.client.topic_publish(topic, payload, max_len)?)
-    }
-
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
-        if Self::is_mirrored_set(set) && self.mirror.is_connected() {
-            return Ok(self.mirror.get_set(set).into_iter().collect());
-        }
-        Ok(self.client.set_all(set)?)
-    }
-
-    fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
-        Ok(self.client.transaction(ops)?)
-    }
+/// Connect a [`MirroredClient`] to the broker at `socket`, mirroring all state
+/// keys (`System`, `Settings`) and sets (`keycard:authorized`,
+/// `keycard:masters`, `keycard:phones`, `power:inhibits`) read by the keycard
+/// service.
+pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+    let spec = StateMirror::builder()
+        .state_all(StateKey::System)
+        .state_all(StateKey::Settings)
+        .set(SET_AUTHORIZED)
+        .set(SET_MASTERS)
+        .set(SET_PHONES)
+        .set(SET_POWER_INHIBITS)
+        .build();
+    MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .connect(socket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use scootie_bus::broker::{self, Broker};
     use scootie_bus::settings::Schema;
 
     #[test]
-    fn live_bus_serves_mirrored_state_and_sets_in_memory() {
+    fn mirrored_client_serves_state_and_sets_in_memory() {
         let dir = std::env::temp_dir().join(format!(
-            "scootie-keycard-livebus-{}-{}",
+            "scootie-keycard-mirrored-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -193,33 +133,28 @@ mod tests {
         writer.set_add(SET_AUTHORIZED, "AABBCCDD").unwrap();
         writer.set_add(SET_POWER_INHIBITS, "scootie-modem").unwrap();
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut live = LiveBus::connect(&sock, Arc::clone(&stop)).unwrap();
-        assert!(live.mirror().is_connected());
+        let mut live = connect_mirrored(&sock).unwrap();
+        assert!(live.is_mirror_connected());
 
-        let sys = live.state_get(StateKey::System).unwrap();
+        let sys = Bus::state_get(&mut live, StateKey::System).unwrap();
         assert_eq!(
             sys.get("settings-store-health"),
             Some(&Val::Text("healthy".into()))
         );
         assert_eq!(
-            live.set_all(SET_AUTHORIZED).unwrap(),
+            Bus::set_all(&mut live, SET_AUTHORIZED).unwrap(),
             vec!["AABBCCDD".to_string()]
         );
         assert_eq!(
-            live.set_all(SET_POWER_INHIBITS).unwrap(),
+            Bus::set_all(&mut live, SET_POWER_INHIBITS).unwrap(),
             vec!["scootie-modem".to_string()]
         );
 
-        let mirror_gen = live.mirror().generation();
+        let mirror_gen = live.generation();
         writer.set_add(SET_MASTERS, "11223344").unwrap();
-        assert!(
-            live.mirror()
-                .wait_change(mirror_gen, Duration::from_secs(2))
-                > mirror_gen
-        );
+        assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
         assert_eq!(
-            live.set_all(SET_MASTERS).unwrap(),
+            Bus::set_all(&mut live, SET_MASTERS).unwrap(),
             vec!["11223344".to_string()]
         );
 

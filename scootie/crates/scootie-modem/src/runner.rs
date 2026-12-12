@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use scootie_bus::client::Client;
 
-use crate::bus::{Bus, LiveBus, Q_MODEM};
+use crate::bus::{connect_mirrored, Bus, Q_MODEM};
 
 use crate::device::mm::MmControl;
 use crate::device::{
@@ -568,8 +568,7 @@ pub fn main(argv: &[String]) -> i32 {
         Err(e) => log::warn!("modem power pulse failed: {e}"),
     }
 
-    let mirror_stop = Arc::new(AtomicBool::new(false));
-    let mut bus = match LiveBus::connect(&opts.socket, Arc::clone(&mirror_stop)) {
+    let mut bus = match connect_mirrored(&opts.socket) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {}: {e}", opts.socket);
@@ -670,7 +669,7 @@ pub fn main(argv: &[String]) -> i32 {
         }
         Err(e) => log::warn!("modem power-off pulse failed: {e}"),
     }
-    mirror_stop.store(true, Ordering::SeqCst);
+    bus.stop();
     log::info!("shutdown complete");
     0
 }

@@ -1333,9 +1333,9 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     use std::time::Instant;
 
     use scootie_bus::broker::Hash;
-    use scootie_bus::BusError;
+    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
     use scootie_ui::backlight::Bus as BacklightBus;
-    use scootie_ui::bus::{start_mirror, LiveBus, UiBus, WATCHED_FAULT_SETS, WATCHED_STATE_KEYS};
+    use scootie_ui::bus::{start_mirror, UiBus, WATCHED_FAULT_SETS, WATCHED_STATE_KEYS};
     use scootie_ui::consts::{FAULT_BATTERY0, FAULT_BATTERY1, FAULT_ENGINE_ECU};
 
     // Sanity-check exact coverage: 20 watched StateKeys and 3 fault sets.
@@ -1343,7 +1343,7 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     assert_eq!(WATCHED_FAULT_SETS.len(), 3);
 
     struct CountingBus {
-        inner: LiveBus,
+        inner: MirroredClient,
         state_reads: Vec<StateKey>,
         set_reads: Vec<String>,
     }
@@ -1351,24 +1351,24 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     impl UiBus for CountingBus {
         fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
             self.state_reads.push(key);
-            self.inner.state_get(key)
+            UiBus::state_get(&mut self.inner, key)
         }
         fn state_push(
             &mut self,
             key: StateKey,
             fields: &[(String, Val)],
         ) -> Result<Vec<String>, BusError> {
-            self.inner.state_push(key, fields)
+            UiBus::state_push(&mut self.inner, key, fields)
         }
         fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
             self.set_reads.push(set.to_string());
-            self.inner.set_all(set)
+            UiBus::set_all(&mut self.inner, set)
         }
         fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-            self.inner.queue_send(queue, payload)
+            UiBus::queue_send(&mut self.inner, queue, payload)
         }
         fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-            self.inner.topic_subscribe(topic, from_seq)
+            UiBus::topic_subscribe(&mut self.inner, topic, from_seq)
         }
         fn rpc_call(
             &mut self,
@@ -1376,13 +1376,13 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
             payload: &[u8],
             deadline_ms: u64,
         ) -> Result<Vec<u8>, BusError> {
-            self.inner.rpc_call(method, payload, deadline_ms)
+            UiBus::rpc_call(&mut self.inner, method, payload, deadline_ms)
         }
         fn take_dirty(&mut self) -> Option<(BTreeSet<StateKey>, BTreeSet<String>)> {
-            self.inner.take_dirty()
+            UiBus::take_dirty(&mut self.inner)
         }
         fn mirror_generation(&self) -> Option<u64> {
-            self.inner.mirror_generation()
+            UiBus::mirror_generation(&self.inner)
         }
     }
 
@@ -1416,7 +1416,11 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
 
     let client = Client::connect(&sock).unwrap();
     let mut bus = CountingBus {
-        inner: LiveBus::new(client, Arc::clone(&mirror)),
+        inner: MirroredClient::from_parts(
+            client,
+            Arc::clone(&mirror),
+            DisconnectPolicy::ServeCached,
+        ),
         state_reads: Vec::new(),
         set_reads: Vec::new(),
     };
@@ -1473,6 +1477,11 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     .unwrap();
     let gen_ecu = mirror.wait_change(gen_settled, Duration::from_secs(2));
     assert_ne!(gen_ecu, gen_settled);
+    let wake_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::SeqCst) <= wakes_before && std::time::Instant::now() < wake_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(wakes.load(Ordering::SeqCst) > wakes_before);
 
     bus.state_reads.clear();

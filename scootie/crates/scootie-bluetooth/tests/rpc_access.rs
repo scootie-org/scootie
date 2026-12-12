@@ -149,7 +149,7 @@ fn access_redeem_through_dispatch_grants_view_plus_its_scope() {
     );
 
     // The redeemed grant can act: unlock reaches the state queue, tagged with
-    // the session's principal (D5).
+    // the session's principal origin.
     let unlock = rpc(
         &mut svc,
         &mut bus.client,
@@ -925,5 +925,290 @@ fn root_password_set_rpc_enforces_owner_path_validation_and_preserves_shadow_ino
     assert_eq!(
         std::fs::read_to_string(&hash_path).unwrap().trim(),
         saved_hash
+    );
+}
+
+#[test]
+fn control_guest_is_denied_service_mode_and_time_set() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut bus, mut svc, mut link) = start_service("control-guest-denied-manage-sys");
+    let clock_calls = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&clock_calls);
+    svc.set_clock_setter(move |epoch| {
+        sink.borrow_mut().push(epoch);
+        Ok(())
+    });
+
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let created = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        10,
+        ble_cbor::map([
+            ("scope", Value::U64((SCOPE_RIDE | SCOPE_CONTROL) as u64)),
+            ("ttl_s", Value::U64(600)),
+            ("label", Value::Text("control-guest".into())),
+        ]),
+    );
+    assert_eq!(created.bool_field("o"), Some(true), "{created:?}");
+    let p = payload(&created);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
+    link.parts.clear();
+    link.last_idx.clear();
+
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        20,
+        &hello,
+        &id,
+        &secret,
+    );
+    assert_eq!(redeemed.bool_field("o"), Some(true), "redeem: {redeemed:?}");
+
+    let service_mode = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_SERVICE_MODE,
+        21,
+        ble_cbor::map([("enabled", Value::Bool(true))]),
+    );
+    assert_eq!(
+        service_mode.u64_field("e"),
+        Some(E_DENIED as u64),
+        "CONTROL guest must be denied system.service_mode: {service_mode:?}"
+    );
+
+    let time_set = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_TIME_SET,
+        22,
+        ble_cbor::map([("epoch_ms", Value::U64(1_780_000_000_000))]),
+    );
+    assert_eq!(
+        time_set.u64_field("e"),
+        Some(E_DENIED as u64),
+        "CONTROL guest must be denied system.time_set: {time_set:?}"
+    );
+    assert!(
+        clock_calls.borrow().is_empty(),
+        "denied system.time_set must not invoke clock_setter"
+    );
+}
+
+#[test]
+fn owner_time_set_allows_cold_boot_1970_and_rejects_backward_and_implausible_jumps() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let epoch = Arc::new(AtomicI64::new(0)); // 1970-01-01 cold boot
+    let (mut bus, mut svc, mut link) = start_service("owner-time-set-bounds");
+    let clock_read = Arc::clone(&epoch);
+    svc.set_epoch_source(move || clock_read.load(Ordering::Relaxed));
+
+    let clock_calls = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&clock_calls);
+    let clock_write = Arc::clone(&epoch);
+    svc.set_clock_setter(move |new_epoch| {
+        sink.borrow_mut().push(new_epoch);
+        clock_write.store(new_epoch, Ordering::Relaxed);
+        Ok(())
+    });
+
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    // 1. Cold boot 1970 -> 2026 succeeds, updates wall clock, and publishes clock sync.
+    let target_2026: i64 = 1_780_000_000;
+    let cold_boot = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SYSTEM_TIME_SET,
+        10,
+        ble_cbor::map([("epoch_ms", Value::U64((target_2026 as u64) * 1_000))]),
+    );
+    assert_eq!(
+        cold_boot.bool_field("o"),
+        Some(true),
+        "cold-boot 1970->2026 time_set must succeed: {cold_boot:?}"
+    );
+    assert_eq!(*clock_calls.borrow(), vec![target_2026]);
+    let clock_state = bus
+        .client
+        .state_get(scootie_bus::state_keys_capnp::StateKey::Clock)
+        .unwrap();
+    assert_eq!(
+        clock_state.get("source").map(|v| v.to_string()).as_deref(),
+        Some("ble")
+    );
+
+    // 2. Once wall time >= RTC_PLAUSIBLE_FROM, backward jumps are rejected BEFORE clock_setter.
+    let backward = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SYSTEM_TIME_SET,
+        11,
+        ble_cbor::map([("epoch_ms", Value::U64(((target_2026 - 60) as u64) * 1_000))]),
+    );
+    assert_eq!(
+        backward.u64_field("e"),
+        Some(E_INVALID as u64),
+        "backward time jump must be rejected: {backward:?}"
+    );
+    assert_eq!(
+        *clock_calls.borrow(),
+        vec![target_2026],
+        "rejected backward jump must not call clock_setter"
+    );
+
+    // 3. Below RTC_PLAUSIBLE_FROM and beyond 5-year holdover are also rejected before clock_setter.
+    for (req_id, bad_epoch) in [
+        (12u32, RTC_PLAUSIBLE_FROM - 1),
+        (13u32, target_2026 + 6 * 366 * 86_400),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_SYSTEM_TIME_SET,
+            req_id,
+            ble_cbor::map([("epoch_ms", Value::U64((bad_epoch as u64) * 1_000))]),
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_INVALID as u64),
+            "implausible epoch {bad_epoch} must be rejected: {resp:?}"
+        );
+    }
+    assert_eq!(
+        *clock_calls.borrow(),
+        vec![target_2026],
+        "implausible timestamps must not call clock_setter"
+    );
+
+    // 4. Forward plausible adjustment still succeeds.
+    let forward_epoch = target_2026 + 120;
+    let forward = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SYSTEM_TIME_SET,
+        14,
+        ble_cbor::map([("epoch_ms", Value::U64((forward_epoch as u64) * 1_000))]),
+    );
+    assert_eq!(forward.bool_field("o"), Some(true), "{forward:?}");
+    assert_eq!(*clock_calls.borrow(), vec![target_2026, forward_epoch]);
+}
+
+#[test]
+fn wall_clock_rollback_cannot_resurrect_expiring_share_grant() {
+    let base_epoch: i64 = 1_780_000_000;
+    let epoch = Arc::new(AtomicI64::new(base_epoch));
+    let (mut bus, mut svc, mut link) = start_service("grant-clock-rollback");
+    let clock = Arc::clone(&epoch);
+    svc.set_epoch_source(move || clock.load(Ordering::Relaxed));
+
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let created = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        2,
+        ble_cbor::map([
+            ("scope", Value::U64(SCOPE_RIDE as u64)),
+            ("ttl_s", Value::U64(10)),
+            ("label", Value::Text("short-rollback".into())),
+        ]),
+    );
+    assert_eq!(created.bool_field("o"), Some(true), "{created:?}");
+    let p = payload(&created);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        3,
+        &hello,
+        &id,
+        &secret,
+    );
+    assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
+
+    // Roll the wall clock backwards by 10,000 s while monotonic `now_ms` advances
+    // past the 10 s TTL (staying inside the 15 s tunnel silence timeout).
+    epoch.store(base_epoch - 10_000, Ordering::Relaxed);
+    let later_ms = svc.now_ms() + 10_500;
+    svc.advance_to(later_ms, &mut bus.client, &mut link);
+
+    let expired = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_VEHICLE_UNLOCK,
+        4,
+        ble_cbor::map([]),
+    );
+    assert_eq!(
+        expired.u64_field("e"),
+        Some(E_EXPIRED as u64),
+        "rolled-back wall clock must not extend an expired grant: {expired:?}"
+    );
+    assert!(events(&link).iter().any(|e| e == "session.revoked"));
+
+    // Reconnecting and attempting to re-redeem the same grant while wall time is
+    // still rolled back must also fail with E_EXPIRED.
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
+    link.parts.clear();
+    link.last_idx.clear();
+    let hello2 = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let re_redeem = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        5,
+        &hello2,
+        &id,
+        &secret,
+    );
+    assert_eq!(
+        re_redeem.u64_field("e"),
+        Some(E_EXPIRED as u64),
+        "rolled-back wall clock must not allow re-redeeming an expired grant: {re_redeem:?}"
     );
 }

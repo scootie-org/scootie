@@ -159,6 +159,10 @@ pub struct Service {
     ota_tunnel: Ota,
     /// Share grants.
     shares: GrantStore,
+    /// Monotonic effective wall clock `(epoch_s, observed_now_ms)` for share
+    /// grant creation/redemption/expiry checks so wall-clock rollbacks cannot
+    /// extend or resurrect grants.
+    grant_clock: Option<(u64, u64)>,
     /// The connection's `SEC_CHANGED` (sm, lv, bonded); ownership comes from
     /// here, never from `CONNECTED`.
     sec: (u8, u8, u8),
@@ -194,7 +198,7 @@ pub struct Service {
     /// stop it.
     fatal: bool,
     /// Who the frame currently being dispatched came from. Set and cleared in
-    /// exactly one place, [`Service::handle_frame`] (D5).
+    /// exactly one place, [`Service::handle_frame`].
     frame_origin: Origin,
     /// The `Keycard.tap` value that last armed the bootstrap window, so a
     /// poller re-sending an unchanged hash does not re-arm it.
@@ -280,6 +284,7 @@ impl Service {
                 GrantStore::load("/nonexistent/grants.json", 0)
                     .expect("an empty grants store is always constructible")
             }),
+            grant_clock: None,
             sec: (0, 0, 0),
             caps_gate_done: false,
             bulk_inhibited: false,
@@ -839,7 +844,7 @@ impl Service {
         }
     }
 
-    /// `LINK_CAPS & 0x10` is the tunnel gate (§W3). A peer that answers CAPS
+    /// `LINK_CAPS & 0x10` is the tunnel capability gate. A peer that answers CAPS
     /// without the bit is pre-tunnel firmware: flash the bundled baseline once
     /// and never open the tunnel before the bit is seen.
     fn tunnel_caps_gate(&mut self) {

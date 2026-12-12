@@ -50,8 +50,8 @@ SRC_URI += " \
 # `do_rootfs` resolves every name below, so a wrong one fails the image build
 # loudly.
 #
-# `slint-cpp` is the packaging decision for `libslint_cpp.so` (item 2 of the
-# brief): meta-slint's library is **soname-less** and is the one shared object
+# `slint-cpp` provides `libslint_cpp.so` as packaged: meta-slint's library is
+# **soname-less** and is the one shared object
 # the merged shim links, so the binary records `NEEDED libslint_cpp.so`. It is
 # shipped as-is rather than re-versioned or reached through an RPATH, because
 # the `slint-cpp` package already installs it directly in `${libdir}`, which the

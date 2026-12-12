@@ -64,7 +64,7 @@ impl Service {
         self.drain_bus_notifications(bus);
         self.dbc_handoff.poll(bus, self.now_ms);
         let now = self.now_ms;
-        {
+        let timed_out = {
             let mut host = TunnelHost {
                 bus: &mut *bus,
                 mirror: self.mirror.as_ref().map(MirrorCache::mirror),
@@ -74,15 +74,18 @@ impl Service {
                 bulk_busy: self.bulk.busy(),
             };
             self.ota_tunnel.poll(now, &mut host);
-            let mut events = self.mux.tick(now);
-            for event in events.drain(..) {
+            let events = self.mux.tick(now);
+            let mut ended = false;
+            for event in events {
                 if matches!(event, Inbound::Timeout { .. } | Inbound::Silence) {
                     log::warn!("tunnel session ended by {event:?}");
-                    self.session.reset();
-                    self.telemetry.reset();
-                    self.bulk.disconnect();
+                    ended = true;
                 }
             }
+            ended
+        };
+        if timed_out {
+            self.end_tunnel_session(bus, link);
         }
         // TELEM rides its own tick; only authenticated sessions with SCOPE_VIEW receive telemetry.
         if self.session.has_scope(SCOPE_VIEW) {
@@ -327,6 +330,8 @@ impl Service {
         self.session.reset();
         self.telemetry.reset();
         self.bulk.disconnect();
+        self.dbc_wait = None;
+        self.keycard_wait = None;
         if self.bulk_inhibited {
             let _ = bus.set_remove("power:inhibits", "ble-files");
             self.bulk_inhibited = false;
@@ -349,11 +354,9 @@ impl Service {
         };
         match *event {
             LINK_EV_CONNECTED => {
-                // A new connection starts a new session; nothing carries over.
-                self.mux.on_disconnect();
-                self.session.reset();
-                self.telemetry.reset();
-                self.bulk.disconnect();
+                // A new connection starts a new session; clean up any stale
+                // prior session so nothing carries over (OTA, inhibitors, waits).
+                self.end_tunnel_session(bus, link);
                 let mtu = mtu_of(rest).unwrap_or(23);
                 self.session.set_mtu(mtu);
                 self.mux.set_mtu(mtu);
@@ -557,7 +560,7 @@ impl Service {
                     | M_SYSTEM_DBC_POWER
             )
         {
-            let now_s = (self.rtc.epoch_source)() as u64;
+            let now_s = self.effective_grant_now_s();
             if let Some(code) = rpc::recheck_grant(&mut self.session, &self.shares, now_s) {
                 self.telemetry.reset();
                 self.send_ctrl_event(scootie_access::SESSION_REVOKED_EVENT, &ble_cbor::map([]));
@@ -583,7 +586,7 @@ impl Service {
             M_SYSTEM_DBC_POWER => self.dbc_method(&p, bus, req_id, link),
             M_ACCESS_PAIRING_OPEN => self.pairing_open(&p, link).map(Some),
             _ => {
-                let now_s = (self.rtc.epoch_source)() as u64;
+                let now_s = self.effective_grant_now_s();
                 let scooter_id = self.session.scooter_id.clone();
                 let mut ctx = rpc::RpcCtx {
                     bus: &mut *bus,
@@ -635,7 +638,7 @@ impl Service {
         bus: &mut Client,
         link: &mut dyn NrfLink,
     ) {
-        let now_s = (self.rtc.epoch_source)() as u64;
+        let now_s = self.effective_grant_now_s();
         if let Some(code) = rpc::recheck_grant(&mut self.session, &self.shares, now_s) {
             self.send_ctrl_event(scootie_access::SESSION_REVOKED_EVENT, &ble_cbor::map([]));
             self.send_ctrl_response(req_id, Err(code));
@@ -1005,7 +1008,37 @@ impl Service {
         }
     }
 
-    /// Clear every session-scoped thing at `DISCONNECTED`/`TX_DISABLED`.
+    /// Monotonic effective wall time in seconds for share-grant operations.
+    /// Advances by monotonic `self.now_ms` elapsed seconds even if
+    /// `epoch_source()` stalls or jumps backwards, and never falls below
+    /// `self.shares.high_water_s()`.
+    fn effective_grant_now_s(&mut self) -> u64 {
+        let wall_s = (self.rtc.epoch_source)().max(0) as u64;
+        let floor_s = self.shares.high_water_s();
+        let now_ms = self.now_ms;
+        match self.grant_clock {
+            Some((last_s, last_ms)) => {
+                let elapsed_s = now_ms.saturating_sub(last_ms) / 1_000;
+                let mono_s = last_s.saturating_add(elapsed_s);
+                let candidate = wall_s.max(floor_s);
+                if candidate > mono_s {
+                    self.grant_clock = Some((candidate, now_ms));
+                    candidate
+                } else {
+                    let advanced_ms = last_ms.saturating_add(elapsed_s.saturating_mul(1_000));
+                    self.grant_clock = Some((mono_s, advanced_ms));
+                    mono_s
+                }
+            }
+            None => {
+                let initial = wall_s.max(floor_s);
+                self.grant_clock = Some((initial, now_ms));
+                initial
+            }
+        }
+    }
+
+    /// Clear every session-scoped thing at `DISCONNECTED`/`TX_DISABLED`/timeout.
     fn end_tunnel_session(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
         {
             let mut host = TunnelHost {
@@ -1023,6 +1056,7 @@ impl Service {
         self.telemetry.reset();
         self.bulk.disconnect();
         self.dbc_wait = None;
+        self.keycard_wait = None;
         if self.bulk_inhibited {
             let _ = bus.set_remove("power:inhibits", "ble-files");
             self.bulk_inhibited = false;

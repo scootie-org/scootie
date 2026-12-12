@@ -120,3 +120,45 @@ fn missing_broker_is_retried_and_both_retained_streams_are_delivered() {
     drop(reader);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn idle_topic_reader_stops_immediately_without_waiting_for_poll_timeout() {
+    let dir = std::env::temp_dir().join(format!(
+        "uplink-topics-stop-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = Broker::new(Schema::load(), dir.join("settings.toml"));
+    broker.seed_settings().unwrap();
+    let listener = bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let _ = serve(Arc::new(broker), listener);
+    });
+
+    let mut reader = TopicReader::start(socket.clone());
+    // Confirm the subscription is active and settled in idle poll(2).
+    let mut bus = Client::connect(&socket).unwrap();
+    bus.topic_publish("events:faults", b"+\t1\tengine", 200)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !reader.drain().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let started = Instant::now();
+    reader.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "idle TopicReader::stop() took {elapsed:?} (expected immediate wake)"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

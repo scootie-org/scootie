@@ -23,6 +23,7 @@ pub mod service;
 pub mod topics;
 pub mod ws;
 
+pub use bus::Bus;
 pub use service::{Service, ServiceConfig};
 
 // ---------------------------------------------------------------------------
@@ -39,8 +40,10 @@ pub use service::{Service, ServiceConfig};
 
 use crate::config::FileConfig;
 use crate::ws::WsCloud;
+use scootie_bus::{DisconnectPolicy, MirroredClient};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
@@ -120,7 +123,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         i += 1;
     }
 
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut bus = match MirroredClient::builder(bus::mirror_spec())
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .stop(Arc::clone(&stop))
+        .connect(&socket)
+    {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
@@ -161,7 +169,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         std::process::exit(1);
     }
 
-    let topics = topics::TopicReader::start(std::path::PathBuf::from(&socket));
+    let mut topics = topics::TopicReader::start(std::path::PathBuf::from(&socket));
     log::info!("service running");
     if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::warn!("could not install SIGTERM/SIGINT handlers");
@@ -171,6 +179,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("service shutting down");
             service.stop(&mut link);
+            topics.stop();
+            bus.stop();
             break;
         }
         let now = start.elapsed().as_millis() as u64;

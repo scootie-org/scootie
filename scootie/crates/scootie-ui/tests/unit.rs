@@ -410,13 +410,12 @@ fn embedded_fonts_cover_the_runtime_repertoire() {
         generated.matches("register_font_from_memory").count() >= 5,
         "the generated module must embed the font files (EmbedFiles), not bitmap-font glyphs"
     );
-    let fonts: [&[u8]; 7] = [
+    let fonts: [&[u8]; 6] = [
         include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
         include_bytes!("../assets/fonts/Roboto-Light.ttf"),
         include_bytes!("../assets/fonts/Roboto-Thin.ttf"),
         include_bytes!("../assets/fonts/Roboto-Medium.ttf"),
         include_bytes!("../assets/fonts/Roboto-Bold.ttf"),
-        include_bytes!("../assets/fonts/Roboto-Italic.ttf"),
         include_bytes!("../assets/fonts/MaterialSymbolsOutlined-Filled.ttf"),
     ];
     let faces: Vec<ttf_parser::Face<'_>> = fonts

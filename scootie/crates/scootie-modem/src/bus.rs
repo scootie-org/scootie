@@ -2,10 +2,11 @@
 //! reads and writes.
 //!
 //! [`Bus`] has two implementations: bare [`scootie_bus::client::Client`] for
-//! synchronous unit/harness tests and [`LiveBus`] for the shipped service
-//! runtime, which backs watched state reads (`Vehicle`, `Settings`) with a
-//! push-driven [`scootie_bus::StateMirror`] so monitor ticks issue zero
-//! `state_get` broker polls.
+//! synchronous unit/harness tests and [`scootie_bus::MirroredClient`] (opened
+//! via [`connect_mirrored`]) for the shipped service runtime, which backs
+//! watched state reads (`Vehicle`, `Settings`) with a push-driven
+//! [`scootie_bus::StateMirror`] so monitor ticks issue zero `state_get` broker
+//! polls.
 //!
 //! ## State keys
 //!
@@ -91,14 +92,11 @@ pub const S_USERNAME: &str = "cellular.username";
 pub const MODEM_ONLINE_STATES: &[&str] = &["parked", "ready-to-drive"];
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::Duration;
 
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::StateMirror;
+use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror};
 
 /// Narrow bus surface used by the modem service.
 pub trait Bus {
@@ -117,141 +115,89 @@ pub trait Bus {
     fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String>;
 }
 
-impl Bus for Client {
-    fn status(&mut self) -> Result<(bool, u32), String> {
-        Ok(Client::status(self)?)
-    }
+macro_rules! impl_bus {
+    ($ty:ty) => {
+        impl Bus for $ty {
+            fn status(&mut self) -> Result<(bool, u32), String> {
+                Ok(<$ty>::status(self)?)
+            }
 
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        Ok(Client::state_get(self, key)?)
-    }
+            fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
+                Ok(<$ty>::state_get(self, key)?)
+            }
 
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
-        Ok(Client::state_push(self, key, fields)?)
-    }
+            fn state_push(
+                &mut self,
+                key: StateKey,
+                fields: &[(String, Val)],
+            ) -> Result<Vec<String>, String> {
+                Ok(<$ty>::state_push(self, key, fields)?)
+            }
 
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        Ok(Client::queue_receive(self, queue, deadline_ms)?)
-    }
+            fn queue_receive(
+                &mut self,
+                queue: &str,
+                deadline_ms: u64,
+            ) -> Result<Option<Vec<u8>>, String> {
+                Ok(<$ty>::queue_receive(self, queue, deadline_ms)?)
+            }
 
-    fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
-        Ok(Client::set_add(self, set, member)?)
-    }
+            fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
+                Ok(<$ty>::set_add(self, set, member)?)
+            }
 
-    fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
-        Ok(Client::set_remove(self, set, member)?)
-    }
+            fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
+                Ok(<$ty>::set_remove(self, set, member)?)
+            }
 
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        Ok(Client::topic_publish(self, topic, payload, max_len)?)
-    }
+            fn topic_publish(
+                &mut self,
+                topic: &str,
+                payload: &[u8],
+                max_len: u32,
+            ) -> Result<u64, String> {
+                Ok(<$ty>::topic_publish(self, topic, payload, max_len)?)
+            }
 
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        Ok(Client::fault_raise(self, group, code, desc)?)
-    }
+            fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
+                Ok(<$ty>::fault_raise(self, group, code, desc)?)
+            }
 
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-        Ok(Client::fault_clear(self, group, code)?)
-    }
-}
-
-/// Production bus adapter: writes, queues, faults, and topics go through the
-/// broker [`Client`], while watched state keys (`Vehicle`, `Settings`) are
-/// served from an in-memory push-updated [`StateMirror`] with zero polling.
-pub struct LiveBus {
-    client: Client,
-    mirror: StateMirror,
-}
-
-impl LiveBus {
-    /// Connect to the broker at `socket` and start mirroring all state keys
-    /// read by the modem service (`Vehicle.state` and `Settings`).
-    pub fn connect(socket: impl AsRef<Path>, stop: Arc<AtomicBool>) -> std::io::Result<Self> {
-        let path = socket.as_ref();
-        let client = Client::connect(path)?;
-        let mirror = StateMirror::builder()
-            .state(StateKey::Vehicle, "state")
-            .state_all(StateKey::Settings)
-            .start(path.to_path_buf(), stop);
-        mirror.wait_change(0, Duration::from_secs(2));
-        Ok(Self { client, mirror })
-    }
-
-    /// Borrow the underlying push-based state mirror.
-    pub fn mirror(&self) -> &StateMirror {
-        &self.mirror
-    }
-
-    fn is_mirrored_state(key: StateKey) -> bool {
-        matches!(key, StateKey::Vehicle | StateKey::Settings)
-    }
-}
-
-impl Bus for LiveBus {
-    fn status(&mut self) -> Result<(bool, u32), String> {
-        Ok(self.client.status()?)
-    }
-
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        if Self::is_mirrored_state(key) && self.mirror.is_connected() {
-            let fields = self
-                .mirror
-                .get_state(key)
-                .into_iter()
-                .map(|(k, v)| (k, Val::Text(v)))
-                .collect();
-            return Ok(fields);
+            fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
+                Ok(<$ty>::fault_clear(self, group, code)?)
+            }
         }
-        Ok(self.client.state_get(key)?)
-    }
+    };
+}
 
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
-        Ok(self.client.state_push(key, fields)?)
-    }
+impl_bus!(Client);
+impl_bus!(MirroredClient);
 
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.client.queue_receive(queue, deadline_ms)?)
-    }
-
-    fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
-        Ok(self.client.set_add(set, member)?)
-    }
-
-    fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
-        Ok(self.client.set_remove(set, member)?)
-    }
-
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        Ok(self.client.topic_publish(topic, payload, max_len)?)
-    }
-
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        Ok(self.client.fault_raise(group, code, desc)?)
-    }
-
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-        Ok(self.client.fault_clear(group, code)?)
-    }
+/// Connect a [`MirroredClient`] to the broker at `socket`, mirroring the state
+/// keys read by the modem service (`Vehicle.state` and `Settings`).
+pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+    let spec = StateMirror::builder()
+        .state(StateKey::Vehicle, "state")
+        .state_all(StateKey::Settings)
+        .build();
+    MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .connect(socket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use scootie_bus::broker::{self, Broker};
     use scootie_bus::settings::Schema;
 
     #[test]
-    fn live_bus_serves_mirrored_vehicle_and_settings_in_memory() {
+    fn mirrored_client_serves_vehicle_and_settings_in_memory() {
         let dir = std::env::temp_dir().join(format!(
-            "scootie-modem-livebus-{}-{}",
+            "scootie-modem-mirrored-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -275,33 +221,28 @@ mod tests {
             )
             .unwrap();
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut live = LiveBus::connect(&sock, Arc::clone(&stop)).unwrap();
-        assert!(live.mirror().is_connected());
+        let mut live = connect_mirrored(&sock).unwrap();
+        assert!(live.is_mirror_connected());
 
-        let vehicle = live.state_get(StateKey::Vehicle).unwrap();
+        let vehicle = Bus::state_get(&mut live, StateKey::Vehicle).unwrap();
         assert_eq!(vehicle.get("state"), Some(&Val::Text("parked".into())));
 
-        let mirror_gen = live.mirror().generation();
+        let mirror_gen = live.generation();
         writer
             .state_push(
                 StateKey::Vehicle,
                 &[("state".into(), Val::Text("ready-to-drive".into()))],
             )
             .unwrap();
-        assert!(
-            live.mirror()
-                .wait_change(mirror_gen, Duration::from_secs(2))
-                > mirror_gen
-        );
+        assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
 
-        let vehicle = live.state_get(StateKey::Vehicle).unwrap();
+        let vehicle = Bus::state_get(&mut live, StateKey::Vehicle).unwrap();
         assert_eq!(
             vehicle.get("state"),
             Some(&Val::Text("ready-to-drive".into()))
         );
 
-        let settings = live.state_get(StateKey::Settings).unwrap();
+        let settings = Bus::state_get(&mut live, StateKey::Settings).unwrap();
         assert!(settings.contains_key(S_APN));
 
         drop(live);

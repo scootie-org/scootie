@@ -1,7 +1,7 @@
 //! Bounded Unix socket connect and readiness, without another runtime/thread.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::{ffi::OsStrExt, net::UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -63,6 +63,44 @@ pub(crate) fn wait_readable(stream: &UnixStream, timeout: Duration) -> Result<()
         Ok(true) => Ok(()),
         Ok(false) => Err(BusError::Idle),
         Err(err) => Err(BusError::from_io(err)),
+    }
+}
+
+/// Wait indefinitely until `stream` becomes readable (or EOF/HUP) or `stop_fd`
+/// becomes readable.
+///
+/// Returns `Ok(false)` immediately when `stop_fd` is signaled, `Ok(true)` when
+/// `stream` is ready for reading, or `Err` on a poll failure.
+pub(crate) fn wait_readable_or_stop(stream: &UnixStream, stop_fd: RawFd) -> Result<bool, BusError> {
+    loop {
+        let mut pfds = [
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` is a valid array of 2 `pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(BusError::from_io(err));
+        }
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+        {
+            return Ok(false);
+        }
+        if pfds[0].revents != 0 {
+            return Ok(true);
+        }
     }
 }
 

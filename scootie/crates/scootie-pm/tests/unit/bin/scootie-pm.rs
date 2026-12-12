@@ -44,7 +44,7 @@ fn boottime_clock_tracks_suspend_inclusive_clock() {
 
 #[test]
 fn live_bus_mirrors_watched_state_and_inhibitors_and_fails_closed_when_stopped() {
-    use crate::bus::{Bus, LiveBus, SET_POWER_INHIBITS};
+    use crate::bus::{live_bus_builder, SET_POWER_INHIBITS};
     use scootie_bus::broker::{bind, serve, Broker, Val};
     use scootie_bus::client::Client;
     use scootie_bus::settings::Schema;
@@ -79,7 +79,7 @@ fn live_bus_mirrors_watched_state_and_inhibitors_and_fails_closed_when_stopped()
     .unwrap();
     peer.set_add(SET_POWER_INHIBITS, "scootie-modem").unwrap();
 
-    let mut live = LiveBus::connect(&socket).expect("live connect");
+    let mut live = live_bus_builder().connect(&socket).expect("live connect");
     assert!(
         live.mirror().is_connected(),
         "mirror should seed on connect"

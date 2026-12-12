@@ -2,8 +2,8 @@
 //!
 //! The service never touches a UART itself: it writes framed bytes to a
 //! [`NrfLink`] and reads whatever bytes the peer sent. On the board that is the
-//! real `/dev/ttymxc1` USOCK port (H3, `HARDWARE-CHECKLIST.md`); in the harness
-//! it is the scripted nRF52 behind the `Devices` facade. One trait, two
+//! real `/dev/ttymxc1` USOCK port; in the harness it is the scripted nRF52
+//! behind the `Devices` facade. One trait, two
 //! implementations, and the *service is never mocked* — only the wire is.
 //!
 //! [`LinkManager`] owns the negotiated baud rate (`115200` ↔ `1 Mbaud`),
@@ -50,8 +50,8 @@ pub trait NrfLink {
     /// Reopen the same port at `baud`.
     ///
     /// The default closes and reopens, which is what a carrier that cannot
-    /// retune coalesces to; a real UART backend overrides this with the termios
-    /// reconfiguration (H3). Tests override it to record the rate.
+    /// retune coalesces to; a real UART backend overrides this with termios
+    /// baud-rate reconfiguration on target hardware. Tests override it to record the rate.
     fn reopen_at_baud(&mut self, baud: u32) -> Result<(), LinkError> {
         let _ = baud;
         self.close();

@@ -769,7 +769,7 @@ pub fn parse_firmware_version_response(packet: &[u8]) -> Result<DfuFirmwareVersi
 }
 
 /// One `GET_FIRMWARE_VERSION` exchange over an already-open DFU serial port.
-/// The OS port open/close is not part of this call (H3).
+/// The OS port open/close is handled by the caller on target hardware.
 pub fn query_firmware_version<W: Write, R: Read>(
     writer: &mut W,
     reader: &mut R,

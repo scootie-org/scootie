@@ -50,7 +50,7 @@ pub mod sys;
 pub mod wire;
 
 pub use client::BusError;
-pub use mirror::StateMirror;
+pub use mirror::{DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror, WakePipe};
 
 // The generated enum is more useful as a map key in the broker. Derived `Eq`
 // stays; `Hash`/`Ord` are the discriminant, which is what the schema orders by.

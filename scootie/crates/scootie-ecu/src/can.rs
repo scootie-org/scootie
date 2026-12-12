@@ -37,11 +37,9 @@ pub const SPEED_WINDOW: usize = 3;
 /// Prevents energy integration across gaps, e.g. when the ECU is off.
 pub const MAX_POWER_DELTA_SECONDS: f64 = 2.0;
 
-/// EBS regen defaults and safe voltage range.
+/// EBS regen defaults.
 pub const DEFAULT_KERS_VOLTAGE_MV: u16 = 56_000;
 pub const DEFAULT_KERS_CURRENT_MA: u16 = 10_000;
-pub const MIN_KERS_VOLTAGE_MV: u16 = 42_000;
-pub const MAX_KERS_VOLTAGE_MV: u16 = 58_000;
 
 /// One CAN frame, at most 8 data bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

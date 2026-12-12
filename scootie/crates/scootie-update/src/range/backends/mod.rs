@@ -227,8 +227,8 @@ pub struct DeltaFailure {
     pub trigger: Option<Trigger>,
     pub message: String,
     /// What the server actually moved before the failure, when it was serving
-    /// (A4's "actual after a terminal failure"). `None` = the transfer never
-    /// started.
+    /// (actual transfer totals after a terminal failure). `None` = the transfer
+    /// never started.
     pub stats: Option<TransferStats>,
 }
 
@@ -261,7 +261,7 @@ pub fn serve_and_install(
     mut request: DeltaInstall,
     install: &mut dyn FnMut(SourceKind) -> Result<(), DeviceError>,
 ) -> Result<TransferStats, DeltaFailure> {
-    // A3: a local `.zck` is the byte source itself, read in place. No network
+    // A local `.zck` is the byte source itself, read in place. No network
     // backend is opened and nothing is staged.
     if let Some(path) = request.local_zck.take() {
         let source = match crate::range::FileSource::open(&path) {
@@ -340,7 +340,7 @@ fn serve(
     install: &mut dyn FnMut(SourceKind) -> Result<(), DeviceError>,
 ) -> Result<TransferStats, DeltaFailure> {
     let total = source.len();
-    // A4: the plan is the served object's zchunk header. Prefer the detached
+    // The transfer plan comes from the served object's zchunk header. Prefer the detached
     // header already carried inside the staged `.swu` (`slot.ext4`) so BLE/CDN
     // installs never burn ~90 KiB of wire traffic just to compute the estimate,
     // falling back to reading the header from the byte source when no `.swu`
@@ -432,7 +432,7 @@ fn serve(
     let result = install(kind);
     server.stop();
     let stats = server.stats();
-    // A4: the actual transfer, after completion, success or terminal failure.
+    // Log the actual transfer totals after completion (success or terminal failure).
     log::info!(
         "OTA {} transfer actual fetched={} reused={} total={} source={} method={}",
         request.component.wire(),

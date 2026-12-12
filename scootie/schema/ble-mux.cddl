@@ -123,7 +123,7 @@ host-unavailable-reason = 1..4
 path = 0 / 1
 
 ; ---------------------------------------------------------------------------
-; CTRL envelopes (§1.5)
+; CTRL envelopes
 ; ---------------------------------------------------------------------------
 ;
 ; request   { "m": method, "i": req_id, "p": <payload> }   payload may be null
@@ -145,8 +145,8 @@ empty = {}
 ; Scope bitmask values (grant/redeem/hello):
 ;   0x0001 VIEW     telemetry, session.*, system.version
 ;   0x0002 RIDE     lock/unlock/seatbox/blinker/alarm/navigation
-;   0x0004 CONTROL  hibernate/reboot/settings/time/DBC/LTC/USB/service mode
-;   0x0008 MANAGE   grants, keycards, files, OTA, nRF update
+;   0x0004 CONTROL  hibernate/reboot/settings/DBC/LTC
+;   0x0008 MANAGE   grants, keycards, files, OTA, nRF update, time, service mode
 ;   0x0010 DIAG     reset info, logs
 
 ; Error codes (response "e", LINK ERROR code):
@@ -158,7 +158,7 @@ empty = {}
 ; Protocol 1 never uses 5.
 
 ; ---------------------------------------------------------------------------
-; session (§1.5)
+; session
 ; ---------------------------------------------------------------------------
 
 session-role = "owner" / "guest" / "anonymous"
@@ -252,7 +252,7 @@ access-pairing-open-request = { "ttl_s": u32 }
 ;"session.revoked" is a CTRL event: { "ev": "session.revoked", "p": {} }.
 
 ; ---------------------------------------------------------------------------
-; telemetry (§1.7)
+; telemetry
 ; ---------------------------------------------------------------------------
 ;
 ; 0x0100 telemetry.subscribe — replaces the whole subscription; hz = 0 removes
@@ -280,12 +280,12 @@ telemetry-value = int / bool / float64 / text
 telemetry-enum-unknown = 255
 
 ; ---------------------------------------------------------------------------
-; vehicle (§1.6)
+; vehicle
 ; ---------------------------------------------------------------------------
 ;
 ; 0x0200 vehicle.lock, 0x0201 vehicle.unlock, 0x0202 vehicle.seatbox_open,
 ; 0x0205 vehicle.hibernate, 0x0206 vehicle.wake, 0x0207 vehicle.reboot,
-; 0x0208 vehicle.hard_reboot, 0x020A vehicle.hibernate_cancel — empty.
+; 0x020A vehicle.hibernate_cancel — empty.
 
 vehicle-blinker-request = { "state": "left" / "right" / "both" / "off" }
 
@@ -295,7 +295,7 @@ vehicle-alarm-request = { "action": vehicle-alarm-action, ? "seconds": u32 }
 vehicle-hibernate-for-request = { "seconds": u32 }
 
 ; ---------------------------------------------------------------------------
-; settings (§1.6)
+; settings
 ; ---------------------------------------------------------------------------
 ;
 ; 0x0300 settings.get — at most 16 keys per call (e=4 beyond); absent keys are
@@ -320,7 +320,7 @@ settings-schema-response = {
 }
 
 ; ---------------------------------------------------------------------------
-; navigation (§1.6)
+; navigation
 ; ---------------------------------------------------------------------------
 
 navigation-destination-request = { "lat": float64, "lon": float64, "label": text }
@@ -338,7 +338,7 @@ navigation-saved-save-response = { "id": text }
 navigation-saved-delete-request = { "id": text }
 
 ; ---------------------------------------------------------------------------
-; keycard (§1.6)
+; keycard
 ; ---------------------------------------------------------------------------
 ;
 ; add/remove/phone_remove are serialized: one outstanding command per session,
@@ -365,7 +365,7 @@ keycard-phone-list-response = { "phones": [ * text ], ? "next": u32 }
 keycard-phone-remove-request = { "fingerprint": text }
 
 ; ---------------------------------------------------------------------------
-; files (§1.6, §1.8)
+; files
 ; ---------------------------------------------------------------------------
 ;
 ; Path validation: no leading "/", no empty or "."/".." component, no NUL, each
@@ -406,7 +406,7 @@ files-close-response = { "sha256": bytes-32 }
 ; chunk = 4096 when max_fragment >= 4110, otherwise max_fragment - 12.
 
 ; ---------------------------------------------------------------------------
-; ota (§1.6, §1.9)
+; ota
 ; ---------------------------------------------------------------------------
 
 ota-component = "mdb" / "dbc" / "nrf"
@@ -441,14 +441,13 @@ ota-progress-payload = { "phase": text, "pct": u8, "detail": text }
 ; 0x0803 reserved (was system.nrf_update; nRF firmware is ota.start{nrf}).
 
 ; ---------------------------------------------------------------------------
-; system (§1.6)
+; system
 ; ---------------------------------------------------------------------------
 
 system-version-response = { "nrf": text, "mdb": text, "dbc": text, "proto": u16 }
 system-reset-info-response = { "reason": u32, "count": u32 }
 system-time-set-request = { "epoch_ms": u64 }
 system-service-mode-request = { "enabled": bool }
-system-usb-mode-request = { "mode": "ums" / "normal" }
 
 system-ltc-action = "enable" / "disable" / "force-enable" / "force-disable" / "status"
 system-ltc-request = { "action": system-ltc-action }
@@ -461,7 +460,7 @@ system-dbc-power-response = { "status": text }
 system-root-password-set-request = { "password": text }
 
 ; ---------------------------------------------------------------------------
-; Method table (§1.6). id | method | minimum scope | request p | response p
+; Method table. id | method | minimum scope | request p | response p
 ; ---------------------------------------------------------------------------
 ;
 ; 0x0001 | session.hello              | -       | session-hello-request  | session-hello-response
@@ -484,7 +483,7 @@ system-root-password-set-request = { "password": text }
 ; 0x0205 | vehicle.hibernate          | CONTROL | empty                  | empty
 ; 0x0206 | vehicle.wake               | CONTROL | empty                  | empty
 ; 0x0207 | vehicle.reboot             | CONTROL | empty                  | empty
-; 0x0208 | vehicle.hard_reboot        | CONTROL | empty                  | empty
+; 0x0208 | (reserved)                 | -       | -                      | -
 ; 0x0209 | vehicle.hibernate_for      | CONTROL | vehicle-hibernate-for-request | empty
 ; 0x020A | vehicle.hibernate_cancel   | CONTROL | empty                  | empty
 ; 0x0300 | settings.get               | VIEW    | settings-get-request   | settings-get-response
@@ -517,10 +516,10 @@ system-root-password-set-request = { "password": text }
 ; 0x0706 | ota.range_end              | MANAGE  | ota-session-request    | empty
 ; 0x0800 | system.version             | VIEW    | empty                  | system-version-response
 ; 0x0801 | system.reset_info          | DIAG    | empty                  | system-reset-info-response
-; 0x0802 | system.time_set            | CONTROL | system-time-set-request | empty
+; 0x0802 | system.time_set            | MANAGE  | system-time-set-request | empty
 ; 0x0803 | reserved (was system.nrf_update) | -  | -                      | -
-; 0x0804 | system.service_mode        | CONTROL | system-service-mode-request | empty
-; 0x0805 | system.usb_mode            | CONTROL | system-usb-mode-request | empty
+; 0x0804 | system.service_mode        | MANAGE  | system-service-mode-request | empty
+; 0x0805 | (reserved)                 | -       | -                      | -
 ; 0x0806 | system.ltc                 | CONTROL | system-ltc-request     | system-ltc-response
 ; 0x0807 | system.dbc_power           | CONTROL | system-dbc-power-request | system-dbc-power-response
 ; 0x0808 | system.forget_bond         | MANAGE  | empty                  | empty

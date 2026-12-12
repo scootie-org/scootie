@@ -1,6 +1,6 @@
-//! S6 — the aux/cb wire contract at the bus boundary.
+//! The aux/cb battery wire contract at the bus boundary.
 //!
-//! `aux-battery` and `cb-battery` are owned by `bluetooth-service` (X-01): the
+//! `aux-battery` and `cb-battery` are owned by `bluetooth-service`: the
 //! battery service only *consumes* `aux-battery.voltage` for the aux-low
 //! keep-active override. These tests pin the shape it accepts on the wire and
 //! guard that the service never becomes a producer of either key.
@@ -408,7 +408,7 @@ fn aux_and_cb_are_annotated_as_bluetooth_service_owned() {
         assert_eq!(
             owner,
             Some("bluetooth-service"),
-            "{key:?} must be annotated as bluetooth-service-owned (X-01)"
+            "{key:?} must be annotated as bluetooth-service-owned"
         );
     }
 }

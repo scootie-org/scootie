@@ -525,6 +525,7 @@ impl Service {
                     if status == "disconnected" {
                         self.bulk.disconnect();
                         let _ = bus.set_remove("power:inhibits", "ble-files");
+                        self.bulk_inhibited = false;
                     }
                     bus.state_push(StateKey::Ble, &[("status".to_string(), Val::Text(status))])?;
                 }

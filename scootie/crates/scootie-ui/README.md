@@ -1,8 +1,8 @@
 # scootie-ui
 
 The live cluster and its menu/lock/overlay backgrounds use the designer dashboard
-from `design-template/ui`. The cluster is the first frame; startup does not play
-a decorative sweep. The capture harness also uses this same component.
+in `ui/design/`. The cluster is the first frame; startup does not play
+a decorative sweep.
 
 ## Live cluster
 
@@ -16,8 +16,7 @@ a decorative sweep. The capture harness also uses this same component.
   0.54 kW for one pack and 1.08 kW for two.
 - Battery charge is clamped to 0–100%. Explicit `present=false` clears a stale
   reading; a missing pack is not displayed as 0%. The dual mark appears when both
-  packs have charge readings. Battery colors follow the brief: orange at 30%,
-  red at 20%.
+  packs have charge readings. Battery colors turn orange at 30% and red at 20%.
 - Range is estimated at 45 km per full healthy pack, multiplied by state of
   charge and state of health, summed over present packs. Missing health defaults
   to 100%; missing packs show an unavailable range.
@@ -35,14 +34,11 @@ a decorative sweep. The capture harness also uses this same component.
 
 The existing map and service/menu behavior remain separate from the designer
 cluster. Runtime tests cover battery removal, power/recuperation scaling, range,
-and overspeed; the offscreen capture tool supports visual checks without a panel.
+and overspeed.
 
 The power chevron uses a native 180 ms fade. After Effects' horizontal text
 squeeze is omitted because the software renderer does not support text scaling;
-this is not exact motion parity. Designer screenshots carry an Apple Display ICC
-profile; from `scootie/`, `python tools/design/refs.py --no-video` converts them
-to sRGB under `target/design-reference/ref`. Historical raw-RGB pixel-difference gates
-compare a different color space and are outdated; their limits were not relaxed.
+this is not exact motion parity.
 
 Typography follows the After Effects faces: Light for the clock, road and
 captions, Thin for numeric values, and Bold for speed-limit digits. The dial
@@ -139,9 +135,10 @@ the dashboard or clear that bus's settings. Without `--socket`, state is always
 isolated and temporary.
 
 The launcher uses `desktop,map`: winit, Slint's FemtoVG OpenGL renderer, and
-the native MapLibre backend. Software rendering remains available for offscreen captures. The
+the native MapLibre backend. Software rendering remains available for host tests. The
 ordinary debug build is sufficient for the simulator. The halo images are
-pre-rasterized, avoiding SVG rasterization on every animation frame.
+pre-rasterized and pre-tinted PNGs, avoiding SVG rasterization and offscreen
+colorize passes on every animation frame.
 
 On the development desktop's Intel GPU under Wayland, hazards with speed changes
 every 250 ms improved from 6 FPS at 99% of one CPU core to 23–27 FPS at 6.5%. Set
@@ -161,16 +158,6 @@ and the backend libraries on `LD_LIBRARY_PATH`):
 cargo test -p scootie-ui --features desktop,map --locked
 cargo test -p scootie-map --locked
 cargo build -p scootie-ui --features desktop,map --bin scootie-ui --bin scootie-sim --locked
-```
-
-The halo PNGs are rendered once from their adjacent SVG sources. This keeps
-Slint's software renderer from rebuilding full-screen gradients on every blink.
-To regenerate from `scootie/` after editing the SVGs (requires `rsvg-convert`):
-
-```sh
-for name in ambient left right; do
-  rsvg-convert -o crates/scootie-ui/ui/design/halo-$name.png crates/scootie-ui/ui/design/halo-$name.svg
-done
 ```
 
 The pinned native engine supports camera pitch up to 80°, including the rider

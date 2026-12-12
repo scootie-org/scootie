@@ -114,7 +114,6 @@ pub struct Ecu {
     boost_enabled: bool,
     boost_active: bool,
     kers_current_ma: u16,
-    kers_voltage_mv: u16,
     accepted_regen_voltage_mv: i32,
     accepted_regen_current_ma: i32,
     gear: u8,
@@ -191,7 +190,6 @@ impl Ecu {
             boost_enabled: false,
             boost_active: false,
             kers_current_ma: DEFAULT_KERS_CURRENT_MA,
-            kers_voltage_mv: DEFAULT_KERS_VOLTAGE_MV,
             accepted_regen_voltage_mv: 0,
             accepted_regen_current_ma: 0,
             gear: 0,
@@ -494,14 +492,6 @@ impl Ecu {
         self.kers_current_ma = ma;
     }
 
-    /// Set the KERS voltage cap, clamped to the safe range.
-    pub fn set_kers_voltage(&mut self, mv: u16) {
-        if !(MIN_KERS_VOLTAGE_MV..=MAX_KERS_VOLTAGE_MV).contains(&mv) {
-            return;
-        }
-        self.kers_voltage_mv = mv;
-    }
-
     /// Put the commanded KERS and boost state back on the wire if the
     /// controller has not acknowledged it since the last power cycle.
     ///
@@ -528,7 +518,7 @@ impl Ecu {
     /// The EBS Set frame goes out unconditionally (it carries configuration),
     /// then the Control frame with the gear-mode/boost/KERS bits.
     fn send_kers_state(&mut self, now: u64, dev: &mut dyn CanDevice) {
-        let volts = (self.kers_voltage_mv / 10).to_be_bytes();
+        let volts = (DEFAULT_KERS_VOLTAGE_MV / 10).to_be_bytes();
         let amps = (self.kers_current_ma / 10).to_be_bytes();
         let ebs = Frame::new(TX_EBS_SET, &[volts[0], volts[1], amps[0], amps[1]]);
         self.transmit(&ebs, now, dev);
@@ -539,9 +529,6 @@ impl Ecu {
 
     // ------------------------------------------------------------------ accessors
 
-    pub fn kers_voltage_mv(&self) -> u16 {
-        self.kers_voltage_mv
-    }
     pub fn voltage(&self) -> i32 {
         self.voltage
     }

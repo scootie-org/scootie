@@ -75,7 +75,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The boot slot's release identity.
@@ -990,8 +989,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // fed by the byte-source precedence over the same broker socket.
     let mut service = Service::new(cfg)
         .with_range_backend(crate::service::RangeBackend::on_target(socket.clone()));
-    let mirror_stop = Arc::new(AtomicBool::new(false));
-    let mut bus = match crate::bus::LiveBus::connect(&socket, Arc::clone(&mirror_stop)) {
+    let mut bus = match crate::bus::connect_mirrored(&socket) {
         Ok(c) => c,
         Err(e) => {
             log::error!("scootie-update: connect {socket}: {e}");
@@ -1009,17 +1007,16 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("scootie-update: shutting down");
             service.stop(&mut bus, &mut dev);
-            mirror_stop.store(true, Ordering::SeqCst);
+            bus.stop();
             break;
         }
-        let mirror_gen = bus.mirror().generation();
+        let mirror_gen = bus.generation();
         let now_ms = start.elapsed().as_millis() as u64;
         service.advance_to(now_ms, &mut bus, &mut dev);
         if SHUTDOWN.load(Ordering::SeqCst) {
             continue;
         }
-        bus.mirror()
-            .wait_change(mirror_gen, Duration::from_millis(500));
+        bus.wait_change(mirror_gen, Duration::from_millis(500));
     }
     0
 }

@@ -368,7 +368,7 @@ fn bridge_carries_state_queue_and_rpc_across_tcp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// §3.3 "DBC bridge reconnecting": the link is killed and restarted; the bridge
+/// DBC bridge reconnection: the link is killed and restarted; the bridge
 /// process and its UDS survive, and it re-dials on its own — no broker restart.
 #[test]
 fn bridge_reconnects_after_link_loss_without_restarting_a_broker() {

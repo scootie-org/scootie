@@ -19,16 +19,16 @@ export global DesignTokens {
     // --- canvas ---------------------------------------------------------
     in property <length> canvas: 480px;
 
-    // --- colours (§3.3, sampled) ---------------------------------------
+    // --- colours (sampled) ----------------------------------------------
     in property <color> background: dark ? #000000 : #FFFFFF;
     in property <color> track: dark ? #424242 : #CBD3D9;          // rgb(66,66,66)
     in property <color> hairline: dark ? #FFFFFF : #18232D;
     in property <color> accent: dark ? #038FFF : #0066DD;
     in property <color> tick: dark ? #FFFFFF : #18232D;           // white 2 px dashes
     in property <color> label: dark ? #848484 : #4A5564;          // native Light coverage matched to downsampled export
-    in property <color> text-primary: dark ? #FFFFFF : #0B0E14;   // speed digits / KM/H (§3.3)
+    in property <color> text-primary: dark ? #FFFFFF : #0B0E14;   // speed digits / KM/H
     // Turn/hazard indicators (measured at the panel edge): white arrow ink;
-    // the live halo uses the clean left/right SVG profiles.
+    // the live halo uses pre-tinted left/right PNG profiles.
     in property <color> arrow-ink: dark ? #FFFFFF : #0B0E14;
     in property <color> halo-turn: #008744;      // (0,135,68) video f272
     in property <color> halo-hazard: #6E3800;    // (110,56,0) video f582
@@ -62,7 +62,7 @@ export global DesignTokens {
     out property <color> map-caption: dark ? #9AA8B2 : #3C4656;
     out property <color> energy-caption: dark ? #B4B4B4 : #4A5564;
 
-    // --- dial geometry (§2.2) ------------------------------------------
+    // --- dial geometry --------------------------------------------------
     // Centre and hairline radius from an algebraic circle fit to the white
     // outer stroke of both finals (7751/7745 px, residual < 0.3 px @1374).
     in property <length> dial-cx: 238.79px;
@@ -92,7 +92,7 @@ export global DesignTokens {
     in property <length> tick-r1: 127.5px;
     in property <length> tick-w: 2px;
 
-    // The final-board spill is the measured ellipse in halo-ambient.svg.
+    // The static ambient spill is baked in `halo-ambient.png`.
 
     // --- speed readout --------------------------------------------------
     // The reference's ink, measured on both pinned 480 px finals (min channel
@@ -133,11 +133,7 @@ export global DesignTokens {
     // `ENERGY OUTPUT` is set on the arc (text-on-path). The software renderer
     // has no item rotation (`ItemRenderer::rotate` is a TODO no-op and
     // `supports_transformations()` is false), so the 12 rotated glyphs are
-    // baked once from the embedded Roboto Light by
-    // `tools/design/arc_text.py` and blitted 1:1. The box is the measured ink
-    // box (1374 px, union of both finals) at 480 units; x is 1 px left of the
-    // box so the intensity centroid lands inside the ±1 px gate (the render's
-    // glyph weights differ slightly from the BOX-downscaled reference).
+    // pre-rendered into `energy-output-{dark,light}.png` and blitted 1:1.
     in property <length> caption-x: 161px;
     in property <length> caption-y: 347px;
     in property <length> caption-w: 66px;
@@ -181,14 +177,8 @@ export global DesignTokens {
     in property <float> reku-start-deg: 266.59;
     in property <float> reku-end-deg: 143.81;
 
-    // Colours (§3.3). The SoC green is the measured band median (52,120,97);
-    // the token is §3.3's #307860 (ΔE76 1.24, chroma ΔE 1.23). The low-band
-    // orange is calibrated from V5/V6 (the designer's 25 % boards): their arc
-    // core is (237,113,46) = #ED712E, identical in all warm pixels of V1-V6.
-    // No red arc exists in any supplied reference (all 759 video frames and
-    // V1-V9 are green or orange), so the red token is the orange at the same
-    // HSV saturation/value with hue 0 (#ED2E2E) — the red end of the same
-    // calibrated ramp rather than the warning-lamp red.
+    // Battery state-of-charge band colours: green (> 30 %), orange (<= 30 %),
+    // red (<= 20 %).
     in property <color> soc-green: #007A5E;
     in property <color> soc-orange: dark ? #FF6701 : #BC4D00;
     in property <color> soc-red: dark ? #FF001B : #D00020;
@@ -206,7 +196,7 @@ export global DesignTokens {
     in property <length> power-size: 16.3px;
     in property <length> power-x: 329.9px;
     in property <length> power-top: 270.39px;
-    // The chevron is a separate run (M8): measured ink 7.0 x 8.4 px at
+    // The chevron is a separate run: measured ink 7.0 x 8.4 px at
     // x 385.9, y 275.9; its peak is 0.58 of the text's, i.e. mid-fade.
     in property <length> chevron-size: 18px;
     in property <length> chevron-x: 385.9px;
@@ -233,7 +223,7 @@ export global DesignTokens {
     in property <color> top-bt: dark ? #F9F9F9 : #15202B;
     in property <color> top-cloud: dark ? #D2D2D2 : #43515C;
 
-    // --- bottom row (S6, measured on both 1374 finals, ÷2.8625) ----------
+    // --- bottom row (measured on both 1374 reference boards, ÷2.8625) ---
     // Two layouts (PDF p.2): the street layout (`Final_Street`) draws a
     // two-line `RANGE` + value, the upper layout (`Final_Nostreet`) one line
     // `RANGE: 86 KM`. Roboto Light for the captions (cap 10.5/12.2 px),
@@ -272,7 +262,7 @@ export global DesignTokens {
     in property <color> bottom-caption-ink: dark ? #6A6A6A : #56616B;
     in property <color> bottom-value-ink: dark ? #FFFFFF : #15202B;
 
-    // --- road row (S6, `Final_Street`) ----------------------------------
+    // --- road row (street layout) ---------------------------------------
     // Pill: measured x 17.8..281.2, y 443.7..464.3, fully rounded.
     in property <length> pill-x: 17px;
     in property <length> pill-y: 444.5px;

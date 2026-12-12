@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::Val;
-use scootie_bus::client::Client;
+use scootie_bus::client::{BusError, Client};
 use scootie_bus::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
 use scootie_bus::settings::{Kind, Schema};
 use scootie_bus::state_keys_capnp::StateKey;
@@ -59,7 +59,8 @@ pub fn recheck_grant(session: &mut Session, shares: &GrantStore, now_s: u64) -> 
             expires_at: g.expires_at,
         },
     };
-    let Err(code) = scootie_access::check_grant(state, now_s) else {
+    let effective_now_s = now_s.max(shares.high_water_s());
+    let Err(code) = scootie_access::check_grant(state, effective_now_s) else {
         return None;
     };
     session.role = crate::mux::Role::Anonymous;
@@ -172,9 +173,8 @@ pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> 
             queue(ctx, Q_ALARM, &item)
         }
         M_VEHICLE_HIBERNATE => queue(ctx, Q_POWER, "hibernate"),
-        M_VEHICLE_WAKE => queue(ctx, Q_POWER, "wakeup"),
+        M_VEHICLE_WAKE => queue(ctx, Q_POWER, "run"),
         M_VEHICLE_REBOOT => queue(ctx, Q_POWER, "reboot"),
-        M_VEHICLE_HARD_REBOOT => queue(ctx, Q_POWER, "hard-reboot"),
         M_VEHICLE_HIBERNATE_FOR => {
             let seconds = p.u64_field("seconds").ok_or(E_INVALID)?;
             queue(ctx, Q_POWER, &format!("hibernate-for:{seconds}"))
@@ -204,7 +204,6 @@ pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> 
         M_SYSTEM_VERSION => version(ctx),
         M_SYSTEM_RESET_INFO => reset_info(ctx),
         M_SYSTEM_SERVICE_MODE => service_mode(ctx, p),
-        M_SYSTEM_USB_MODE => usb_mode(ctx, p),
         M_SYSTEM_FORGET_BOND => queue(ctx, Q_BLUETOOTH, "delete-bond"),
         M_SYSTEM_ROOT_PASSWORD_SET => root_password_set(ctx, p),
         _ => Err(E_UNKNOWN_METHOD),
@@ -234,7 +233,7 @@ fn queue(ctx: &mut RpcCtx, queue: &str, item: &str) -> Result<Value, u16> {
 }
 
 /// The vehicle-queue writer: the origin latched at `Service::handle_frame` is
-/// attached so the consumer authorizes a BLE-originated command (D5). Only
+/// attached so the consumer authorizes a BLE-originated command. Only
 /// `Q_STATE`/`Q_SEATBOX`/`Q_BLINKER` use it — `Q_POWER`, `Q_BLUETOOTH` and
 /// `Q_ALARM` are not vehicle queues and must keep their payload verbatim.
 fn bus_command(ctx: &mut RpcCtx, queue: &str, item: &str) -> Result<Value, u16> {
@@ -482,30 +481,19 @@ fn nav_saved_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(Value::Map(out))
 }
 
-/// Apply one `nav::destination_call` to the settings hash and publish the
-/// difference, returning the call's JSON reply.
+/// Call the broker's atomic built-in `settings:destinations` RPC.
 fn destination_rpc(ctx: &mut RpcCtx, name: &str, body: serde_json::Value) -> Result<Vec<u8>, u16> {
-    let mut hash = settings_hash(ctx);
-    let before = hash.clone();
-    let reply = nav::destination_call(
-        &mut hash,
-        &nav::method(DEST_CHANNEL, name),
-        &serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?,
-    )
-    .map_err(|e| {
-        log::warn!("destination.{name} failed: {e}");
-        E_INVALID
-    })?;
-    let changed: Vec<(String, Val)> = hash
-        .into_iter()
-        .filter(|(k, v)| before.get(k) != Some(v))
-        .collect();
-    if !changed.is_empty() {
-        ctx.bus
-            .state_push(StateKey::Settings, &changed)
-            .map_err(|_| E_UNAVAILABLE)?;
-    }
-    Ok(reply)
+    let payload = serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?;
+    ctx.bus
+        .rpc_call(&nav::method(DEST_CHANNEL, name), &payload, 5_000)
+        .map_err(|e| {
+            log::warn!("destination.{name} failed: {e}");
+            match e {
+                BusError::Broker(msg) if msg.contains("full") => E_NO_SPACE,
+                BusError::Broker(_) => E_INVALID,
+                _ => E_UNAVAILABLE,
+            }
+        })
 }
 
 fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
@@ -669,14 +657,6 @@ fn service_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(crate::ble_cbor::map([]))
 }
 
-fn usb_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
-    let mode = p.text_field("mode").ok_or(E_INVALID)?;
-    if !matches!(mode, "ums" | "normal") {
-        return Err(E_INVALID);
-    }
-    queue(ctx, Q_POWER, &format!("usb:{mode}"))
-}
-
 fn random_entropy() -> [u8; 40] {
     use std::io::Read;
     let mut out = [0u8; 40];
@@ -741,7 +721,7 @@ mod tests {
 
     #[test]
     fn schema_doc_matches_rpc_table() {
-        // C1: every method id in the CDDL table has exactly one consts entry.
+        // Every method id in the CDDL table has exactly one consts entry.
         let cddl = include_str!("../../../schema/ble-mux.cddl");
         let mut table = Vec::new();
         for line in cddl.lines() {

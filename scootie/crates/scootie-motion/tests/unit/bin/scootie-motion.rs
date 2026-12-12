@@ -62,13 +62,12 @@ fn live_bus_mirrors_alarm_and_power_manager_without_polling() {
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let mut live = LiveBus::connect_with_wake(
-        &socket,
-        Arc::new(move || {
+    let mut live = live_bus_builder()
+        .wake(Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
-        }),
-    )
-    .expect("live connect");
+        }))
+        .connect(&socket)
+        .expect("live connect");
     assert!(live.mirror().is_connected());
 
     assert_eq!(

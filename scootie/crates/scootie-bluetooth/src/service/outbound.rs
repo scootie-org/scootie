@@ -198,7 +198,7 @@ impl Service {
                 )?;
             }
             (StateKey::Keycard, "authentication") if value == "passed" => {
-                // Physical bootstrap (D4). Only `scootie-keycard` publishes
+                // Physical pairing-window bootstrap. Only `scootie-keycard` publishes
                 // this, on a real credential at the reader; a bus state change
                 // is not a BLE request, so no share-path session can produce
                 // it. The `tap` counter makes each tap distinct, so a repeat

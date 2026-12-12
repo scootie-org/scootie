@@ -61,7 +61,7 @@ pub fn set_clock(setter: &mut dyn ClockSetter, gps_ms: i64) -> SetOutcome {
     }
 }
 
-/// `chronyc settime` argument: `02 Jan 2006 15:04:05` (UTC).
+/// `chronyc settime` argument: `DD Mon YYYY HH:MM:SS` (UTC).
 pub fn chronyc_time(unix_ms: i64) -> String {
     let secs = unix_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);

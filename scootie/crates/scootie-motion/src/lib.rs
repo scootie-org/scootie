@@ -53,7 +53,7 @@ pub use service::{RpcHandled, Service};
 // the loop's idle wait).
 
 use crate::bmx055::{Bmx055, EVDEV_DEVICE};
-use crate::bus::{Bus, LiveBus};
+use crate::bus::{live_bus_builder, Bus, LiveBus};
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::{Client, Inbound};
 use scootie_bus::state_keys_capnp::StateKey;
@@ -101,20 +101,20 @@ struct ForwardBus<'a> {
 
 impl Bus for ForwardBus<'_> {
     fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        self.bus.state_get(key)
+        Bus::state_get(self.bus, key)
     }
     fn state_push(
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
     ) -> Result<Vec<String>, String> {
-        self.bus.state_push(key, fields)
+        Bus::state_push(self.bus, key, fields)
     }
     fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        self.bus.topic_publish(topic, payload, max_len)
+        Bus::topic_publish(self.bus, topic, payload, max_len)
     }
     fn rpc_register(&mut self, method: &str) -> Result<(), String> {
-        self.bus.rpc_register(method)
+        Bus::rpc_register(self.bus, method)
     }
     fn next_invoke(&mut self) -> Result<(u64, String, Vec<u8>), String> {
         self.invoke
@@ -122,7 +122,7 @@ impl Bus for ForwardBus<'_> {
             .ok_or_else(|| "no queued rpcInvoke".to_string())
     }
     fn rpc_reply(&mut self, call_id: u64, payload: &[u8], error: &str) -> Result<(), String> {
-        self.bus.rpc_reply(call_id, payload, error)
+        Bus::rpc_reply(self.bus, call_id, payload, error)
     }
 }
 
@@ -236,7 +236,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         ..ServiceConfig::default()
     };
     let mut service = Service::new(cfg);
-    let mut bus = match LiveBus::connect_with_wake(PathBuf::from(&socket), mirror_wake) {
+    let mut bus = match live_bus_builder().wake(mirror_wake).connect(&socket) {
         Ok(b) => b,
         Err(e) => {
             log::error!("scootie-motion: cannot connect to {socket}: {e}");

@@ -752,6 +752,45 @@ impl Client {
         }
     }
 
+    /// Blocking wait for the next notification, interruptible immediately via
+    /// `stop_fd` (e.g. an `eventfd` or self-pipe).
+    ///
+    /// Checks buffered `queued` notifications, partial/complete `receive_bytes`,
+    /// and `reader.buffer()` first; when idle, blocks indefinitely in `poll(2)`
+    /// on `[stream, stop_fd]`, returning `Ok(None)` immediately when `stop_fd`
+    /// is signaled, or `Ok(Some(n))` once a notification frame is read.
+    pub fn next_notification_interruptible(
+        &mut self,
+        stop_fd: std::os::fd::RawFd,
+    ) -> Result<Option<Notification>, BusError> {
+        if !self.queued.is_empty() {
+            return Ok(Some(self.queued.remove(0)));
+        }
+        if !self.connected {
+            return Err(BusError::Disconnected("broker disconnected".into()));
+        }
+        let has_complete = super::connection::frame_size(&self.receive_bytes)?
+            .is_some_and(|size| self.receive_bytes.len() >= size);
+        if !has_complete
+            && self.reader.buffer().is_empty()
+            && !super::connection::wait_readable_or_stop(&self.stream, stop_fd)?
+        {
+            return Ok(None);
+        }
+        match self.read_frame(self.deadline(self.timeout)) {
+            Ok(Inbound::Notification(n)) => Ok(Some(n)),
+            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => Err(BusError::Protocol(
+                "unexpected message while awaiting a notification".into(),
+            )),
+            Err(err) => {
+                if !err.is_work_budget_exhausted() {
+                    self.failed();
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Non-blocking check for the next notification.
     ///
     /// Returns any buffered notification immediately; otherwise probes socket

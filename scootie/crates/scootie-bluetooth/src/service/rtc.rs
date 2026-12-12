@@ -189,16 +189,17 @@ impl Service {
         link: &mut dyn NrfLink,
     ) -> Result<(i64, bool), String> {
         let trimmed = timestamp.trim();
-        let epoch = trimmed.parse::<i64>().map_err(|e| {
-            // The reply quotes the integer parse error verbatim.
-            let reason = match e.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    "value out of range"
-                }
-                _ => "invalid syntax",
-            };
-            format!("invalid timestamp: strconv.ParseInt: parsing {trimmed:?}: {reason}")
-        })?;
+        let epoch = trimmed
+            .parse::<i64>()
+            .map_err(|e| format!("invalid timestamp {trimmed:?}: {e}"))?;
+        let now = (self.rtc.epoch_source)();
+        let holdover_limit = rtc_holdover_limit(now.max(RTC_PLAUSIBLE_FROM));
+        if epoch < RTC_PLAUSIBLE_FROM || epoch > holdover_limit {
+            return Err(format!("implausible timestamp {epoch}"));
+        }
+        if now >= RTC_PLAUSIBLE_FROM && epoch < now {
+            return Err(format!("refusing backward time jump from {now} to {epoch}"));
+        }
         self.set_clock(epoch)?;
         let seeded = self.seed_trusted_clock(epoch, "explicit Bluetooth time", link);
         Ok((epoch, seeded))
@@ -328,7 +329,8 @@ impl Service {
     }
 
     fn rtc_plausible(&self, epoch: i64) -> bool {
-        epoch >= RTC_PLAUSIBLE_FROM && epoch <= rtc_holdover_limit((self.rtc.epoch_source)())
+        let base = (self.rtc.epoch_source)().max(RTC_PLAUSIBLE_FROM);
+        epoch >= RTC_PLAUSIBLE_FROM && epoch <= rtc_holdover_limit(base)
     }
 
     fn set_clock(&mut self, epoch: i64) -> Result<(), String> {

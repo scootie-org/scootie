@@ -200,7 +200,7 @@ def delta_description(board, tag):
     # partition to statvfs it (delta_handler.c, CONFIG_DISKFORMAT), and the
     # active slot is already mounted read-only, so the kernel refuses with
     # "Can't mount, would change RO state" and the handler gets size 0. The slot
-    # is the partition (D5), so its size is known at publish time.
+    # is the fixed-size partition, so its size is known at publish time.
     index = SOURCE_INDEX.format(component=board)
 
     def entry(name, device, source):

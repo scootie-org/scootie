@@ -102,8 +102,7 @@ impl Service {
         dev: &mut dyn UpdateTransport,
         release: &Release,
     ) {
-        // The delta's byte source is the published `.zck` next to the SWU
-        // (publisher naming, §1.2).
+        // The delta's byte source is the published `.zck` alongside the SWU.
         self.zck_url = zck_url(&release.asset_url).unwrap_or_default();
         // The plan needs a delta asset and a source. There is no full-image
         // fallback: a release that cannot be installed as a delta is refused

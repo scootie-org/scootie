@@ -8,8 +8,10 @@
 foreground { mkdir -p /run/scootie /run/log/scootie-bluetooth /data/ota /data/log-bundles /data/ble-files/inbox }
 pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-bluetooth }
 fdmove -c 2 1
+# Memory cap (96M) accommodates child python3 -m nordicsemi dfu serial + protobuf
+# memory usage during nRF52 DFU updates inside the same cgroup.
 exec /usr/bin/scootie-run-limits
-  --name scootie-bluetooth --cpu-weight 100 --memory-max 16M --
+  --name scootie-bluetooth --cpu-weight 100 --memory-max 96M --
   /usr/bin/scootie-bluetooth
     --socket /run/scootie/bus.sock
     --serial /dev/ttymxc1

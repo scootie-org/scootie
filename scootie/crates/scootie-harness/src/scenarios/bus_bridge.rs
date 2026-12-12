@@ -253,7 +253,7 @@ fn bridge_relay(ctx: &mut Ctx) -> Result<(), Fail> {
     let mut owner = connect(&mdb.socket)?; // local client on the owning board
     let mut behind = connect(&dbc.socket)?; // local client behind the bridge
 
-    // state push across the bridge: the DBC's `version:*` write (§2.1)
+    // state push across the bridge: the DBC's `version:*` write
     ctx.step("the DBC's version:* write crosses the bridge to the owning broker");
     behind
         .state_push(
@@ -270,7 +270,7 @@ fn bridge_relay(ctx: &mut Ctx) -> Result<(), Fail> {
     );
     ctx.observe_state("version:dbc", "version_id", "dbc-v1");
 
-    // state subscription across the bridge: the UI's subscription (§2.1)
+    // state subscription across the bridge: the UI's subscription
     ctx.step("a subscription behind the bridge sees the owner's delta");
     behind
         .state_subscribe(StateKey::VersionDbc, "")
@@ -409,7 +409,7 @@ fn bridge_reconnect(ctx: &mut Ctx) -> Result<(), Fail> {
     );
     check!(
         (mdb.pid(), dbc.pid()) == (mdb_pid, dbc_pid) && mdb.alive() && dbc.alive(),
-        "recovery restarted a broker (pids changed), which §3.3 forbids"
+        "recovery restarted a broker (pids changed), which bridge reconnection forbids"
     );
     ctx.observe_state(
         "link",

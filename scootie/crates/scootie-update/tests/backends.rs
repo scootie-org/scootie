@@ -866,10 +866,11 @@ fn busy_loopback_port_fails_closed_before_installing() {
     assert_eq!(installed.load(Ordering::SeqCst), 0);
 }
 
-// ------------------------------------------- A4: estimate and actual lines
+// ------------------------------------------- transfer estimate and actual logs
 
-/// A log capture for the one test that asserts the A4 lines. The service runs
-/// on this test's thread, so the filter is that thread's id.
+/// A log capture for the test that asserts the transfer estimate and actual
+/// log lines. The service runs on this test's thread, so the filter is that
+/// thread's id.
 struct Capture(Mutex<Vec<String>>, Mutex<Option<std::thread::ThreadId>>);
 
 static CAPTURE: Capture = Capture(Mutex::new(Vec::new()), Mutex::new(None));

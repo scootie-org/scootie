@@ -41,7 +41,7 @@ pub(crate) static TEST_SCRIPT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 // [`platform::Platform`]. A failed power call is logged and the FSM returns to
 // `running` instead of pretending the scooter powered off.
 
-use crate::bus::LiveBus;
+use crate::bus::live_bus_builder;
 use crate::clock::{boot_elapsed_ms, system_wall_ms};
 use crate::platform::Platform;
 use std::path::PathBuf;
@@ -137,7 +137,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("starting power manager");
     let socket = socket_path(args);
     let mut bus = loop {
-        match LiveBus::connect(&socket) {
+        match live_bus_builder().connect(&socket) {
             Ok(b) => break b,
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }

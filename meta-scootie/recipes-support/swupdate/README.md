@@ -49,7 +49,7 @@ defconfig already has them off; the fragment states it). No keyring package is
 added, no `sw-description.sig` is produced or installed, and the bbappend
 assertion carries none.
 
-**Open item 1 — the fixed non-dynamic URL and local `-i`.** For `type =
+**Fixed non-dynamic URL and local `-i`.** For `type =
 "delta"`, 2026.05.2 reads `url`, `source`, `chain`, `max-ranges`,
 `zckloglevel` and `source-size` from `img->properties`
 (`handlers/delta_handler.c:delta_retrieve_attributes`,
@@ -61,7 +61,7 @@ no `-d`/`-u` argument and no "dynamic" indirection: `swupdate -i <staged.swu>`
 reads the URL from the embedded sw-description and the internal chunk
 downloader requests only the missing ranges (`handlers/delta_downloader.c`).
 
-**Open item 1 — `installed-directly` for the full entry: supported and used only
+**`installed-directly` for the full entry: supported and used only
 by an operator-supplied full `.swu`.** (Releases are delta-only, so no published
 asset carries this entry.)
 `parser/parser.c` parses `installed-directly`; `core/installer.c`
@@ -157,7 +157,7 @@ counts chunks instead of ranges, cutting the last merged range short, and
 No upstream *connection-reuse* patch exists to apply: as of 2026-11-25
 `corelib/downloader.c` still creates a channel (`channel_new`/`open`/`close`)
 per range request, and `corelib/channel_curl.c` has no reuse option. Nothing is
-added for it; the loopback server (L6A) is on the same host, so per-request
+added for it; the loopback range server is on the same host, so per-request
 connection setup is a localhost cost only.
 
 ## Publication hook

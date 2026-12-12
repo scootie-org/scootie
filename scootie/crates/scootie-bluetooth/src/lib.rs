@@ -46,9 +46,9 @@ pub use service::{Config, Service};
 // on the nRF's 2-minute timer), then opens the nRF52 USOCK port, runs the init
 // sequence — which carries the check-in — and pumps the link.
 //
-// The real `/dev/ttymxc1` USOCK framing is the image/HIL seam
-// (`HARDWARE-CHECKLIST.md` H3), so the on-target backend opens the board's
-// UART and the harness replaces only the wire with its scripted peer.
+// The real `/dev/ttymxc1` USOCK framing is the hardware-in-the-loop seam, so
+// the on-target backend opens the board's UART and the harness replaces only
+// the wire with its scripted peer.
 
 use std::ffi::CString;
 use std::io;

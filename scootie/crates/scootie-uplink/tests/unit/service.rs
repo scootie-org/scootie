@@ -1,4 +1,5 @@
 use super::*;
+use scootie_bus::client::Client;
 
 fn state(fields: &[(&str, &str, &str)]) -> Json {
     let mut root = Json::obj();
@@ -327,5 +328,207 @@ fn rejected_config_update_never_journals_secret_values() {
         .iter()
         .any(|line| line.starts_with("config-update:rejected deltas=2 restart=true@")));
     assert!(!svc.journal().iter().any(|line| line.contains("secret")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_updates() {
+    use scootie_bus::broker::Hash;
+    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Link {
+        sent: Vec<String>,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for Link {
+        fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
+            Ok(())
+        }
+        fn send(&mut self, frame: &str) -> Result<(), crate::device::LinkError> {
+            self.sent.push(frame.to_string());
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {}
+    }
+
+    struct CountingBus<B> {
+        inner: B,
+        state_gets: usize,
+    }
+    impl<B: Bus> Bus for CountingBus<B> {
+        fn status(&mut self) -> Result<(bool, u32), BusError> {
+            self.inner.status()
+        }
+        fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+            self.state_gets += 1;
+            self.inner.state_get(key)
+        }
+        fn state_push(
+            &mut self,
+            key: StateKey,
+            fields: &[(String, Val)],
+        ) -> Result<Vec<String>, BusError> {
+            self.inner.state_push(key, fields)
+        }
+        fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+            self.inner.queue_send(queue, payload)
+        }
+        fn mirror_generation(&self) -> Option<u64> {
+            self.inner.mirror_generation()
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-mirror-gen-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut writer = Client::connect(&socket).unwrap();
+    writer
+        .state_push(
+            StateKey::PowerManager,
+            &[("state".into(), Val::Text("active".into()))],
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mirrored = MirroredClient::builder(bus::mirror_spec())
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .stop(Arc::clone(&stop))
+        .connect(&socket)
+        .unwrap();
+    assert!(mirrored.is_mirror_connected());
+
+    let mut bus = CountingBus {
+        inner: mirrored,
+        state_gets: 0,
+    };
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = Link {
+        sent: Vec::new(),
+        inbound: Vec::new(),
+    };
+
+    let wait_field = |mirror: &scootie_bus::StateMirror, key: StateKey, field: &str, want: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while mirror.get_field(key, field).as_deref() != Some(want) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "mirror did not observe {key:?}[{field}]={want:?}; got {:?}",
+                mirror.get_field(key, field)
+            );
+            let g = mirror.generation();
+            mirror.wait_change(g, left);
+        }
+    };
+
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.to_string());
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+
+    // Wait for both `publish_status(true)` writes to land in the mirror, then
+    // run one pump so `last_polled_gen` matches the settled mirror generation.
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::RemoteAccess,
+        bus::F_UPLINK,
+        "connected",
+    );
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Internet,
+        bus::F_UNU_CLOUD,
+        "connected",
+    );
+    svc.pump(&mut bus, &mut link);
+
+    let gets_settled = bus.state_gets;
+    // Repeated idle pumps with unchanged generation must skip collect() completely.
+    for _ in 0..20 {
+        svc.pump(&mut bus, &mut link);
+    }
+    assert_eq!(
+        bus.state_gets, gets_settled,
+        "idle pumps must skip collect() when mirror generation is unchanged"
+    );
+
+    // Topic events still flush immediately even when collect() is skipped.
+    let sent_before_topic = link.sent.len();
+    svc.topic_event("events:faults", b"+\t7\tengine");
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(bus.state_gets, gets_settled);
+    assert_eq!(link.sent.len(), sent_before_topic + 1);
+    assert!(link.sent.last().unwrap().contains("\"event\":\"fault\""));
+
+    // Updating a watched key advances the mirror generation -> next pump collects
+    // immediately and emits the state-change event.
+    let gen_before_update = bus.inner.generation();
+    writer
+        .state_push(
+            StateKey::PowerManager,
+            &[("state".into(), Val::Text("standby".into()))],
+        )
+        .unwrap();
+    let gen_after_update = bus
+        .inner
+        .wait_change(gen_before_update, Duration::from_secs(2));
+    assert_ne!(gen_after_update, gen_before_update);
+
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        bus.state_gets,
+        gets_settled + bus::COLLECTED.len(),
+        "generation advance should trigger exactly one collect() pass"
+    );
+    assert!(
+        link.sent
+            .iter()
+            .any(|f| f.contains("\"event\":\"power_state_change\"")
+                && f.contains("\"to\":\"standby\"")),
+        "expected power_state_change event, got: {:?}",
+        link.sent
+    );
+
+    // Subsequent idle pump skips collect() again.
+    let gets_after_update = bus.state_gets;
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(bus.state_gets, gets_after_update);
+
+    bus.inner.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

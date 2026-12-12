@@ -1626,3 +1626,419 @@ fn accept_or_backoff_propagates_fatal_errors_and_handles_direct_calls() {
     .expect_err("EBADF must propagate from accept_or_backoff");
     assert_eq!(fatal.raw_os_error(), Some(libc::EBADF));
 }
+
+#[test]
+fn transaction_push_on_overlaid_key_keeps_live_forced_persists_base_and_restores_on_clear() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-tx-overlay-push-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = b.connect();
+
+    // Activate service-mode overlay.
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into())
+    );
+
+    // Push an overlaid key via Transaction(Op::Push).
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut p = ops.reborrow().get(0).init_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "1800",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+
+    // Live value must stay forced to "0".
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into()),
+        "transaction push bypassed service overlay"
+    );
+
+    // TOML must persist the updated user base even though live value did not change.
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(
+        stored
+            .get("scooter.auto-standby-seconds")
+            .map(String::as_str),
+        Some("1800"),
+        "TOML did not persist updated base from transaction push"
+    );
+
+    // clear:service restores the updated base ("1800").
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("1800".into()),
+        "clear:service did not restore updated base"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transaction_seed_if_absent_on_overlaid_key_checks_base_not_forced_live_value() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-tx-overlay-seed-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = b.connect();
+
+    // Activate service-mode overlay.
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+
+    let orig_base = b
+        .inner
+        .lock()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .values
+        .get("scooter.auto-standby-seconds")
+        .cloned()
+        .flatten()
+        .expect("captured default base");
+
+    // 1. When base is non-empty, SeedIfAbsent must NOT overwrite the base and live stays forced.
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut p = ops.reborrow().get(0).init_seed_if_absent();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "2400",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into())
+    );
+    assert_eq!(
+        b.inner
+            .lock()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .values
+            .get("scooter.auto-standby-seconds")
+            .and_then(|v| v.as_deref()),
+        Some(orig_base.as_str()),
+        "SeedIfAbsent overwrote a non-empty overlay base"
+    );
+
+    // 2. When base is absent (None), SeedIfAbsent MUST seed the base even though
+    //    live value is non-empty ("0"), keep live forced, and persist to TOML.
+    {
+        let mut inner = b.inner.lock();
+        inner
+            .overlay
+            .as_mut()
+            .unwrap()
+            .values
+            .insert("scooter.auto-standby-seconds".into(), None);
+    }
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut p = ops.reborrow().get(0).init_seed_if_absent();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "2400",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into()),
+        "live value must remain forced after SeedIfAbsent"
+    );
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(
+        stored
+            .get("scooter.auto-standby-seconds")
+            .map(String::as_str),
+        Some("2400"),
+        "SeedIfAbsent on absent overlay base did not persist to TOML"
+    );
+
+    // clear:service restores the newly seeded base ("2400").
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("2400".into())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_durable_transaction_rolls_back_staged_overlay_base() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-tx-overlay-rollback-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = b.connect();
+
+    // Activate service-mode overlay and record original base.
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    let orig_base = b
+        .inner
+        .lock()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .values
+        .get("scooter.auto-standby-seconds")
+        .cloned()
+        .flatten()
+        .expect("captured default base");
+
+    // 1. Validation failure in a later op must roll back staged overlay base.
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(2);
+        let mut first = ops.reborrow().get(0).init_push();
+        first.set_key(StateKey::Settings);
+        set_text_field(
+            first.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "1500",
+        );
+        let mut bad = ops.reborrow().get(1).init_push();
+        bad.set_key(StateKey::Settings);
+        set_text_field(bad.init_fields(1).get(0), "nonexistent.key", "nope");
+    });
+    assert!(!recv_response(&rx).ok);
+    assert_eq!(
+        b.inner
+            .lock()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .values
+            .get("scooter.auto-standby-seconds")
+            .and_then(|v| v.as_deref()),
+        Some(orig_base.as_str()),
+        "failed validation mutated overlay base"
+    );
+
+    // 2. Failed durable persist must roll back staged overlay base.
+    let blocked = path.with_extension("toml.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(2);
+        let mut overlaid = ops.reborrow().get(0).init_push();
+        overlaid.set_key(StateKey::Settings);
+        set_text_field(
+            overlaid.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "1500",
+        );
+        let mut durable = ops.reborrow().get(1).init_push();
+        durable.set_key(StateKey::Settings);
+        set_text_field(
+            durable.init_fields(1).get(0),
+            "internal.trip-counter",
+            "checkpoint",
+        );
+    });
+    assert!(!recv_response(&rx).ok);
+    assert_eq!(
+        b.inner
+            .lock()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .values
+            .get("scooter.auto-standby-seconds")
+            .and_then(|v| v.as_deref()),
+        Some(orig_base.as_str()),
+        "failed durable persist did not roll back overlay base"
+    );
+    std::fs::remove_dir(&blocked).unwrap();
+
+    // Also verify on_push persists overlay base to TOML even though live value stays forced.
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "1600",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("0".into())
+    );
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(
+        stored
+            .get("scooter.auto-standby-seconds")
+            .map(String::as_str),
+        Some("1600"),
+        "on_push did not persist updated overlay base to TOML"
+    );
+
+    // clear:service restores "1600".
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("1600".into())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queue_waiters_wake_fifo_and_disconnect_wakes_only_target() {
+    let b = Arc::new(broker());
+    let (c1, rx1) = b.connect();
+    let (c2, rx2) = b.connect();
+    let (sender, srx) = b.connect();
+
+    // Register two waiters on the same queue.
+    let b1 = b.clone();
+    let t1 = std::thread::spawn(move || {
+        drive(&b1, c1, |r| {
+            let mut q = r.reborrow().init_queue_receive();
+            q.set_queue("q:fifo");
+            q.set_deadline_millis(2000);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while b
+        .inner
+        .lock()
+        .queue_waiters
+        .get("q:fifo")
+        .map_or(0, |w| w.len())
+        < 1
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let b2 = b.clone();
+    let t2 = std::thread::spawn(move || {
+        drive(&b2, c2, |r| {
+            let mut q = r.reborrow().init_queue_receive();
+            q.set_queue("q:fifo");
+            q.set_deadline_millis(2000);
+        });
+    });
+    while b
+        .inner
+        .lock()
+        .queue_waiters
+        .get("q:fifo")
+        .map_or(0, |w| w.len())
+        < 2
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Send one item: head waiter c1 gets it; c2 remains parked.
+    drive(&b, sender, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:fifo");
+        q.set_payload(b"first");
+    });
+    assert!(recv_response(&srx).ok);
+    t1.join().unwrap();
+    let r1 = recv_response(&rx1);
+    assert!(r1.ok);
+    assert_eq!(r1.body, crate::client::Body::Payload(b"first".to_vec()));
+    assert_eq!(
+        b.inner
+            .lock()
+            .queue_waiters
+            .get("q:fifo")
+            .map_or(0, |w| w.len()),
+        1
+    );
+
+    // Send second item: c2 gets it.
+    drive(&b, sender, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:fifo");
+        q.set_payload(b"second");
+    });
+    assert!(recv_response(&srx).ok);
+    t2.join().unwrap();
+    let r2 = recv_response(&rx2);
+    assert!(r2.ok);
+    assert_eq!(r2.body, crate::client::Body::Payload(b"second".to_vec()));
+    assert!(b.inner.lock().queue_waiters.is_empty());
+}

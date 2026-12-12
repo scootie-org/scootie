@@ -8,7 +8,7 @@
 //!
 //! # The one entry point
 //!
-//! [`authorize`] answers in the frozen order of `schema/ble-mux.cddl` §1.6:
+//! [`authorize`] answers in the frozen order of `schema/ble-mux.cddl`:
 //!
 //! 1. an id absent from [`METHOD_SCOPES`] is [`E_UNKNOWN_METHOD`] (`e=2`) —
 //!    deny-by-default, and it never returns `Ok` for such an id;
@@ -24,7 +24,7 @@
 //! A remote principal, which never holds one, therefore cannot be mistaken for
 //! local at any point in the tree.
 //!
-//! # Grant re-checks (§1.5)
+//! # Grant re-checks
 //!
 //! [`check_grant`] maps a grant's state to the wire code: expiry is
 //! [`E_EXPIRED`] (`e=13`), revocation is [`E_DENIED`] (`e=3`). A revoked grant
@@ -36,7 +36,7 @@
 /// An RPC error code (`ctrl-response` `"e"`), as defined by the CDDL.
 pub type Code = u16;
 
-/// Scope bits (§1.5). The wire values are frozen by `ble-mux.cddl`.
+/// Scope bits. The wire values are frozen by `ble-mux.cddl`.
 pub const SCOPE_VIEW: u16 = 0x0001;
 pub const SCOPE_RIDE: u16 = 0x0002;
 pub const SCOPE_CONTROL: u16 = 0x0004;
@@ -51,7 +51,7 @@ pub const E_DENIED: Code = 3;
 /// A grant re-check found the grant past its expiry.
 pub const E_EXPIRED: Code = 13;
 
-/// Failed redeems before the session ends (§1.5).
+/// Failed redeems before the session ends.
 pub const MAX_REDEEM_FAILURES: u8 = 5;
 
 /// The `ctrl-event` name emitted when a grant ends a session.
@@ -166,7 +166,7 @@ impl Principal {
 pub struct MethodId(pub u16);
 
 /// The method table: `(id, name, minimum scope)` in id order — every
-/// non-reserved row of `schema/ble-mux.cddl` §1.6, the single source of truth
+/// non-reserved row of the method table in `schema/ble-mux.cddl`, the single source of truth
 /// for the tunnel's method ids. `scopes == 0` means "no scope required".
 ///
 /// A test parses the CDDL file itself and fails on any drift.
@@ -190,7 +190,6 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0205, "vehicle.hibernate", SCOPE_CONTROL),
     (0x0206, "vehicle.wake", SCOPE_CONTROL),
     (0x0207, "vehicle.reboot", SCOPE_CONTROL),
-    (0x0208, "vehicle.hard_reboot", SCOPE_CONTROL),
     (0x0209, "vehicle.hibernate_for", SCOPE_CONTROL),
     (0x020A, "vehicle.hibernate_cancel", SCOPE_CONTROL),
     (0x0300, "settings.get", SCOPE_VIEW),
@@ -221,9 +220,8 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0706, "ota.range_end", SCOPE_MANAGE),
     (0x0800, "system.version", SCOPE_VIEW),
     (0x0801, "system.reset_info", SCOPE_DIAG),
-    (0x0802, "system.time_set", SCOPE_CONTROL),
-    (0x0804, "system.service_mode", SCOPE_CONTROL),
-    (0x0805, "system.usb_mode", SCOPE_CONTROL),
+    (0x0802, "system.time_set", SCOPE_MANAGE),
+    (0x0804, "system.service_mode", SCOPE_MANAGE),
     (0x0806, "system.ltc", SCOPE_CONTROL),
     (0x0807, "system.dbc_power", SCOPE_CONTROL),
     (0x0808, "system.forget_bond", SCOPE_MANAGE),
@@ -324,12 +322,12 @@ pub enum GrantState {
     Revoked,
 }
 
-/// Grant re-check (§1.5): revocation wins over expiry, and an active grant is
-/// valid through its expiry second.
+/// Grant re-check: revocation wins over expiry, and an active grant is
+/// valid strictly before its expiry second (`now_s < expires_at`).
 pub fn check_grant(state: GrantState, now_s: u64) -> Result<(), Code> {
     match state {
         GrantState::None => Ok(()),
-        GrantState::Active { expires_at } if now_s <= expires_at => Ok(()),
+        GrantState::Active { expires_at } if now_s < expires_at => Ok(()),
         GrantState::Active { .. } => Err(E_EXPIRED),
         GrantState::Revoked => Err(E_DENIED),
     }
@@ -416,18 +414,18 @@ mod tests {
     #[test]
     fn pre_dispatch_methods_are_in_the_table() {
         // These three are intercepted before `rpc::dispatch`; the table is what
-        // denies an anonymous session them (CONTROL, not "unlisted").
-        for (id, name) in [
-            (0x0806u16, "system.ltc"),
-            (0x0802, "system.time_set"),
-            (0x0807, "system.dbc_power"),
+        // denies an anonymous session them (configured scope, not "unlisted").
+        for (id, name, expected_scope) in [
+            (0x0806u16, "system.ltc", SCOPE_CONTROL),
+            (0x0802, "system.time_set", SCOPE_MANAGE),
+            (0x0807, "system.dbc_power", SCOPE_CONTROL),
         ] {
             let row = METHOD_SCOPES
                 .iter()
                 .find(|(m, _, _)| *m == id)
                 .expect("listed");
             assert_eq!(row.1, name);
-            assert_eq!(row.2, SCOPE_CONTROL);
+            assert_eq!(row.2, expected_scope);
             assert_eq!(
                 authorize(&Principal::anonymous(), MethodId(id)),
                 Err(E_DENIED)
@@ -587,7 +585,7 @@ mod tests {
         assert_eq!(check_grant(GrantState::None, now), Ok(()));
         assert_eq!(
             check_grant(GrantState::Active { expires_at: now }, now),
-            Ok(())
+            Err(E_EXPIRED)
         );
         assert_eq!(
             check_grant(
@@ -657,6 +655,8 @@ mod tests {
             (0x0402u16, "navigation.saved_list"),
             (0x0403, "navigation.saved_save"),
             (0x0404, "navigation.saved_delete"),
+            (0x0802, "system.time_set"),
+            (0x0804, "system.service_mode"),
         ] {
             let row = METHOD_SCOPES
                 .iter()

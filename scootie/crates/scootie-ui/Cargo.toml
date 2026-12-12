@@ -13,15 +13,6 @@ path = "src/lib.rs"
 name = "scootie-ui"
 path = "src/bin/scootie-ui.rs"
 
-# Dev-only, host-only: renders one screen offscreen for visual regression capture.
-# It explicitly installs the software renderer, independently of the desktop
-# window renderer. Neither the device nor ordinary workspace tests carry this
-# binary.
-[[bin]]
-name = "scootie-ui-capture"
-path = "src/bin/scootie-ui-capture.rs"
-required-features = ["desktop", "software"]
-
 # Dev-only, host-only: the desktop simulator. It drives a running `scootie-ui`
 # by writing real bus state through an embedded broker. Gated on `desktop`, so
 # the linuxkms device build (multicall `scootie` with `--features applet-ui`)
@@ -46,9 +37,9 @@ ureq = { version = "2.12", default-features = false }
 # Slint is pulled here with NO renderer: the renderer is a feature choice, and
 # the device must not be able to fall back to the software renderer. The base
 # carries only what both paths need — `compat-1-2` is also what brings the
-# linuxkms backend's libseat/libinput halves. Tests and headless capture use
-# `software` (the default); interactive desktop and device windows use FemtoVG
-# OpenGL, selected by their respective features below.
+# linuxkms backend's libseat/libinput halves. Host tests use `software` (the
+# default); interactive desktop and device windows use FemtoVG OpenGL, selected
+# by their respective features below.
 slint = { version = "1.18", default-features = false, features = [
     "std",
     "compat-1-2",
@@ -89,7 +80,7 @@ default = ["software"]
 # the offline vector style. Off by default because it needs the built backend
 # tree; enable `desktop,map` when a native map build is available.
 map = ["dep:scootie-map"]
-# Software rendering for host tests and offscreen capture.
+# Software rendering for host tests.
 # Never enabled in the device build.
 software = ["slint/renderer-software"]
 # The DBC target: Slint's linuxkms (DRM/KMS) backend AND the femtovg renderer —
@@ -101,8 +92,7 @@ software = ["slint/renderer-software"]
 # with default features off).
 linuxkms = ["slint/backend-linuxkms", "slint/renderer-femtovg"]
 # Interactive desktop: winit + FemtoVG/OpenGL, matching the device renderer.
-# Slint 1.18's winit backend prefers FemtoVG over software when both are enabled;
-# the default software feature remains available to the explicit capture backend.
+# Slint 1.18's winit backend prefers FemtoVG over software when both are enabled.
 # Run WITHOUT sudo, or the windowing environment (DISPLAY/WAYLAND_DISPLAY) is
 # stripped and Slint reports "No default Slint platform was selected".
 desktop = ["slint/backend-winit", "slint/renderer-femtovg"]

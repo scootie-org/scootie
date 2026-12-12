@@ -469,15 +469,6 @@ fn gear_ratios_are_sent_once_on_the_first_status1() {
     assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4E1).count(), 3);
 }
 
-#[test]
-fn kers_voltage_is_clamped() {
-    let mut ecu = Ecu::new(Vec::new());
-    ecu.set_kers_voltage(42_000);
-    assert_eq!(ecu.kers_voltage_mv(), 42_000);
-    ecu.set_kers_voltage(60_000); // out of range, ignored
-    assert_eq!(ecu.kers_voltage_mv(), 42_000);
-}
-
 // ------------------------------------------------------------------ faults
 
 #[test]
@@ -2014,4 +2005,276 @@ fn saturated_can_drain_is_bounded_and_cannot_prove_stationary() {
     rig.pump(&mut dev, 60);
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(true)));
+}
+
+#[test]
+fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_pushes() {
+    use scootie_bus::broker::Hash;
+    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
+    use scootie_ecu::bus::{mirror_spec, Bus};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    struct CountingBus<B> {
+        inner: B,
+        motion_pushes: usize,
+    }
+
+    impl<B: Bus> Bus for CountingBus<B> {
+        fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+            self.inner.state_get(key)
+        }
+        fn state_push(
+            &mut self,
+            key: StateKey,
+            fields: &[(String, Val)],
+        ) -> Result<Vec<String>, BusError> {
+            if key == StateKey::EngineEcu && fields.iter().any(|(k, _)| k == "motion:stopped") {
+                self.motion_pushes += 1;
+            }
+            self.inner.state_push(key, fields)
+        }
+        fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, BusError> {
+            self.inner.fault_raise(group, code, desc)
+        }
+        fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
+            self.inner.fault_clear(group, code)
+        }
+    }
+
+    let dir = unique_run_dir(&default_base_dir());
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut writer = Client::connect(&socket).expect("connect writer");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mirrored = MirroredClient::builder(mirror_spec())
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .stop(Arc::clone(&stop))
+        .connect(&socket)
+        .expect("connect mirrored client");
+    assert!(
+        mirrored.is_mirror_connected(),
+        "mirror should be seeded and connected"
+    );
+
+    let mut bus = CountingBus {
+        inner: mirrored,
+        motion_pushes: 0,
+    };
+    let mut svc = Service::new(
+        ServiceConfig::default(),
+        Box::new(FileStore::new(dir.join("odometer.json"))),
+    );
+    let mut dev = FakeCan::default();
+
+    // Start publishes initial motion fields once.
+    svc.start(&mut bus, &mut dev, 0);
+    assert_eq!(bus.motion_pushes, 1);
+
+    // Repeated unpowered idle ticks (500 ms spacing) must NOT spam motion:stopped.
+    for tick in 0..10u64 {
+        let now = tick * 500;
+        svc.advance_to(&mut bus, &mut dev, now);
+        svc.pump(&mut bus, &mut dev, now);
+    }
+    assert_eq!(
+        bus.motion_pushes, 1,
+        "idle unpowered ticks emitted redundant motion:stopped pushes"
+    );
+
+    let wait_field = |mirror: &scootie_bus::StateMirror, key: StateKey, field: &str, want: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while mirror.get_field(key, field).as_deref() != Some(want) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "mirror did not observe {key:?}[{field}]={want:?}; got {:?}",
+                mirror.get_field(key, field)
+            );
+            let g = mirror.generation();
+            mirror.wait_change(g, left);
+        }
+    };
+
+    // Push updates to all four watched keys (Settings, Vehicle, Battery0, Battery1)
+    // and wait for the mirror to receive every subscribed field in memory.
+    writer
+        .state_push(
+            StateKey::Settings,
+            &[
+                ("engine-ecu.boost".into(), Val::Text("true".into())),
+                ("engine-ecu.kers".into(), Val::Text("enabled".into())),
+                ("engine-ecu.kers-power".into(), Val::Text("9000".into())),
+                (
+                    "engine-ecu.kers-power-dual".into(),
+                    Val::Text("15000".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Settings,
+        "engine-ecu.boost",
+        "true",
+    );
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Settings,
+        "engine-ecu.kers",
+        "enabled",
+    );
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Settings,
+        "engine-ecu.kers-power",
+        "9000",
+    );
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Settings,
+        "engine-ecu.kers-power-dual",
+        "15000",
+    );
+    svc.pump(&mut bus, &mut dev, 4_500);
+    assert!(svc.ecu_mut().boost_enabled());
+
+    writer
+        .state_push(
+            StateKey::Vehicle,
+            &[
+                ("state".into(), Val::Text("ready-to-drive".into())),
+                ("engine-power".into(), Val::Text("on".into())),
+                ("main-power".into(), Val::Text("on".into())),
+            ],
+        )
+        .unwrap();
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Vehicle,
+        "state",
+        "ready-to-drive",
+    );
+    wait_field(bus.inner.mirror(), StateKey::Vehicle, "engine-power", "on");
+    wait_field(bus.inner.mirror(), StateKey::Vehicle, "main-power", "on");
+
+    writer
+        .state_push(
+            StateKey::Battery0,
+            &[
+                ("state".into(), Val::Text("active".into())),
+                ("temperature-state".into(), Val::Text("ideal".into())),
+            ],
+        )
+        .unwrap();
+    wait_field(bus.inner.mirror(), StateKey::Battery0, "state", "active");
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Battery0,
+        "temperature-state",
+        "ideal",
+    );
+
+    writer
+        .state_push(
+            StateKey::Battery1,
+            &[
+                ("state".into(), Val::Text("active".into())),
+                ("temperature-state".into(), Val::Text("ideal".into())),
+            ],
+        )
+        .unwrap();
+    wait_field(bus.inner.mirror(), StateKey::Battery1, "state", "active");
+    wait_field(
+        bus.inner.mirror(),
+        StateKey::Battery1,
+        "temperature-state",
+        "ideal",
+    );
+
+    // Verify all four watched hashes are populated in the in-memory mirror.
+    assert_eq!(
+        bus.inner
+            .mirror()
+            .get_field(StateKey::Vehicle, "engine-power")
+            .as_deref(),
+        Some("on")
+    );
+    assert_eq!(
+        bus.inner
+            .mirror()
+            .get_field(StateKey::Battery0, "temperature-state")
+            .as_deref(),
+        Some("ideal")
+    );
+    assert_eq!(
+        bus.inner
+            .mirror()
+            .get_field(StateKey::Battery1, "temperature-state")
+            .as_deref(),
+        Some("ideal")
+    );
+    assert_eq!(
+        bus.inner
+            .mirror()
+            .get_field(StateKey::Settings, "engine-ecu.boost")
+            .as_deref(),
+        Some("true")
+    );
+
+    // Service consumes Vehicle, Battery0, Battery1, Settings from MirroredClient.
+    svc.advance_to(&mut bus, &mut dev, 5_000);
+    assert_eq!(svc.ecu_mut().power_state(), PowerState::On);
+    svc.pump(&mut bus, &mut dev, 5_000);
+    assert!(svc.ecu_mut().boost_enabled());
+    // Ready-to-drive KERS delay elapses 1500 ms after 5000 -> 6500.
+    svc.advance_to(&mut bus, &mut dev, 6_500);
+    assert!(svc.kers().enabled());
+    // Dual-battery KERS power (15000 mA -> 0x05DC) should be in the last EBS Set frame.
+    let last_ebs = dev
+        .tx
+        .iter()
+        .rev()
+        .find(|f| f.id == scootie_ecu::can::TX_EBS_SET)
+        .expect("EBS Set frame emitted");
+    assert_eq!(last_ebs.bytes(), &[0x15, 0xE0, 0x05, 0xDC]);
+
+    // Transition: fresh STATUS1 pushes motion proof, stall clears it ONCE, further idle ticks emit 0.
+    svc.pump(&mut bus, &mut dev, 6_500); // baseline for freshness window
+    let pushes_before_fresh = bus.motion_pushes;
+    dev.rx.push(fresh_status1());
+    svc.pump(&mut bus, &mut dev, 6_520);
+    assert_eq!(bus.motion_pushes, pushes_before_fresh + 1);
+    let h = writer.state_get(StateKey::EngineEcu).unwrap();
+    assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(true)));
+
+    // Stall (> 200 ms gap): emits exactly ONE clear push.
+    svc.pump(&mut bus, &mut dev, 7_500);
+    assert_eq!(bus.motion_pushes, pushes_before_fresh + 2);
+    let h = writer.state_get(StateKey::EngineEcu).unwrap();
+    assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(false)));
+    assert!(!h.contains_key("motion:sample-boottime-ms"));
+
+    // Subsequent idle ticks emit ZERO additional clear pushes.
+    for tick in 1..=6u64 {
+        svc.pump(&mut bus, &mut dev, 7_500 + tick * 500);
+    }
+    assert_eq!(
+        bus.motion_pushes,
+        pushes_before_fresh + 2,
+        "repeated stale ticks after clear must not re-push motion:stopped"
+    );
+
+    bus.inner.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }

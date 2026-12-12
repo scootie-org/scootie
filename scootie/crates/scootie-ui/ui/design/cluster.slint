@@ -1,5 +1,5 @@
 // Designer dashboard at the native 480×480 panel size. Geometry follows the
-// final boards; dynamic values come from the runtime or capture.
+// reference cluster artwork; dynamic values come from the runtime.
 
 import { DesignTokens as T } from "tokens.slint";
 
@@ -24,9 +24,8 @@ global Geo {
 }
 
 // The energy-output scale, in screen degrees. `design_arc.rs` is the source of
-// truth; `refs.py::verify_scale_sources` fails the harness if these numbers
-// drift from `KNOT_ANGLE`. It lives here because Slint cannot call into Rust
-// and the view must map the value itself.
+// truth (`KNOT_ANGLE`). It lives here because Slint cannot call into Rust and
+// the view must map the value itself.
 global Arc {
     public pure function angle(p: float) -> float {
         p <= 0 ? 91.13
@@ -41,53 +40,46 @@ global Arc {
 }
 
 export global DesignState {
-    // Energy output %, 0..100 (the ring's value, §2.3). S3 drives the blue arc
-    // end and the caption from it; the boot self-test sweep writes it too.
+    // Energy output %, 0..100. Drives the blue arc end and the caption;
+    // the boot self-test sweep writes it too.
     in property <float> energy-pct: 0;
-    // Live telemetry eases only the continuous arcs; captures stay deterministic.
+    // Live telemetry eases only the continuous arcs.
     in property <bool> animate-telemetry: false;
-    // Speed digits without the unit (§2.2). S2.
+    // Speed digits without the unit.
     in property <string> speed-text: "21";
     in property <bool> speed-unit-visible: true;
-    // Road row (§1.2). S6.
+    // Road row.
     in property <string> road-name: "";
     in property <string> speed-limit: "";
     // Turn indicators. `indicator-mode` is the static state
     // ("off" | "left" | "right" | "hazard"); `indicator-level` is the
-    // envelope value 0..1 the arrows and the turn/hazard halo share. The
-    // harness advances the level from the simulated clock; the app drives the
-    // same two fields. `ambient-halo` keeps the finals' static green spill
-    // (`halo-ambient.svg`) in `driving`/`driving-street`; the video's blink has
-    // no such spill, so the indicator states switch it off and draw the
-    // measured turn/hazard profile instead.
+    // envelope value 0..1 the arrows and the turn/hazard halo share.
+    // `ambient-halo` toggles the static green spill (`halo-ambient.png`);
+    // live turn/hazard states switch it off and draw the turn/hazard halo
+    // instead.
     in property <string> indicator-mode: "off";
     in property <float> indicator-level: 0;
     in property <bool> ambient-halo: true;
-    // Battery cluster (S4). `battery-pct` is the pack the ring shows; the
-    // small run is the second pack or the capacity reference the references
-    // show. `dual` draws the `²` (§1.2). Green normally, orange from
-    // 30 %, red from 20 %.
+    // Battery cluster. `battery-pct` is the pack the ring shows; the
+    // small run is the second pack. `battery-dual` draws the `²` badge.
+    // Green normally, orange at 30 %, red at 20 %.
     in property <bool> battery-present: true;
     in property <float> battery-pct: 80;
     // The rendered runs. Slint cannot format a float without a trailing ".0"
-    // guarantee, so the caller supplies the strings (the finals' `80`, the
-    // video's `100`).
+    // guarantee, so the caller supplies the strings.
     in property <string> battery-big-text: "80%";
     in property <string> battery-small-text: "80%";
     in property <bool> battery-dual: true;
     in property <bool> charging: false;
-    // Power readout (M8): the finals show `0.8 KW »`, the video `+0.8 KW`.
+    // Power readout (e.g. `0.8 KW »`).
     in property <string> power-text: "0.8 KW";
     in property <bool> power-chevron: true;
-    // Reku bar (M9/PDF): fills from the top down with the recuperation value;
+    // Reku bar: fills from the top down with the recuperation value;
     // the thin white accent bar is what remains when no reku happens.
     in property <float> reku-pct: 100;
     in property <bool> reku-active: true;
-    // Top strip (S5). The clock is the finals' `11:30`; the weather run is the
-    // measured `7°` (snowflake + digit + degree, no `C` in the reference).
-    // The AUX/CBB battery glyphs and the fault lamp are conditional: the PDF
-    // (p.1) shows them only when a problem exists, so they default off and
-    // only the `fault-aux` state seeds them on.
+    // Top strip. The AUX/CBB battery glyphs and the fault lamp are
+    // conditional and shown only when a problem exists, so they default off.
     in property <string> clock-text: "11:30";
     in property <string> temperature-text: "7°";
     in property <bool> temperature-visible: true;
@@ -103,11 +95,9 @@ export global DesignState {
     in property <bool> aux-visible: false;
     in property <bool> cbb-visible: false;
     in property <bool> fault-visible: false;
-    // Bottom row + road row (S6). The layout axis is the PDF's
-    // "Layout bei Straßennamen" (p.2): `street` draws the pill + two-line
-    // range, `limit` the sign alone + one-line range, `overspeed` the same
-    // upper layout with the sign shown only above the limit, `none` no road
-    // row at all. `Final_Street` seeds `street`, `Final_Nostreet` `none`.
+    // Bottom row + road row: `street` draws the pill + two-line range,
+    // `limit` the sign alone + one-line range, `overspeed` the same upper
+    // layout with the sign shown only above the limit, `none` no road row.
     in property <string> road-layout: "none";
     in property <bool> overspeed: false;
     in property <string> range-text: "86 KM";
@@ -176,7 +166,7 @@ global Battery {
     }
 }
 
-// One short tick dash, radial at `angle`, between the §2.2 radii.
+// One short tick dash, radial at `angle`, between the measured dial radii.
 component Tick inherits Path {
     in property <angle> at;
     in property <bool> major: false;
@@ -630,7 +620,7 @@ export component DesignChrome inherits Rectangle {
     // Ring centre/radius from a fresh Kasa fit of the finals' blue reku bar
     // (359.41, 310.51, r 67.82); the SoC band is concentric at r 60.24, w 8.
     // Both strokes have round caps: the finals' leading edges are semicircles.
-    // Track: the empty remainder under the SoC fill (grey, §3.3 #424242).
+    // Track: the empty remainder under the SoC fill (grey, #424242).
     Path {
         fit: ImageFit.preserve;
         stroke: T.track;
@@ -715,8 +705,7 @@ export component DesignChrome inherits Rectangle {
             x-rotation: 0;
         }
     }
-    // Charging lightning (M7): the video's bolt silhouette, measured at
-    // f686 as spans 351-363 x 265-287; a filled Path, white as in the video.
+    // Charging lightning: bolt silhouette (spans 351-363 x 265-287).
     Path {
         visible: DesignState.charging;
         fit: ImageFit.preserve;
@@ -730,7 +719,7 @@ export component DesignChrome inherits Rectangle {
         LineTo { x: root.bcx + (351.0 - Geo.bcx) * root.battery-scale; y: root.bcy + (278.0 - Geo.bcy) * root.battery-scale; }
     }
 
-    // Percentage runs (§1.2): big pack + `²` for dual, small second pack.
+    // Percentage runs: big pack + `²` for dual, small second pack.
     primary-battery-text := BatteryText {
         weight: 400;
         width: self.preferred-width;
@@ -760,8 +749,7 @@ export component DesignChrome inherits Rectangle {
         ink: T.pct-grey;
         text: DesignState.battery-small-text;
     }
-    // Power readout (M8): the finals `0.8 KW »`, the video `+0.8 KW`; the
-    // chevron fades when the value is non-zero (mid-fade in both finals).
+    // Power readout: `0.8 KW »`; the chevron fades when the value is non-zero.
     BatteryText {
         visible: root.mode == 0 && !DesignState.charging;
         x: T.power-x + (root.battery-x - T.ring-cx) + (T.power-x - T.ring-cx) * (root.battery-scale - 1);
@@ -857,13 +845,10 @@ export component DesignCluster inherits Rectangle {
         animate: DesignState.animate-telemetry;
     }
 
-    // --- turn arrows (S7) -----------------------------------------------
-    // Left slot: the finals' arrow exactly, measured on both 480 references
-    // (bbox 40..89 x 67..115; head 25 x 49, shaft 25 x 19). Right slot: the
-    // video's measured arrow (bbox 396..445 x 66..114), i.e. the left shape
-    // mirrored about x = 242.5 and 1.42 px up — the video's two arrows are
-    // asymmetric by that much, and the hazard frame is the oracle here.
-    // Opacity is the M5/M6 envelope level; `off`/the other side are invisible.
+    // --- turn arrows ----------------------------------------------------
+    // Left slot: bbox 40..89 x 67..115 (head 25 x 49, shaft 25 x 19).
+    // Right slot: bbox 396..445 x 66..114.
+    // Opacity follows the blink envelope level; `off`/the other side are invisible.
     Path {
         fit: ImageFit.preserve;
         fill: T.arrow-ink;
@@ -897,7 +882,7 @@ export component DesignCluster inherits Rectangle {
         x: 0px; y: 0px; width: 480px; height: 480px;
         background: transparent;
         visible: !root.navigation-mode;
-    // --- ticks (§2.2 measured radial dashes) ----------------------------
+    // --- ticks (measured radial dashes) ---------------------------------
     Tick { at: 91.13deg; major: true; }
     Tick { at: 130.43deg; }
     Tick { at: 169.35deg; }
@@ -919,9 +904,9 @@ export component DesignCluster inherits Rectangle {
     DialLabel { cx: 267.5px; cy: 142px; text: "90"; }
     DialLabel { cx: 321px; cy: 189.5px; text: "100"; }
 
-    // --- energy-output text (S3) ----------------------------------------
+    // --- energy-output text ---------------------------------------------
     // `ENERGY OUTPUT` curves along the ring at r ≈ 129.5 (text-on-path: 31°
-    // over 12 glyphs, cap ≈ 6 px); see `tools/design/arc_text.py`.
+    // over 12 glyphs, cap ≈ 6 px), pre-rendered into dark/light PNGs.
     Image {
         x: T.caption-x;
         y: T.caption-y;
@@ -929,7 +914,7 @@ export component DesignCluster inherits Rectangle {
         height: T.caption-h;
         source: T.dark ? @image-url("energy-output-dark.png") : @image-url("energy-output-light.png");
     }
-    // `0 %` — the 0 % value caption at the 0 tick, upright (§2.2).
+    // `0 %` — the 0 % value caption at the 0 tick, upright.
     DialLabel { cx: T.zero-pct-cx; cy: T.zero-pct-cy; text: "0 %"; }
 
 
@@ -1035,7 +1020,7 @@ export component DesignCluster inherits Rectangle {
         x: root.navigation-mode ? -Layout.lamp-dx - 126px : 0px;
         y: 0px; width: 480px; height: 480px;
         background: transparent;
-    // --- warning lamps (S6, measured ink boxes and colours) --------------
+    // --- warning lamps (measured ink boxes and colours) ------------------
     // Engine, hazard triangle and turtle-mode lamp: each is drawn as the
     // measured silhouette with a 1.9 px stroke. The upper layout moves the
     // group above the range line at the left edge.
@@ -1150,7 +1135,7 @@ export component DesignCluster inherits Rectangle {
         x: 0px; y: 0px; width: 480px; height: 480px;
         background: transparent;
         visible: !root.navigation-mode;
-    // --- road row (S6): pill, address, speed-limit sign -------------------
+    // --- road row: pill, address, speed-limit sign -----------------------
     // `street`: subdued dark pill (x 17.8-281.2, y 443.7-464.3, r = h/2)
     // with the address and the sign inside its right end. `limit`/`overspeed`:
     // the same sign alone in the measured slot (PDF p.2 uses the upper layout

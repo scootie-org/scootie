@@ -1,6 +1,6 @@
 //! The state-key handles and free-form wire names the alarm service reads and
-//! writes, plus the [`Bus`] abstraction and [`LiveBus`] (backed by a push-based
-//! [`scootie_bus::StateMirror`]).
+//! writes, plus the [`Bus`] abstraction and [`LiveBus`] (a
+//! [`scootie_bus::MirroredClient`]).
 //!
 //! ## State keys
 //!
@@ -86,16 +86,12 @@ pub const INHIBIT_ALARM_PROFILE: &str = "scootie-alarm-motion";
 /// Retry cadence; expiry never grants permission to suspend.
 pub const PREPARE_HIBERNATION_RETRY_MS: u64 = 5_000;
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::{Client, Notification};
-use scootie_bus::mirror::WakeCallback;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, StateMirror};
+use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror};
 
 /// Every state key read by `scootie-alarm` and kept hot in memory by [`LiveBus`].
 pub const WATCHED_STATE_KEYS: &[StateKey] = &[
@@ -187,84 +183,25 @@ impl Bus for Client {
 /// and RPCs go through a [`Client`], while watched state keys (`Motion`,
 /// `Vehicle`, `Settings`, `PowerManager`) and [`SET_POWER_INHIBITS`] are served
 /// in memory from a push-based [`StateMirror`].
-pub struct LiveBus {
-    client: Client,
-    mirror: StateMirror,
-    mirror_stop: Arc<AtomicBool>,
+pub type LiveBus = MirroredClient;
+
+/// Configure a [`MirroredClientBuilder`] for `scootie-alarm` watching all
+/// [`WATCHED_STATE_KEYS`] and [`SET_POWER_INHIBITS`] with fail-closed reads
+/// and own-write synchronization.
+pub fn live_bus_builder() -> MirroredClientBuilder {
+    let mut builder = StateMirror::builder();
+    for &key in WATCHED_STATE_KEYS {
+        builder = builder.state_all(key);
+    }
+    let spec = builder.set(SET_POWER_INHIBITS).build();
+    MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FailClosed)
+        .sync_own_writes(Duration::from_millis(20))
 }
 
-impl LiveBus {
-    /// Connect to the broker at `socket`, start the push-based [`StateMirror`]
-    /// for all [`WATCHED_STATE_KEYS`] and [`SET_POWER_INHIBITS`], and wait
-    /// briefly for the initial snapshot seed.
-    pub fn connect(socket: impl AsRef<Path>) -> Result<Self, BusError> {
-        Self::connect_inner(socket.as_ref(), None)
-    }
-
-    /// Like [`LiveBus::connect`], attaching a wake callback invoked whenever
-    /// mirrored state or set membership changes.
-    pub fn connect_with_wake(
-        socket: impl AsRef<Path>,
-        wake: WakeCallback,
-    ) -> Result<Self, BusError> {
-        Self::connect_inner(socket.as_ref(), Some(wake))
-    }
-
-    fn connect_inner(socket: &Path, wake: Option<WakeCallback>) -> Result<Self, BusError> {
-        let client = Client::connect(socket).map_err(BusError::from_io)?;
-        let mirror_stop = Arc::new(AtomicBool::new(false));
-        let mut builder = StateMirror::builder();
-        for &key in WATCHED_STATE_KEYS {
-            builder = builder.state_all(key);
-        }
-        builder = builder.set(SET_POWER_INHIBITS);
-        if let Some(cb) = wake {
-            builder = builder.wake_arc(cb);
-        }
-        let mirror = builder.start(socket, Arc::clone(&mirror_stop));
-        wait_for_seed(&mirror, Duration::from_secs(2));
-        Ok(Self {
-            client,
-            mirror,
-            mirror_stop,
-        })
-    }
-
-    pub fn mirror(&self) -> &StateMirror {
-        &self.mirror
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.mirror.generation()
-    }
-
-    pub fn wait_change(&self, since_gen: u64, timeout: Duration) -> u64 {
-        self.mirror.wait_change(since_gen, timeout)
-    }
-
-    pub fn stop(&self) {
-        self.mirror_stop.store(true, Ordering::SeqCst);
-        self.mirror.stop();
-    }
-}
-
-impl Bus for LiveBus {
+impl Bus for MirroredClient {
     fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        if WATCHED_STATE_KEYS.contains(&key) {
-            if !self.mirror.is_connected() {
-                return Err(BusError::Disconnected(
-                    "state mirror not connected".to_string(),
-                ));
-            }
-            let hash = self
-                .mirror
-                .get_state(key)
-                .into_iter()
-                .map(|(k, v)| (k, Val::Text(v)))
-                .collect();
-            return Ok(hash);
-        }
-        self.client.state_get(key)
+        MirroredClient::state_get(self, key)
     }
 
     fn state_push(
@@ -272,48 +209,35 @@ impl Bus for LiveBus {
         key: StateKey,
         fields: &[(String, Val)],
     ) -> Result<Vec<String>, BusError> {
-        let before = self.mirror.generation();
-        let changed = self.client.state_push(key, fields)?;
-        if !changed.is_empty() && WATCHED_STATE_KEYS.contains(&key) && self.mirror.is_connected() {
-            self.mirror.wait_change(before, Duration::from_millis(20));
-        }
-        Ok(changed)
+        MirroredClient::state_push(self, key, fields)
     }
 
     fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-        self.client.topic_subscribe(topic, from_seq)
+        MirroredClient::topic_subscribe(self, topic, from_seq)
     }
 
     fn next_notification(&mut self) -> Result<Notification, BusError> {
-        self.client.next_notification()
+        MirroredClient::next_notification(self)
     }
 
     fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError> {
-        self.client.queue_receive(queue, timeout_ms)
+        MirroredClient::queue_receive(self, queue, timeout_ms)
     }
 
     fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        self.client.queue_send(queue, payload)
+        MirroredClient::queue_send(self, queue, payload)
     }
 
     fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError> {
-        if name == SET_POWER_INHIBITS {
-            if !self.mirror.is_connected() {
-                return Err(BusError::Disconnected(
-                    "state mirror not connected".to_string(),
-                ));
-            }
-            return Ok(self.mirror.get_set(name).into_iter().collect());
-        }
-        self.client.set_all(name)
+        MirroredClient::set_all(self, name)
     }
 
     fn set_add(&mut self, name: &str, member: &str) -> Result<bool, BusError> {
-        self.client.set_add(name, member)
+        MirroredClient::set_add(self, name, member)
     }
 
     fn set_remove(&mut self, name: &str, member: &str) -> Result<bool, BusError> {
-        self.client.set_remove(name, member)
+        MirroredClient::set_remove(self, name, member)
     }
 
     fn rpc_call(
@@ -322,21 +246,6 @@ impl Bus for LiveBus {
         payload: &[u8],
         timeout_ms: u64,
     ) -> Result<Vec<u8>, BusError> {
-        self.client.rpc_call(method, payload, timeout_ms)
-    }
-}
-
-fn wait_for_seed(mirror: &StateMirror, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let gen = mirror.generation();
-        if mirror.is_connected() {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        mirror.wait_change(gen, remaining.min(Duration::from_millis(50)));
+        MirroredClient::rpc_call(self, method, payload, timeout_ms)
     }
 }

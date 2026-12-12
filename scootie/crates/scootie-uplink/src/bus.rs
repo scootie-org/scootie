@@ -2,7 +2,89 @@
 //! what it may let off the vehicle, the command queues it fans remote commands
 //! into, and the telemetry priority policy.
 
+use scootie_bus::broker::{Hash, Val};
+use scootie_bus::client::Client;
+use scootie_bus::mirror::MirrorSpec;
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{BusError, MirroredClient, StateMirror};
+
+/// The narrow bus surface [`crate::Service`] requires: implemented for both
+/// synchronous [`Client`] (used by tests) and push-backed [`MirroredClient`]
+/// (used by the shipped binary).
+pub trait Bus {
+    fn status(&mut self) -> Result<(bool, u32), BusError>;
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError>;
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError>;
+
+    /// Current mirror generation when backed by a connected [`MirroredClient`],
+    /// or `None` when polling directly through a synchronous [`Client`] (or
+    /// while the mirror is disconnected and falling back to direct RPCs).
+    fn mirror_generation(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl Bus for Client {
+    fn status(&mut self) -> Result<(bool, u32), BusError> {
+        Client::status(self)
+    }
+
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        Client::state_get(self, key)
+    }
+
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        Client::state_push(self, key, fields)
+    }
+
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+        Client::queue_send(self, queue, payload)
+    }
+}
+
+impl Bus for MirroredClient {
+    fn status(&mut self) -> Result<(bool, u32), BusError> {
+        MirroredClient::status(self)
+    }
+
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        MirroredClient::state_get(self, key)
+    }
+
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        MirroredClient::state_push(self, key, fields)
+    }
+
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+        MirroredClient::queue_send(self, queue, payload)
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.is_mirror_connected().then(|| self.generation())
+    }
+}
+
+/// Build the [`MirrorSpec`] subscribing to all 26 collected state hashes.
+pub fn mirror_spec() -> MirrorSpec {
+    let mut builder = StateMirror::builder();
+    for src in COLLECTED {
+        builder = builder.state_all(src.key);
+    }
+    builder.build()
+}
 
 /// One collected hash: the typed handle plus the wire name the telemetry
 /// payload uses as its top-level key (the cloud protocol is keyed by wire name).

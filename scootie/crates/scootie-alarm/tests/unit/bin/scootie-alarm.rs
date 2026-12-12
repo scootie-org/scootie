@@ -48,7 +48,7 @@ fn socket_parsing_consumes_the_same_argv() {
 
 #[test]
 fn live_bus_mirrors_watched_state_and_drives_service_without_polling() {
-    use crate::bus::{Bus, LiveBus, SET_POWER_INHIBITS};
+    use crate::bus::{live_bus_builder, SET_POWER_INHIBITS};
     use scootie_bus::broker::{bind, serve, Broker, Val};
     use scootie_bus::client::Client;
     use scootie_bus::settings::Schema;
@@ -83,13 +83,12 @@ fn live_bus_mirrors_watched_state_and_drives_service_without_polling() {
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let mut live = LiveBus::connect_with_wake(
-        &socket,
-        Arc::new(move || {
+    let mut live = live_bus_builder()
+        .wake(Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
-        }),
-    )
-    .expect("live connect");
+        }))
+        .connect(&socket)
+        .expect("live connect");
     assert!(live.mirror().is_connected());
 
     let mut svc = Service::new(ServiceConfig::default());

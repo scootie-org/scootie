@@ -554,10 +554,14 @@ fn explicit_time_sets_the_clock_and_seeds_the_retained_clock() {
         .unwrap();
     assert_eq!(rig.clock_calls(), vec![TEST_NOW + 3600]);
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 1);
-    assert!(rig
+    let err = rig
         .svc
         .set_system_time("not-a-time", &mut rig.link)
-        .is_err());
+        .unwrap_err();
+    assert!(
+        err.contains("invalid timestamp") && !err.contains("strconv.ParseInt"),
+        "expected clean Rust error formatting, got: {err}"
+    );
     assert_eq!(rig.clock_calls(), vec![TEST_NOW + 3600]);
 }
 

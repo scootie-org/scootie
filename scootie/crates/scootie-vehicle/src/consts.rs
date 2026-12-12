@@ -271,8 +271,8 @@ pub const COMMAND_QUEUES: &[&str] = &[
     Q_STATE, Q_SEATBOX, Q_BLINKER, Q_HOP_ON, Q_HORN, Q_HARDWARE, Q_UPDATE, Q_LED_CUE, Q_LED_FADE,
 ];
 
-/// On-wire role codes carried in `scootie_bus::Origin::Remote::role`
-/// (`schema/ble-mux.cddl` §1.6): the tag byte is the role.
+/// On-wire role codes carried in `scootie_bus::Origin::Remote::role`:
+/// the tag byte is the role (`1` owner, `2` guest).
 pub const ORIGIN_ROLE_OWNER: u8 = 1;
 pub const ORIGIN_ROLE_GUEST: u8 = 2;
 

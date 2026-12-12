@@ -55,7 +55,7 @@ impl Grant {
     }
 }
 
-/// The C8 proof over one session's challenge.
+/// The HMAC-SHA256 share proof over one session's challenge.
 pub fn proof(secret: &[u8], scooter_id: &str, id: &[u8], challenge: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(SHARE_DOMAIN_PREFIX);
@@ -76,6 +76,9 @@ pub fn scooter_id() -> String {
 pub struct GrantStore {
     path: PathBuf,
     grants: Vec<Grant>,
+    /// In-memory monotonic time floor (epoch seconds) so a wall-clock rollback
+    /// cannot extend or resurrect expiring grants.
+    high_water_s: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +105,7 @@ impl GrantStore {
         let mut store = GrantStore {
             path,
             grants: Vec::new(),
+            high_water_s: now_s,
         };
         match std::fs::read_to_string(&store.path) {
             Ok(text) => {
@@ -116,6 +120,7 @@ impl GrantStore {
                     let Some(secret) = parse_fixed::<32>(&raw.secret) else {
                         continue;
                     };
+                    store.high_water_s = store.high_water_s.max(raw.created_at);
                     store.grants.push(Grant {
                         id,
                         secret,
@@ -145,9 +150,21 @@ impl GrantStore {
         &self.grants
     }
 
+    /// Monotonic time floor (epoch seconds) observed by this store.
+    pub fn high_water_s(&self) -> u64 {
+        self.high_water_s
+    }
+
+    fn effective_now(&mut self, now_s: u64) -> u64 {
+        self.high_water_s = self.high_water_s.max(now_s);
+        self.high_water_s
+    }
+
     /// Prune expired entries; called on load and before every create.
     pub fn prune(&mut self, now_s: u64) {
-        self.grants.retain(|g| now_s < g.expires_at && !g.revoked);
+        let effective = self.effective_now(now_s);
+        self.grants
+            .retain(|g| effective < g.expires_at && !g.revoked);
     }
 
     /// `access.grant_create`: scope must be a subset of `{RIDE, CONTROL}`.
@@ -159,11 +176,12 @@ impl GrantStore {
         now_s: u64,
         entropy: [u8; 40],
     ) -> Result<Grant, ShareError> {
+        let effective = self.effective_now(now_s);
         if scope == 0 || scope & !GRANT_SCOPES != 0 {
             return Err(ShareError::INVALID);
         }
         let mut next = self.grants.clone();
-        next.retain(|g| now_s < g.expires_at && !g.revoked);
+        next.retain(|g| effective < g.expires_at && !g.revoked);
         if next.len() >= MAX_GRANTS {
             return Err(ShareError::NO_SPACE);
         }
@@ -175,8 +193,8 @@ impl GrantStore {
             id,
             secret,
             scope,
-            created_at: now_s,
-            expires_at: now_s.saturating_add(u64::from(ttl_s)),
+            created_at: effective,
+            expires_at: effective.saturating_add(u64::from(ttl_s)),
             label: label.to_string(),
             revoked: false,
         };
@@ -207,13 +225,14 @@ impl GrantStore {
         challenge: &[u8],
         now_s: u64,
     ) -> Result<Grant, ShareError> {
+        let effective = self.effective_now(now_s);
         let Some(grant) = self.grants.iter().find(|g| g.id == id) else {
             return Err(ShareError::DENIED);
         };
         if grant.revoked {
             return Err(ShareError::DENIED);
         }
-        if now_s >= grant.expires_at {
+        if effective >= grant.expires_at {
             return Err(ShareError::EXPIRED);
         }
         let expected = proof(&grant.secret, scooter_id, &grant.id, challenge);
@@ -340,7 +359,7 @@ mod tests {
         e
     }
 
-    /// C8: every frozen vector, read from the one committed file.
+    /// Verify every frozen share-proof vector from `schema/share-vectors.json`.
     #[test]
     fn shares() {
         let doc: serde_json::Value =
@@ -450,6 +469,34 @@ mod tests {
         );
 
         std::fs::remove_dir(&blocker).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn high_water_mark_blocks_wall_clock_rollback() {
+        let (dir, mut store) = temp_store("rollback");
+        let grant = store
+            .create(SCOPE_RIDE, 10, "short", 2_000, entropy(30))
+            .unwrap();
+        let p = proof(&grant.secret, "scooter", &grant.id, &[5u8; 32]);
+
+        // Once the store observes t=2_010, the grant is expired.
+        assert_eq!(
+            store.redeem(&grant.id, &p, "scooter", &[5u8; 32], 2_010),
+            Err(ShareError::EXPIRED)
+        );
+        assert_eq!(store.high_water_s(), 2_010);
+
+        // Rolling now_s backwards to 2_005 cannot resurrect it.
+        assert_eq!(
+            store.redeem(&grant.id, &p, "scooter", &[5u8; 32], 2_005),
+            Err(ShareError::EXPIRED)
+        );
+        store.prune(2_005);
+        assert!(
+            store.grants().is_empty(),
+            "prune must respect high_water_s floor"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,6 @@
 //! The BLE backend: a phone's range session as the install's byte source.
 //!
-//! bluetooth-service owns the wire (`RANGE_OPEN`/`RANGE_REQ`, §1.1) and publishes the session
+//! bluetooth-service owns the wire (`RANGE_OPEN`/`RANGE_REQ`) and publishes the session
 //! as `ota` hash fields; the receiver forwards each payload to
 //! `scooter:ota:<component>:range` as `[offset u64 LE][payload]`, and
 //! update-service asks for more ranges on `scooter:ota:<component>:req`. This
@@ -30,7 +30,7 @@ pub const F_RANGE_TAG: &str = "range-tag";
 pub const F_RANGE_IMAGE_SIZE: &str = "range-image-size";
 pub const F_RANGE_ZCK_SHA256: &str = "range-zck-sha256";
 
-/// One `RANGE_REQ` covers at most 1 MiB (§1.1).
+/// One `RANGE_REQ` covers at most 1 MiB.
 pub const MAX_REQUEST: u32 = 1_048_576;
 /// Frames kept while waiting for the one a request wants.
 const MAX_PENDING: usize = 256;
