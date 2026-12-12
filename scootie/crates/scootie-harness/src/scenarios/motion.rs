@@ -85,6 +85,14 @@ impl Imu for ScriptedImu<'_> {
         self.rec("imu:calibrate-gyro", &samples.to_string());
         Ok(())
     }
+    fn suspend_aux_sensors(&mut self) -> Result<(), ImuError> {
+        self.rec("imu:suspend-aux", "");
+        Ok(())
+    }
+    fn resume_aux_sensors(&mut self) -> Result<(), ImuError> {
+        self.rec("imu:resume-aux", "");
+        Ok(())
+    }
     fn set_bandwidth(&mut self, bw: u8) -> Result<(), ImuError> {
         self.rec("imu:bw", &format!("{bw:02x}"));
         Ok(())

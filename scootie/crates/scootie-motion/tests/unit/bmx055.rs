@@ -81,6 +81,9 @@ fn mag_z_clamps_and_overflow_values_are_honoured() {
 #[test]
 fn register_sequences_match_expected_literals() {
     assert_eq!(GYRO_CONFIGURE, [(0x11, 0x00), (0x0f, 0x02), (0x10, 0x03)]);
+    assert_eq!(GYRO_LPM1_DEEP_SUSPEND, 0x20);
+    assert_eq!(MAG_POWER_CTRL_SUSPEND, 0x00);
+    assert_eq!(MAG_POWER_CTRL_ACTIVE, 0x01);
     assert_eq!(MAG_REPXY, 0x51);
     assert_eq!(MAG_REPZ, 0x52);
     assert_eq!(MAG_REPXY_REGULAR, 0x04);

@@ -62,6 +62,9 @@ pub struct Service {
     pending_rpcs: Vec<u64>,
     /// Explicit PM preparation survives alarm changes until PM returns running.
     wake_profile_requested: bool,
+    /// True while gyro (BMG160 deep suspend) and mag (BMM150 suspend) are asleep
+    /// for suspend/hibernation.
+    aux_suspended: bool,
 }
 
 impl Service {
@@ -87,6 +90,7 @@ impl Service {
             last_error: String::new(),
             pending_rpcs: Vec::new(),
             wake_profile_requested: false,
+            aux_suspended: false,
         }
     }
 
@@ -104,6 +108,10 @@ impl Service {
 
     pub fn interrupt_enabled(&self) -> bool {
         self.controller.interrupt_enabled()
+    }
+
+    pub fn aux_suspended(&self) -> bool {
+        self.aux_suspended
     }
 
     /// Earliest armed work (sensor/heading publish, interrupt poll, apply
@@ -154,6 +162,7 @@ impl Service {
             return;
         }
         self.initialized = true;
+        self.aux_suspended = false;
         log::info!("BMX055 initialized; calibrating gyro");
         if let Err(e) = dev.calibrate_gyro(GYRO_CAL_SAMPLES) {
             self.record_error(bus, &format!("gyro calibration: {e}"));
@@ -223,10 +232,26 @@ impl Service {
             self.reply_pending(bus, false);
         }
         let now = self.now;
-        if let Err(e) = self.controller.begin_apply(p, dev, now) {
-            self.record_error(bus, &format!("apply {}: {e}", p.as_str()));
-            self.reply_pending(bus, false);
+        let want_suspended = self.wake_profile_requested
+            || crate::profile::is_hibernation_imminent(state.as_deref().unwrap_or(""));
+        match self.controller.begin_apply(p, dev, now) {
+            Err(e) => {
+                self.record_error(bus, &format!("apply {}: {e}", p.as_str()));
+                self.reply_pending(bus, false);
+            }
+            Ok(Apply::Started) => {
+                if p == Profile::ArmedHibernation {
+                    // `begin_apply` already put gyro + mag into suspend after soft_reset.
+                    self.aux_suspended = true;
+                } else if want_suspended {
+                    // `begin_apply` soft-reset the gyro back to normal mode; force
+                    // re-suspend below.
+                    self.aux_suspended = false;
+                }
+            }
+            Ok(Apply::Unchanged) => {}
         }
+        self.reconcile_aux_sensors(bus, dev, want_suspended);
         self.tick_control(bus, dev);
     }
 
@@ -308,6 +333,7 @@ impl Service {
             }
             Ok(Apply::Unchanged) => {
                 self.wake_profile_requested = true;
+                self.reconcile_aux_sensors(bus, dev, true);
                 let reply = rpc::prepare_hibernation_reply(rpc::ARMED_HIBERNATION, true);
                 bus.rpc_reply(call_id, reply.as_bytes(), "")?;
                 Ok(RpcHandled {
@@ -317,6 +343,7 @@ impl Service {
             }
             Ok(Apply::Started) => {
                 self.wake_profile_requested = true;
+                self.aux_suspended = true;
                 self.pending_rpcs.push(call_id);
                 Ok(RpcHandled {
                     method,
@@ -426,15 +453,53 @@ impl Service {
         }
     }
 
+    fn reconcile_aux_sensors(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn Imu,
+        want_suspended: bool,
+    ) {
+        if want_suspended == self.aux_suspended {
+            return;
+        }
+        let res = if want_suspended {
+            dev.suspend_aux_sensors()
+        } else {
+            dev.resume_aux_sensors()
+        };
+        match res {
+            Ok(()) => {
+                self.aux_suspended = want_suspended;
+                log::info!(
+                    "motion aux sensors (gyro+mag) {}",
+                    if want_suspended { "suspended" } else { "resumed" }
+                );
+            }
+            Err(e) => {
+                self.record_error(
+                    bus,
+                    &format!(
+                        "{} aux sensors: {e}",
+                        if want_suspended { "suspend" } else { "resume" }
+                    ),
+                );
+            }
+        }
+    }
+
     fn tick_streaming(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
         let sensor_interval = (1_000u64 / self.cfg.polling_rate_hz.max(1) as u64).max(1);
         while self.now >= self.next_sensor_ms {
             self.next_sensor_ms += sensor_interval;
-            self.publish_sensors(bus, dev);
+            if !self.aux_suspended {
+                self.publish_sensors(bus, dev);
+            }
         }
         while self.now >= self.next_heading_ms {
             self.next_heading_ms += HEADING_INTERVAL_MS;
-            self.publish_heading(bus, dev);
+            if !self.aux_suspended {
+                self.publish_heading(bus, dev);
+            }
         }
     }
 

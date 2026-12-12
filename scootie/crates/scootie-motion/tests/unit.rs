@@ -365,6 +365,16 @@ impl Imu for FakeImu {
     fn calibrate_gyro(&mut self, _samples: u32) -> Result<(), ImuError> {
         Ok(())
     }
+    fn suspend_aux_sensors(&mut self) -> Result<(), ImuError> {
+        self.rec("suspend-aux");
+        if self.fail_op == Some("suspend-aux") { return Err(ImuError::Hal); }
+        Ok(())
+    }
+    fn resume_aux_sensors(&mut self) -> Result<(), ImuError> {
+        self.rec("resume-aux");
+        if self.fail_op == Some("resume-aux") { return Err(ImuError::Hal); }
+        Ok(())
+    }
     fn set_bandwidth(&mut self, _bw: u8) -> Result<(), ImuError> {
         self.rec("bw");
         Ok(())
@@ -727,4 +737,81 @@ fn wake_cause_uses_seeded_unix_epoch_wall_time() {
         "expected wake-cause={want}, got {:?}",
         bus.pushes
     );
+}
+
+#[test]
+fn armed_hibernation_suspends_aux_sensors_and_resumes_on_wake() {
+    let mut bus = FakeBus {
+        alarm: "armed".into(),
+        pm: "hibernating-imminent".into(),
+        ..Default::default()
+    };
+    let mut dev = FakeImu::default();
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus, &mut dev);
+    svc.advance_to(100, &mut bus, &mut dev);
+    assert!(!svc.aux_suspended());
+
+    let gyros_before = dev.ops.iter().filter(|op| **op == "gyro").count();
+    svc.pump(&mut bus, &mut dev);
+    svc.advance_to(200, &mut bus, &mut dev);
+
+    assert_eq!(svc.current_profile(), Some(Profile::ArmedHibernation));
+    assert!(svc.aux_suspended());
+    assert_eq!(
+        dev.ops.iter().filter(|op| **op == "gyro").count(),
+        gyros_before,
+        "ArmedHibernation must not wake gyro into normal mode"
+    );
+    assert_eq!(
+        dev.ops.iter().filter(|op| **op == "suspend-aux").count(),
+        1,
+        "gyro + mag must be suspended for hibernation"
+    );
+
+    // Returning to running resumes gyro + mag.
+    bus.pm = "running".into();
+    svc.pump(&mut bus, &mut dev);
+    svc.advance_to(300, &mut bus, &mut dev);
+    assert_eq!(svc.current_profile(), Some(Profile::ArmedAwake));
+    assert!(!svc.aux_suspended());
+    assert_eq!(
+        dev.ops.iter().filter(|op| **op == "resume-aux").count(),
+        1,
+        "gyro + mag must be resumed when returning to running"
+    );
+}
+
+#[test]
+fn disarmed_hibernation_still_suspends_aux_sensors_without_resetting_accel() {
+    let mut bus = FakeBus {
+        alarm: "disabled".into(),
+        pm: "running".into(),
+        ..Default::default()
+    };
+    let mut dev = FakeImu::default();
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus, &mut dev);
+    svc.advance_to(100, &mut bus, &mut dev);
+    svc.pump(&mut bus, &mut dev);
+    assert!(!svc.aux_suspended());
+
+    let resets_before = dev.ops.iter().filter(|op| **op == "reset").count();
+    bus.pm = "hibernating-imminent".into();
+    svc.pump(&mut bus, &mut dev);
+
+    assert_eq!(svc.current_profile(), Some(Profile::Idle));
+    assert!(svc.aux_suspended());
+    assert_eq!(
+        dev.ops.iter().filter(|op| **op == "reset").count(),
+        resets_before,
+        "staying on Idle must not soft-reset the accel"
+    );
+    assert_eq!(dev.ops.iter().filter(|op| **op == "suspend-aux").count(), 1);
+
+    // Resuming from suspend wakes gyro + mag back up.
+    bus.pm = "running".into();
+    svc.pump(&mut bus, &mut dev);
+    assert!(!svc.aux_suspended());
+    assert_eq!(dev.ops.iter().filter(|op| **op == "resume-aux").count(), 1);
 }

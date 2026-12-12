@@ -69,6 +69,7 @@ const GYRO_RATE_X_LSB: u8 = 0x02;
 const GYRO_RANGE: u8 = 0x0f;
 const GYRO_BW: u8 = 0x10;
 const GYRO_LPM1: u8 = 0x11;
+const GYRO_LPM1_DEEP_SUSPEND: u8 = 0x20;
 const GYRO_BGW_SOFTRESET: u8 = 0x14;
 
 /// `Gyroscope.Configure()` — power on, ±2000 °/s, 0x03 filter.
@@ -79,6 +80,8 @@ const GYRO_CONFIGURE: [(u8, u8); 3] = [(GYRO_LPM1, 0x00), (GYRO_RANGE, 0x02), (G
 const MAG_DATAX_LSB: u8 = 0x42;
 const MAG_CHIP_ID: u8 = 0x40;
 const MAG_POWER_CTRL: u8 = 0x4b;
+const MAG_POWER_CTRL_SUSPEND: u8 = 0x00;
+const MAG_POWER_CTRL_ACTIVE: u8 = 0x01;
 const MAG_OPMODE_ODR: u8 = 0x4c;
 const MAG_REPXY: u8 = 0x51;
 const MAG_REPZ: u8 = 0x52;
@@ -114,7 +117,8 @@ const BMM150_OVERFLOW_OUTPUT: i16 = -32768;
 const UNBIND_SETTLE: Duration = Duration::from_secs(2);
 const UNBIND_POLL: Duration = Duration::from_millis(10);
 const MAG_POWER_ON_DELAY: Duration = Duration::from_millis(5);
-const GYRO_RESET_ATTEMPTS: usize = 3;
+const GYRO_WAKE_DELAY: Duration = Duration::from_millis(30);
+const GYRO_RESET_ATTEMPTS: usize = 5;
 const GYRO_RESET_DELAY: Duration = Duration::from_millis(10);
 
 // ------------------------------------------------------------------- trim
@@ -447,8 +451,14 @@ impl Bmx055 {
         if Self::read(&dev, GYRO_CHIP_ID)? != 0x0f {
             return Err(ImuError::Hal);
         }
+        let was_suspended = Self::read(&dev, GYRO_LPM1)? != 0x00;
         for (reg, value) in GYRO_CONFIGURE {
             Self::write(&dev, reg, value)?;
+        }
+        if was_suspended {
+            // BMG160 deep-suspend → normal startup time (t_su_ds ≤ 30 ms) so
+            // subsequent gyro calibration reads valid samples.
+            std::thread::sleep(GYRO_WAKE_DELAY);
         }
         self.gyro = Some(dev);
         Ok(())
@@ -457,7 +467,7 @@ impl Bmx055 {
     /// `NewMagnetometer`: power, 5 ms settle, id 0x32, rep/ODR, trim read.
     fn init_mag(&mut self) -> Result<(), ImuError> {
         let dev = Self::open(&self.bus_path, MAG_ADDR)?;
-        Self::write(&dev, MAG_POWER_CTRL, 0x01)?;
+        Self::write(&dev, MAG_POWER_CTRL, MAG_POWER_CTRL_ACTIVE)?;
         std::thread::sleep(MAG_POWER_ON_DELAY);
         if Self::read(&dev, MAG_CHIP_ID)? != 0x32 {
             return Err(ImuError::Hal);
@@ -611,6 +621,28 @@ impl Imu for Bmx055 {
             self.gyro_bias_counts[i] = sum[i] / f64::from(samples);
         }
         Ok(())
+    }
+
+    fn suspend_aux_sensors(&mut self) -> Result<(), ImuError> {
+        Self::write(self.gyro()?, GYRO_LPM1, GYRO_LPM1_DEEP_SUSPEND)?;
+        Self::write(self.mag()?, MAG_POWER_CTRL, MAG_POWER_CTRL_SUSPEND)
+    }
+
+    fn resume_aux_sensors(&mut self) -> Result<(), ImuError> {
+        let gyro = self.gyro()?;
+        let was_suspended = Self::read(gyro, GYRO_LPM1)? != 0x00;
+        for (reg, value) in GYRO_CONFIGURE {
+            Self::write(gyro, reg, value)?;
+        }
+        if was_suspended {
+            std::thread::sleep(GYRO_WAKE_DELAY);
+        }
+        let mag = self.mag()?;
+        Self::write(mag, MAG_POWER_CTRL, MAG_POWER_CTRL_ACTIVE)?;
+        std::thread::sleep(MAG_POWER_ON_DELAY);
+        Self::write(mag, MAG_REPXY, MAG_REPXY_REGULAR)?;
+        Self::write(mag, MAG_REPZ, MAG_REPZ_REGULAR)?;
+        Self::write(mag, MAG_OPMODE_ODR, MAG_OPMODE_NORMAL_10HZ)
     }
 
     fn set_bandwidth(&mut self, bw: u8) -> Result<(), ImuError> {

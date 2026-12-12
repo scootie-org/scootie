@@ -102,8 +102,15 @@ impl Controller {
         self.interrupt_enabled = false;
 
         // 2. Soft-reset accel + gyro (reset restores ±2000 °/s defaults).
+        // In hibernation/sleep keep gyro (BMG160 deep suspend, ~5 µA vs ~5 mA)
+        // and mag (BMM150 suspend, <1 µA vs ~170 µA) asleep; the BMA253 wake
+        // interrupt engine does not depend on either sensor.
         dev.soft_reset()?;
-        dev.configure_gyro()?;
+        if p == Profile::ArmedHibernation {
+            dev.suspend_aux_sensors()?;
+        } else {
+            dev.configure_gyro()?;
+        }
 
         // 3. Bandwidth.
         dev.set_bandwidth(spec.bandwidth)?;

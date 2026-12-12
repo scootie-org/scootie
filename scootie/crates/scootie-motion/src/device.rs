@@ -34,6 +34,11 @@ pub trait Imu {
     fn soft_reset(&mut self) -> Result<(), ImuError>;
     fn configure_gyro(&mut self) -> Result<(), ImuError>;
     fn calibrate_gyro(&mut self, samples: u32) -> Result<(), ImuError>;
+    /// Put gyro (BMG160 deep suspend) and magnetometer (BMM150 suspend) into
+    /// low-power sleep while keeping the BMA253 accelerometer wake engine intact.
+    fn suspend_aux_sensors(&mut self) -> Result<(), ImuError>;
+    /// Wake gyro and magnetometer back to normal operating mode.
+    fn resume_aux_sensors(&mut self) -> Result<(), ImuError>;
 
     fn set_bandwidth(&mut self, bw: u8) -> Result<(), ImuError>;
 
