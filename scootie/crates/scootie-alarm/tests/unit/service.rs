@@ -16,6 +16,9 @@ fn missing_vehicle_state_does_not_erase_tamper_baseline() {
         let _ = scootie_bus::broker::serve(broker, listener);
     });
     let mut bus = Client::connect(&socket).unwrap();
+    // Settings writes fsync settings.toml; tolerate slow host I/O under
+    // parallel `cargo test`.
+    bus.set_io_timeout(std::time::Duration::from_secs(5));
     bus.state_push(
         StateKey::Settings,
         &[(S_TRIGGER_HANDLEBAR.into(), Val::Text("true".into()))],
@@ -96,6 +99,7 @@ fn start_clears_crash_orphaned_alarm_inhibitors() {
         let _ = scootie_bus::broker::serve(broker, listener);
     });
     let mut bus = Client::connect(&socket).unwrap();
+    bus.set_io_timeout(std::time::Duration::from_secs(5));
     bus.state_push(
         StateKey::Settings,
         &[(S_ENABLED.into(), Val::Text("false".into()))],

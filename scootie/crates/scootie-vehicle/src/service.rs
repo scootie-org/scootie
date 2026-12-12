@@ -2476,20 +2476,20 @@ impl Service {
         self.refresh_clock();
         self.note(format!("input:{line}={}", u8::from(value)));
 
-        // Button PUBSUB events precede synthesized gestures and every state
-        // gate: the UI subscribes to `buttons` for menu/combo matching
+        // Button PUBSUB events and synthesized gestures precede every state
+        // gate: the UI's combo matcher must see presses in hop-on too
         // (`system.go:1085-1123`).
-        if matches!(
-            line,
-            IN_HORN_BUTTON | IN_SEATBOX_BUTTON | IN_BRAKE_LEFT | IN_BRAKE_RIGHT
-        ) {
-            self.publish_button_edge(line, value, bus);
-        }
         if !matches!(
             line,
             IN_HANDLEBAR_LOCK_SENSOR | IN_SEATBOX_LOCK_SENSOR | IN_KICKSTAND | IN_48V_DETECT
         ) {
             self.gesture_change(line, value, bus);
+        }
+        if matches!(
+            line,
+            IN_HORN_BUTTON | IN_SEATBOX_BUTTON | IN_BRAKE_LEFT | IN_BRAKE_RIGHT
+        ) {
+            self.publish_button_edge(line, value, bus);
         }
 
         // Hop-on family: publish the level, drop every hardware side effect.
