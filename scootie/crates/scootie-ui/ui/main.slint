@@ -27,7 +27,7 @@ import { NotificationDock } from "notification.slint";
 import { MapScreen } from "map.slint";
 import {
     MaintenanceScreen, VersionOverlay, AutoLockCountdownOverlay,
-    HibernationOverlay, MessageOverlay, MessageOverlayScreen,
+    HibernationOverlay, MessageOverlay, MessageOverlayScreen, OnboardingScreen,
 } from "overlays.slint";
 import {
     FaultsScreen, NavSetupScreen, AddressSelectionScreen, UpdateChannelScreen,
@@ -131,6 +131,7 @@ export component Dashboard inherits Window {
     BluetoothPinOverlay { visible: root.screen == 24; }
     DebugOverlay { visible: root.screen == 26; }
     MotionDebugScreen { visible: root.screen == 23; }
+    OnboardingScreen { visible: root.screen == 28; }
 
     MenuScreen {
         shared-chrome: true;
@@ -170,8 +171,10 @@ export component Dashboard inherits Window {
     }
 
     // Bus-driven full-screen message overlay (e.g. map transfer / system notice).
-    // Sits above all UI layers except hardware shutdown blackout (`screen == 4`).
+    // Yields to hardware shutdown (`screen == 4`), live Bluetooth pairing PIN
+    // (`screen == 24`), and onboarding (`screen == 28`) so background map
+    // updates finish silently while the rider completes first-time setup.
     MessageOverlayScreen {
-        visible: MessageOverlay.visible && root.screen != 4;
+        visible: MessageOverlay.visible && root.screen != 4 && root.screen != 24 && root.screen != 28;
     }
 }

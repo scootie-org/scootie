@@ -932,3 +932,116 @@ export component MessageOverlayScreen inherits Rectangle {
         color: T.text-muted;
     }
 }
+
+/// First-setup screen shown while `scooter.onboarding-completed` is `false`.
+/// Live Bluetooth pairing PIN overlays still preempt this screen.
+export component OnboardingScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    VerticalLayout {
+        x: 36px;
+        y: (parent.height - self.preferred-height) / 2 - 10px;
+        width: parent.width - 72px;
+        height: self.preferred-height;
+        spacing: 18px;
+        alignment: center;
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            text: "SETUP REQUIRED";
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 11px;
+            letter-spacing: 1.8px;
+            color: T.accent-ui;
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: 120px;
+            background: transparent;
+
+            RadialPulseHalo {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                halo-size: 120px;
+                active: root.visible;
+                accent: T.accent-ui;
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 84px;
+                    height: 84px;
+                    border-radius: 42px;
+                    background: T.accent-soft;
+                    border-width: 1.5px;
+                    border-color: T.accent-border;
+
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 40px;
+                        height: 40px;
+                        viewbox-x: -44;
+                        viewbox-y: -44;
+                        viewbox-width: 88;
+                        viewbox-height: 88;
+                        commands: "M0 -34V34L22 13L-19 -18M0 -34L22 -13L-19 18";
+                        stroke: T.accent-ui;
+                        stroke-width: 5px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+            }
+        }
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: "Finish Onboarding";
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 26px;
+            color: T.text-primary;
+        }
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: "Connect your phone via Bluetooth to finish onboarding";
+            font-family: "Roboto";
+            font-size: 16px;
+            color: T.text-secondary;
+        }
+    }
+
+    Rectangle {
+        x: 36px;
+        y: parent.height - 46px;
+        width: parent.width - 72px;
+        height: 1px;
+        background: T.divider;
+    }
+
+    Text {
+        x: 24px;
+        y: parent.height - 36px;
+        width: parent.width - 48px;
+        height: 20px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: "OPEN THE SCOOTIE APP TO PAIR AND CONFIGURE";
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 10px;
+        letter-spacing: 1.1px;
+        color: T.text-muted;
+    }
+}

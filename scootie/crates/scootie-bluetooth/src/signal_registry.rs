@@ -239,9 +239,9 @@ max_hz = 1
 "#;
 
     #[test]
-    fn registry_loads_all_79_rows() {
+    fn registry_loads_all_80_rows() {
         let reg = Registry::load().expect("the compiled-in registry must load");
-        assert_eq!(reg.rows().len(), 79);
+        assert_eq!(reg.rows().len(), 80);
     }
 
     #[test]

@@ -38,4 +38,20 @@ scootie_volatile_paths() {
     # tmpfs is mounted over /var/volatile at boot.
     rm -rf ${IMAGE_ROOTFS}/var/lib/chrony
     ln -s /var/volatile/chrony ${IMAGE_ROOTFS}/var/lib/chrony
+
+    # Volatile /etc/shadow so the MDB root password persisted under
+    # /data/scootie/root-password.hash can be applied into tmpfs (/run/shadow)
+    # on boot and updated at runtime without ever touching the read-only
+    # squashfs rootfs.
+    if [ -f ${IMAGE_ROOTFS}/etc/shadow ] && [ ! -L ${IMAGE_ROOTFS}/etc/shadow ]; then
+        mv ${IMAGE_ROOTFS}/etc/shadow ${IMAGE_ROOTFS}/etc/shadow.default
+    elif [ ! -f ${IMAGE_ROOTFS}/etc/shadow.default ]; then
+        awk -F: '{ if ($1 == "root") print "root::0:0:99999:7:::"; else print $1 ":!:0:0:99999:7:::"; }' \
+            ${IMAGE_ROOTFS}/etc/passwd > ${IMAGE_ROOTFS}/etc/shadow.default
+    fi
+    chmod 0600 ${IMAGE_ROOTFS}/etc/shadow.default
+    # Ensure glibc / Dropbear / login consult /etc/shadow for root (pw_passwd="x").
+    sed -i 's/^root:[^:]*:/root:x:/' ${IMAGE_ROOTFS}/etc/passwd
+    rm -f ${IMAGE_ROOTFS}/etc/shadow
+    ln -s /run/shadow ${IMAGE_ROOTFS}/etc/shadow
 }

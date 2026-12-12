@@ -29,6 +29,9 @@ pub const BACKLIGHT_MODE: &str = crate::backlight::bus::S_BACKLIGHT_MODE;
 /// Anti-theft alarm master switch (`alarm.enabled`, userVisible in settings.capnp).
 pub const ALARM_ENABLED: &str = "alarm.enabled";
 
+/// Persistent first-setup completion flag (`scooter.onboarding-completed`).
+pub const ONBOARDING_COMPLETED: &str = "scooter.onboarding-completed";
+
 /// Every settings key `scootie-ui` consumes (reads or writes). Asserted in
 /// `tests/unit.rs` to guard against accidental additions.
 pub const CONSUMED: &[&str] = &[
@@ -39,6 +42,7 @@ pub const CONSUMED: &[&str] = &[
     ROAD_DISPLAY,
     BACKLIGHT_MODE,
     ALARM_ENABLED,
+    ONBOARDING_COMPLETED,
 ];
 
 /// Settings keys intentionally omitted from the UI, with rationale.

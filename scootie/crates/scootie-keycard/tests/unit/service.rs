@@ -609,36 +609,12 @@ fn assert_gate_suppressed(svc: &Service, bus: &FakeBus, led: &FakeLed) {
     );
 }
 
-/// Factory-fresh reader: no master, no unlocked credentials, service mode
-/// inactive → bootstrap. The snapshot and idle learn state go out first.
+/// Factory-fresh reader: cards are optional, so boot publishes the snapshot and
+/// idle learn state and does NOT blink the LED or enter master bootstrap.
 #[test]
-fn start_factory_fresh_bootstraps_after_publishing_snapshot() {
+fn start_without_cards_stays_idle_without_blinking() {
     let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "", &[], &[]);
-
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert_eq!(led.blinks, vec![format!("start:{BLINK_MS}")]);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["mode-entered:master-bootstrap:boot"]
-    );
-    assert!(
-        write_index(&bus, FIELD_AUTHORIZED_COUNT, &Val::Int(0))
-            < write_index(
-                &bus,
-                FIELD_LEARN_STATE,
-                &Val::Text("master-bootstrap".into())
-            ),
-        "the snapshot must precede the bootstrap decision: {:?}",
-        bus.state_writes
-    );
-    assert!(
-        write_index(&bus, FIELD_LEARN_STATE, &Val::Text("idle".into()))
-            < write_index(
-                &bus,
-                FIELD_LEARN_STATE,
-                &Val::Text("master-bootstrap".into())
-            )
-    );
+    assert_gate_suppressed(&svc, &bus, &led);
 }
 
 /// A master on file (sentinel included) always suppresses bootstrap, even
@@ -696,21 +672,16 @@ fn start_in_service_mode_does_not_bootstrap() {
     }
 }
 
-/// An explicit false (boolean or text) leaves the factory-fresh bootstrap
-/// armed: the gate only suppresses on `true`.
+/// With service mode explicitly false, a cardless reader still stays idle
+/// without blinking on boot because keycards are optional.
 #[test]
-fn start_with_service_mode_false_still_bootstraps() {
+fn start_with_service_mode_false_stays_idle_without_blinking() {
     for (bools, text) in [
         (&[("dashboard.service-mode-active", false)][..], &[][..]),
         (&[][..], &[("dashboard.service-mode-active", "false")][..]),
     ] {
         let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "", bools, text);
-        assert_eq!(svc.mode(), Mode::Bootstrap);
-        assert_eq!(
-            topic_payloads(&bus),
-            vec!["mode-entered:master-bootstrap:boot"]
-        );
-        assert_eq!(led.blinks, vec![format!("start:{BLINK_MS}")]);
+        assert_gate_suppressed(&svc, &bus, &led);
     }
 }
 
@@ -925,6 +896,7 @@ fn bootstrap_persist_failure_flashes_red_and_stays_in_bootstrap() {
     let mut led = FakeLed::default();
     let mut svc = Service::new();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
 
     bus.fail_settings_push = true;
@@ -1746,6 +1718,7 @@ fn verified_phone_in_bootstrap_is_rejected() {
     let mut nfc = phone_nfc(&key);
     let mut led = FakeLed::default();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
     svc.advance_to(10, &mut bus, &mut nfc, &mut led);
 
@@ -1953,6 +1926,7 @@ fn bootstrap_enter_blinks_publishes_state_and_boot_event() {
     let mut svc = Service::new();
 
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
 
     assert_eq!(svc.mode(), Mode::Bootstrap);
     assert_eq!(svc.current_mode_name(), "master-bootstrap");
@@ -2064,6 +2038,7 @@ fn cancel_bootstrap_is_idempotent_and_clears_blink() {
     let mut led = FakeLed::default();
     let mut svc = Service::new();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
     bus.topics.clear();
     let writes = bus.pushes.len();
@@ -2103,6 +2078,7 @@ fn learn_master_stop_cancels_bootstrap() {
     let mut led = FakeLed::default();
     let mut svc = Service::new();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
     bus.topics.clear();
     bus.transactions.clear();
@@ -2282,6 +2258,7 @@ fn learn_master_start_supersedes_bootstrap() {
     let mut led = FakeLed::default();
     let mut svc = Service::new();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
     bus.topics.clear();
 
@@ -2452,6 +2429,7 @@ fn reader_recovery_restores_amber_blink_in_master_modes() {
     let mut led = FakeLed::default();
     let mut svc = Service::new();
     svc.start(&mut bus, &mut nfc, &mut led);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
     assert_eq!(led.rgb.last(), Some(&Rgb::Red), "reader fault is red");
     nfc.up = true;
@@ -2747,6 +2725,8 @@ fn master_errors_use_expected_code_and_prose() {
 #[test]
 fn master_add_and_set_master_cancel_bootstrap_before_snapshot() {
     let (mut svc, mut bus) = start_seeded("", "");
+    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
+    bus.topics.clear();
     assert_eq!(svc.mode(), Mode::Bootstrap);
 
     run(&mut svc, &mut bus, "master:add:04AA00000000");
@@ -2761,6 +2741,8 @@ fn master_add_and_set_master_cancel_bootstrap_before_snapshot() {
     assert_eq!(answers(&bus), vec![answer("ok", "")]);
 
     let (mut svc, mut bus) = start_seeded("", "");
+    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
+    bus.topics.clear();
     assert_eq!(svc.mode(), Mode::Bootstrap);
     run(&mut svc, &mut bus, "set-master:04BB00000000");
     assert_eq!(svc.mode(), Mode::Idle);
@@ -2963,6 +2945,8 @@ fn phone_commands_report_unhealthy_store_as_save_failed() {
 #[test]
 fn learn_start_cancels_bootstrap_and_rejects_active_modes() {
     let (mut svc, mut bus) = start_seeded("", "");
+    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
+    bus.topics.clear();
     assert_eq!(svc.mode(), Mode::Bootstrap);
 
     run(&mut svc, &mut bus, "learn:start");
@@ -3336,6 +3320,7 @@ fn master_bootstrap_and_teach_in_discard_random_uid_until_repeated() {
     let mut svc = Service::new();
     let mut led = FakeLed::default();
     start_with(&mut bus, &mut svc);
+    svc.enter_bootstrap(&mut bus, &mut led);
     assert_eq!(svc.mode(), Mode::Bootstrap);
 
     svc.bootstrap_master("08A1B2C3", &mut bus, &mut led);

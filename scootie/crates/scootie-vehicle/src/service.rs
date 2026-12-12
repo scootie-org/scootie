@@ -124,6 +124,7 @@ pub struct Service {
     // settings (never read before the broker's state-ready barrier)
     auto_standby_seconds: u32,
     open_seatbox_on_unlock: bool,
+    onboarding_completed: bool,
     usb0_policy: String,
     /// `scooter.lock-on-bluetooth-disconnect-seconds` (`lockOnBleDisconnectSeconds`).
     lock_on_ble_disconnect_seconds: u32,
@@ -293,6 +294,7 @@ impl Service {
             handlebar_latched_locked: true,
             auto_standby_seconds: AUTO_STANDBY_DEFAULT_S,
             open_seatbox_on_unlock: false,
+            onboarding_completed: false,
             usb0_policy: "auto".to_string(),
             lock_on_ble_disconnect_seconds: 0,
             horn_enable_mode: "true".to_string(),
@@ -1000,11 +1002,15 @@ impl Service {
         self.usb0_hard_deadline = Some(self.now + self.cfg.usb0_gate_wait_ms);
     }
 
-    /// `usb0GateState`: a non-`auto` policy means always-on; `auto` is decided
-    /// by the keycard pairing counts, and absent is not zero.
+    /// `usb0GateState`: a non-`auto` policy means always-on; `auto` closes the
+    /// gate (disabling `usb0` in standby) once onboarding is completed, or once
+    /// legacy keycard pairing thresholds are met.
     fn usb0_gate_state(&self) -> Usb0Gate {
         if self.usb0_policy != "auto" {
             return Usb0Gate::Open;
+        }
+        if self.onboarding_completed {
+            return Usb0Gate::Closed;
         }
         let (Some(master), Some(authorized)) =
             (self.keycard_master_count, self.keycard_authorized_count)
@@ -1018,6 +1024,28 @@ impl Service {
             return Usb0Gate::Closed;
         }
         Usb0Gate::Open
+    }
+
+    fn reapply_usb0_gate(&mut self, bus: &mut Client, dev: &mut dyn VehicleHardware) {
+        let gate = self.usb0_gate_state();
+        match gate {
+            Usb0Gate::Open => {
+                let _ = dev.set_usb0(true);
+            }
+            Usb0Gate::Closed => {
+                let powered = bus
+                    .state_get(StateKey::Vehicle)
+                    .ok()
+                    .and_then(|h| field_text(&h, "dashboard:power"))
+                    .map(|v| v == "on")
+                    .unwrap_or(false);
+                let _ = dev.set_usb0(powered);
+                self.usb0_resolve_at = None;
+                self.usb0_hard_deadline = None;
+            }
+            Usb0Gate::Unknown => {}
+        }
+        self.record_usb0_gate(bus, gate);
     }
 
     /// `recordUsb0Gate`: an unresolved gate is deliberately never published —
@@ -1096,6 +1124,10 @@ impl Service {
         if let Some(v) = field_text(&s, S_OPEN_SEATBOX_ON_UNLOCK) {
             self.open_seatbox_on_unlock = v == "true";
             seen.push((S_OPEN_SEATBOX_ON_UNLOCK, v));
+        }
+        if let Some(v) = field_text(&s, S_ONBOARDING_COMPLETED) {
+            self.onboarding_completed = v == "true";
+            seen.push((S_ONBOARDING_COMPLETED, v));
         }
         if let Some(v) = field_text(&s, S_USB0_POLICY) {
             self.usb0_policy = v.clone();
@@ -1469,7 +1501,7 @@ impl Service {
     /// `startStandbyCountdown` (`system.go:866`): arm the auto-standby timer for
     /// `duration` and publish the deadline as Unix seconds.
     fn arm_auto_standby(&mut self, bus: &mut Client, duration_ms: u64) {
-        if duration_ms == 0 {
+        if duration_ms == 0 || !self.onboarding_completed {
             return;
         }
         let deadline = self.now + duration_ms;
@@ -3247,6 +3279,7 @@ impl Service {
                 S_AUTO_STANDBY,
                 S_BRAKE_HIBERNATION,
                 S_OPEN_SEATBOX_ON_UNLOCK,
+                S_ONBOARDING_COMPLETED,
                 S_USB0_POLICY,
                 S_LOCK_ON_BLE_DISCONNECT,
                 S_HORN_ENABLE,
@@ -3282,28 +3315,27 @@ impl Service {
                         }
                     }
                     S_OPEN_SEATBOX_ON_UNLOCK => self.open_seatbox_on_unlock = v == "true",
+                    S_ONBOARDING_COMPLETED => {
+                        let was = self.onboarding_completed;
+                        self.onboarding_completed = v == "true";
+                        self.reapply_usb0_gate(bus, dev);
+                        if self.state == VehicleState::Parked {
+                            if !self.onboarding_completed {
+                                self.cancel_auto_standby(bus);
+                            } else if !was && self.auto_standby_seconds > 0 {
+                                self.arm_auto_standby(
+                                    bus,
+                                    u64::from(self.auto_standby_seconds) * 1_000,
+                                );
+                            }
+                        }
+                    }
                     S_USB0_POLICY => {
                         // Anything but `always-on`/`auto` falls back to `auto`.
                         self.usb0_policy = if v == "always-on" { v } else { "auto".into() };
                         // `handleSettingsUpdate` applies the new policy to the
                         // link immediately, not on the next rail change.
-                        let gate = self.usb0_gate_state();
-                        match gate {
-                            Usb0Gate::Open => {
-                                let _ = dev.set_usb0(true);
-                            }
-                            Usb0Gate::Closed => {
-                                let powered = bus
-                                    .state_get(StateKey::Vehicle)
-                                    .ok()
-                                    .and_then(|h| field_text(&h, "dashboard:power"))
-                                    .map(|v| v == "on")
-                                    .unwrap_or(false);
-                                let _ = dev.set_usb0(powered);
-                            }
-                            Usb0Gate::Unknown => {}
-                        }
-                        self.record_usb0_gate(bus, gate);
+                        self.reapply_usb0_gate(bus, dev);
                     }
                     // The gate is on the FSM entry transition, so a mid-sequence
                     // disable still lets `brakes-released` cancel the hold.

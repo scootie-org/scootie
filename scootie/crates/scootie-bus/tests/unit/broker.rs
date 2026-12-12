@@ -266,12 +266,12 @@ fn seeding_publishes_every_key() {
     });
     assert!(recv_response(&srx).ok);
     let n = b.seed_settings().unwrap();
-    // 12 of the 69 revision-10 schema keys carry no default, so 57 are seeded.
-    assert_eq!(n, 57);
+    // 12 of the 70 schema keys carry no default, so 58 are seeded.
+    assert_eq!(n, 58);
     match recv_notification(&srx) {
         Some(Notification::StateDelta { key, changed }) => {
             assert_eq!(key, StateKey::Settings);
-            assert_eq!(changed.len(), 57, "every seeded key is published");
+            assert_eq!(changed.len(), 58, "every seeded key is published");
         }
         other => panic!("expected the seed delta, got {other:?}"),
     }

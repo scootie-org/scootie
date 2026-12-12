@@ -32,7 +32,7 @@ use crate::input::{Detector, Event, Gesture};
 use crate::menu::{Ctx, Menu, Selected, Verb};
 use crate::routing::LatLng;
 use crate::settings::{
-    ALARM_ENABLED, BACKLIGHT_MODE, HOP_ON_COMBO, MAP_VIEW_MODE, ROAD_DISPLAY,
+    ALARM_ENABLED, BACKLIGHT_MODE, HOP_ON_COMBO, MAP_VIEW_MODE, ONBOARDING_COMPLETED, ROAD_DISPLAY,
     SHORTCUT_MENU_ITEMS, THEME,
 };
 use crate::viewmodel::{field_bool, field_text, Cluster};
@@ -64,6 +64,7 @@ pub enum Screen {
     HopOnInfo,
     HopOnLearn,
     BluetoothPin,
+    Onboarding,
 }
 
 impl Screen {
@@ -87,6 +88,7 @@ impl Screen {
             Screen::HopOnInfo => 19,
             Screen::HopOnLearn => 20,
             Screen::BluetoothPin => 24,
+            Screen::Onboarding => 28,
         }
     }
 }
@@ -191,6 +193,10 @@ pub struct Service {
     address_search: AddressSearch,
     /// Optional bus-driven full-screen message overlay (`dashboard.overlay-*`).
     message_overlay: Option<MessageOverlayState>,
+    /// Persistent onboarding flag (`scooter.onboarding-completed`). Defaults to
+    /// `true` when the key is absent so minimal unit fixtures stay on Cluster;
+    /// the production broker always seeds it (`false` until completed).
+    onboarding_completed: bool,
 }
 
 impl Default for Service {
@@ -241,6 +247,7 @@ impl Service {
             hopon_learning_active: false,
             address_search: AddressSearch::new(None),
             message_overlay: None,
+            onboarding_completed: true,
         }
     }
 
@@ -557,6 +564,12 @@ impl Service {
     }
 
     pub fn message_overlay(&self) -> Option<&MessageOverlayState> {
+        if matches!(
+            self.screen,
+            Screen::Shutdown | Screen::BluetoothPin | Screen::Onboarding
+        ) {
+            return None;
+        }
         self.message_overlay.as_ref()
     }
 
@@ -784,6 +797,9 @@ impl Service {
             if let Some(enabled) = field_bool(&settings, ALARM_ENABLED) {
                 self.alarm_enabled = enabled;
             }
+            if let Some(done) = field_bool(&settings, ONBOARDING_COMPLETED) {
+                self.onboarding_completed = done;
+            }
             if let Some(mode) = field_text(&settings, MAP_VIEW_MODE) {
                 let m = mode.trim().to_ascii_lowercase();
                 self.map_view_2d = m == "2d" || m == "1";
@@ -909,7 +925,7 @@ impl Service {
             && self.auto_lock_remaining_s > 0
             && i64::from(self.auto_lock_remaining_s) <= AUTO_LOCK_OVERLAY_WINDOW_SECS;
 
-        // Priority: Maintenance > Hibernation > Lock (managed by HopOn) > live BLE PIN > AutoLock.
+        // Priority: Maintenance > Hibernation > Lock (managed by HopOn) > live BLE PIN > Onboarding > AutoLock.
         let desired = if self.cluster.ota_maintenance_label().is_some() {
             Some(Screen::Maintenance)
         } else if in_hibernation {
@@ -919,6 +935,8 @@ impl Service {
         } else if self.cluster.ble_pin.is_some() {
             self.bt_pin_auto_shown = true;
             Some(Screen::BluetoothPin)
+        } else if !self.onboarding_completed {
+            Some(Screen::Onboarding)
         } else if auto_lock_active {
             Some(Screen::AutoLock)
         } else {
@@ -928,7 +946,7 @@ impl Service {
         if let Some(overlay) = desired {
             let currently_state_overlay = matches!(
                 self.screen,
-                Screen::Maintenance | Screen::Hibernation | Screen::AutoLock
+                Screen::Maintenance | Screen::Hibernation | Screen::Onboarding | Screen::AutoLock
             ) || (self.screen == Screen::BluetoothPin && self.bt_pin_auto_shown);
             if !currently_state_overlay {
                 if self.menu.open() {
@@ -946,7 +964,7 @@ impl Service {
         } else {
             let should_restore = matches!(
                 self.screen,
-                Screen::Maintenance | Screen::Hibernation | Screen::AutoLock
+                Screen::Maintenance | Screen::Hibernation | Screen::Onboarding | Screen::AutoLock
             ) || (self.screen == Screen::BluetoothPin && self.bt_pin_auto_shown);
             if should_restore {
                 self.bt_pin_auto_shown = false;
@@ -973,7 +991,7 @@ impl Service {
         bus: &mut Client,
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
-        if self.message_overlay.is_some() {
+        if self.message_overlay.is_some() || self.screen == Screen::Onboarding {
             return Ok(());
         }
         for e in events {

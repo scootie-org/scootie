@@ -3,7 +3,11 @@ use super::*;
 #[test]
 fn schema_is_the_revision10_key_set() {
     let s = Schema::load();
-    assert_eq!(s.defs().len(), 69);
+    assert_eq!(s.defs().len(), 70);
+    assert_eq!(
+        s.get("scooter.onboarding-completed").unwrap().default,
+        "false"
+    );
     assert!(
         s.get("updates.mdb.method").is_none() && s.get("updates.dbc.method").is_none(),
         "the delta/full choice is automatic, not a settings key"

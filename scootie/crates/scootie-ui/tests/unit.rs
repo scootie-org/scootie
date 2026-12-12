@@ -342,6 +342,7 @@ fn only_supported_settings_are_consumed() {
             settings::ROAD_DISPLAY,
             settings::BACKLIGHT_MODE,
             settings::ALARM_ENABLED,
+            settings::ONBOARDING_COMPLETED,
         ]
     );
     assert!(settings::consumes(HOP_ON_COMBO));
@@ -351,6 +352,7 @@ fn only_supported_settings_are_consumed() {
     assert!(settings::consumes(settings::ROAD_DISPLAY));
     assert!(settings::consumes(settings::BACKLIGHT_MODE));
     assert!(settings::consumes(settings::ALARM_ENABLED));
+    assert!(settings::consumes(settings::ONBOARDING_COMPLETED));
 }
 
 #[test]

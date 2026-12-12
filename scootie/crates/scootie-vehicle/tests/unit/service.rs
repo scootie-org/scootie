@@ -1738,6 +1738,7 @@ fn a_refused_restore_cuts_the_seeded_engine_rail() {
 #[test]
 fn auto_standby_deadline_is_published_in_unix_seconds() {
     let mut r = Rig::new();
+    r.write_setting(S_ONBOARDING_COMPLETED, "true");
     // Move to a plausible epoch-ish point before entering the family.
     r.clock.advance(1_700_000_000_000);
     let now = r.clock.now_ms();
@@ -1760,6 +1761,29 @@ fn auto_standby_deadline_is_published_in_unix_seconds() {
         r.svc.auto_standby_at,
         Some(now + 900_000),
         "the timer itself stays in ms"
+    );
+}
+
+#[test]
+fn auto_standby_is_disabled_until_onboarding_completes() {
+    let mut r = Rig::new();
+    r.send(Q_STATE, "unlock");
+    assert_eq!(r.state(), "parked");
+    assert_eq!(
+        r.svc.auto_standby_at, None,
+        "auto-standby must not arm while onboarding is incomplete"
+    );
+    assert_eq!(r.veh("auto-standby-deadline"), None);
+
+    // Waiting well past 15 minutes must not lock out the rider.
+    r.advance(1_200_000);
+    assert_eq!(r.state(), "parked");
+
+    // Completing onboarding while parked immediately arms the 15-minute timer.
+    r.write_setting(S_ONBOARDING_COMPLETED, "true");
+    assert!(
+        r.svc.auto_standby_at.is_some(),
+        "auto-standby must arm once onboarding completes"
     );
 }
 
@@ -1872,6 +1896,7 @@ fn horn_mode_and_open_seatbox_gate_the_output_not_the_button_level() {
 #[test]
 fn ble_disconnect_arms_a_grace_countdown_and_reconnect_cancels_it() {
     let mut r = Rig::new();
+    r.write_setting(S_ONBOARDING_COMPLETED, "true");
     r.write_setting(S_LOCK_ON_BLE_DISCONNECT, "1");
     assert_eq!(
         r.svc.lock_on_ble_disconnect_seconds, LOCK_ON_DISCONNECT_MIN_S,
@@ -2295,6 +2320,57 @@ fn usb0_open_gate_ignores_dashboard_power_and_closed_gate_follows_it() {
     assert_eq!(closed.usb0_writes().last().map(String::as_str), Some("0"));
     closed.set_dashboard_power(true);
     assert_eq!(closed.usb0_writes().last().map(String::as_str), Some("1"));
+}
+
+/// Completing onboarding closes the usb0 gate even with zero keycards, so
+/// `usb0` is disabled in standby both on reboot and immediately at runtime.
+#[test]
+fn onboarding_completed_closes_usb0_gate_in_standby_without_keycards() {
+    // Boot with onboarding already completed and zero keycards: gate closes immediately.
+    let mut booted = Rig::with_peer(|peer| {
+        peer.state_push(
+            StateKey::Settings,
+            &[(S_ONBOARDING_COMPLETED.into(), Val::Text("true".into()))],
+        )
+        .expect("seed onboarding completed");
+    });
+    assert_eq!(booted.usb0_gate_field().as_deref(), Some("closed"));
+    assert_eq!(
+        booted.usb0_writes().last().map(String::as_str),
+        Some("0"),
+        "standby at boot must disable usb0 once onboarding is completed"
+    );
+    booted.set_dashboard_power(true);
+    assert_eq!(booted.usb0_writes().last().map(String::as_str), Some("1"));
+    booted.set_dashboard_power(false);
+    assert_eq!(booted.usb0_writes().last().map(String::as_str), Some("0"));
+
+    // Runtime transition: starts unboarded (open) in standby, then onboarding completes -> usb0 down.
+    let mut live = Rig::with_peer(|peer| {
+        peer.state_push(
+            StateKey::System,
+            &[
+                ("keycard-master-count".into(), Val::Text("0".into())),
+                ("keycard-authorized-count".into(), Val::Text("0".into())),
+            ],
+        )
+        .expect("seed zero counts");
+    });
+    assert_eq!(live.usb0_gate_field().as_deref(), Some("open"));
+    assert_eq!(live.usb0_writes().last().map(String::as_str), Some("1"));
+    live.peer
+        .state_push(
+            StateKey::Settings,
+            &[(S_ONBOARDING_COMPLETED.into(), Val::Text("true".into()))],
+        )
+        .expect("complete onboarding");
+    live.pump();
+    assert_eq!(live.usb0_gate_field().as_deref(), Some("closed"));
+    assert_eq!(
+        live.usb0_writes().last().map(String::as_str),
+        Some("0"),
+        "completing onboarding in standby must immediately disable usb0"
+    );
 }
 
 /// A disabled setting is silent even while the blinker (and its cue) runs.

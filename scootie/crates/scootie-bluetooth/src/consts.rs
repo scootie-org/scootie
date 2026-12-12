@@ -440,6 +440,7 @@ pub const M_SYSTEM_USB_MODE: u16 = 0x0805;
 pub const M_SYSTEM_LTC: u16 = 0x0806;
 pub const M_SYSTEM_DBC_POWER: u16 = 0x0807;
 pub const M_SYSTEM_FORGET_BOND: u16 = 0x0808;
+pub const M_SYSTEM_ROOT_PASSWORD_SET: u16 = 0x0809;
 
 /// The method table: `(id, name, minimum scope)` — the single source of truth
 /// is `scootie_access::METHOD_SCOPES`; this re-export keeps the crate's

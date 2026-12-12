@@ -211,6 +211,7 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0806, "system.ltc", SCOPE_CONTROL),
     (0x0807, "system.dbc_power", SCOPE_CONTROL),
     (0x0808, "system.forget_bond", SCOPE_MANAGE),
+    (0x0809, "system.root_password_set", SCOPE_MANAGE),
 ];
 
 /// Keys that carry credentials, OTA trust roots, or service-owned internal
@@ -222,6 +223,7 @@ pub fn settings_write_requires_manage(key: &str) -> bool {
         || key.starts_with("cellular.")
         || key.starts_with("internal.")
         || key == "dashboard.hop-on-combo"
+        || key == "scooter.onboarding-completed"
 }
 
 /// Credential keys that must not be readable by a `VIEW`-only guest via

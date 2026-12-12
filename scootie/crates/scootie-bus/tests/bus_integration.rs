@@ -360,8 +360,8 @@ fn settings_factory_reset_seeds_defaults() {
         Some(&Val::Text("900".to_string())),
         "empty section must fall back to the schema default"
     );
-    // 12 of the 69 revision-10 schema keys carry no default, so 57 are seeded.
-    assert_eq!(settings.len(), 57, "every defaulted schema key is seeded");
+    // 12 of the 70 schema keys carry no default, so 58 are seeded.
+    assert_eq!(settings.len(), 58, "every defaulted schema key is seeded");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -208,8 +208,23 @@ pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> 
         M_SYSTEM_SERVICE_MODE => service_mode(ctx, p),
         M_SYSTEM_USB_MODE => usb_mode(ctx, p),
         M_SYSTEM_FORGET_BOND => queue(ctx, Q_BLUETOOTH, "delete-bond"),
+        M_SYSTEM_ROOT_PASSWORD_SET => root_password_set(ctx, p),
         _ => Err(E_UNKNOWN_METHOD),
     }
+}
+
+fn root_password_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    if ctx.session.role != crate::mux::Role::Owner {
+        return Err(E_DENIED);
+    }
+    let password = p.text_field("password").ok_or(E_INVALID)?;
+    crate::root_password::validate_password(password).map_err(|_| E_INVALID)?;
+    crate::root_password::set_default(password).map_err(|e| {
+        log::warn!("system.root_password_set failed: {e}");
+        E_INTERNAL
+    })?;
+    log::info!("system.root_password_set: MDB root password updated");
+    Ok(crate::ble_cbor::map([]))
 }
 
 fn queue(ctx: &mut RpcCtx, queue: &str, item: &str) -> Result<Value, u16> {

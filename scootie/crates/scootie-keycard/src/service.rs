@@ -243,16 +243,14 @@ impl Service {
         }
     }
 
-    /// Open the reader, load the credential lists from settings, and arm
-    /// first-boot bootstrap when the vehicle has no credentials at all.
-    pub fn start(&mut self, bus: &mut dyn Bus, nfc: &mut dyn NfcDevice, led: &mut dyn LedDevice) {
-        self.try_open_reader(bus, nfc, led);
+    /// Open the reader and load the credential lists from settings.
+    /// Cards are optional: an unprovisioned reader stays idle with the LED off
+    /// instead of blinking in automatic first-boot bootstrap.
+    pub fn start(&mut self, bus: &mut dyn Bus, nfc: &mut dyn NfcDevice, _led: &mut dyn LedDevice) {
+        self.try_open_reader(bus, nfc, _led);
         self.sync_settings(bus);
         self.publish_snapshot(bus);
         self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        if self.should_bootstrap(bus) {
-            self.enter_bootstrap(bus, led);
-        }
     }
 
     /// Gate for first-boot bootstrap: only a factory-fresh reader bootstraps.
@@ -261,6 +259,7 @@ impl Service {
     /// a technician is driving the vehicle over commands. An unreadable phone
     /// store is not factory-fresh either, so its temporary absence must not
     /// re-arm next-tap master bootstrap.
+    #[cfg(test)]
     fn should_bootstrap(&self, bus: &mut dyn Bus) -> bool {
         // Ambient pairing state lives in the shared `system` hash, not in the
         // transient `keycard` auth hash; missing/corrupt persistence is not
@@ -308,6 +307,7 @@ impl Service {
 
     /// Returns whether service mode is active; a missing field or read error
     /// reads as inactive.
+    #[cfg(test)]
     fn service_mode_active(bus: &mut dyn Bus) -> bool {
         let Ok(hash) = bus.state_get(StateKey::Settings) else {
             return false;
@@ -798,6 +798,7 @@ impl Service {
         false
     }
 
+    #[cfg(test)]
     fn enter_bootstrap(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
         self.mode = Mode::Bootstrap;
         self.random_uid_pending = None;

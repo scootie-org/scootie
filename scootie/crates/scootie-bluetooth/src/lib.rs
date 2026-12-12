@@ -24,6 +24,7 @@ pub mod firmware_update;
 pub mod link;
 pub mod mux;
 pub mod ota;
+pub mod root_password;
 pub mod rpc;
 pub mod service;
 pub mod shares;

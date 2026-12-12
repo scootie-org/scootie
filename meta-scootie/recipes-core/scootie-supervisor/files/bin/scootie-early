@@ -233,6 +233,43 @@ link_slots || true
 
 mkdir -p /run/log /data/scootie 2>/dev/null || true
 
+# Seed tmpfs /run/shadow (symlinked from /etc/shadow in the read-only squashfs)
+# before scootie-ssh and scootie-getty start. On the MDB, apply any persisted
+# root password hash from /data/scootie/root-password.hash purely in memory.
+apply_runtime_shadow() {
+    src=/etc/shadow.default
+    if [ ! -r "$src" ] && [ -f /etc/shadow ] && [ ! -L /etc/shadow ]; then
+        src=/etc/shadow
+    fi
+    hash=""
+    if [ "$SCOOTIE_ROLE" = mdb ] && [ -r /data/scootie/root-password.hash ]; then
+        hash=$(head -n 1 /data/scootie/root-password.hash | tr -d '\r\n')
+        case "$hash" in
+            '$6$'*|'$5$'*|'$y$'*) ;;
+            *) hash="" ;;
+        esac
+    fi
+    (
+        umask 077
+        if [ -r "$src" ]; then
+            if [ -n "$hash" ]; then
+                awk -F: -v OFS=: -v h="$hash" '$1 == "root" { $2 = h } { print }' "$src" > /run/shadow.tmp
+            else
+                cp "$src" /run/shadow.tmp
+            fi
+        else
+            printf 'root:%s:0:0:99999:7:::\n' "$hash" > /run/shadow.tmp
+        fi
+        chmod 0600 /run/shadow.tmp
+        mv -f /run/shadow.tmp /run/shadow
+    )
+    # Fallback for rootfs images where /etc/shadow is not yet a symlink to /run/shadow.
+    if [ ! -L /etc/shadow ] && [ -f /etc/shadow ]; then
+        mount --bind /run/shadow /etc/shadow 2>/dev/null || true
+    fi
+}
+apply_runtime_shadow || true
+
 # Seed from the image build time or a newer saved shutdown stamp, so logs,
 # gpsd week rollover resolution and TLS have plausible time before chronyd.
 /usr/bin/scootie-hwclock load || true

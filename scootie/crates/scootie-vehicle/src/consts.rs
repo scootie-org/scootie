@@ -235,6 +235,7 @@ pub const T_DBC_POWEROFF_GRACE: u64 = 4_000;
 pub const S_AUTO_STANDBY: &str = "scooter.auto-standby-seconds";
 pub const S_BRAKE_HIBERNATION: &str = "scooter.brake-hibernation";
 pub const S_OPEN_SEATBOX_ON_UNLOCK: &str = "scooter.open-seatbox-on-unlock";
+pub const S_ONBOARDING_COMPLETED: &str = "scooter.onboarding-completed";
 pub const S_USB0_POLICY: &str = "scooter.usb0-policy";
 pub const S_LOCK_ON_BLE_DISCONNECT: &str = "scooter.lock-on-bluetooth-disconnect-seconds";
 pub const S_HORN_ENABLE: &str = "scooter.enable-horn";

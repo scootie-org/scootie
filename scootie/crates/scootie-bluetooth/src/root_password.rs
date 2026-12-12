@@ -1,0 +1,301 @@
+//! MDB root password hashing, `/data` persistence, and in-memory `/run/shadow` update.
+//!
+//! Uses standard Ulrich Drepper SHA-512 crypt (`$6$`, 5000 rounds) implemented
+//! directly over `sha2::Sha512` so Dropbear SSH and BusyBox `login` can verify
+//! the password via glibc `crypt()` with zero external tools or crates, and
+//! without modifying the read-only squashfs rootfs.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use sha2::{Digest, Sha512};
+
+/// Persistent hash path on the MDB's writable `/data` partition.
+pub const DEFAULT_HASH_PATH: &str = "/data/scootie/root-password.hash";
+/// Pristine shadow template baked into the read-only squashfs.
+pub const DEFAULT_SHADOW_TEMPLATE: &str = "/etc/shadow.default";
+/// Tmpfs shadow file symlinked from `/etc/shadow`.
+pub const DEFAULT_RUNTIME_SHADOW: &str = "/run/shadow";
+
+const MIN_PASSWORD_LEN: usize = 4;
+const MAX_PASSWORD_LEN: usize = 128;
+const SHA512_ROUNDS: usize = 5000;
+const SALT_LEN: usize = 16;
+const CRYPT_B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Validate a plaintext root password before hashing.
+pub fn validate_password(password: &str) -> Result<(), &'static str> {
+    let bytes = password.as_bytes();
+    if bytes.len() < MIN_PASSWORD_LEN || bytes.len() > MAX_PASSWORD_LEN {
+        return Err("password length must be between 4 and 128 bytes");
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err("password must not contain control characters");
+    }
+    Ok(())
+}
+
+/// Generate a 16-character crypt-base64 salt from `/dev/urandom`.
+fn generate_salt() -> Result<String, String> {
+    let mut raw = [0u8; SALT_LEN];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let mut salt = String::with_capacity(SALT_LEN);
+    for b in raw {
+        salt.push(CRYPT_B64[(b & 0x3f) as usize] as char);
+    }
+    Ok(salt)
+}
+
+fn crypt_b64_encode(dst: &mut String, b2: u8, b1: u8, b0: u8, n: usize) {
+    let mut w = ((b2 as u32) << 16) | ((b1 as u32) << 8) | (b0 as u32);
+    for _ in 0..n {
+        dst.push(CRYPT_B64[(w & 0x3f) as usize] as char);
+        w >>= 6;
+    }
+}
+
+/// Standard glibc SHA-512 crypt (`$6$<salt>$<digest>`, 5000 rounds).
+///
+/// Follows Ulrich Drepper's "Unix crypt using SHA-256 and SHA-512" rev 0.6.
+pub fn sha512_crypt(password: &str, salt: &str) -> String {
+    let key = password.as_bytes();
+    let salt_bytes = &salt.as_bytes()[..salt.len().min(SALT_LEN)];
+
+    // Step 1-8: compute digest B = SHA512(key + salt + key)
+    let mut b_ctx = Sha512::new();
+    b_ctx.update(key);
+    b_ctx.update(salt_bytes);
+    b_ctx.update(key);
+    let digest_b = b_ctx.finalize();
+
+    // Step 1-12: compute digest A
+    let mut a_ctx = Sha512::new();
+    a_ctx.update(key);
+    a_ctx.update(salt_bytes);
+    let mut rem = key.len();
+    while rem > 64 {
+        a_ctx.update(digest_b);
+        rem -= 64;
+    }
+    a_ctx.update(&digest_b[..rem]);
+
+    let mut cnt = key.len();
+    while cnt > 0 {
+        if cnt & 1 != 0 {
+            a_ctx.update(digest_b);
+        } else {
+            a_ctx.update(key);
+        }
+        cnt >>= 1;
+    }
+    let mut digest_a: [u8; 64] = a_ctx.finalize().into();
+
+    // Step 13-15: compute DP = SHA512(key * key.len()) and produce P of length key.len()
+    let mut dp_ctx = Sha512::new();
+    for _ in 0..key.len() {
+        dp_ctx.update(key);
+    }
+    let digest_dp: [u8; 64] = dp_ctx.finalize().into();
+    let mut p_bytes = Vec::with_capacity(key.len());
+    let mut r = key.len();
+    while r > 64 {
+        p_bytes.extend_from_slice(&digest_dp);
+        r -= 64;
+    }
+    p_bytes.extend_from_slice(&digest_dp[..r]);
+
+    // Step 17-20: compute DS = SHA512(salt * (16 + A[0])) and produce S of length salt.len()
+    let mut ds_ctx = Sha512::new();
+    for _ in 0..(16 + digest_a[0] as usize) {
+        ds_ctx.update(salt_bytes);
+    }
+    let digest_ds: [u8; 64] = ds_ctx.finalize().into();
+    let s_bytes = &digest_ds[..salt_bytes.len()];
+
+    // Step 21: 5000 rounds
+    for round in 0..SHA512_ROUNDS {
+        let mut c_ctx = Sha512::new();
+        if round & 1 != 0 {
+            c_ctx.update(&p_bytes);
+        } else {
+            c_ctx.update(digest_a);
+        }
+        if round % 3 != 0 {
+            c_ctx.update(s_bytes);
+        }
+        if round % 7 != 0 {
+            c_ctx.update(&p_bytes);
+        }
+        if round & 1 != 0 {
+            c_ctx.update(digest_a);
+        } else {
+            c_ctx.update(&p_bytes);
+        }
+        digest_a = c_ctx.finalize().into();
+    }
+
+    // Step 22: base64-encode permuted digest bytes
+    let salt_str = std::str::from_utf8(salt_bytes).unwrap_or("");
+    let mut out = String::with_capacity(4 + salt_str.len() + 86);
+    out.push_str("$6$");
+    out.push_str(salt_str);
+    out.push('$');
+
+    let d = &digest_a;
+    crypt_b64_encode(&mut out, d[0], d[21], d[42], 4);
+    crypt_b64_encode(&mut out, d[22], d[43], d[1], 4);
+    crypt_b64_encode(&mut out, d[44], d[2], d[23], 4);
+    crypt_b64_encode(&mut out, d[3], d[24], d[45], 4);
+    crypt_b64_encode(&mut out, d[25], d[46], d[4], 4);
+    crypt_b64_encode(&mut out, d[47], d[5], d[26], 4);
+    crypt_b64_encode(&mut out, d[6], d[27], d[48], 4);
+    crypt_b64_encode(&mut out, d[28], d[49], d[7], 4);
+    crypt_b64_encode(&mut out, d[50], d[8], d[29], 4);
+    crypt_b64_encode(&mut out, d[9], d[30], d[51], 4);
+    crypt_b64_encode(&mut out, d[31], d[52], d[10], 4);
+    crypt_b64_encode(&mut out, d[53], d[11], d[32], 4);
+    crypt_b64_encode(&mut out, d[12], d[33], d[54], 4);
+    crypt_b64_encode(&mut out, d[34], d[55], d[13], 4);
+    crypt_b64_encode(&mut out, d[56], d[14], d[35], 4);
+    crypt_b64_encode(&mut out, d[15], d[36], d[57], 4);
+    crypt_b64_encode(&mut out, d[37], d[58], d[16], 4);
+    crypt_b64_encode(&mut out, d[59], d[17], d[38], 4);
+    crypt_b64_encode(&mut out, d[18], d[39], d[60], 4);
+    crypt_b64_encode(&mut out, d[40], d[61], d[19], 4);
+    crypt_b64_encode(&mut out, d[62], d[20], d[41], 4);
+    crypt_b64_encode(&mut out, 0, 0, d[63], 2);
+
+    out
+}
+
+/// Replace the `root:` password field in a shadow file body, preserving all
+/// other users and fields. Appends a `root:` entry if none was present.
+pub fn render_shadow_with_root_hash(template: &str, hash: &str) -> String {
+    let mut out = String::with_capacity(template.len() + hash.len() + 32);
+    let mut saw_root = false;
+    for line in template.lines() {
+        let mut fields: Vec<&str> = line.split(':').collect();
+        if fields.first().copied() == Some("root") && fields.len() >= 2 {
+            fields[1] = hash;
+            saw_root = true;
+            out.push_str(&fields.join(":"));
+            out.push('\n');
+        } else if !line.is_empty() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !saw_root {
+        out.push_str("root:");
+        out.push_str(hash);
+        out.push_str(":0:0:99999:7:::\n");
+    }
+    out
+}
+
+fn write_secret_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Hash `password`, persist the hash to `hash_path`, and immediately apply it
+/// to the in-memory runtime shadow file `runtime_shadow`.
+pub fn set_root_password_at(
+    password: &str,
+    hash_path: &Path,
+    shadow_template: &Path,
+    runtime_shadow: &Path,
+) -> Result<String, String> {
+    validate_password(password).map_err(str::to_string)?;
+    let salt = generate_salt()?;
+    let hash = sha512_crypt(password, &salt);
+
+    write_secret_atomic(hash_path, &format!("{hash}\n"))?;
+
+    let template = fs::read_to_string(shadow_template)
+        .or_else(|_| fs::read_to_string(runtime_shadow))
+        .unwrap_or_else(|_| "root::0:0:99999:7:::\n".to_string());
+    let rendered = render_shadow_with_root_hash(&template, &hash);
+    write_secret_atomic(runtime_shadow, &rendered)?;
+    Ok(hash)
+}
+
+/// Set the MDB root password using the production paths.
+pub fn set_default(password: &str) -> Result<(), String> {
+    set_root_password_at(
+        password,
+        Path::new(DEFAULT_HASH_PATH),
+        Path::new(DEFAULT_SHADOW_TEMPLATE),
+        Path::new(DEFAULT_RUNTIME_SHADOW),
+    )
+    .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha512_crypt_matches_drepper_reference_vectors() {
+        // Official Ulrich Drepper SHA-crypt test vectors (5000 rounds).
+        assert_eq!(
+            sha512_crypt("Hello world!", "saltstring"),
+            "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        );
+        assert_eq!(
+            sha512_crypt("a very much longer text to encrypt.  This one even stretches over morethan one line.", "anotherlongsaltstring"),
+            "$6$anotherlongsalts$zCB2J77iwc/56nB80mcnR6gCDELuiqcwDzPCm3OZnzRQyxT9pVMJ2vfOf0YI0AvrvfVu.AqASga4nxwhEPO7Z0"
+        );
+    }
+
+    #[test]
+    fn validate_password_rejects_short_and_control_chars() {
+        assert!(validate_password("").is_err());
+        assert!(validate_password("abc").is_err());
+        assert!(validate_password("good\npass").is_err());
+        assert!(validate_password("good\0pass").is_err());
+        assert!(validate_password("scootie123").is_ok());
+    }
+
+    #[test]
+    fn set_root_password_persists_hash_and_updates_runtime_shadow() {
+        let dir = std::env::temp_dir().join(format!("scootie-pw-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hash_path = dir.join("root-password.hash");
+        let tpl_path = dir.join("shadow.default");
+        let rt_path = dir.join("shadow");
+        fs::write(&tpl_path, "root::0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n").unwrap();
+
+        let hash = set_root_password_at("my-scooter-pass", &hash_path, &tpl_path, &rt_path)
+            .expect("set root password");
+        assert!(hash.starts_with("$6$"));
+        assert_eq!(fs::read_to_string(&hash_path).unwrap().trim(), hash);
+
+        let rt = fs::read_to_string(&rt_path).unwrap();
+        assert!(rt.contains(&format!("root:{hash}:0:0:99999:7:::")));
+        assert!(rt.contains("daemon:!:0:0:99999:7:::"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -51,8 +51,20 @@ impl Display for NullDisplay {
     }
 }
 
-/// A real broker on a temp socket, plus a client connected to it.
+/// A real broker on a temp socket with onboarding already completed, plus a client connected to it.
 fn start_broker(tag: &str) -> (PathBuf, Client) {
+    let (sock, mut client) = start_broker_raw(tag);
+    client
+        .state_push(
+            StateKey::Settings,
+            &[("scooter.onboarding-completed".into(), Val::Text("true".into()))],
+        )
+        .expect("mark onboarding completed for post-onboarding test");
+    (sock, client)
+}
+
+/// A real broker with fresh factory-default settings (`scooter.onboarding-completed = false`).
+fn start_broker_raw(tag: &str) -> (PathBuf, Client) {
     let dir = std::env::temp_dir().join(format!("scootie-ui-edges-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1081,4 +1093,61 @@ fn dashboard_message_overlay_activates_blocks_gestures_and_clears() {
     .unwrap();
     svc.pump(&mut bus, &mut dev).unwrap();
     assert!(svc.message_overlay().is_none());
+}
+
+#[test]
+fn onboarding_screen_shows_until_completed_and_allows_bluetooth_pin_overlay() {
+    use scootie_ui::Screen;
+
+    let (sock, mut peer) = start_broker_raw("onboarding-flow");
+    let mut bus = Client::connect(&sock).expect("ui client");
+    let mut dev = NullDisplay;
+    let mut svc = Service::new();
+    svc.start(&mut bus, &mut dev, 0).expect("start");
+    park(&mut peer);
+
+    // Default `scooter.onboarding-completed = false` enters OnboardingScreen.
+    svc.advance_to(200, &mut bus, &mut dev).expect("pump");
+    assert_eq!(svc.screen(), Screen::Onboarding);
+
+    // Background map update overlay yields to OnboardingScreen and BluetoothPin.
+    peer.state_push(
+        StateKey::Dashboard,
+        &[
+            ("overlay-title".into(), Val::Text("Updating Maps".into())),
+            ("overlay-busy".into(), Val::Bool(true)),
+        ],
+    )
+    .expect("push map overlay");
+    svc.advance_to(300, &mut bus, &mut dev).expect("pump");
+    assert_eq!(svc.screen(), Screen::Onboarding);
+    assert!(svc.message_overlay().is_none());
+
+    // Live Bluetooth pairing PIN must preempt OnboardingScreen and also hide map overlay.
+    peer.state_push(StateKey::Ble, &[("pin-code".into(), Val::Text("482910".into()))])
+        .expect("push pin");
+    svc.advance_to(400, &mut bus, &mut dev).expect("pump");
+    assert_eq!(svc.screen(), Screen::BluetoothPin);
+    assert!(svc.message_overlay().is_none());
+
+    // Clearing the PIN returns to OnboardingScreen while still unboarded.
+    peer.state_push(StateKey::Ble, &[("pin-code".into(), Val::Text(String::new()))])
+        .expect("clear pin");
+    svc.advance_to(600, &mut bus, &mut dev).expect("pump");
+    assert_eq!(svc.screen(), Screen::Onboarding);
+    assert!(svc.message_overlay().is_none());
+
+    // Completing onboarding dismisses OnboardingScreen to Cluster; if map update
+    // is still running, it becomes visible now.
+    peer.state_push(
+        StateKey::Settings,
+        &[("scooter.onboarding-completed".into(), Val::Text("true".into()))],
+    )
+    .expect("complete onboarding");
+    svc.advance_to(800, &mut bus, &mut dev).expect("pump");
+    assert_eq!(svc.screen(), Screen::Cluster);
+    assert_eq!(
+        svc.message_overlay().map(|ov| ov.title.as_str()),
+        Some("Updating Maps")
+    );
 }

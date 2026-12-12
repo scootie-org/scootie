@@ -743,3 +743,12 @@ type = "text"
 unit = ""
 default_hz = 1
 max_hz = 1
+
+[[signal]]
+id = 0x0A09
+key = "settings"
+field = "scooter.onboarding-completed"
+type = "bool"
+unit = ""
+default_hz = 1
+max_hz = 1

@@ -399,9 +399,9 @@ mod tests {
     #[test]
     fn registry_shape_is_the_plan() {
         let t = telem();
-        assert_eq!(t.registry().rows().len(), 79);
-        // Two reserved ids sit between 0x0A04 and 0x0A07 → 81 ids covered.
-        assert_eq!(t.signal_ids().len(), 79);
+        assert_eq!(t.registry().rows().len(), 80);
+        // Two reserved ids sit between 0x0A04 and 0x0A07 → 82 ids covered.
+        assert_eq!(t.signal_ids().len(), 80);
         assert!(t.registry().get(0x0A05).is_none());
         assert!(t.registry().get(0x0A06).is_none());
         for row in t.registry().rows() {
