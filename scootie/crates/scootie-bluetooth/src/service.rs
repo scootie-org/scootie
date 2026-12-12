@@ -3632,9 +3632,11 @@ impl ota::Host for TunnelHost<'_> {
 
     fn install_error(&mut self, component: ota::Component) -> Option<String> {
         self.bus.state_get(StateKey::Ota).ok().and_then(|h| {
-            h.get(&format!("status:{}", component.name()))
+            let name = component.name();
+            h.get(&format!("error-message:{name}"))
+                .or_else(|| h.get(&format!("error:{name}")))
                 .map(|v| v.to_string())
-                .filter(|v| v.starts_with("failed"))
+                .filter(|v| !v.is_empty())
         })
     }
 
@@ -3686,6 +3688,17 @@ impl ota::Host for TunnelHost<'_> {
         let pushed: Vec<(String, Val)> = fields;
         if !pushed.is_empty() {
             let _ = self.bus.state_push(StateKey::Ota, &pushed);
+        }
+        if session.is_none() {
+            // Drain any leftover requests from a failed/aborted session so the
+            // next delta install never inherits stale `range-req` entries.
+            let req_queue = ota::handoff::range_req_queue(component);
+            for _ in 0..512 {
+                match self.bus.queue_receive(&req_queue, 1) {
+                    Ok(Some(_)) => continue,
+                    _ => break,
+                }
+            }
         }
     }
 

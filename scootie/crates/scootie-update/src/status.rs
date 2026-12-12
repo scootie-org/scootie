@@ -375,6 +375,15 @@ impl Reporter {
         )
     }
 
+    /// Partial install progress update (`0..=100`): `status` is untouched.
+    pub fn set_install_progress(&self, bus: &mut Client, pct: u8) -> Result<(), String> {
+        let pct = pct.min(100);
+        self.push(
+            bus,
+            vec![(self.field(F_INSTALL_PROGRESS), Val::Text(pct.to_string()))],
+        )
+    }
+
     /// Publish the transfer accounting of the current plan. The
     /// range server's [`TransferStats`] is the only source of these numbers.
     pub fn set_transfer_stats(&self, bus: &mut Client, stats: &TransferStats) -> Result<(), String> {

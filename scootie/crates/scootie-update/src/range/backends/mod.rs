@@ -187,6 +187,16 @@ pub struct DeltaInstall {
     /// A `.zck` already on disk: served through
     /// [`FileSource`](crate::range::FileSource), never staged.
     pub local_zck: Option<PathBuf>,
+    /// Optional detached zchunk header (`slot.ext4` from the staged `.swu`),
+    /// avoiding an unnecessary ~90 KiB header fetch over BLE/CDN before
+    /// SWUpdate runs.
+    pub swu_header: Option<Vec<u8>>,
+    /// Optional path to the active slot's precomputed source index
+    /// (`source.zhr`) so the delta estimate and stats reflect slot reuse.
+    pub source_index: Option<PathBuf>,
+    /// Optional live install progress callback (`1..=99`) invoked as the
+    /// range server serves delta bytes to SWUpdate.
+    pub on_progress: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 }
 
 impl DeltaInstall {
@@ -206,6 +216,9 @@ impl DeltaInstall {
             ble_len: 0,
             peer_url: None,
             local_zck: None,
+            swu_header: None,
+            source_index: None,
+            on_progress: None,
         }
     }
 
@@ -337,25 +350,38 @@ fn serve(
     install: &mut dyn FnMut(SourceKind) -> Result<(), DeviceError>,
 ) -> Result<TransferStats, DeltaFailure> {
     let total = source.len();
-    // A4: the plan is the served object's zchunk header, read from whichever
-    // backend supplies the bytes (local file, CDN, phone session, peer) — so
-    // the estimate does not depend on the source. Only the header is read here;
-    // the image transfer has not started. A source that is not a zchunk body
-    // has no plan, and then no number is invented (the install still proceeds,
-    // which is what the raw byte-stream tests exercise).
-    let plan = crate::zckplan::Plan::read_from(source.as_ref()).ok();
+    // A4: the plan is the served object's zchunk header. Prefer the detached
+    // header already carried inside the staged `.swu` (`slot.ext4`) so BLE/CDN
+    // installs never burn ~90 KiB of wire traffic just to compute the estimate,
+    // falling back to reading the header from the byte source when no `.swu`
+    // header was supplied (e.g. direct source tests).
+    let plan = request
+        .swu_header
+        .as_deref()
+        .and_then(|hdr| crate::zckplan::Plan::from_header(hdr, total).ok())
+        .or_else(|| crate::zckplan::Plan::read_from(source.as_ref()).ok());
     let missing = match &plan {
         Some(plan) => plan.body(),
         None => RangeSet::full(total),
     };
     let plan_total = plan.as_ref().map_or(total, |plan| plan.total);
+    let source_digests = request
+        .source_index
+        .as_deref()
+        .and_then(|path| crate::zckplan::read_source_digests(path).ok());
+    let slot_reused = match (&plan, &source_digests) {
+        (Some(plan), Some(digests)) => plan.slot_reused(digests),
+        _ => 0,
+    };
     // Count the attempt before any byte moves, so a crashed retry still counts.
     let mut cache = match RangeCache::open(&request.cache_root, request.component, missing.clone())
     {
         Ok(cache) => cache,
         Err(e) => return Err(DeltaFailure::failed(format!("range cache: {e}"))),
     };
-    let estimate = plan.as_ref().map(|plan| plan.estimate(&cache));
+    let estimate = plan
+        .as_ref()
+        .map(|plan| plan.estimate_with_source(&cache, source_digests.as_ref()));
     if let Err(e) = cache.begin_attempt() {
         return Err(DeltaFailure::refused(
             Trigger::RetryBudgetExhausted,
@@ -381,10 +407,15 @@ fn serve(
         ),
     }
     debug_assert_eq!(kind, source.kind());
-    let plan = FetchPlan::new(Arc::from(source), request.component, request.cache_root.clone())
+    let expected_transfer = plan_total.saturating_sub(slot_reused);
+    let mut fetch_plan = FetchPlan::new(Arc::from(source), request.component, request.cache_root.clone())
         .with_missing(missing)
-        .with_plan_total(plan_total);
-    let server = match RangeServer::bind_link(request.bind, request.link, plan) {
+        .with_plan_total(plan_total)
+        .with_slot_reused(slot_reused);
+    if let Some(cb) = request.on_progress {
+        fetch_plan = fetch_plan.with_progress(expected_transfer, cb);
+    }
+    let server = match RangeServer::bind_link(request.bind, request.link, fetch_plan) {
         Ok(server) => server,
         // Fail closed: if another process holds the loopback port, refuse the
         // delta install instead of running SWUpdate without a byte source.

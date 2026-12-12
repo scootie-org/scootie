@@ -1901,6 +1901,26 @@ impl Service {
         // Never expose an MDB self-install's `.img.zck` on the DBC link address;
         // DBC peer serving is owned exclusively by `self.dbc_peer_server`.
         request.link = None;
+        // Reuse the detached zchunk header already inside the staged `.swu`
+        // (`slot.ext4`) so BLE/CDN installs don't re-fetch ~90 KiB of header
+        // bytes before SWUpdate starts, and pass the active slot's precomputed
+        // `source.zhr` so transfer estimates and stats reflect slot reuse.
+        request.swu_header = crate::sourceindex::header_from_swu(std::path::Path::new(artifact))
+            .ok()
+            .flatten();
+        let index_path = self.cfg.index_path();
+        if index_path.is_file() {
+            request.source_index = Some(index_path);
+        }
+        if let Ok(progress_bus) = Client::connect(&backend.bus_socket) {
+            let progress_bus = std::sync::Arc::new(std::sync::Mutex::new(progress_bus));
+            let reporter = self.reporter;
+            request.on_progress = Some(std::sync::Arc::new(move |pct| {
+                if let Ok(mut client) = progress_bus.lock() {
+                    let _ = reporter.set_install_progress(&mut client, pct);
+                }
+            }));
+        }
         if let Some(session) = session {
             match ble::BusFeed::connect(&backend.bus_socket, self.cfg.component) {
                 Ok(feed) => {

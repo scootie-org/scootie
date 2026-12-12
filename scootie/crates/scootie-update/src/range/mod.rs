@@ -29,7 +29,7 @@ pub mod http;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -205,6 +205,15 @@ pub struct FetchPlan {
     /// header is not part of the transfer, so counting the file would report
     /// bytes nobody fetches.
     pub plan_total: u64,
+    /// Compressed body bytes already present in the active slot (`source.zhr`),
+    /// which SWUpdate copies locally without requesting from this server.
+    pub slot_reused: u64,
+    /// Expected bytes this server will serve to SWUpdate (plan body minus
+    /// `slot_reused`), used to compute live install progress (`1..=99%`).
+    pub expected_transfer: u64,
+    /// Optional live install progress callback (`1..=99`), invoked strictly
+    /// when the integer percentage increases.
+    pub on_progress: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     pub missing: RangeSet,
     pub component: Component,
     pub method: Method,
@@ -223,6 +232,9 @@ impl FetchPlan {
             source,
             total,
             plan_total: total,
+            slot_reused: 0,
+            expected_transfer: total,
+            on_progress: None,
             missing: RangeSet::full(total),
             component,
             method: Method::Delta,
@@ -238,6 +250,25 @@ impl FetchPlan {
     /// The chunk plan's byte total (a `.zck` body, header excluded).
     pub fn with_plan_total(mut self, plan_total: u64) -> FetchPlan {
         self.plan_total = plan_total;
+        self.expected_transfer = plan_total.saturating_sub(self.slot_reused);
+        self
+    }
+
+    /// Compressed body bytes already satisfied by the active slot (`source.zhr`).
+    pub fn with_slot_reused(mut self, slot_reused: u64) -> FetchPlan {
+        self.slot_reused = slot_reused;
+        self.expected_transfer = self.plan_total.saturating_sub(slot_reused);
+        self
+    }
+
+    /// Wire a live install-progress callback (`1..=99`).
+    pub fn with_progress(
+        mut self,
+        expected_transfer: u64,
+        on_progress: Arc<dyn Fn(u8) + Send + Sync>,
+    ) -> FetchPlan {
+        self.expected_transfer = expected_transfer;
+        self.on_progress = Some(on_progress);
         self
     }
 }
@@ -248,6 +279,7 @@ pub(crate) struct Shared {
     cache: Mutex<RangeCache>,
     reused: AtomicU64,
     fetched: AtomicU64,
+    last_progress_pct: AtomicU8,
 }
 
 impl Shared {
@@ -255,6 +287,28 @@ impl Shared {
         // A poisoned lock means one connection panicked; the cache file is
         // still consistent (records are whole frames), so keep serving.
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn report_progress(&self) {
+        let Some(cb) = self.plan.on_progress.as_ref() else {
+            return;
+        };
+        let expected = self.plan.expected_transfer;
+        if expected == 0 {
+            return;
+        }
+        let served = self
+            .fetched
+            .load(Ordering::Relaxed)
+            .saturating_add(self.reused.load(Ordering::Relaxed));
+        let pct = (served.saturating_mul(99) / expected).min(99) as u8;
+        if pct == 0 {
+            return;
+        }
+        let prev = self.last_progress_pct.fetch_max(pct, Ordering::Relaxed);
+        if pct > prev {
+            cb(pct);
+        }
     }
 
     /// The exact bytes of `[start, start+len)` from the cache or the source.
@@ -267,6 +321,7 @@ impl Shared {
         let hit = self.cache().get(start, len);
         if let Some(hit) = hit {
             self.reused.fetch_add(len, Ordering::Relaxed);
+            self.report_progress();
             return Ok(hit);
         }
         let mut buf = vec![0u8; len as usize];
@@ -275,6 +330,7 @@ impl Shared {
         // Best effort: a full `/data` ceiling must not fail the transfer, the
         // bytes are already in hand and the next attempt simply refetches.
         let _ = self.cache().record(start, &buf);
+        self.report_progress();
         Ok(buf)
     }
 }
@@ -366,6 +422,7 @@ impl RangeServer {
             cache: Mutex::new(cache),
             reused: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
+            last_progress_pct: AtomicU8::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -410,12 +467,20 @@ impl RangeServer {
         }
     }
 
-    /// What this transfer moved: the server's reused/fetched counters and the
-    /// plan's total/source/method.
+    /// What this transfer moved: the server's reused/fetched counters (plus
+    /// slot-reused chunks from `source.zhr`) and the plan's total/source/method.
     pub fn stats(&self) -> TransferStats {
+        let fetched = self.shared.fetched.load(Ordering::Relaxed);
+        let cache_reused = self.shared.reused.load(Ordering::Relaxed);
+        let slot_reused = self.shared.plan.slot_reused.min(
+            self.shared
+                .plan
+                .plan_total
+                .saturating_sub(fetched.saturating_add(cache_reused)),
+        );
         TransferStats {
-            reused: self.shared.reused.load(Ordering::Relaxed),
-            fetched: self.shared.fetched.load(Ordering::Relaxed),
+            reused: cache_reused.saturating_add(slot_reused),
+            fetched,
             total: self.shared.plan.plan_total,
             source: self.shared.plan.source.kind(),
             method: self.shared.plan.method,

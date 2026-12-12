@@ -344,5 +344,36 @@ fn usage_errors_do_not_dispatch() {
     let mut rig = Rig::new();
     rejected(&mut rig, &["ota", "install"], "usage");
     rejected(&mut rig, &["ota", "install", "--component"], "usage");
+    rejected(&mut rig, &["ota", "check", "--component"], "usage");
+    rejected(&mut rig, &["ota", "check", "--component", "xyz"], "mdb, dbc or all");
+    rejected(&mut rig, &["ota", "check", "extra"], "unexpected argument");
     rejected(&mut rig, &["ota"], "usage");
+}
+
+/// `ota check` queues `check-now` to both MDB and DBC by default, or only the
+/// named component when `--component` is passed.
+#[test]
+fn ota_check_dispatches_check_now_to_selected_components() {
+    let mut rig = Rig::new();
+
+    let out = rig.cli(&["ota", "check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("ota check queued"), "{}", stdout(&out));
+    assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
+    assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
+
+    let out = rig.cli(&["ota", "check", "--component", "mdb"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
+    assert!(rig.queued("scooter:update:dbc").is_empty());
+
+    let out = rig.cli(&["ota", "check", "--component", "dbc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(rig.queued("scooter:update:mdb").is_empty());
+    assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
+
+    let out = rig.cli(&["ota", "check", "--component", "all"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
+    assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
 }

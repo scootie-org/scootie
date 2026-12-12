@@ -35,7 +35,8 @@ fn help(group: &str) -> &'static str {
         "get" => "get <STATE_KEY>\nPrint a raw state hash. For a setting, use settings get <KEY>.",
         "push" | "seed" => "push <STATE_KEY> k=v [k=v ...]\nseed <STATE_KEY> k=v [k=v ...]",
         "watch" => "watch <STATE_KEY> [FIELD]\nPrint state changes until interrupted.",
-        _ => "usage: scootie-cli [--socket PATH] <command>\n\n  status                       scooter, batteries, connectivity and faults\n  battery [status] [ID ...]     battery details (0, 1, aux, cb)\n  version                      board and component versions\n  lock | unlock | open          guarded vehicle/seatbox requests\n  vehicle [status|lock|unlock|open]\n  modem [status|enable|disable|apn]\n  gps [status]                  receiver and fix status\n  faults [GROUP ...]            currently reported faults\n  settings [list|get|set]       view or change validated settings\n  diag battery|version|modem|gps|faults\n\n  button ACTION BUTTON         inject bench brake input (button --help)\n  broker status                broker readiness\n  keys | get KEY | watch KEY [FIELD]\n  push KEY k=v ... | seed KEY k=v ...\n  fault raise|clear GROUP CODE\n  rpc call METHOD [PAYLOAD]\n  queue send QUEUE PAYLOAD | queue recv QUEUE [MS]\n  ota install <source> [--component mdb|dbc] [--swu PATH]\n  firmware [status] | firmware update | firmware force-install <path>\n  overlay show <TITLE> [--body TEXT] [--caption TEXT] [--icon NAME] [--busy]\n  overlay clear\n\nUse '<command> --help' or 'help <command>' for details.",
+        _ => "usage: scootie-cli [--socket PATH] <command>\n\n  status                       scooter, batteries, connectivity and faults\n  battery [status] [ID ...]     battery details (0, 1, aux, cb)\n  version                      board and component versions\n  lock | unlock | open          guarded vehicle/seatbox requests\n  vehicle [status|lock|unlock|open]\n  modem [status|enable|disable|apn]\n  gps [status]                  receiver and fix status\n  faults [GROUP ...]            currently reported faults\n  settings [list|get|set]       view or change validated settings\n  diag battery|version|modem|gps|faults\n\n  button ACTION BUTTON         inject bench brake input (button --help)\n  broker status                broker readiness\n  keys | get KEY | watch KEY [FIELD]\n  push KEY k=v ... | seed KEY k=v ...\n  fault raise|clear GROUP CODE\n  rpc call METHOD [PAYLOAD]\n  queue send QUEUE PAYLOAD | queue recv QUEUE [MS]\n  ota check [--component mdb|dbc|all]
+  ota install <source> [--component mdb|dbc] [--swu PATH]\n  firmware [status] | firmware update | firmware force-install <path>\n  overlay show <TITLE> [--body TEXT] [--caption TEXT] [--icon NAME] [--busy]\n  overlay clear\n\nUse '<command> --help' or 'help <command>' for details.",
     }
 }
 
@@ -174,6 +175,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
         "firmware" => firmware::run(&mut c, rest),
         "overlay" => run_overlay(&mut c, rest),
         "ota" => match rest {
+            [check, tail @ ..] if check == "check" => ota::check(&mut c, tail),
             [install, tail @ ..] if install == "install" => ota::install(&mut c, tail),
             _ => usage(),
         },

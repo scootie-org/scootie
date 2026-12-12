@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
@@ -33,7 +33,7 @@ pub const F_RANGE_ZCK_SHA256: &str = "range-zck-sha256";
 /// One `RANGE_REQ` covers at most 1 MiB (§1.1).
 pub const MAX_REQUEST: u32 = 1_048_576;
 /// Frames kept while waiting for the one a request wants.
-const MAX_PENDING: usize = 16;
+const MAX_PENDING: usize = 256;
 
 /// The phone's claim, as the `ota` hash carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,11 +132,20 @@ pub struct BusFeed {
 
 impl BusFeed {
     pub fn connect(socket: &Path, component: Component) -> io::Result<BusFeed> {
-        let client = Client::connect(socket).map_err(io::Error::other)?;
+        let mut client = Client::connect(socket).map_err(io::Error::other)?;
+        let data = data_queue(component);
+        // Drain any stale frames left over from a previous aborted/failed
+        // install before this session sends its first range request.
+        for _ in 0..512 {
+            match client.queue_receive(&data, 1) {
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
         Ok(BusFeed {
             client: Mutex::new(client),
             request: request_queue(component),
-            data: data_queue(component),
+            data,
         })
     }
 }
@@ -151,8 +160,9 @@ impl Feed for BusFeed {
 
     fn next(&self, timeout: Duration) -> io::Result<Option<(u64, Vec<u8>)>> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline_ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
         let payload = client
-            .queue_receive(&self.data, timeout.as_millis() as u64)
+            .queue_receive(&self.data, deadline_ms)
             .map_err(io::Error::other)?;
         match payload {
             Some(bytes) => Ok(parse_frame(&bytes).map(|(offset, data)| (offset, data.to_vec()))),
@@ -166,6 +176,7 @@ pub struct BleSource {
     feed: Box<dyn Feed>,
     len: u64,
     frame_timeout: Duration,
+    read_lock: Mutex<()>,
     pending: Mutex<BTreeMap<u64, Vec<u8>>>,
 }
 
@@ -175,6 +186,7 @@ impl BleSource {
             feed,
             len,
             frame_timeout: Duration::from_secs(10),
+            read_lock: Mutex::new(()),
             pending: Mutex::new(BTreeMap::new()),
         }
     }
@@ -234,19 +246,53 @@ impl Source for BleSource {
         if buf.is_empty() || offset >= self.len {
             return Ok(0);
         }
+        let _guard = self.read_lock.lock().unwrap_or_else(|e| e.into_inner());
         let want = (buf.len() as u64).min(self.len - offset) as usize;
-        if let Some(data) = self.take(offset, want) {
-            buf[..data.len()].copy_from_slice(&data);
-            return Ok(data.len());
+        let target = want.min(MAX_REQUEST as usize);
+        let mut filled = 0usize;
+        while filled < target {
+            let cur = offset + filled as u64;
+            let rem = target - filled;
+            let Some(data) = self.take(cur, rem) else {
+                break;
+            };
+            buf[filled..filled + data.len()].copy_from_slice(&data);
+            filled += data.len();
         }
-        let len = want.min(MAX_REQUEST as usize) as u32;
-        self.feed.request(offset, len)?;
-        loop {
-            if let Some(data) = self.take(offset, want) {
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok(data.len());
+        if filled == target {
+            return Ok(filled);
+        }
+        // Send ONE range request for the remaining bytes and collect all of its
+        // BLE frames before returning. Returning after the first ~900-byte BLE
+        // frame caused callers (`read_exact_at`, `read_header`) to re-request
+        // the entire remaining tail on every single frame (quadratic storm).
+        let req_offset = offset + filled as u64;
+        let req_len = (target - filled) as u32;
+        self.feed.request(req_offset, req_len)?;
+        let mut last_progress = Instant::now();
+        while filled < target {
+            let cur = offset + filled as u64;
+            let rem = target - filled;
+            if let Some(data) = self.take(cur, rem) {
+                buf[filled..filled + data.len()].copy_from_slice(&data);
+                filled += data.len();
+                last_progress = Instant::now();
+                continue;
             }
-            let Some((frame_offset, payload)) = self.feed.next(self.frame_timeout)? else {
+            let Some(remaining_timeout) = self.frame_timeout.checked_sub(last_progress.elapsed())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "BLE range session did not answer the request",
+                ));
+            };
+            if remaining_timeout.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "BLE range session did not answer the request",
+                ));
+            }
+            let Some((frame_offset, payload)) = self.feed.next(remaining_timeout)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "BLE range session did not answer the request",
@@ -260,5 +306,6 @@ impl Source for BleSource {
             }
             self.stash(frame_offset, payload);
         }
+        Ok(filled)
     }
 }

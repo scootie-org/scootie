@@ -1373,6 +1373,161 @@ fn update_from_file_delta_swu_over_ble_uses_req_and_range_queues() {
     );
 }
 
+/// Regression: BLE delta with an active-slot `source.zhr` and 900-byte BLE
+/// frames must:
+/// 1. reuse the `.swu`'s embedded `slot.ext4` header instead of fetching the
+///    zchunk header over BLE;
+/// 2. estimate `reused` / `fetch` accurately against `source.zhr` (matching
+///    SWUpdate's real download size instead of claiming the full compressed body);
+/// 3. issue no overlapping/amplified BLE requests when responses are chunked
+///    into 900-byte frames;
+/// 4. report live `install-progress:mdb` and final `fetched + reused == total`.
+#[test]
+fn ble_delta_with_source_index_skips_header_fetch_estimates_slot_reuse_and_reports_progress() {
+    let _serial = capture();
+    // Build a target `.zck` with two reusable chunks (1024 B + 1024 B) and one
+    // large missing chunk (4096 B, > 4 BLE frames of 900 B).
+    let target_chunks: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0x41; 1024],
+        vec![0x42; 1024],
+        vec![0x43; 4096],
+    ];
+    let target_refs: Vec<&[u8]> = target_chunks.iter().map(Vec::as_slice).collect();
+    let target_fix = fixture(&target_refs);
+    let target_header = &target_fix.bytes[..target_fix.header_len as usize];
+    let mut target_zhr = target_header.to_vec();
+    target_zhr[..5].copy_from_slice(b"\0ZHR1");
+
+    // Source index (`source.zhr`) carries chunks 1 and 2 (same uncompressed
+    // digests `[0xa1; 32]` and `[0xa2; 32]`), but NOT chunk 3 (`[0xa3; 32]`).
+    let src_chunks: Vec<Vec<u8>> = vec![Vec::new(), vec![0x41; 1024], vec![0x42; 1024]];
+    let src_refs: Vec<&[u8]> = src_chunks.iter().map(Vec::as_slice).collect();
+    let src_fix = fixture(&src_refs);
+    let mut source_zhr = src_fix.bytes[..src_fix.header_len as usize].to_vec();
+    source_zhr[..5].copy_from_slice(b"\0ZHR1");
+
+    let env = env();
+    // Replace `env.swu` with our 3-chunk target `.swu` (no sibling `.img.zck`).
+    std::fs::remove_file(&env.zck).unwrap();
+    let swu_bytes = delta_swu_bytes(&target_zhr);
+    std::fs::write(&env.swu, &swu_bytes).unwrap();
+    // Pre-populate active slot's `source.zhr`.
+    std::fs::write(env.dir.join("source.zhr"), &source_zhr).unwrap();
+
+    let zck_bytes = target_fix.bytes.clone();
+    let zck_len = zck_bytes.len() as u64;
+    let missing_chunk = target_fix.body[2]; // 4096-byte chunk 3
+    assert_eq!(missing_chunk.1, 4096);
+
+    // Advertise an open BLE range session for `v6`.
+    {
+        let mut bus = env.rig.bus();
+        bus.state_push(
+            StateKey::Ota,
+            &[
+                ("range-session:mdb".to_string(), Val::Text("open".into())),
+                ("range-tag:mdb".to_string(), Val::Text("v6".into())),
+                (
+                    "range-image-size:mdb".to_string(),
+                    Val::Text(zck_len.to_string()),
+                ),
+                ("range-zck-sha256:mdb".to_string(), Val::Text(String::new())),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Responder that chunks every response into 900-byte BLE frames (matching
+    // `scootie_c_api.cpp`) and records every `(offset, len)` request.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let sock = env.rig.socket.clone();
+    let seen_reqs: Arc<Mutex<Vec<(u64, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_reqs_bg = Arc::clone(&seen_reqs);
+    let responder = std::thread::spawn(move || {
+        let mut c = scootie_bus::client::Client::connect(&sock).expect("ble responder connect");
+        while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(Some(payload)) = c.queue_receive("scooter:ota:mdb:req", 20) {
+                let text = String::from_utf8_lossy(&payload);
+                if let Some(rest) = text.strip_prefix("range-req:") {
+                    if let Some((off_s, len_s)) = rest.split_once(':') {
+                        let off: u64 = off_s.parse().unwrap();
+                        let len: u32 = len_s.parse().unwrap();
+                        seen_reqs_bg.lock().unwrap().push((off, len));
+                        let mut pos = 0usize;
+                        while pos < len as usize {
+                            let piece = 900.min(len as usize - pos);
+                            let cur = off + pos as u64;
+                            let mut frame = Vec::with_capacity(8 + piece);
+                            frame.extend_from_slice(&cur.to_le_bytes());
+                            frame.extend_from_slice(
+                                &zck_bytes[cur as usize..cur as usize + piece],
+                            );
+                            c.queue_send("scooter:ota:mdb:range", &frame).unwrap();
+                            pos += piece;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // SWUpdate only requests the 1 missing chunk (4096 B), since chunks 1 & 2
+    // are reused from the active slot via `source.zhr`.
+    // Note: `IntegrationModel::ranges` takes inclusive `(start, end)` HTTP byte ranges.
+    let mut dev = IntegrationDev::new(
+        IntegrationModel {
+            ranges: vec![(missing_chunk.0, missing_chunk.0 + missing_chunk.1 - 1)],
+            running_version: "v5".to_string(),
+            ..Default::default()
+        },
+        env.port,
+    );
+    let mut svc = service(&env);
+    {
+        let mut bus = env.rig.bus();
+        svc.start(&mut *bus, &mut dev);
+    }
+    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    {
+        let mut bus = env.rig.bus();
+        svc.advance_to(1_000, &mut *bus, &mut dev);
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    responder.join().unwrap();
+
+    assert_eq!(env.rig.ota("status").as_deref(), Some("pending-reboot"));
+    let reqs = seen_reqs.lock().unwrap().clone();
+    assert_eq!(
+        reqs,
+        vec![(missing_chunk.0, missing_chunk.1 as u32)],
+        "BLE must fetch ONLY the 1 missing chunk in ONE request (zero header fetch, zero amplification)"
+    );
+
+    let log = lines();
+    let (_, estimate) = find(&log, "transfer estimate").expect("estimate line");
+    assert_eq!(kv(&estimate, "total"), target_fix.total);
+    assert_eq!(kv(&estimate, "reused"), 2048);
+    assert_eq!(kv(&estimate, "fetch"), 4096);
+
+    let (_, actual) = find(&log, "transfer actual").expect("actual line");
+    assert_eq!(kv(&actual, "fetched"), 4096);
+    assert_eq!(kv(&actual, "reused"), 2048);
+    assert_eq!(kv(&actual, "total"), target_fix.total);
+    assert_eq!(
+        kv(&actual, "fetched") + kv(&actual, "reused"),
+        target_fix.total
+    );
+
+    assert_eq!(env.rig.ota("fetched").as_deref(), Some("4096"));
+    assert_eq!(env.rig.ota("reused").as_deref(), Some("2048"));
+    assert_eq!(
+        env.rig.ota("total").as_deref(),
+        Some(target_fix.total.to_string().as_str())
+    );
+}
+
 #[test]
 fn live_releases_url_setting_applies_to_transport() {
     use scootie_bus::broker::Val;

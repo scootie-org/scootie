@@ -27,8 +27,10 @@ use scootie_bus::client::Client;
 
 use crate::table;
 
-pub const HELP: &str = "ota install <source> [--component mdb|dbc] [--swu PATH]\n\
-Install one release. <source> is a local path, a file:// URL or an http(s):// URL:\n\
+pub const HELP: &str = "ota check [--component mdb|dbc|all]\n\
+ota install <source> [--component mdb|dbc] [--swu PATH]\n\
+check    Trigger an immediate update check (default: both mdb and dbc).\n\
+install  Install one release. <source> is a local path, a file:// URL or an http(s):// URL:\n\
   .zck         served in place through the update service's loopback range server;\n\
                the delta .swu beside it (or --swu PATH) is installed\n\
   .swu         installed as published; a .zck beside it makes it a delta\n\
@@ -36,6 +38,7 @@ Install one release. <source> is a local path, a file:// URL or an http(s):// UR
 A #sha256=<hex> suffix names the digest the service must verify.";
 
 const USAGE: &str = "usage: ota install <source> [--component mdb|dbc] [--swu PATH]";
+const CHECK_USAGE: &str = "usage: ota check [--component mdb|dbc|all]";
 
 #[derive(Debug)]
 struct Request {
@@ -45,6 +48,42 @@ struct Request {
     command: String,
     /// What the user sees on acceptance.
     summary: String,
+}
+
+pub fn check(c: &mut Client, args: &[String]) -> Result<String, String> {
+    let components = parse_check(args)?;
+    for &component in &components {
+        c.queue_send(&format!("scooter:update:{component}"), b"check-now")?;
+    }
+    Ok(table::section(
+        "ota check queued",
+        "",
+        &[
+            ("components", components.join(", ")),
+            ("command", "check-now".to_string()),
+        ],
+    ))
+}
+
+fn parse_check(args: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut component: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--component" => {
+                component = Some(it.next().ok_or_else(|| CHECK_USAGE.to_string())?.clone());
+            }
+            other => {
+                return Err(format!("{CHECK_USAGE}\nunexpected argument: {other}"));
+            }
+        }
+    }
+    match component.as_deref() {
+        None | Some("all") => Ok(vec!["mdb", "dbc"]),
+        Some("mdb") => Ok(vec!["mdb"]),
+        Some("dbc") => Ok(vec!["dbc"]),
+        Some(_) => Err(format!("{CHECK_USAGE}\n--component must be mdb, dbc or all")),
+    }
 }
 
 pub fn install(c: &mut Client, args: &[String]) -> Result<String, String> {

@@ -410,6 +410,38 @@ fn stats_count_fetched_total_and_cache_reuse() {
 }
 
 #[test]
+fn progress_callback_advances_monotonically_and_caps_at_99() {
+    let dir = std::env::temp_dir().join(format!("range-server-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("progress dir");
+    let file = dir.join("slot.zck");
+    std::fs::write(&file, fixture()).expect("write fixture");
+    let reported = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let reported_cb = Arc::clone(&reported);
+    let source = Arc::new(FileSource::open(&file).expect("open"));
+    let plan = FetchPlan::new(source, Component::Mdb, dir.join("cache"))
+        .with_plan_total(4096)
+        .with_slot_reused(3096)
+        .with_progress(
+            1000,
+            Arc::new(move |pct| reported_cb.lock().unwrap().push(pct)),
+        );
+    let server = RangeServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), plan).expect("bind");
+    let mut c = Client::connect(server.addr());
+    let _ = c.request(&get(PATH, "Range: bytes=0-499\r\n"), false);
+    let _ = c.request(&get(PATH, "Range: bytes=500-999\r\n"), false);
+    let stats = server.stats();
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(stats.fetched, 1000);
+    assert_eq!(stats.reused, 3096);
+    assert_eq!(stats.total, 4096);
+    let pcts = reported.lock().unwrap().clone();
+    assert_eq!(pcts, vec![49, 99], "expected 49% after 500/1000 B and 99% after 1000/1000 B");
+}
+
+#[test]
 fn unknown_path_is_404() {
     let h = start(&fixture());
     let mut c = Client::connect(h.addr);

@@ -551,6 +551,55 @@ fn ble_source_reports_a_silent_session() {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }
 
+/// Regression: a 64 KiB read delivered in 900-byte BLE frames must issue
+/// **exactly one** `range-req`, not re-request the remaining tail after every
+/// frame (quadratic BLE amplification storm).
+#[test]
+fn ble_source_assembles_multi_frame_read_with_single_request() {
+    let data = payload(65_536);
+    let feed = Arc::new(ScriptFeed::default());
+    {
+        let mut frames = feed.frames.lock().expect("lock");
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let end = (pos + 900).min(data.len());
+            frames.push((pos as u64, data[pos..end].to_vec()));
+            pos = end;
+        }
+    }
+    let source = ble::BleSource::new(Box::new(SharedFeed(Arc::clone(&feed))), data.len() as u64);
+    let mut buf = vec![0u8; 65_536];
+    let n = source.read_at(0, &mut buf).expect("assemble 64 KiB");
+    assert_eq!(n, 65_536);
+    assert_eq!(buf, data);
+    assert_eq!(
+        feed.requests.lock().expect("lock").as_slice(),
+        &[(0, 65_536)],
+        "one 64 KiB read must emit exactly one range-req across all 73 BLE frames"
+    );
+}
+
+/// Regression: unrelated/stale frames arriving on the queue must not reset the
+/// progress timeout and keep `BleSource::read_at` spinning forever.
+#[test]
+fn ble_source_times_out_when_only_unrelated_frames_arrive() {
+    struct StaleFeed;
+    impl Feed for StaleFeed {
+        fn request(&self, _offset: u64, _len: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next(&self, _timeout: Duration) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(Some((8192, vec![0xaa; 64])))
+        }
+    }
+    let source = ble::BleSource::new(Box::new(StaleFeed), 16_384)
+        .with_frame_timeout(Duration::from_millis(40));
+    let mut buf = vec![0u8; 1024];
+    let err = source.read_at(0, &mut buf).expect_err("must time out");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
 // --------------------------------------------------------------------- peer
 
 /// The peer backend exists only for the DBC, only at the board-to-board

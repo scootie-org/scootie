@@ -22,6 +22,7 @@
 //! and zstd compression. Anything else cannot be served as this plan and is
 //! refused with a reason instead of a guess.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
@@ -29,9 +30,12 @@ use std::path::Path;
 use crate::range::cache::RangeCache;
 use crate::range::{Range, RangeSet};
 
-/// The zchunk lead of a full `.zck` (a detached `.zhr` is refused: a delta
-/// source must carry its body).
+/// The zchunk lead of a full `.zck` (a detached `.zhr` is refused as a byte
+/// source: a delta source must carry its body).
 pub const LEAD: &[u8] = b"\0ZCK1";
+/// The zchunk lead of a detached header (`.zhr`, e.g. `slot.ext4` inside a
+/// `.swu` or the active slot's `source.zhr`).
+pub const DETACHED_LEAD: &[u8] = b"\0ZHR1";
 /// The largest header accepted: a 256 MiB slot at 8 KiB chunks is far below
 /// this; a bigger "header" is a corrupt or mislabelled file.
 const MAX_HEADER: u64 = 16 * 1024 * 1024;
@@ -41,6 +45,8 @@ const MAX_HEADER: u64 = 16 * 1024 * 1024;
 pub struct Chunk {
     pub start: u64,
     pub len: u64,
+    /// SHA-256 digest of the uncompressed chunk bytes (flag 4).
+    pub uncompressed_digest: [u8; 32],
 }
 
 /// The transfer plan a `.zck` header describes.
@@ -120,6 +126,12 @@ impl<R: Read> Cursor<R> {
             self.pos += want as u64;
             left -= want as u64;
         }
+        Ok(())
+    }
+
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), PlanError> {
+        self.inner.read_exact(buf)?;
+        self.pos += buf.len() as u64;
         Ok(())
     }
 }
@@ -287,7 +299,18 @@ impl Plan {
         Plan::parse(&header, file_len)
     }
 
+    /// Read the plan from a detached (`.zhr`, e.g. `slot.ext4` from the staged
+    /// `.swu`) or full (`.zck`) header already in memory, avoiding an extra
+    /// header download over BLE/CDN before SWUpdate runs.
+    pub fn from_header(header: &[u8], file_len: u64) -> Result<Plan, PlanError> {
+        Plan::parse_inner(header, file_len, true)
+    }
+
     fn parse(header: &[u8], file_len: u64) -> Result<Plan, PlanError> {
+        Plan::parse_inner(header, file_len, false)
+    }
+
+    fn parse_inner(header: &[u8], file_len: u64, allow_detached: bool) -> Result<Plan, PlanError> {
         let mut cursor = Cursor {
             inner: io::Cursor::new(header),
             pos: 0,
@@ -297,7 +320,8 @@ impl Plan {
         for byte in &mut lead {
             *byte = cursor.byte()?;
         }
-        if lead != *LEAD {
+        let valid_lead = lead == *LEAD || (allow_detached && lead == *DETACHED_LEAD);
+        if !valid_lead {
             return Err(PlanError::Format(
                 "not a zchunk file: the lead is not \\0ZCK1".into(),
             ));
@@ -385,12 +409,13 @@ impl Plan {
         let mut chunks = Vec::with_capacity(chunk_count.min(1 << 20) as usize);
         for _ in 0..chunk_count {
             cursor.skip(chunk_digest)?; // chunk digest
+            let mut uncompressed_digest = [0u8; 32];
             if flags & 4 != 0 {
-                cursor.skip(chunk_digest)?; // uncompressed digest
+                cursor.read_exact_bytes(&mut uncompressed_digest)?;
             }
             let compressed = cursor.ci()?;
             let _uncompressed = cursor.ci()?;
-            chunks.push(compressed);
+            chunks.push((compressed, uncompressed_digest));
         }
         if cursor.pos != index_start + index_size {
             return Err(PlanError::Format(format!(
@@ -403,7 +428,7 @@ impl Plan {
         // device can index its active slot, sha256 hashes, and zstd bodies;
         // those were validated above, before the index was walked.
 
-        let body_len: u64 = chunks.iter().sum();
+        let body_len: u64 = chunks.iter().map(|(len, _)| *len).sum();
         if header_len.saturating_add(body_len) != file_len {
             return Err(PlanError::Format(format!(
                 "chunk bodies declare {} bytes, the file carries {}",
@@ -414,8 +439,12 @@ impl Plan {
         let mut start = header_len;
         let chunks: Vec<Chunk> = chunks
             .into_iter()
-            .map(|len| {
-                let chunk = Chunk { start, len };
+            .map(|(len, uncompressed_digest)| {
+                let chunk = Chunk {
+                    start,
+                    len,
+                    uncompressed_digest,
+                };
                 start += len;
                 chunk
             })
@@ -440,17 +469,44 @@ impl Plan {
         )
     }
 
+    /// Compressed body bytes whose uncompressed SHA-256 digest is already
+    /// present in the active slot's source index (`source.zhr`). SWUpdate will
+    /// copy these chunks directly from the running slot and never request them
+    /// from the range server.
+    pub fn slot_reused(&self, source_digests: &HashSet<[u8; 32]>) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|chunk| {
+                chunk.len > 0 && source_digests.contains(&chunk.uncompressed_digest)
+            })
+            .map(|chunk| chunk.len)
+            .sum()
+    }
+
     /// How much of the plan the range cache already holds. A chunk counts as
     /// reused only when the cache can answer its whole span, so the estimate
     /// never claims bytes the next attempt would still fetch.
     pub fn estimate(&self, cache: &RangeCache) -> Estimate {
+        self.estimate_with_source(cache, None)
+    }
+
+    /// How much of the plan is already satisfied by the active slot's source
+    /// index (`source.zhr`) and/or the range cache, and how many compressed
+    /// bytes must still be fetched from the byte source.
+    pub fn estimate_with_source(
+        &self,
+        cache: &RangeCache,
+        source_digests: Option<&HashSet<[u8; 32]>>,
+    ) -> Estimate {
         let mut reused = 0u64;
         let mut fetch = 0u64;
         for chunk in &self.chunks {
             if chunk.len == 0 {
                 continue;
             }
-            if cache.contains(chunk.start, chunk.len) {
+            if source_digests.is_some_and(|set| set.contains(&chunk.uncompressed_digest)) {
+                reused += chunk.len;
+            } else if cache.contains(chunk.start, chunk.len) {
                 reused += chunk.len;
             } else {
                 fetch += chunk.len;
@@ -462,6 +518,113 @@ impl Plan {
             fetch,
         }
     }
+}
+
+/// Read the set of uncompressed SHA-256 chunk digests from a precomputed source
+/// index (`source.zhr`, detached `\0ZHR1` or full `\0ZCK1`).
+///
+/// Unlike [`Plan::open`], this accepts any compression type (`0` = none from
+/// `zck --compression-format=none --header-only`, or `2` = zstd from a previous
+/// `.swu`'s `slot.ext4`) and does not require a chunk body on disk.
+pub fn read_source_digests(path: &Path) -> Result<HashSet<[u8; 32]>, PlanError> {
+    let bytes = std::fs::read(path)?;
+    parse_source_digests(&bytes)
+}
+
+/// Parse uncompressed SHA-256 chunk digests from a `.zhr`/`.zck` header buffer.
+pub fn parse_source_digests(header: &[u8]) -> Result<HashSet<[u8; 32]>, PlanError> {
+    let mut cursor = Cursor {
+        inner: io::Cursor::new(header),
+        pos: 0,
+    };
+    let mut lead = [0u8; 5];
+    cursor.read_exact_bytes(&mut lead)?;
+    if lead != *DETACHED_LEAD && lead != *LEAD {
+        return Err(PlanError::Format(
+            "not a zchunk header: lead is neither \\0ZHR1 nor \\0ZCK1".into(),
+        ));
+    }
+    let overall = cursor.ci()?;
+    let digest_len = match overall {
+        0 => 20,
+        1 => 32,
+        other => {
+            return Err(PlanError::Format(format!(
+                "unsupported overall checksum type {other}"
+            )))
+        }
+    };
+    let header_field = cursor.ci()?;
+    let header_len = cursor
+        .pos
+        .checked_add(digest_len)
+        .and_then(|at| at.checked_add(header_field))
+        .ok_or_else(|| PlanError::Format("header length overflows".into()))?;
+    if header_len > header.len() as u64 {
+        return Err(PlanError::Format("source index header is truncated".into()));
+    }
+    if header_len > MAX_HEADER {
+        return Err(PlanError::Format(format!(
+            "source index header of {header_len} bytes exceeds limit"
+        )));
+    }
+    cursor.skip(digest_len)?; // header checksum
+    cursor.skip(digest_len)?; // data checksum
+
+    let flags = cursor.ci()?;
+    let _compression = cursor.ci()?;
+    if flags & 1 != 0 {
+        return Err(PlanError::Format(
+            "source index uses unsupported data streams".into(),
+        ));
+    }
+    if flags & 4 == 0 {
+        return Err(PlanError::Format(
+            "source index lacks uncompressed chunk digests".into(),
+        ));
+    }
+    if flags & 2 != 0 {
+        let count = cursor.ci()?;
+        for _ in 0..count {
+            cursor.ci()?;
+            let size = cursor.ci()?;
+            cursor.skip(size)?;
+        }
+    }
+    let index_size = cursor.ci()?;
+    let index_start = cursor.pos;
+    let chunk_hash = cursor.ci()?;
+    if chunk_hash != 1 {
+        return Err(PlanError::Format(
+            "source index chunk hashes are not sha256".into(),
+        ));
+    }
+    let chunk_digest = 32u64;
+    let chunk_count = cursor.ci()?;
+    if chunk_count > (index_size / 32).saturating_add(1) {
+        return Err(PlanError::Format(format!(
+            "source index chunk count {chunk_count} exceeds index size"
+        )));
+    }
+    let mut digests = HashSet::with_capacity(chunk_count.min(1 << 20) as usize);
+    for _ in 0..chunk_count {
+        cursor.skip(chunk_digest)?; // compressed chunk digest
+        let mut uncomp = [0u8; 32];
+        cursor.read_exact_bytes(&mut uncomp)?;
+        let _compressed = cursor.ci()?;
+        let uncompressed = cursor.ci()?;
+        if uncompressed > 0 {
+            digests.insert(uncomp);
+        }
+    }
+    if cursor.pos != index_start + index_size {
+        return Err(PlanError::Format(format!(
+            "source index ends at {}, declared {}",
+            cursor.pos,
+            index_start + index_size
+        )));
+    }
+    Ok(digests)
 }
 
 #[cfg(test)]
@@ -567,5 +730,73 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("zstd"));
+    }
+
+    /// Build a `.zck` with explicit `(compressed_len, uncompressed_digest)` per chunk.
+    fn zck_with_digests(entries: &[(u64, u8)], compression: u64) -> Vec<u8> {
+        let mut index = Vec::new();
+        ci(1, &mut index); // sha256
+        ci(entries.len() as u64, &mut index);
+        for &(len, tag) in entries {
+            index.extend_from_slice(&[tag.wrapping_add(0x40); 32]);
+            index.extend_from_slice(&[tag; 32]);
+            ci(len, &mut index);
+            ci(len, &mut index);
+        }
+        let mut tail = Vec::new();
+        ci(4, &mut tail);
+        ci(compression, &mut tail);
+        ci(index.len() as u64, &mut tail);
+        tail.extend_from_slice(&index);
+        let mut out = Vec::new();
+        out.extend_from_slice(LEAD);
+        ci(1, &mut out);
+        ci(32 + tail.len() as u64, &mut out);
+        out.extend_from_slice(&[0u8; 32]);
+        out.extend_from_slice(&[0u8; 32]);
+        out.extend_from_slice(&tail);
+        let body: u64 = entries.iter().map(|(len, _)| *len).sum();
+        out.extend(std::iter::repeat_n(0x5a, body as usize));
+        out
+    }
+
+    #[test]
+    fn detached_header_parses_plan_and_source_index_computes_slot_reuse() {
+        let target_bytes = zck_with_digests(&[(0, 0), (1000, 1), (2000, 2), (500, 3)], 2);
+        let (_dir, target_path) = write(&target_bytes);
+        let from_file = Plan::open(&target_path).expect("parse target zck");
+
+        // Detached `\0ZHR1` header (identical to `slot.ext4` inside `.swu`)
+        // must produce the exact same plan without touching the body.
+        let mut detached = target_bytes[..from_file.header_len as usize].to_vec();
+        detached[..5].copy_from_slice(DETACHED_LEAD);
+        let from_hdr =
+            Plan::from_header(&detached, target_bytes.len() as u64).expect("parse detached header");
+        assert_eq!(from_hdr, from_file);
+
+        // Source index matching chunks 1 and 2 (both `compression=0` from
+        // `zck --header-only` and `compression=2` from a promoted `.swu`).
+        for compression in [0u64, 2u64] {
+            let src_zck = zck_with_digests(&[(0, 0), (1000, 1), (2000, 2), (999, 9)], compression);
+            let src_hdr_len = header_extent(&src_zck).expect("src header extent") as usize;
+            let mut src_zhr = src_zck[..src_hdr_len].to_vec();
+            src_zhr[..5].copy_from_slice(DETACHED_LEAD);
+
+            let digests = parse_source_digests(&src_zhr).expect("parse source.zhr");
+            assert_eq!(digests.len(), 3, "empty dictionary chunk must be excluded");
+            assert_eq!(from_hdr.slot_reused(&digests), 3000);
+
+            let cache_dir = tempfile::tempdir().expect("cache dir");
+            let cache = RangeCache::open(
+                cache_dir.path(),
+                crate::config::Component::Mdb,
+                from_hdr.body(),
+            )
+            .expect("open cache");
+            let est = from_hdr.estimate_with_source(&cache, Some(&digests));
+            assert_eq!(est.total, 3500);
+            assert_eq!(est.reused, 3000);
+            assert_eq!(est.fetch, 500);
+        }
     }
 }
