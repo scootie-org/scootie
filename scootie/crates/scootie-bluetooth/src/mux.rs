@@ -774,11 +774,15 @@ impl Mux {
 
         let expected = *self.next_expected.entry(channel).or_insert(0);
         if !serial_ge(fragment.msg_id, expected) {
-            // Already delivered: ACK and discard (duplicate msg_id).
-            self.queue_link(LinkFrame::Ack {
-                channel,
-                msg_id: fragment.msg_id,
-            });
+            // Already delivered: ACK once on the final fragment (not once per
+            // fragment, which would flood the nRF52's 16-slot TX queue during
+            // multi-fragment retransmits) and discard.
+            if fragment.flags & FRAG_LAST != 0 {
+                self.queue_link(LinkFrame::Ack {
+                    channel,
+                    msg_id: fragment.msg_id,
+                });
+            }
             return;
         }
         let window_end = expected.wrapping_add(WINDOW_MESSAGES - 1);
@@ -789,6 +793,21 @@ impl Mux {
                 msg_id: fragment.msg_id,
                 reason: DROP_BAD_FRAME,
             });
+            return;
+        }
+        if self
+            .ready
+            .get(&channel)
+            .is_some_and(|m| m.contains_key(&fragment.msg_id))
+        {
+            // Already completely reassembled and waiting for an earlier gap:
+            // ignore duplicate fragments and re-ACK cumulatively once on LAST.
+            if fragment.flags & FRAG_LAST != 0 {
+                self.queue_link(LinkFrame::Ack {
+                    channel,
+                    msg_id: expected.wrapping_sub(1),
+                });
+            }
             return;
         }
 
@@ -819,11 +838,10 @@ impl Mux {
         let payload = {
             let (_, reassembly) = &mut entries[slot];
             if reassembly.parts.contains_key(&fragment.frag_idx) {
-                self.queue_link(LinkFrame::Drop {
-                    channel,
-                    msg_id: fragment.msg_id,
-                    reason: DROP_BAD_FRAME,
-                });
+                // Whole-message retransmission legitimately resends fragments
+                // already buffered in this reassembly slot; silently discard
+                // instead of emitting DROP frames that crowd out ACK/WINDOW on
+                // the nRF52's 16-packet TX ring.
                 return;
             }
             reassembly.total += fragment.payload.len();
@@ -1172,5 +1190,62 @@ mod tests {
         assert_eq!(s.scopes, 0);
         assert!(s.challenge.is_none());
         assert!(!s.hello_received);
+    }
+
+    #[test]
+    fn retransmit_duplicates_do_not_spam_drops_or_acks() {
+        let mut mux = Mux::new();
+        mux.set_mtu(247);
+
+        // Message 0 loses its last fragment (frag 1); message 1 arrives in full.
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 0).unwrap().is_empty());
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 0).unwrap().is_empty());
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 0).unwrap().is_empty());
+        let _ = mux.take_outbound();
+
+        // Retransmitting already-buffered frag 0 of msg 0 must not emit DROP.
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 500).unwrap().is_empty());
+        let out = links(&mux.take_outbound());
+        assert!(
+            !out.iter().any(|f| matches!(f, LinkFrame::Drop { .. })),
+            "duplicate in-flight fragment must not emit DROP, got {out:?}"
+        );
+
+        // Retransmitting already-ready msg 1 must not re-reassemble or emit ACK on non-LAST.
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 500).unwrap().is_empty());
+        assert!(
+            !links(&mux.take_outbound()).iter().any(|f| matches!(f, LinkFrame::Ack { .. })),
+            "non-LAST duplicate of ready message should not spam ACK"
+        );
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 500).unwrap().is_empty());
+        let ready_acks: Vec<LinkFrame> = links(&mux.take_outbound())
+            .into_iter()
+            .filter(|f| matches!(f, LinkFrame::Ack { .. }))
+            .collect();
+        assert_eq!(ready_acks.len(), 1);
+
+        // Delivering missing frag 1 of msg 0 drains both msg 0 and msg 1 in order.
+        let ev = mux.ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 500).unwrap();
+        assert_eq!(
+            messages(&ev),
+            vec![
+                (CH_OTA, b"part0-part1".to_vec()),
+                (CH_OTA, b"next0-next1".to_vec()),
+            ]
+        );
+        let _ = mux.take_outbound();
+
+        // Retransmitting already-delivered 2-frag msg 0 emits ACK only once (on LAST).
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 600).unwrap().is_empty());
+        assert!(
+            !links(&mux.take_outbound()).iter().any(|f| matches!(f, LinkFrame::Ack { .. })),
+            "non-LAST duplicate of delivered message should not emit ACK"
+        );
+        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 600).unwrap().is_empty());
+        let dup_acks: Vec<LinkFrame> = links(&mux.take_outbound())
+            .into_iter()
+            .filter(|f| matches!(f, LinkFrame::Ack { .. }))
+            .collect();
+        assert_eq!(dup_acks, vec![LinkFrame::Ack { channel: CH_OTA, msg_id: 0 }]);
     }
 }

@@ -2748,7 +2748,12 @@ impl Service {
                 // SEC_CHANGED.
                 self.sec = (0, 1, 0);
             }
-            LINK_EV_DISCONNECTED => self.end_tunnel_session(bus, link),
+            LINK_EV_DISCONNECTED => {
+                if self.session.hello_received || self.ota_tunnel.busy() {
+                    log::info!("tunnel peer disconnected");
+                }
+                self.end_tunnel_session(bus, link);
+            }
             LINK_EV_TX_READY => {
                 if !self.tunnel_ready {
                     log::warn!("TX_READY before LINK_CAP_TUNNEL; the tunnel stays off");
@@ -2763,6 +2768,9 @@ impl Service {
             }
             LINK_EV_TX_DISABLED => {
                 if rest.first().is_none_or(|&path| path == self.session.path) {
+                    if self.session.hello_received || self.ota_tunnel.busy() {
+                        log::info!("tunnel TX notifications disabled by peer");
+                    }
                     self.end_tunnel_session(bus, link);
                 }
             }
@@ -2779,7 +2787,11 @@ impl Service {
                 }
             }
             LINK_EV_DROP => {
-                log::debug!("nRF dropped a tunnel frame: {:?}", rest);
+                if rest.get(4) == Some(&DROP_TX_FULL) {
+                    log::warn!("nRF dropped a tunnel frame (TX_FULL): {:?}", rest);
+                } else {
+                    log::debug!("nRF dropped a tunnel frame: {:?}", rest);
+                }
             }
             other => log::warn!("unknown 0xB8 event {other:#04x}"),
         }
