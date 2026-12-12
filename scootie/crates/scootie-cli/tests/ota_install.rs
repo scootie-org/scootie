@@ -159,7 +159,8 @@ fn file_url_is_accepted_as_a_local_path() {
     );
 }
 
-/// An `http(s)://` `.swu` URL keeps the existing online path.
+/// An `http(s)://` `.swu` URL keeps the existing online path and infers the
+/// component from the asset filename when `--component` is omitted.
 #[test]
 fn http_swu_url_is_accepted() {
     let mut rig = Rig::new();
@@ -174,6 +175,31 @@ fn http_swu_url_is_accepted() {
     assert_eq!(
         rig.queued("scooter:update:mdb"),
         vec!["ota-install:https://cdn.example/scootie-mdb-v6.swu".to_string()]
+    );
+
+    let out = rig.cli(&[
+        "ota",
+        "install",
+        "https://cdn.example/scootie-dbc-v6.swu",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("dbc"), "{}", stdout(&out));
+    assert_eq!(
+        rig.queued("scooter:update:dbc"),
+        vec!["ota-install:https://cdn.example/scootie-dbc-v6.swu".to_string()]
+    );
+    assert!(rig.queued("scooter:update:mdb").is_empty());
+
+    rejected(
+        &mut rig,
+        &[
+            "ota",
+            "install",
+            "https://cdn.example/scootie-dbc-v6.swu",
+            "--component",
+            "mdb",
+        ],
+        "board mismatch",
     );
 }
 

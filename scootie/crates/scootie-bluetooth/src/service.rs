@@ -1333,6 +1333,9 @@ impl Service {
             log::info!("link upshift: re-pushing cached state");
             self.seen.clear();
             let _ = self.forward_watched(bus, link);
+            if self.tunnel_ready && self.sec == (0, 0, 0) {
+                let _ = self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_SYNC, 1);
+            }
         }
     }
 
@@ -3061,7 +3064,9 @@ impl Service {
         let challenge = if self.session.path == PATH_OWNER {
             let (sm, lv, bonded) = self.sec;
             if !(sm == 1 && lv >= 3 && bonded == 1) {
-                log::warn!("owner HELLO without an authenticated bond: denied");
+                log::warn!(
+                    "owner HELLO without an authenticated bond (sm={sm} lv={lv} bonded={bonded}): denied"
+                );
                 return Err(E_DENIED);
             }
             self.session.role = mux::Role::Owner;

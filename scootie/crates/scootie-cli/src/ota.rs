@@ -116,14 +116,25 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let Some(source) = source else {
         return Err(USAGE.to_string());
     };
-    let component = component.unwrap_or_else(|| "mdb".to_string());
-    if !matches!(component.as_str(), "mdb" | "dbc") {
-        return Err(format!("{USAGE}\n--component must be mdb or dbc"));
-    }
     let (raw, checksum) = split_digest(&source);
     if let Some(checksum) = &checksum {
         check_digest_shape(checksum)?;
     }
+    let identity_from_source = asset_identity(&raw);
+    let identity_from_swu = swu.as_deref().and_then(asset_identity);
+    let component = match component {
+        Some(explicit) => {
+            if !matches!(explicit.as_str(), "mdb" | "dbc") {
+                return Err(format!("{USAGE}\n--component must be mdb or dbc"));
+            }
+            explicit
+        }
+        None => identity_from_source
+            .as_ref()
+            .or(identity_from_swu.as_ref())
+            .map(|(board, _)| board.clone())
+            .unwrap_or_else(|| "mdb".to_string()),
+    };
 
     // An http(s) source is the existing online path, which installs a `.swu`.
     if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -135,6 +146,13 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 "unsupported file type: {raw} (a remote source must be a .swu; \
                  a .zck is served from a local file)"
             ));
+        }
+        if let Some((board, _)) = &identity_from_source {
+            if board != &component {
+                return Err(format!(
+                    "board mismatch: {raw} is a {board} asset, --component is {component}"
+                ));
+            }
         }
         return Ok(Request {
             queue: format!("scooter:update:{component}"),
