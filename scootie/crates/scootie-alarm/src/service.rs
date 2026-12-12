@@ -22,7 +22,9 @@ use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::{Client, Inbound, Notification};
+#[cfg(test)]
+use scootie_bus::client::Client;
+use scootie_bus::client::{Inbound, Notification};
 
 use crate::bus::*;
 use crate::fsm::*;
@@ -126,7 +128,7 @@ pub struct Service {
     /// until preparation succeeds or is cancelled.
     suspend_hold_until: Option<u64>,
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     journal: Vec<String>,
 }
 
@@ -166,7 +168,7 @@ impl Service {
             blink_at: None,
             inhibitor_held: false,
             suspend_hold_until: None,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             journal: Vec::new(),
         }
     }
@@ -174,33 +176,33 @@ impl Service {
     // ---------------------------------------------------------------- accessors
 
     /// The FSM state (`init` before `start`).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn state(&self) -> State {
         self.state
     }
 
     /// The `alarm.status` string currently published.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn status(&self) -> &'static str {
         self.state.status()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn flags(&self) -> &Flags {
         &self.flags
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn alarm_active(&self) -> bool {
         self.alarm_active
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn inhibitor_held(&self) -> bool {
         self.inhibitor_held
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn journal(&self) -> &[String] {
         &self.journal
     }
@@ -220,25 +222,35 @@ impl Service {
     fn note(&mut self, what: impl Into<String>) {
         let what = what.into();
         if let Some(kind) = what.strip_prefix("bus:motion:interrupt=") {
-            let kind = match kind { "edge" => "edge", "wake-hibernation" => "wake-hibernation", _ => "unknown" };
+            let kind = match kind {
+                "edge" => "edge",
+                "wake-hibernation" => "wake-hibernation",
+                _ => "unknown",
+            };
             log::info!("alarm motion input kind={kind}");
         } else if what.starts_with("command:") {
             log::info!("alarm command received");
         } else if what.starts_with("invalid alarm command") || what.contains("malformed=") {
             log::warn!("invalid alarm input rejected");
         } else if what.contains("failed:") || what.contains("failed at stop:") {
-            log::warn!("alarm operation failed: {}", what.split(":").next().unwrap_or("unknown"));
-        } else if what.starts_with("timer:") || what.starts_with("settings:")
-            || what.starts_with("status:") || what.contains("baseline=")
+            log::warn!(
+                "alarm operation failed: {}",
+                what.split(":").next().unwrap_or("unknown")
+            );
+        } else if what.starts_with("timer:")
+            || what.starts_with("settings:")
+            || what.starts_with("status:")
+            || what.contains("baseline=")
             || what == "rpc:motion.prepare-hibernation"
-            || what == "inhibit:held (motion wake profile unverified)" {
+            || what == "inhibit:held (motion wake profile unverified)"
+        {
             log::debug!("{what}");
         } else if what.contains("unauthorized") {
             log::warn!("{what}");
         } else {
             log::info!("{what}");
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         {
             const MAX: usize = 256;
             if self.journal.len() == MAX {
@@ -256,7 +268,12 @@ impl Service {
     /// `now_ms` is the service clock; `wall_now_ms` is the delta-free reference
     /// the wake-cause freshness window is measured against (the stamp is
     /// written by motion-service in wall time).
-    pub fn start(&mut self, bus: &mut Client, now_ms: u64, wall_now_ms: u64) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        bus: &mut dyn Bus,
+        now_ms: u64,
+        wall_now_ms: u64,
+    ) -> Result<(), String> {
         self.now = now_ms;
         clear_stale_inhibitors(bus);
 
@@ -276,7 +293,7 @@ impl Service {
     /// Subscribe to the topics the alarm consumes. On the harness's single SUT
     /// connection this is called right after [`Service::start`]; the shipped
     /// binary calls it on the connection its reader thread owns.
-    pub fn subscribe(&mut self, bus: &mut Client) -> Result<(), String> {
+    pub fn subscribe(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
         bus.topic_subscribe(T_INTERRUPT, 0)?;
         bus.topic_subscribe(T_VEHICLE, 0)?;
         Ok(())
@@ -285,8 +302,8 @@ impl Service {
     /// One blocking bus read, dispatched to handle a published topic entry.
     /// Uses `next_notification` so an entry already buffered by an in-flight
     /// request is not missed.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn read_once(&mut self, bus: &mut Client) -> Result<(), String> {
+    #[cfg(test)]
+    pub fn read_once(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
         let n = bus.next_notification()?;
         self.handle_notification(bus, n);
         Ok(())
@@ -294,13 +311,13 @@ impl Service {
 
     /// Dispatch one inbound bus message. Notifications on a subscribed topic
     /// become FSM events; anything else is not this service's traffic.
-    pub fn handle_inbound(&mut self, bus: &mut Client, inbound: Inbound) {
+    pub fn handle_inbound(&mut self, bus: &mut dyn Bus, inbound: Inbound) {
         if let Inbound::Notification(n) = inbound {
             self.handle_notification(bus, n);
         }
     }
 
-    fn handle_notification(&mut self, bus: &mut Client, n: Notification) {
+    fn handle_notification(&mut self, bus: &mut dyn Bus, n: Notification) {
         self.drain_events(bus);
         if let Notification::TopicEntry { topic, payload, .. } = n {
             let text = String::from_utf8_lossy(&payload).into_owned();
@@ -312,12 +329,11 @@ impl Service {
                     }
                     None => self.note(format!("bus:motion:interrupt malformed={text}")),
                 },
-                T_VEHICLE
-                    if text == MSG_SEATBOX_OPENED => {
-                        self.note("bus:vehicle seatbox:opened (authorized)");
-                        self.authorized_seatbox_pending = true;
-                        self.send_event(Event::SeatboxOpened, bus);
-                    }
+                T_VEHICLE if text == MSG_SEATBOX_OPENED => {
+                    self.note("bus:vehicle seatbox:opened (authorized)");
+                    self.authorized_seatbox_pending = true;
+                    self.send_event(Event::SeatboxOpened, bus);
+                }
                 _ => {}
             }
         }
@@ -325,7 +341,7 @@ impl Service {
 
     /// The HGET+HDEL of the durable wake cause; `true` when it is fresh enough
     /// to mean "we just woke from hibernation" (≤ 30 s old).
-    fn consume_wake_cause(&mut self, bus: &mut Client, wall_now_ms: u64) -> Result<bool, String> {
+    fn consume_wake_cause(&mut self, bus: &mut dyn Bus, wall_now_ms: u64) -> Result<bool, String> {
         let h = bus.state_get(StateKey::Motion).unwrap_or_default();
         let Some(raw) = hash_text(&h, F_WAKE_CAUSE) else {
             return Ok(false);
@@ -343,7 +359,7 @@ impl Service {
 
     /// The hash-watcher diff: read every watched hash and dispatch the fields
     /// that changed since the last pass.
-    fn read_watched(&mut self, bus: &mut Client) {
+    fn read_watched(&mut self, bus: &mut dyn Bus) {
         // `vehicle` first: the settings handler relies on current vehicle state
         // before applying an enable.
         let Ok(veh) = bus.state_get(StateKey::Vehicle) else {
@@ -403,7 +419,7 @@ impl Service {
         }
     }
 
-    fn on_settings(&mut self, set: &Hash, vehicle_state: &Option<String>, bus: &mut Client) {
+    fn on_settings(&mut self, set: &Hash, vehicle_state: &Option<String>, bus: &mut dyn Bus) {
         for key in [
             S_ENABLED,
             S_HONK,
@@ -477,7 +493,7 @@ impl Service {
         }
     }
 
-    fn on_seatbox_lock(&mut self, lock_state: &str, bus: &mut Client) {
+    fn on_seatbox_lock(&mut self, lock_state: &str, bus: &mut dyn Bus) {
         match lock_state {
             "closed" => {
                 self.authorized_seatbox_pending = false;
@@ -510,7 +526,7 @@ impl Service {
     }
 
     /// Only a post-baseline locked→unlocked transition is tampering.
-    fn on_handlebar_lock(&mut self, prev: Option<&str>, lock_state: &str, bus: &mut Client) {
+    fn on_handlebar_lock(&mut self, prev: Option<&str>, lock_state: &str, bus: &mut dyn Bus) {
         if prev.is_none() {
             self.note(format!("handlebar:lock-sensor baseline={lock_state}"));
             return;
@@ -558,21 +574,16 @@ impl Service {
     // ------------------------------------------------------------ commands
 
     /// Drain the `scooter:alarm` command queue non-blockingly.
-    fn drain_commands(&mut self, bus: &mut Client) {
+    fn drain_commands(&mut self, bus: &mut dyn Bus) {
         const NONBLOCKING_MS: u64 = 1;
-        loop {
-            match bus.queue_receive(Q_ALARM, NONBLOCKING_MS) {
-                Ok(Some(payload)) => {
-                    let text = String::from_utf8_lossy(&payload).into_owned();
-                    self.note(format!("command:{text}"));
-                    self.handle_command(&text, bus);
-                }
-                _ => break,
-            }
+        while let Ok(Some(payload)) = bus.queue_receive(Q_ALARM, NONBLOCKING_MS) {
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            self.note(format!("command:{text}"));
+            self.handle_command(&text, bus);
         }
     }
 
-    fn handle_command(&mut self, cmd: &str, bus: &mut Client) {
+    fn handle_command(&mut self, cmd: &str, bus: &mut dyn Bus) {
         match cmd {
             "stop" => {
                 self.alarm_stop(bus);
@@ -608,7 +619,7 @@ impl Service {
     // ------------------------------------------------------------ driver loop
 
     /// One non-blocking pass: watched-hash diff, command queue, event queue.
-    pub fn pump(&mut self, bus: &mut Client) {
+    pub fn pump(&mut self, bus: &mut dyn Bus) {
         self.read_watched(bus);
         self.drain_commands(bus);
         self.drain_events(bus);
@@ -616,7 +627,7 @@ impl Service {
 
     /// Fire every timer due at or before `now`, in deadline order, advancing the
     /// service clock to each deadline as it fires.
-    pub fn advance_to(&mut self, now: u64, bus: &mut Client) {
+    pub fn advance_to(&mut self, now: u64, bus: &mut dyn Bus) {
         loop {
             self.drain_events(bus);
             // Retry wake preparation before later FSM deadlines.
@@ -633,7 +644,7 @@ impl Service {
         self.drain_events(bus);
     }
 
-    fn fire_due(&mut self, d: u64, bus: &mut Client) {
+    fn fire_due(&mut self, d: u64, bus: &mut dyn Bus) {
         let due = self.timers.due(d);
         for (_, t) in due {
             self.timers.stop(t);
@@ -651,12 +662,12 @@ impl Service {
         }
     }
 
-    fn send_event(&mut self, ev: Event, bus: &mut Client) {
+    fn send_event(&mut self, ev: Event, bus: &mut dyn Bus) {
         self.events.push(ev);
         self.drain_events(bus);
     }
 
-    fn drain_events(&mut self, bus: &mut Client) {
+    fn drain_events(&mut self, bus: &mut dyn Bus) {
         while let Some(ev) = self.events.pop() {
             self.handle_event(ev, bus);
         }
@@ -664,7 +675,7 @@ impl Service {
 
     // ------------------------------------------------------------ the machine
 
-    fn handle_event(&mut self, ev: Event, bus: &mut Client) {
+    fn handle_event(&mut self, ev: Event, bus: &mut dyn Bus) {
         // Track the raw vehicle state so a transient non-stand-by state can be
         // told from the rider actually using the scooter.
         if let Event::VehicleStateChanged { state } = &ev {
@@ -747,13 +758,14 @@ impl Service {
         if let Event::HibernationImminent { imminent } = &ev {
             let changed = self.flags.hibernation_imminent != *imminent;
             self.flags.hibernation_imminent = *imminent;
-            if !imminent && self.suspend_hold_until.is_some()
+            if !imminent
+                && self.suspend_hold_until.is_some()
                 && bus
                     .set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE)
                     .is_ok()
-                {
-                    self.suspend_hold_until = None;
-                }
+            {
+                self.suspend_hold_until = None;
+            }
             if *imminent && self.flags.runtime_disarmed {
                 clear_runtime_disarm(&mut self.flags);
                 self.timers.stop(Timer::RuntimeDisarm);
@@ -859,7 +871,7 @@ impl Service {
         self.publish_status(bus);
     }
 
-    fn enter_state(&mut self, state: State, bus: &mut Client) {
+    fn enter_state(&mut self, state: State, bus: &mut dyn Bus) {
         if state.holds_inhibitor() {
             if !self.inhibitor_held {
                 self.inhibit_acquire(state.as_str(), bus);
@@ -931,7 +943,7 @@ impl Service {
         }
     }
 
-    fn exit_state(&mut self, state: State, bus: &mut Client) {
+    fn exit_state(&mut self, state: State, bus: &mut dyn Bus) {
         match state {
             State::Disarmed => self.timers.stop(Timer::PostAlarmCooldown),
             State::DelayArmed => self.timers.stop(Timer::DelayArmed),
@@ -957,7 +969,7 @@ impl Service {
     /// `triggerLevel1Cue`: start the hair-trigger short alarm (which already
     /// engages hazards), or blink hazards when hair-trigger is inactive or
     /// suppressed on a hibernation-wake edge.
-    fn trigger_level1_cue(&mut self, bus: &mut Client) {
+    fn trigger_level1_cue(&mut self, bus: &mut dyn Bus) {
         if self.flags.wake_from_hibernation {
             self.blink_hazards(bus);
             self.note("hair trigger skipped on hibernation-wake edge");
@@ -969,7 +981,7 @@ impl Service {
     }
 
     /// The synchronous suspend-gating handshake.
-    fn confirm_hibernation_profile(&mut self, bus: &mut Client) {
+    fn confirm_hibernation_profile(&mut self, bus: &mut dyn Bus) {
         // The chip may take longer than PM's final ACK margin. Establish the
         // hold before waiting for the RPC, not just after a failed response.
         self.hold_unverified_profile(bus);
@@ -1003,14 +1015,14 @@ impl Service {
         }
     }
 
-    fn request_hibernate(&mut self, bus: &mut Client) {
+    fn request_hibernate(&mut self, bus: &mut dyn Bus) {
         let _ = bus.queue_send(Q_POWER, b"hibernate-manual");
         self.note("queue:scooter:power=hibernate-manual");
     }
 
     // -------------------------------------------------------------- publishing
 
-    fn publish_status(&mut self, bus: &mut Client) {
+    fn publish_status(&mut self, bus: &mut dyn Bus) {
         let status = self.state.status();
         let _ = bus.state_push(
             StateKey::Alarm,
@@ -1019,7 +1031,7 @@ impl Service {
         self.note(format!("status:{status}"));
     }
 
-    fn publish_trigger(&mut self, source: &str, bus: &mut Client) {
+    fn publish_trigger(&mut self, source: &str, bus: &mut dyn Bus) {
         let _ = bus.state_push(
             StateKey::Alarm,
             &[
@@ -1032,7 +1044,7 @@ impl Service {
 
     // -------------------------------------------------------------- inhibitor
 
-    fn inhibit_acquire(&mut self, reason: &str, bus: &mut Client) {
+    fn inhibit_acquire(&mut self, reason: &str, bus: &mut dyn Bus) {
         match bus.set_add(SET_POWER_INHIBITS, INHIBIT_ALARM) {
             Ok(_) => {
                 self.inhibitor_held = true;
@@ -1042,7 +1054,7 @@ impl Service {
         }
     }
 
-    fn inhibit_release(&mut self, bus: &mut Client) {
+    fn inhibit_release(&mut self, bus: &mut dyn Bus) {
         if !self.inhibitor_held {
             return;
         }
@@ -1056,7 +1068,7 @@ impl Service {
     }
 
     /// Hold until the chip actually confirms preparation, and retry later.
-    fn hold_unverified_profile(&mut self, bus: &mut Client) {
+    fn hold_unverified_profile(&mut self, bus: &mut dyn Bus) {
         self.suspend_hold_until = Some(self.now + PREPARE_HIBERNATION_RETRY_MS);
         if let Err(e) = bus.set_add(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE) {
             self.note(format!("inhibit acquire failed: {e}"));
@@ -1064,7 +1076,7 @@ impl Service {
         self.note("inhibit:held (motion wake profile unverified)");
     }
 
-    fn retry_unverified_profile(&mut self, bus: &mut Client) {
+    fn retry_unverified_profile(&mut self, bus: &mut dyn Bus) {
         if hold_expired(self.suspend_hold_until, self.now) {
             if !self.flags.hibernation_imminent || !self.flags.alarm_enabled {
                 if bus
@@ -1083,7 +1095,7 @@ impl Service {
 
     // -------------------------------------------------------------- the cues
 
-    fn set_horn_enabled(&mut self, enabled: bool, bus: &mut Client) {
+    fn set_horn_enabled(&mut self, enabled: bool, bus: &mut dyn Bus) {
         self.horn_enabled = enabled;
         if !enabled {
             // Silence an energized horn immediately; its pattern stops issuing offs.
@@ -1091,7 +1103,7 @@ impl Service {
         }
     }
 
-    fn alarm_start(&mut self, duration_ms: u64, bus: &mut Client) {
+    fn alarm_start(&mut self, duration_ms: u64, bus: &mut dyn Bus) {
         if self.alarm_active {
             self.alarm_stop(bus);
         }
@@ -1111,7 +1123,7 @@ impl Service {
         self.note(format!("alarm:start {duration_ms}ms ({cycles} cycles)"));
     }
 
-    fn alarm_stop(&mut self, bus: &mut Client) {
+    fn alarm_stop(&mut self, bus: &mut dyn Bus) {
         self.cancel_blink();
         if !self.alarm_active {
             return;
@@ -1131,7 +1143,7 @@ impl Service {
     /// Graceful stop on SIGTERM: silence the horn, stop the hazard cue, retract
     /// `alarm-active`, and release both inhibitor members. A stopped alarm must
     /// not leave the horn energized or the vehicle held awake.
-    pub fn stop(&mut self, bus: &mut Client) {
+    pub fn stop(&mut self, bus: &mut dyn Bus) {
         self.note("service:stop");
         // The horn and hazard cues are queues the vehicle drains; a stopped
         // alarm is the last writer, so send the explicit off even when no
@@ -1160,7 +1172,7 @@ impl Service {
         }
     }
 
-    fn horn_tick(&mut self, bus: &mut Client) {
+    fn horn_tick(&mut self, bus: &mut dyn Bus) {
         if self.horn_enabled {
             let v: &[u8] = if self.horn_on_phase { b"off" } else { b"on" };
             let _ = bus.queue_send(Q_HORN, v);
@@ -1175,7 +1187,7 @@ impl Service {
     }
 
     /// Asynchronous, latest-wins; never overlays an active alarm's hazards.
-    fn blink_hazards(&mut self, bus: &mut Client) {
+    fn blink_hazards(&mut self, bus: &mut dyn Bus) {
         if self.alarm_active {
             self.note("blink hazards skipped: alarm already active");
             return;
@@ -1188,7 +1200,7 @@ impl Service {
         }
     }
 
-    fn blink_step(&mut self, bus: &mut Client) {
+    fn blink_step(&mut self, bus: &mut dyn Bus) {
         if self.blink_next >= BLINK_STEPS.len() {
             return;
         }
@@ -1246,7 +1258,7 @@ fn inhibitor_who(member: &str) -> &str {
 /// Remove crash-orphaned alarm inhibitors (`scootie-alarm`,
 /// `scootie-alarm-motion`, and any `:block`/`:delay`/`:suspend-only`
 /// variants) on startup before the FSM acquires any new holds.
-fn clear_stale_inhibitors(bus: &mut Client) {
+fn clear_stale_inhibitors(bus: &mut dyn Bus) {
     match bus.set_all(SET_POWER_INHIBITS) {
         Ok(members) => {
             for member in &members {

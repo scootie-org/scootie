@@ -6,7 +6,7 @@ LIC_FILES_CHKSUM = "file://${S}/LICENSE;md5=1e9df9ce515a549de0523956ebef8304"
 
 # Pinned pc-nrfutil 6.4.0 fork providing the `nordicsemi` package used by
 # `scootie-bluetooth` (`python3 -m nordicsemi dfu serial`).
-SRC_URI = "git://github.com/librescoot/pc-nrfutil;protocol=https;branch=master"
+SRC_URI = "git://github.com/scootie-org/pc-nrfutil;protocol=https;branch=master"
 SRCREV = "8646ab62313b7e8127d6fd6151016f22f8ecdc10"
 # The BLE backend is not shipped (the nRF is flashed over serial). Four modules
 # import NordicSemiException at import time; the patch routes them through one

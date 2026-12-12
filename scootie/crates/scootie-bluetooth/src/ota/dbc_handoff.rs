@@ -100,9 +100,7 @@ impl Handoff {
     }
 
     /// Build the handoff's transports with an injected implementation.
-    pub fn with_transport(
-        make: Box<dyn Fn() -> Box<dyn Transport + Send> + Send>,
-    ) -> Handoff {
+    pub fn with_transport(make: Box<dyn Fn() -> Box<dyn Transport + Send> + Send>) -> Handoff {
         Handoff {
             worker: None,
             next_heartbeat_ms: 0,
@@ -216,6 +214,7 @@ impl Handoff {
 /// `start-dbc` claims the lock and doubles as its heartbeat.
 fn claim(bus: &mut Client) -> Result<(), String> {
     bus.queue_send(LOCK_QUEUE, b"start-dbc")
+        .map_err(|e| e.to_string())
 }
 
 /// Release the lock and surface the failure through the `ota` hash the install
@@ -305,7 +304,12 @@ fn socket(host: &str, port: u16) -> SocketAddr {
 /// Runs the transfer's external commands; injectable so argv and stdin wiring
 /// are host-testable without a DBC.
 pub trait CommandRunner {
-    fn run(&mut self, program: &str, args: &[String], stdin_file: Option<&Path>) -> Result<(), String>;
+    fn run(
+        &mut self,
+        program: &str,
+        args: &[String],
+        stdin_file: Option<&Path>,
+    ) -> Result<(), String>;
 }
 
 pub struct SystemRunner;
@@ -327,8 +331,8 @@ impl CommandRunner for SystemRunner {
         }
         match stdin_file {
             Some(path) => {
-                let file = File::open(path)
-                    .map_err(|e| format!("opening {}: {e}", path.display()))?;
+                let file =
+                    File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
                 cmd.stdin(Stdio::from(file));
             }
             None => {

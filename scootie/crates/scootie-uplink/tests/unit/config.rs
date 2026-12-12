@@ -12,7 +12,7 @@ scooter:
   identifier: "VEHICLE-1"
   token: 'secret#with-hash'
   name: ignored
-redis_url: localhost:6379
+ignored_top_level: value
 "#;
     assert_eq!(
         parse(text),

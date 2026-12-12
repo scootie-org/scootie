@@ -49,7 +49,7 @@ pub use service::Service;
 
 use crate::config::{Role, ServiceConfig};
 use crate::device::{NfcDevice, NfcError, Tag};
-use crate::reader::boottime_ms;
+use scootie_bus::sys::{boottime_ms, install_shutdown_handlers};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -189,10 +189,6 @@ fn usage_error(msg: &str) -> ! {
 /// Set from the signal handler; the main loop performs the stop.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
 /// What the command line asked for.
 enum Command {
     Run(RunOptions),
@@ -291,20 +287,6 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     0
 }
 
-/// Connect one client and subscribe to every watched field. The mirror thread
-/// retries this until the broker accepts the session.
-fn subscribe_inputs(
-    mirror: &crate::mirror::BusMirror,
-    socket: &str,
-) -> Result<scootie_bus::client::Client, String> {
-    let mut bus = scootie_bus::client::Client::connect(std::path::Path::new(socket))
-        .map_err(|error| format!("cannot connect to {socket}: {error}"))?;
-    mirror
-        .subscribe(&mut bus)
-        .map_err(|error| format!("cannot subscribe: {error}"))?;
-    Ok(bus)
-}
-
 fn run(opts: RunOptions) {
     if opts.debug {
         log::set_max_level(log::LevelFilter::Debug);
@@ -317,34 +299,15 @@ fn run(opts: RunOptions) {
     for reader in &readers {
         admission
             .lock()
-            .unwrap()
             .configure(reader.index, reader.role == Role::Active);
     }
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    if !install_shutdown_handlers(&SHUTDOWN) {
+        log::warn!("could not install SIGTERM/SIGINT handlers");
     }
     let origin = boottime_ms();
     // One subscription connection feeds both workers, avoiding periodic polling
     // on an idle scooter.
-    let mirror = crate::mirror::BusMirror::new();
-    {
-        let mirror = mirror.clone();
-        let socket = opts.socket.clone();
-        std::thread::Builder::new()
-            .name("battery-inputs".into())
-            .spawn(move || {
-                while !SHUTDOWN.load(Ordering::SeqCst) {
-                    match subscribe_inputs(&mirror, &socket) {
-                        // `run` only returns once the socket is unusable.
-                        Ok(bus) => mirror.run(bus),
-                        Err(error) => log::error!("battery inputs: {error}"),
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            })
-            .expect("spawn battery input subscriber");
-    }
+    let mirror = crate::mirror::BusMirror::start(&opts.socket, Arc::new(AtomicBool::new(false)));
     let mut workers = Vec::new();
     let mut next_wake: Vec<Arc<AtomicU64>> = Vec::new();
     for mut reader in readers {
@@ -439,6 +402,7 @@ fn run(opts: RunOptions) {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+    mirror.stop();
     for worker in workers {
         // A worker panic is a process failure, never a silently dead battery.
         if worker.join().is_err() {

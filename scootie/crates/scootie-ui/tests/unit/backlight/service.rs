@@ -103,7 +103,10 @@ fn manual_high_selects_10240_without_sampling() {
     svc.tick(&mut bus);
     assert_eq!(svc.mode(), "high");
     assert_eq!(svc.manager().output(), 10240);
-    assert_eq!(bus.get_field(StateKey::Dashboard, F_BACKLIGHT), Some("10240"));
+    assert_eq!(
+        bus.get_field(StateKey::Dashboard, F_BACKLIGHT),
+        Some("10240")
+    );
     // No sensor, so no lux publication.
     assert!(bus.writes(StateKey::Dashboard, F_BRIGHTNESS).is_empty());
 }
@@ -116,7 +119,10 @@ fn manual_high_ignores_an_unreadable_sensor() {
     let mut svc = service(Some(missing));
     svc.tick(&mut bus);
     assert_eq!(svc.manager().output(), 10240);
-    assert_eq!(bus.get_field(StateKey::Dashboard, F_BACKLIGHT), Some("10240"));
+    assert_eq!(
+        bus.get_field(StateKey::Dashboard, F_BACKLIGHT),
+        Some("10240")
+    );
     assert!(
         bus.writes(StateKey::Dashboard, F_BRIGHTNESS).is_empty(),
         "a failed sensor read publishes no lux"
@@ -130,7 +136,10 @@ fn auto_reads_dashboard_brightness_when_no_sensor_is_configured() {
     let mut svc = service(None);
     svc.tick(&mut bus);
     assert_eq!(svc.manager().output(), 2200);
-    assert_eq!(bus.get_field(StateKey::Dashboard, F_BACKLIGHT), Some("2200"));
+    assert_eq!(
+        bus.get_field(StateKey::Dashboard, F_BACKLIGHT),
+        Some("2200")
+    );
     // The bus source is not re-published.
     assert!(bus.writes(StateKey::Dashboard, F_BRIGHTNESS).is_empty());
 
@@ -182,7 +191,10 @@ fn sensor_lux_is_published_with_two_decimals_at_half_lux_steps() {
         ["123.46"],
         "first reading is always published, rounded to 2 decimals"
     );
-    assert_eq!(bus.get_field(StateKey::Dashboard, F_BACKLIGHT), Some("10240"));
+    assert_eq!(
+        bus.get_field(StateKey::Dashboard, F_BACKLIGHT),
+        Some("10240")
+    );
 
     std::fs::write(&path, "123.9").unwrap();
     svc.refresh_sensor_now().unwrap();
@@ -252,7 +264,11 @@ fn a_cache_miss_falls_back_to_the_bus_source() {
     let mut bus = FakeBus::default();
     bus.put(StateKey::Dashboard, F_BRIGHTNESS, "2.0");
     svc.tick(&mut bus);
-    assert_eq!(svc.manager().output(), 2900, "the bus value drives the curve");
+    assert_eq!(
+        svc.manager().output(),
+        2900,
+        "the bus value drives the curve"
+    );
     assert!(bus.writes(StateKey::Dashboard, F_BRIGHTNESS).is_empty());
 }
 
@@ -263,7 +279,7 @@ fn a_stale_sample_falls_back_to_the_bus() {
     let path = temp_sensor("stale", "80");
     let mut svc = service(Some(path.clone()));
     svc.refresh_sensor_now().unwrap();
-    *svc.sample.lock().unwrap() = Some(Sample {
+    *svc.sample.lock() = Some(Sample {
         lux: 80.0,
         at: Instant::now() - SENSOR_STALE_AFTER - Duration::from_millis(1),
     });
@@ -303,7 +319,7 @@ fn the_sampler_thread_fills_the_cache() {
     svc.start_sensor_sampler();
     let mut sampled = None;
     for _ in 0..100 {
-        if let Some(sample) = *svc.sample.lock().unwrap() {
+        if let Some(sample) = *svc.sample.lock() {
             sampled = Some(sample.lux);
             break;
         }

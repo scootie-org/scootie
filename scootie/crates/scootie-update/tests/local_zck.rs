@@ -127,7 +127,7 @@ fn fixture(chunks: &[&[u8]]) -> Fixture {
     for (number, chunk) in chunks.iter().enumerate() {
         index.extend_from_slice(&[number as u8; 32]); // chunk digest
         index.extend_from_slice(&[0xa0u8.wrapping_add(number as u8); 32]); // uncompressed
-        // The first chunk of a dictionary-less .zck is the empty dictionary.
+                                                                           // The first chunk of a dictionary-less .zck is the empty dictionary.
         let len = if number == 0 { 0 } else { chunk.len() as u64 };
         ci(len, &mut index); // compressed length
         ci(len, &mut index); // uncompressed length
@@ -143,9 +143,9 @@ fn fixture(chunks: &[&[u8]]) -> Fixture {
     let mut header = Vec::new();
     header.extend_from_slice(b"\0ZCK1");
     ci(1, &mut header); // overall checksum: sha256
-    // The field excludes the header checksum that follows it, exactly as
-    // `tools/release-publish.py` reads it (cross-checked against real `zck`
-    // output in `tests/real_zck.rs`).
+                        // The field excludes the header checksum that follows it, exactly as
+                        // `tools/release-publish.py` reads it (cross-checked against real `zck`
+                        // output in `tests/real_zck.rs`).
     ci(32 + tail.len() as u64, &mut header); // the header size field
     header.extend_from_slice(&[0u8; 32]); // header checksum
     header.extend_from_slice(&[0u8; 32]); // data checksum
@@ -284,7 +284,10 @@ fn get(addr: SocketAddr, range: (u64, u64)) -> Vec<u8> {
         .position(|w| w == b"\r\n\r\n")
         .expect("response head");
     let head = String::from_utf8_lossy(&response[..split]).to_string();
-    assert!(head.starts_with("HTTP/1.1 206"), "206 expected, got {head:?}");
+    assert!(
+        head.starts_with("HTTP/1.1 206"),
+        "206 expected, got {head:?}"
+    );
     response[split + 4..].to_vec()
 }
 
@@ -459,7 +462,10 @@ fn env_with(primed: Option<&[u8]>) -> Env {
     // is exercised.
     let header_bytes = [0x5Au8; 64];
     let mut swu_bytes = Vec::new();
-    swu_bytes.extend_from_slice(&newc("sw-description", b"software = { version = \"test\" };"));
+    swu_bytes.extend_from_slice(&newc(
+        "sw-description",
+        b"software = { version = \"test\" };",
+    ));
     swu_bytes.extend_from_slice(&newc("slot.ext4", &header_bytes));
     swu_bytes.extend_from_slice(&newc("TRAILER!!!", b""));
     std::fs::write(&swu, &swu_bytes).expect("write swu");
@@ -552,7 +558,11 @@ fn local_zck_with_reuse_estimates_then_reports_the_same_numbers() {
     let total = env.fixture.total;
     let log = lines();
     let (estimate_at, estimate) = find(&log, "transfer estimate").expect("estimate line");
-    assert_eq!(kv(&estimate, "total"), total, "plan body bytes, not the file size");
+    assert_eq!(
+        kv(&estimate, "total"),
+        total,
+        "plan body bytes, not the file size"
+    );
     assert_eq!(kv(&estimate, "reused"), 1024);
     assert_eq!(kv(&estimate, "fetch"), total - 1024);
     assert_eq!(
@@ -584,7 +594,11 @@ fn local_zck_with_reuse_estimates_then_reports_the_same_numbers() {
     // The loopback server, not the file path, was the byte source, and the
     // staged delta SWU was the artifact installed.
     assert_eq!(dev.borrow().source, Some(SourceKind::LocalFile));
-    assert_eq!(dev.borrow().received, total, "all plan bytes, reused ones included");
+    assert_eq!(
+        dev.borrow().received,
+        total,
+        "all plan bytes, reused ones included"
+    );
     assert_eq!(dev.borrow().artifacts, vec![env.swu.display().to_string()]);
     // The slot just written is not running yet: the install must not publish a
     // source index for it. Writing it here made the next install reuse chunks
@@ -594,8 +608,8 @@ fn local_zck_with_reuse_estimates_then_reports_the_same_numbers() {
         !env.dir.join("source.zhr").exists(),
         "a successful install must not leave a source index: the slot is not active yet"
     );
-    // ...and the guard is meaningful: this SWU carries the header the old code
-    // published at install time.
+    // ...and the guard is meaningful: this SWU carries a slot.ext4 header that
+    // must only be published at commit time, not at install time.
     assert!(
         scootie_update::sourceindex::header_from_swu(&env.swu)
             .expect("parse the swu")
@@ -608,10 +622,7 @@ fn local_zck_with_reuse_estimates_then_reports_the_same_numbers() {
     assert_eq!(env.rig.ota("update-method").as_deref(), Some("delta"));
     assert_eq!(env.rig.ota("total"), Some(total.to_string()));
     assert_eq!(env.rig.ota("reused"), Some("1024".to_string()));
-    assert_eq!(
-        env.rig.ota("fetched"),
-        Some((total - 1024).to_string())
-    );
+    assert_eq!(env.rig.ota("fetched"), Some((total - 1024).to_string()));
     assert_eq!(env.rig.ota("status").as_deref(), Some("pending-reboot"));
 }
 
@@ -676,7 +687,11 @@ fn failed_local_zck_install_logs_the_actual_transfer_and_fails() {
     assert_eq!(kv(&estimate, "fetch"), total);
     let (actual_at, actual) = find(&log, "transfer actual").expect("actual line");
     assert!(estimate_at < actual_at, "estimate precedes the actual");
-    assert_eq!(kv(&actual, "fetched"), 1024, "only the first range was served");
+    assert_eq!(
+        kv(&actual, "fetched"),
+        1024,
+        "only the first range was served"
+    );
     assert_eq!(kv(&actual, "reused"), 0);
     assert_eq!(kv(&actual, "total"), total);
     assert_eq!(
@@ -706,7 +721,12 @@ fn a_full_swu_is_never_paired_with_the_sibling_zck() {
         svc.start(&mut *bus, &mut dev);
     }
 
-    run(&mut svc, &env.rig, &mut dev, &format!("ota-install:{}", full.display()));
+    run(
+        &mut svc,
+        &env.rig,
+        &mut dev,
+        &format!("ota-install:{}", full.display()),
+    );
 
     let log = lines();
     assert!(
@@ -714,7 +734,11 @@ fn a_full_swu_is_never_paired_with_the_sibling_zck() {
         "the full path has no delta plan to estimate: {log:?}"
     );
     assert_eq!(env.rig.ota("update-method").as_deref(), Some("full"));
-    assert_eq!(dev.borrow().received, 0, "the range server must not serve anything");
+    assert_eq!(
+        dev.borrow().received,
+        0,
+        "the range server must not serve anything"
+    );
     assert_eq!(dev.borrow().artifacts, vec![full.display().to_string()]);
 }
 
@@ -751,11 +775,7 @@ fn local_zck_rejections_publish_a_reason_and_install_nothing() {
         ),
         (
             "tag mismatch",
-            format!(
-                "ota-install:{}\n{}",
-                no_swu.display(),
-                env.swu.display()
-            ),
+            format!("ota-install:{}\n{}", no_swu.display(), env.swu.display()),
             "tag-mismatch",
         ),
         (
@@ -835,7 +855,10 @@ fn file_url_source_is_the_same_local_install() {
 fn hand_rolled_fixture_agrees_with_the_reference_parser() {
     let env = env();
     let bytes = std::fs::read(&env.zck).expect("read fixture");
-    assert_eq!(bytes.len() as u64, env.fixture.header_len + env.fixture.total);
+    assert_eq!(
+        bytes.len() as u64,
+        env.fixture.header_len + env.fixture.total
+    );
 
     let script = "import importlib.util, json, sys\n\
          spec = importlib.util.spec_from_file_location('rp', sys.argv[1])\n\
@@ -879,8 +902,7 @@ fn hand_rolled_fixture_agrees_with_the_reference_parser() {
     let mut expected = vec![env.fixture.header_len];
     expected.extend(env.fixture.body.iter().map(|&(start, _)| start));
     assert_eq!(
-        starts,
-        expected,
+        starts, expected,
         "chunk starts agree with the publisher's parser"
     );
 }
@@ -1055,7 +1077,11 @@ impl UpdateTransport for IntegrationDev {
                 a.clone(),
                 v.clone(),
             ),
-            None => (scootie_update::device::UpdatePhase::NoUpdate, String::new(), String::new()),
+            None => (
+                scootie_update::device::UpdatePhase::NoUpdate,
+                String::new(),
+                String::new(),
+            ),
         };
         let (committed_artifact, committed_version) = match &m.committed {
             Some((a, v)) => (a.clone(), v.clone()),
@@ -1106,7 +1132,9 @@ fn delta_swu_bytes(header: &[u8]) -> Vec<u8> {
     out
 }
 
-fn spawn_range_http(zck_bytes: Vec<u8>) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+fn spawn_range_http(
+    zck_bytes: Vec<u8>,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
     listener.set_nonblocking(true).expect("nonblocking");
     let addr = listener.local_addr().expect("addr");
@@ -1193,7 +1221,8 @@ fn update_from_file_and_apply_staged_delta_swu_serve_loopback_ranges() {
         let mut bus = env.rig.bus();
         svc.start(&mut *bus, &mut dev);
     }
-    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    env.rig
+        .send(&format!("update-from-file:{}", env.swu.display()));
     {
         let mut bus = env.rig.bus();
         svc.advance_to(1_000, &mut *bus, &mut dev);
@@ -1351,7 +1380,8 @@ fn update_from_file_delta_swu_over_ble_uses_req_and_range_queues() {
         let mut bus = env.rig.bus();
         svc.start(&mut *bus, &mut dev);
     }
-    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    env.rig
+        .send(&format!("update-from-file:{}", env.swu.display()));
     {
         let mut bus = env.rig.bus();
         svc.advance_to(1_000, &mut *bus, &mut dev);
@@ -1461,9 +1491,7 @@ fn ble_delta_with_source_index_skips_header_fetch_estimates_slot_reuse_and_repor
                             let cur = off + pos as u64;
                             let mut frame = Vec::with_capacity(8 + piece);
                             frame.extend_from_slice(&cur.to_le_bytes());
-                            frame.extend_from_slice(
-                                &zck_bytes[cur as usize..cur as usize + piece],
-                            );
+                            frame.extend_from_slice(&zck_bytes[cur as usize..cur as usize + piece]);
                             c.queue_send("scooter:ota:mdb:range", &frame).unwrap();
                             pos += piece;
                         }
@@ -1489,7 +1517,8 @@ fn ble_delta_with_source_index_skips_header_fetch_estimates_slot_reuse_and_repor
         let mut bus = env.rig.bus();
         svc.start(&mut *bus, &mut dev);
     }
-    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    env.rig
+        .send(&format!("update-from-file:{}", env.swu.display()));
     {
         let mut bus = env.rig.bus();
         svc.advance_to(1_000, &mut *bus, &mut dev);
@@ -1655,8 +1684,11 @@ fn pending_source_index_survives_restart_and_startup_clears_orphan_inhibits() {
             bus.set_add(SET_POWER_INHIBITS, &inhibit_member(Component::Mdb, phase))
                 .unwrap();
         }
-        bus.set_add(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "install"))
-            .unwrap();
+        bus.set_add(
+            SET_POWER_INHIBITS,
+            &inhibit_member(Component::Dbc, "install"),
+        )
+        .unwrap();
         bus.set_add(SET_POWER_INHIBITS, "scootie-modem").unwrap();
     }
 
@@ -1681,8 +1713,11 @@ fn pending_source_index_survives_restart_and_startup_clears_orphan_inhibits() {
             );
         }
         assert!(
-            bus.set_has(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "install"))
-                .unwrap(),
+            bus.set_has(
+                SET_POWER_INHIBITS,
+                &inhibit_member(Component::Dbc, "install")
+            )
+            .unwrap(),
             "MDB startup must not clear DBC's install:dbc inhibitor"
         );
         assert!(
@@ -1692,12 +1727,16 @@ fn pending_source_index_survives_restart_and_startup_clears_orphan_inhibits() {
     }
 
     // Install writes `source.zhr.pending` on disk (not `source.zhr`).
-    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    env.rig
+        .send(&format!("update-from-file:{}", env.swu.display()));
     {
         let mut bus = env.rig.bus();
         svc.advance_to(1_000, &mut *bus, &mut dev);
     }
-    assert!(!index_path.exists(), "source.zhr must not be written before commit");
+    assert!(
+        !index_path.exists(),
+        "source.zhr must not be written before commit"
+    );
     let pending = scootie_update::sourceindex::pending_path(&index_path);
     assert_eq!(std::fs::read(&pending).unwrap(), header);
 
@@ -1719,7 +1758,10 @@ fn pending_source_index_survives_restart_and_startup_clears_orphan_inhibits() {
         let mut bus = env.rig.bus();
         svc_reboot.start(&mut *bus, &mut dev_reboot);
     }
-    assert!(!pending.exists(), "source.zhr.pending must be moved on commit");
+    assert!(
+        !pending.exists(),
+        "source.zhr.pending must be moved on commit"
+    );
     assert_eq!(
         std::fs::read(&index_path).unwrap(),
         header,
@@ -1748,7 +1790,8 @@ fn range_failure_early_return_resets_install_active_flag() {
         let mut bus = env.rig.bus();
         svc.start(&mut *bus, &mut dev);
     }
-    env.rig.send(&format!("update-from-file:{}", env.swu.display()));
+    env.rig
+        .send(&format!("update-from-file:{}", env.swu.display()));
     {
         let mut bus = env.rig.bus();
         svc.advance_to(1_000, &mut *bus, &mut dev);

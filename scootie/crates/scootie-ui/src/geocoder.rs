@@ -129,6 +129,17 @@ pub struct Geocoder {
     houses_len: usize,
 }
 
+struct PlaceRecord<'a> {
+    name: &'a str,
+    admin_level: u8,
+    population: u32,
+    address_count: u32,
+    lat_e6: i32,
+    lon_e6: i32,
+    street_start: u32,
+    street_count: u32,
+}
+
 impl Geocoder {
     /// Open and validate a `geocoder.bin` file via read-only `mmap`.
     pub fn open(path: &Path) -> Result<Self, GeocoderError> {
@@ -270,30 +281,22 @@ impl Geocoder {
         (norm, disp, place_idx)
     }
 
-    fn place_record(&self, place_idx: u32) -> Option<(&str, u8, u32, u32, i32, i32, u32, u32)> {
+    fn place_record(&self, place_idx: u32) -> Option<PlaceRecord<'_>> {
         if place_idx >= self.place_count {
             return None;
         }
         let base = self.places_off + place_idx as usize * PLACE_SIZE;
         let d = self.data();
-        let name = self.str_at(u32_le(d, base), u16_le(d, base + 4) as usize);
-        let admin_level = d[base + 6];
-        let population = u32_le(d, base + 8);
-        let address_count = u32_le(d, base + 12);
-        let lat_e6 = i32_le(d, base + 16);
-        let lon_e6 = i32_le(d, base + 20);
-        let street_start = u32_le(d, base + 24);
-        let street_count = u32_le(d, base + 28);
-        Some((
-            name,
-            admin_level,
-            population,
-            address_count,
-            lat_e6,
-            lon_e6,
-            street_start,
-            street_count,
-        ))
+        Some(PlaceRecord {
+            name: self.str_at(u32_le(d, base), u16_le(d, base + 4) as usize),
+            admin_level: d[base + 6],
+            population: u32_le(d, base + 8),
+            address_count: u32_le(d, base + 12),
+            lat_e6: i32_le(d, base + 16),
+            lon_e6: i32_le(d, base + 20),
+            street_start: u32_le(d, base + 24),
+            street_count: u32_le(d, base + 28),
+        })
     }
 
     fn street_norm(&self, idx: usize) -> &str {
@@ -328,7 +331,7 @@ impl Geocoder {
     /// Sorted unique next characters valid after `prefix` for city/place names.
     ///
     /// At the start of a city name (`prefix` empty), only ASCII letters are
-    /// offered so legacy map packs containing numbered OSM district aliases
+    /// offered so map packs containing numbered OSM district aliases
     /// (e.g. `01 Altstadt-Lehel`, `1. Bezirk`, historic year aliases) never put
     /// digits onto the city wheel.
     pub fn valid_city_chars(&self, prefix: &str) -> Vec<char> {
@@ -382,18 +385,16 @@ impl Geocoder {
             if !seen.insert(place_idx) {
                 continue;
             }
-            if let Some((name, admin_level, pop, addr_cnt, lat_e6, lon_e6, _, _)) =
-                self.place_record(place_idx)
-            {
+            if let Some(rec) = self.place_record(place_idx) {
                 out.push(PlaceMatch {
                     place_idx,
-                    display: name.to_string(),
+                    display: rec.name.to_string(),
                     matched_alias: alias_disp.to_string(),
-                    admin_level,
-                    population: pop,
-                    address_count: addr_cnt,
-                    lat: lat_e6 as f64 / 1e6,
-                    lon: lon_e6 as f64 / 1e6,
+                    admin_level: rec.admin_level,
+                    population: rec.population,
+                    address_count: rec.address_count,
+                    lat: rec.lat_e6 as f64 / 1e6,
+                    lon: rec.lon_e6 as f64 / 1e6,
                 });
             }
         }
@@ -409,11 +410,11 @@ impl Geocoder {
 
     /// Binary-search range `[lo, hi)` of `Streets[]` inside `place_idx` matching `prefix`.
     fn street_prefix_range(&self, place_idx: u32, prefix: &str) -> (usize, usize) {
-        let Some((_, _, _, _, _, _, start, count)) = self.place_record(place_idx) else {
+        let Some(rec) = self.place_record(place_idx) else {
             return (0, 0);
         };
-        let s = start as usize;
-        let e = (s + count as usize).min(self.street_count as usize);
+        let s = rec.street_start as usize;
+        let e = (s + rec.street_count as usize).min(self.street_count as usize);
         let pb = prefix.as_bytes();
         let lo = partition_point(s, e, |i| self.street_norm(i).as_bytes() < pb);
         let hi = partition_point(lo, e, |i| self.street_norm(i).as_bytes().starts_with(pb));

@@ -347,8 +347,8 @@ fn reader_error_fault_debounces_for_30s_and_a_re_request_re_arms_it() {
     );
 }
 
-/// `tag_freshness_test.go`: a tag change starts an unconfirmed window that ends
-/// at `tagConfirmDeadline` even if the frame never moves.
+/// A tag change starts an unconfirmed window that ends at `T_CONFIRM_DEADLINE`
+/// even if the frame never moves.
 #[test]
 fn tag_freshness_window_starts_unconfirmed_and_expires_at_the_deadline() {
     let mut f = TagFreshness::default();

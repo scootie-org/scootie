@@ -6,8 +6,8 @@ mod support;
 
 use std::path::PathBuf;
 
-use scootie_bluetooth::bulk::Ota;
 use scootie_bluetooth::ble_cbor::Value;
+use scootie_bluetooth::bulk::Ota;
 use scootie_bluetooth::consts::*;
 use scootie_bluetooth::ota;
 use scootie_bluetooth::ota::types as otap;
@@ -35,7 +35,11 @@ impl ota::Host for RecordingHost {
     fn supports_component(&mut self, _component: otap::Component) -> bool {
         true
     }
-    fn install(&mut self, _component: otap::Component, _path: &std::path::Path) -> Result<(), String> {
+    fn install(
+        &mut self,
+        _component: otap::Component,
+        _path: &std::path::Path,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn install_error(&mut self, _component: otap::Component) -> Option<String> {
@@ -48,7 +52,8 @@ impl ota::Host for RecordingHost {
         session: Option<&otap::RangeOpen>,
     ) {
         self.published += 1;
-        self.published_components.push((component, session.is_some()));
+        self.published_components
+            .push((component, session.is_some()));
     }
     fn range_stats(&mut self, _component: otap::Component) -> (u64, u64) {
         self.stats
@@ -99,7 +104,9 @@ fn range_open_notifies_update_service_and_reports_a_session() {
     let session = response.u64_field("session").expect("session id");
     assert!(session >= 1);
     assert!(
-        host.notified.iter().any(|r| r.starts_with("range-session:open")),
+        host.notified
+            .iter()
+            .any(|r| r.starts_with("range-session:open")),
         "notified: {:?}",
         host.notified
     );
@@ -137,7 +144,11 @@ fn range_req_and_end_are_session_and_length_checked() {
             ("offset", Value::U64(0)),
             ("length", Value::U64(length)),
         ]);
-        assert_eq!(ota.range_req(&bad, 0, &mut host), Err(E_INVALID), "length {length}");
+        assert_eq!(
+            ota.range_req(&bad, 0, &mut host),
+            Err(E_INVALID),
+            "length {length}"
+        );
     }
 
     // A valid request is forwarded to update-service.
@@ -156,9 +167,14 @@ fn range_req_and_end_are_session_and_length_checked() {
     // RANGE_END clears the published capability.
     let end = scootie_bluetooth::ble_cbor::map([("session", Value::U64(session))]);
     ota.range_end(&end, 0, &mut host).unwrap();
-    assert!(host.published >= 2, "the range capability is cleared per component");
     assert!(
-        host.notified.iter().any(|r| r.starts_with("range-session:end")),
+        host.published >= 2,
+        "the range capability is cleared per component"
+    );
+    assert!(
+        host.notified
+            .iter()
+            .any(|r| r.starts_with("range-session:end")),
         "notified: {:?}",
         host.notified
     );
@@ -200,13 +216,16 @@ fn range_open_parses_optional_component_for_mdb_and_dbc() {
         ota.receiver.range_session().map(|s| s.component),
         Some(otap::Component::Dbc)
     );
-    assert_eq!(host.published_components.last(), Some(&(otap::Component::Dbc, true)));
+    assert_eq!(
+        host.published_components.last(),
+        Some(&(otap::Component::Dbc, true))
+    );
 }
 
 #[test]
 fn range_session_survives_swu_handoff_and_delivers_range_chunks() {
-    use sha2::{Digest, Sha256};
     use scootie_bluetooth::bulk::encode_data_frame;
+    use sha2::{Digest, Sha256};
 
     let mut ota = Ota::new(temp_dir("survive-complete"));
     let mut host = RecordingHost {
@@ -263,7 +282,10 @@ fn range_session_survives_swu_handoff_and_delivers_range_chunks() {
     );
 
     // 3. Register an outbound range request (from scootie-update) and feed CH_OTA bytes.
-    assert!(ota.receiver.enqueue_range_req(otap::RangeReq { offset: 4096, len: 8 }));
+    assert!(ota.receiver.enqueue_range_req(otap::RangeReq {
+        offset: 4096,
+        len: 8
+    }));
     let range_frame = encode_data_frame(range_sess, 4096, b"deltadat");
     ota.on_data(&range_frame, 40, &mut host).unwrap();
     assert_eq!(
@@ -302,13 +324,21 @@ fn enqueue_range_req_validates_bounds_and_caps_in_flight() {
         .unwrap();
 
     // Zero length, > MAX_RANGE_LEN, and past-end requests are rejected.
-    assert!(!ota.receiver.enqueue_range_req(otap::RangeReq { offset: 0, len: 0 }));
+    assert!(!ota
+        .receiver
+        .enqueue_range_req(otap::RangeReq { offset: 0, len: 0 }));
     assert!(!ota.receiver.enqueue_range_req(otap::RangeReq {
         offset: 0,
         len: otap::MAX_RANGE_LEN + 1,
     }));
-    assert!(!ota.receiver.enqueue_range_req(otap::RangeReq { offset: 16_000, len: 1024 }));
-    assert_eq!(ota.receiver.range_slots_available(), usize::from(otap::MAX_RANGES_IN_FLIGHT));
+    assert!(!ota.receiver.enqueue_range_req(otap::RangeReq {
+        offset: 16_000,
+        len: 1024
+    }));
+    assert_eq!(
+        ota.receiver.range_slots_available(),
+        usize::from(otap::MAX_RANGES_IN_FLIGHT)
+    );
 
     // Fill up to MAX_RANGES_IN_FLIGHT (4); 5th is refused until one finishes.
     for i in 0..u64::from(otap::MAX_RANGES_IN_FLIGHT) {
@@ -318,11 +348,17 @@ fn enqueue_range_req_validates_bounds_and_caps_in_flight() {
         }));
     }
     assert_eq!(ota.receiver.range_slots_available(), 0);
-    assert!(!ota.receiver.enqueue_range_req(otap::RangeReq { offset: 8192, len: 4 }));
+    assert!(!ota.receiver.enqueue_range_req(otap::RangeReq {
+        offset: 8192,
+        len: 4
+    }));
 
     // Completing the first feed frees one slot.
     let frame = encode_data_frame(sess, 0, b"abcd");
     ota.on_data(&frame, 10, &mut host).unwrap();
     assert_eq!(ota.receiver.range_slots_available(), 1);
-    assert!(ota.receiver.enqueue_range_req(otap::RangeReq { offset: 8192, len: 4 }));
+    assert!(ota.receiver.enqueue_range_req(otap::RangeReq {
+        offset: 8192,
+        len: 4
+    }));
 }

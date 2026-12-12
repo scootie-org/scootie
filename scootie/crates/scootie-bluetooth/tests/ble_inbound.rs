@@ -135,8 +135,14 @@ fn aux_battery_fields_reach_aux_battery() {
         deliver(&mut svc, &mut tb.client, &mut link, T_AUX_BATTERY, &payload);
     }
 
-    assert_eq!(tb.field(StateKey::AuxBattery, "voltage").as_deref(), Some("12345"));
-    assert_eq!(tb.field(StateKey::AuxBattery, "charge").as_deref(), Some("67"));
+    assert_eq!(
+        tb.field(StateKey::AuxBattery, "voltage").as_deref(),
+        Some("12345")
+    );
+    assert_eq!(
+        tb.field(StateKey::AuxBattery, "charge").as_deref(),
+        Some("67")
+    );
     assert_eq!(
         tb.field(StateKey::AuxBattery, "charge-status").as_deref(),
         Some("charging")
@@ -145,7 +151,10 @@ fn aux_battery_fields_reach_aux_battery() {
     // A value of the wrong type writes nothing.
     let payload = cbor::encode(T_AUX_BATTERY, S_AUX_VOLTAGE, &Value::Text("nope".into()));
     deliver(&mut svc, &mut tb.client, &mut link, T_AUX_BATTERY, &payload);
-    assert_eq!(tb.field(StateKey::AuxBattery, "voltage").as_deref(), Some("12345"));
+    assert_eq!(
+        tb.field(StateKey::AuxBattery, "voltage").as_deref(),
+        Some("12345")
+    );
 }
 
 // ------------------------------------------------------------------ power mux
@@ -157,7 +166,11 @@ fn power_mux_state_reaches_power_mux_selected_input() {
     let mut link = Wire::default();
 
     // 0 selects the auxiliary pack, any other value the control board.
-    for (raw, want) in [(Value::U64(0), "aux"), (Value::U64(1), "cb"), (Value::I64(2), "cb")] {
+    for (raw, want) in [
+        (Value::U64(0), "aux"),
+        (Value::U64(1), "cb"),
+        (Value::I64(2), "cb"),
+    ] {
         let payload = cbor::encode(T_POWER_MUX, T_POWER_MUX, &raw);
         deliver(&mut svc, &mut tb.client, &mut link, T_POWER_MUX, &payload);
         assert_eq!(
@@ -197,23 +210,74 @@ fn battery_info_status_and_protection_fields_reach_cb_battery() {
     let cases: &[(u16, Value, &str, &str)] = &[
         (S_CBB_CHARGE, Value::U64(150), "charge", "100"),
         (S_CBB_CURRENT, Value::I64(-1_250), "current", "-1250"),
-        (S_CBB_REMAINING_CAPACITY, Value::U64(4_000), "remaining-capacity", "4000"),
-        (S_CBB_FULL_CAPACITY, Value::U64(5_000), "full-capacity", "5000"),
-        (S_CBB_CELL_VOLTAGE, Value::U64(4_123), "cell-voltage", "4123"),
+        (
+            S_CBB_REMAINING_CAPACITY,
+            Value::U64(4_000),
+            "remaining-capacity",
+            "4000",
+        ),
+        (
+            S_CBB_FULL_CAPACITY,
+            Value::U64(5_000),
+            "full-capacity",
+            "5000",
+        ),
+        (
+            S_CBB_CELL_VOLTAGE,
+            Value::U64(4_123),
+            "cell-voltage",
+            "4123",
+        ),
         (S_CBB_TEMPERATURE, Value::I64(235), "temperature", "235"),
         (S_CBB_CYCLE_COUNT, Value::U64(42), "cycle-count", "42"),
-        (S_CBB_TIME_TO_EMPTY, Value::U64(3_600), "time-to-empty", "3600"),
-        (S_CBB_TIME_TO_FULL, Value::U64(1_800), "time-to-full", "1800"),
-        (S_CBB_STATE_OF_HEALTH, Value::U64(98), "state-of-health", "98"),
-        (S_CBB_UNIQUE_ID, Value::Text("uid-1".into()), "unique-id", "uid-1"),
-        (S_CBB_SERIAL_NUMBER, Value::Text("SN7".into()), "serial-number", "SN7"),
+        (
+            S_CBB_TIME_TO_EMPTY,
+            Value::U64(3_600),
+            "time-to-empty",
+            "3600",
+        ),
+        (
+            S_CBB_TIME_TO_FULL,
+            Value::U64(1_800),
+            "time-to-full",
+            "1800",
+        ),
+        (
+            S_CBB_STATE_OF_HEALTH,
+            Value::U64(98),
+            "state-of-health",
+            "98",
+        ),
+        (
+            S_CBB_UNIQUE_ID,
+            Value::Text("uid-1".into()),
+            "unique-id",
+            "uid-1",
+        ),
+        (
+            S_CBB_SERIAL_NUMBER,
+            Value::Text("SN7".into()),
+            "serial-number",
+            "SN7",
+        ),
         (S_CBB_PART_NUMBER, Value::U64(5), "part-number", "MAX17301"),
         (S_CBB_PRESENT, Value::U64(1), "present", "true"),
-        (S_CBB_CHARGE_STATUS, Value::U64(1), "charge-status", "charging"),
+        (
+            S_CBB_CHARGE_STATUS,
+            Value::U64(1),
+            "charge-status",
+            "charging",
+        ),
     ];
     for (sub, value, _, _) in cases {
         let payload = cbor::encode(T_BATTERY_INFO, *sub, value);
-        deliver(&mut svc, &mut tb.client, &mut link, T_BATTERY_INFO, &payload);
+        deliver(
+            &mut svc,
+            &mut tb.client,
+            &mut link,
+            T_BATTERY_INFO,
+            &payload,
+        );
     }
     for (_, _, field, want) in cases {
         assert_eq!(
@@ -225,7 +289,13 @@ fn battery_info_status_and_protection_fields_reach_cb_battery() {
 
     // Unknown part numbers keep their raw value.
     let payload = cbor::encode(T_BATTERY_INFO, S_CBB_PART_NUMBER, &Value::U64(9));
-    deliver(&mut svc, &mut tb.client, &mut link, T_BATTERY_INFO, &payload);
+    deliver(
+        &mut svc,
+        &mut tb.client,
+        &mut link,
+        T_BATTERY_INFO,
+        &payload,
+    );
     assert_eq!(
         tb.field(StateKey::CbBattery, "part-number").as_deref(),
         Some("MAX1730X (9)")
@@ -310,10 +380,7 @@ impl Rig {
     fn reply(&mut self, token: u64, value: Value) {
         let payload = cbor::encode_entries(
             T_RTC,
-            &[
-                (S_RTC_GET, value),
-                (S_RTC_TOKEN, Value::U64(token)),
-            ],
+            &[(S_RTC_GET, value), (S_RTC_TOKEN, Value::U64(token))],
         );
         deliver(
             &mut self.svc,
@@ -367,7 +434,7 @@ fn rtc_get_request_carries_the_token_and_the_reply_round_trips() {
 fn rtc_stale_and_expired_replies_are_ignored() {
     let mut rig = Rig::new("rtc-stale");
 
-    // A reply to a superseded token changes nothing.
+    // A reply to a stale token changes nothing.
     rig.svc.set_rtc_token(1);
     rig.svc.request_rtc(&mut rig.link);
     rig.svc.set_rtc_token(2);
@@ -379,10 +446,11 @@ fn rtc_stale_and_expired_replies_are_ignored() {
 
     // Past the response window the pending request dies.
     let mut tb = std::mem::replace(&mut rig.tb, TestBus::new("rtc-stale-unused"));
-    let mut link = std::mem::replace(&mut rig.link, Wire::default());
+    let mut link = std::mem::take(&mut rig.link);
     rig.svc.set_rtc_token(3);
     rig.svc.request_rtc(&mut link);
-    rig.svc.advance_to(RTC_RESPONSE_WINDOW_MS + 1, &mut tb.client, &mut link);
+    rig.svc
+        .advance_to(RTC_RESPONSE_WINDOW_MS + 1, &mut tb.client, &mut link);
     rig.svc.expire_rtc_request();
     let payload = cbor::encode_entries(
         T_RTC,
@@ -404,14 +472,14 @@ fn rtc_stale_and_expired_replies_are_ignored() {
 #[test]
 fn rtc_invalid_clocks_never_overwrite_the_system_clock() {
     let mut rig = Rig::new("rtc-invalid");
-    // Go AddDate(5,0,0) on 2025-06-15T15:06:40Z, not a 5*365-day offset.
+    // Five calendar years ahead of 2025-06-15T15:06:40Z, not a 5*365-day offset.
     let holdover = 1_907_766_400;
 
     for bad in [
         (RTC_PLAUSIBLE_FROM - 1) as u64,
-        TEST_NOW as u64,          // not newer
-        (TEST_NOW - 1) as u64,    // rollback
-        (holdover + 1) as u64,    // beyond the corruption bound
+        TEST_NOW as u64,       // not newer
+        (TEST_NOW - 1) as u64, // rollback
+        (holdover + 1) as u64, // beyond the corruption bound
     ] {
         rig.svc.set_rtc_token(bad | 1);
         rig.svc.request_rtc(&mut rig.link);
@@ -426,11 +494,7 @@ fn rtc_invalid_clocks_never_overwrite_the_system_clock() {
     rig.reply(10, Value::Null);
     rig.svc.set_rtc_token(11);
     rig.svc.request_rtc(&mut rig.link);
-    let malformed = cbor::encode(
-        T_RTC,
-        S_RTC_GET,
-        &Value::U64(TEST_NOW as u64 + REPLY_DELAY),
-    );
+    let malformed = cbor::encode(T_RTC, S_RTC_GET, &Value::U64(TEST_NOW as u64 + REPLY_DELAY));
     deliver(
         &mut rig.svc,
         &mut rig.tb.client,
@@ -446,7 +510,9 @@ fn rtc_invalid_clocks_never_overwrite_the_system_clock() {
 fn trusted_clock_seed_reaches_the_retained_clock() {
     let mut rig = Rig::new("rtc-seed");
 
-    assert!(rig.svc.seed_trusted_clock(TEST_NOW, "test clock", &mut rig.link));
+    assert!(rig
+        .svc
+        .seed_trusted_clock(TEST_NOW, "test clock", &mut rig.link));
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 1);
     let (_, _, value) = rig
         .link
@@ -464,10 +530,13 @@ fn trusted_clock_seed_reaches_the_retained_clock() {
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 1);
 
     // The monitor seeds once on a new GPS confirmation, not on every poll.
-    rig.svc.sync_trusted_time(Some("gps-1"), false, &mut rig.link);
-    rig.svc.sync_trusted_time(Some("gps-1"), false, &mut rig.link);
+    rig.svc
+        .sync_trusted_time(Some("gps-1"), false, &mut rig.link);
+    rig.svc
+        .sync_trusted_time(Some("gps-1"), false, &mut rig.link);
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 2);
-    rig.svc.sync_trusted_time(Some("gps-2"), false, &mut rig.link);
+    rig.svc
+        .sync_trusted_time(Some("gps-2"), false, &mut rig.link);
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 3);
 
     // NTP seeds on the untrusted -> trusted transition only.
@@ -485,12 +554,15 @@ fn explicit_time_sets_the_clock_and_seeds_the_retained_clock() {
         .unwrap();
     assert_eq!(rig.clock_calls(), vec![TEST_NOW + 3600]);
     assert_eq!(rig.link.count(T_RTC, T_RTC + S_RTC_SET), 1);
-    assert!(rig.svc.set_system_time("not-a-time", &mut rig.link).is_err());
+    assert!(rig
+        .svc
+        .set_system_time("not-a-time", &mut rig.link)
+        .is_err());
     assert_eq!(rig.clock_calls(), vec![TEST_NOW + 3600]);
 }
 
-// The holdover bound is Go `Time.AddDate(5,0,0)`: calendar years, so the
-// 2024-02-29 leap day normalizes forward to 2029-03-01 (Go `time.Date`).
+// The holdover bound is five calendar years ahead, so the 2024-02-29 leap day
+// normalizes forward to 2029-03-01.
 
 #[test]
 fn retained_clock_holdover_is_calendar_exact_across_the_new_year() {

@@ -92,9 +92,9 @@ fn bad_expression_is_rejected() {
 fn libc_civil_matches_the_arithmetic_calendar() {
     let samples = [
         i64::MIN,
-        -86_400_000,         // 1969-12-31T00:00:00Z
+        -86_400_000, // 1969-12-31T00:00:00Z
         -1,
-        0,                   // epoch, a Thursday
+        0, // epoch, a Thursday
         86_399_999,
         951_782_400_000,     // 2000-02-29 (leap day in a century year)
         1_709_164_800_000,   // 2024-02-29
@@ -110,9 +110,9 @@ fn libc_civil_matches_the_arithmetic_calendar() {
     // Minute-granularity sweeps: a leap year, the 32-bit boundary, and a date
     // far outside it, so no weekday or month drift hides in a sample.
     for from in [
-        951_782_400_000i64,  // 2000
-        2_145_700_000_000,   // just before the 2038 boundary
-        4_102_444_800_000,   // 2100
+        951_782_400_000i64, // 2000
+        2_145_700_000_000,  // just before the 2038 boundary
+        4_102_444_800_000,  // 2100
     ] {
         for ms in (from..from + 366 * 86_400_000).step_by(60_000) {
             assert_eq!(civil(ms), civil_arith(ms), "{ms}");

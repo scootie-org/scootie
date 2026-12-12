@@ -85,7 +85,12 @@ fn negotiate(link: &mut RecordingLink, lm: &mut LinkManager, now: u64) {
         .2
         .as_u64()
         .unwrap() as u32;
-    lm.on_link_message(now + 30, T_LINK + S_LINK_PING, &Value::U64(nonce as u64), link);
+    lm.on_link_message(
+        now + 30,
+        T_LINK + S_LINK_PING,
+        &Value::U64(nonce as u64),
+        link,
+    );
 }
 
 #[test]

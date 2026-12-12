@@ -28,9 +28,10 @@ pub(super) struct RouteProgress<'a> {
 
 impl SimRoute {
     pub fn berlin() -> Self {
-        let mut route =
-            Self::from_geojson(include_str!("../../scootie-map/assets/routes/route1.geojson"))
-                .expect("embedded Berlin route is a valid LineString");
+        let mut route = Self::from_geojson(include_str!(
+            "../../scootie-map/assets/routes/route1.geojson"
+        ))
+        .expect("embedded Berlin route is a valid LineString");
         let data: serde_json::Value =
             serde_json::from_str(include_str!("../assets/simulator/route1-maneuvers.json"))
                 .expect("embedded Berlin maneuver data");

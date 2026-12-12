@@ -70,22 +70,9 @@ struct TopicPublish { topic @0 :Text; payload @1 :Data; maxLen @2 :UInt32; }
 struct TopicSubscribe { topic @0 :Text; fromSeq @1 :UInt64; }
 struct SetOp    { set @0 :Text; member @1 :Text; }
 struct SetName  { set @0 :Text; }
-# `desc @2` is reserved/unused on the wire; the broker ignores it.
-struct Fault    { code @0 :Text; group @1 :Text; desc @2 :Text; }
+# `@2` reserved (former `desc`).
+struct Fault    { code @0 :Text; group @1 :Text; }
 
-# Retired wire layouts. Retain the field types and ordinals for decoding old
-# clients; the broker rejects updateCheckAndMark without mutating state.
-struct UpdateTicket {
-  version       @0 :Text;   # expected `version:dbc`.`version_id`
-  status        @1 :Text;   # `ota`.`status:dbc`
-  updateVersion @2 :Text;   # `ota`.`update-version:dbc`
-  origin        @3 :Text;   # `ota`.`state-origin:dbc`
-}
-
-struct UpdateResult {
-  outdated @0 :Bool;   # the ticket no longer matches `version:dbc` — no write
-  ack      @1 :Bool;   # the `ota` mark was written
-}
 struct RpcCall   { method @0 :Text; payload @1 :Data; deadlineMillis @2 :UInt64; }
 struct RpcInvoke { callId @0 :UInt64; method @1 :Text; payload @2 :Data; }
 struct RpcReply  { callId @0 :UInt64; payload @1 :Data; error @2 :Text; }
@@ -130,7 +117,7 @@ struct Request {
     rpcInvoke         @20 :RpcInvoke;  # broker -> registered handler
     rpcReply          @21 :RpcReply;   # handler -> broker
     status            @22 :Void;
-    updateCheckAndMark @23 :UpdateTicket;  # retired; reserved ordinal
+    # @23 reserved (former updateCheckAndMark)
   }
 }
 
@@ -155,7 +142,7 @@ struct Response {
     seq      @9  :UInt64;        # topicPublish
     status   @10 :Status;        # status
     seeded   @11 :List(Field);   # seedIfAbsent changed field values
-    update   @12 :UpdateResult;  # retired; reserved ordinal
+    # @12 reserved (former update)
   }
 }
 
@@ -166,16 +153,13 @@ struct StateDelta {
   changed    @1 :List(Field);
   generation @2 :UInt64;  # the highest write generation in this delta
 }
-# `QueueItem` / `Notify.queueItem @1` are reserved/unused; Queue.receive replies
-# with `Response.payload` directly.
-struct QueueItem  { queue @0 :Text; payload @1 :Data; }
 struct TopicEntry { topic @0 :Text; seq @1 :UInt64; payload @2 :Data; }
 struct SetChange  { set @0 :Text; member @1 :Text; added @2 :Bool; }
 
 struct Notify {
   union {
     stateDelta @0 :StateDelta;
-    queueItem  @1 :QueueItem;   # reserved/unused
+    reserved1  @1 :Void;         # @1 reserved (former queueItem)
     topicEntry @2 :TopicEntry;
     setChange  @3 :SetChange;
   }

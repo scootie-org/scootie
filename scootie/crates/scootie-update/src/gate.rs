@@ -24,7 +24,7 @@
 //! is measured on `waiting` (component-up time), never on the wall clock, so
 //! powered-off time does not count against an update.
 
-use scootie_bus::client::Client;
+use crate::bus::Bus;
 
 use crate::bus::{CMD_REBOOT, Q_POWER};
 use crate::commitgate::{Marker, VERDICT_ROLLED_BACK, VERDICT_WAITING};
@@ -159,7 +159,7 @@ impl Service {
     /// owed — the gate, or the ordinary immediate-commit path.
     pub(crate) fn reconcile_pending_update(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
     ) {
         let enabled = self.gate_enabled();
@@ -232,10 +232,8 @@ impl Service {
             marker.boot_id = boot_id;
             marker.updated_at_ms = self.now();
             if let Err(e) = self.gate_store.save(&marker) {
-                let _ = self.recovery_failed(
-                    bus,
-                    &format!("record the rebooted commit gate window: {e}"),
-                );
+                let _ = self
+                    .recovery_failed(bus, &format!("record the rebooted commit gate window: {e}"));
                 return;
             }
             // A reboot inside the window resets the trial count too; otherwise
@@ -247,7 +245,8 @@ impl Service {
             // Same boot, committed slot: the reboot for this activation never
             // happened. That decision belongs to the ordinary recovery path.
             if let Err(e) = self.gate_store.clear() {
-                let _ = self.recovery_failed(bus, &format!("clear unarmed commit gate marker: {e}"));
+                let _ =
+                    self.recovery_failed(bus, &format!("clear unarmed commit gate marker: {e}"));
                 return;
             }
             self.recover_pending(bus, dev);
@@ -273,7 +272,7 @@ impl Service {
     /// artifact is the one running.
     fn open_commit_gate(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         state: &UpdateState,
     ) {
@@ -335,7 +334,13 @@ impl Service {
             // Without a marker the verdict cannot be recorded, and the next boot
             // could not tell an unlanded rollback from a fresh attempt. Hold the
             // pending state and report rather than risk a reboot loop.
-            self.gate_hold(bus, dev, Some(marker), &format!("cannot open the commit gate: {e}"), ERROR_HELD);
+            self.gate_hold(
+                bus,
+                dev,
+                Some(marker),
+                &format!("cannot open the commit gate: {e}"),
+                ERROR_HELD,
+            );
             return;
         }
         self.hold_trial_boot();
@@ -362,7 +367,7 @@ impl Service {
     /// the gate actually observed the component up, so a long gap with the
     /// service not running (powered off, suspended, a stalled process) never
     /// counts against the update's deadline.
-    pub(crate) fn advance_commit_gate(&mut self, bus: &mut Client, dev: &mut dyn UpdateTransport) {
+    pub(crate) fn advance_commit_gate(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
         let Some(mut window) = self.gate.take() else {
             return;
         };
@@ -382,7 +387,7 @@ impl Service {
 
     /// `commitGateStep`: evaluate the probes once and act on the outcome. The
     /// window is consumed by a verdict and put back while it is still waiting.
-    fn gate_step(&mut self, bus: &mut Client, dev: &mut dyn UpdateTransport) {
+    fn gate_step(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
         let window = self
             .gate
             .take()
@@ -445,7 +450,7 @@ impl Service {
     /// the commit through the install record's verified commit.
     fn gate_commit(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         marker: &mut Marker,
         verdict: &str,
@@ -453,7 +458,8 @@ impl Service {
         let state = match dev.update_state() {
             Ok(state) => state,
             Err(e) => {
-                let reason = format!("cannot observe the install record before the gated commit: {e}");
+                let reason =
+                    format!("cannot observe the install record before the gated commit: {e}");
                 self.gate_rollback(bus, dev, marker.clone(), &reason);
                 return;
             }
@@ -465,7 +471,11 @@ impl Service {
             // revert a decision that is no longer ours to make.
             self.release_hold(bus, "commit-gate");
             let _ = self.gate_store.clear();
-            self.publish_gate(bus, VERDICT_ABANDONED, "the install record no longer holds this artifact");
+            self.publish_gate(
+                bus,
+                VERDICT_ABANDONED,
+                "the install record no longer holds this artifact",
+            );
             return;
         }
         if !same_version(&state.running_version, &observation.pending_version) {
@@ -511,7 +521,10 @@ impl Service {
         if let Err(e) = self.gate_store.clear() {
             let _ = self.recovery_failed(
                 bus,
-                &format!("committed {} but could not clear its marker: {e}", marker.artifact),
+                &format!(
+                    "committed {} but could not clear its marker: {e}",
+                    marker.artifact
+                ),
             );
             return;
         }
@@ -524,7 +537,7 @@ impl Service {
     /// reboot that lands the rollback.
     fn gate_rollback(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         mut marker: Marker,
         reason: &str,
@@ -570,7 +583,7 @@ impl Service {
     /// record is stale, and nothing else can clear it.
     fn finalize_reverted_gate(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         marker: Marker,
     ) {
@@ -609,7 +622,7 @@ impl Service {
     /// keep the artifact out of reinstalls, and report.
     fn finalize_stuck_gate(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         marker: Marker,
         reason: &str,
@@ -623,7 +636,7 @@ impl Service {
     /// leave an error status. Never reboots.
     fn gate_hold(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
         marker: Option<Marker>,
         reason: &str,
@@ -652,7 +665,7 @@ impl Service {
         let _ = crate::dbcstate::clear(&self.activation_attempt_path);
     }
 
-    fn publish_gate_waiting(&self, bus: &mut Client, deadline_ms: u64, detail: &str) {
+    fn publish_gate_waiting(&self, bus: &mut dyn Bus, deadline_ms: u64, detail: &str) {
         let reason = if detail.is_empty() {
             "probes not yet evaluated"
         } else {
@@ -664,7 +677,7 @@ impl Service {
     }
 
     /// `publishGateState`: a settled verdict, with the deadline field cleared.
-    pub(crate) fn publish_gate(&self, bus: &mut Client, state: &str, reason: &str) {
+    pub(crate) fn publish_gate(&self, bus: &mut dyn Bus, state: &str, reason: &str) {
         let _ = self.reporter.set_commit_gate(bus, state, reason, None);
     }
 }

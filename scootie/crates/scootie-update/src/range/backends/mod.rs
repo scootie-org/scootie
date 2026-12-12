@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::config::Component;
 use crate::device::DeviceError;
 use crate::range::cache::RangeCache;
-use crate::range::{default_bind, FetchPlan, RangeSet, RangeServer};
+use crate::range::{default_bind, FetchPlan, RangeServer, RangeSet};
 use crate::status::TransferStats;
 use crate::swupdate::SourceKind;
 
@@ -92,8 +92,6 @@ pub enum Trigger {
     NoRangeCapability,
     /// `swupdate` failed for a reason that is not the transport.
     NonTransportDeltaFailure,
-    /// The three install attempts are used up.
-    RetryBudgetExhausted,
     /// The upstream answered `200` to a range request.
     CdnWithoutRange,
 }
@@ -104,7 +102,6 @@ impl Trigger {
             Trigger::NoDeltaAssets => "no-delta-assets",
             Trigger::NoRangeCapability => "no-range-capability",
             Trigger::NonTransportDeltaFailure => "delta-failed",
-            Trigger::RetryBudgetExhausted => "retry-budget-exhausted",
             Trigger::CdnWithoutRange => "cdn-without-range",
         }
     }
@@ -114,7 +111,6 @@ impl Trigger {
 #[derive(Clone, Debug)]
 pub struct Inputs {
     pub delta_published: bool,
-    pub retry_budget_exhausted: bool,
     pub availability: Availability,
     pub tag: String,
     pub image_size: Option<u64>,
@@ -137,15 +133,8 @@ impl std::error::Error for Unplannable {}
 /// fallback, and a full `.swu` is only ever a file the operator installs by
 /// name (`ota install <source>`).
 pub fn plan(inputs: &Inputs) -> Result<Backend, Unplannable> {
-    let cause = if !inputs.delta_published {
-        Some(Trigger::NoDeltaAssets)
-    } else if inputs.retry_budget_exhausted {
-        Some(Trigger::RetryBudgetExhausted)
-    } else {
-        None
-    };
-    if let Some(trigger) = cause {
-        return Err(Unplannable(trigger));
+    if !inputs.delta_published {
+        return Err(Unplannable(Trigger::NoDeltaAssets));
     }
     select(
         &inputs.availability,
@@ -264,9 +253,10 @@ impl DeltaFailure {
 /// Bind the loopback server over the precedence-selected backend, run
 /// `install`, stop the server and report the transfer accounting.
 ///
-/// The cache's attempt counter is incremented first: the three-attempt budget
-/// is what turns "retried forever" into [`Trigger::RetryBudgetExhausted`]. The
-/// cache is removed only after a successful install.
+/// The cache's attempt counter is incremented first; if the retry budget is
+/// already exhausted, the cache is auto-cleared (dropping any stale/corrupt
+/// blocks and resetting the counter) before starting a fresh attempt. The
+/// cache is removed after a successful install.
 pub fn serve_and_install(
     mut request: DeltaInstall,
     install: &mut dyn FnMut(SourceKind) -> Result<(), DeviceError>,
@@ -287,45 +277,46 @@ pub fn serve_and_install(
     }
     // Byte-source precedence: the phone first, then the CDN, then the peer.
     let ble = request.ble.take();
-    let (source, kind): (Box<dyn crate::range::Source>, SourceKind) =
-        if let Some(feed) = ble {
-            if request.ble_len == 0 {
-                return Err(DeltaFailure::failed("BLE session claims no image size"));
+    let (source, kind): (Box<dyn crate::range::Source>, SourceKind) = if let Some(feed) = ble {
+        if request.ble_len == 0 {
+            return Err(DeltaFailure::failed("BLE session claims no image size"));
+        }
+        (
+            Box::new(ble::BleSource::new(feed, request.ble_len)),
+            SourceKind::Ble,
+        )
+    } else if request.zck_url.is_empty() {
+        match &request.peer_url {
+            Some(url) => match CdnSource::open_as(url.clone(), request.budget, SourceKind::Peer) {
+                Ok(peer) => (Box::new(peer), SourceKind::Peer),
+                Err(peer_error) => {
+                    return Err(DeltaFailure::failed(format!("peer {url}: {peer_error}")))
+                }
+            },
+            None => {
+                return Err(DeltaFailure::refused(
+                    Trigger::NoRangeCapability,
+                    "no BLE session, CDN .zck URL, or peer range server available",
+                ))
             }
-            (Box::new(ble::BleSource::new(feed, request.ble_len)), SourceKind::Ble)
-        } else if request.zck_url.is_empty() {
-            match &request.peer_url {
-                Some(url) => match CdnSource::open_as(url.clone(), request.budget, SourceKind::Peer)
-                {
-                    Ok(peer) => (Box::new(peer), SourceKind::Peer),
-                    Err(peer_error) => {
-                        return Err(DeltaFailure::failed(format!("peer {url}: {peer_error}")))
-                    }
-                },
-                None => {
+        }
+    } else {
+        match CdnSource::open(&request.zck_url, request.budget) {
+            Ok(cdn) => {
+                // The probe already ran; a WholeOnly result can never serve
+                // a delta, so refuse the install rather than pulling a full
+                // image.
+                if cdn.support() == RangeSupport::WholeOnly {
                     return Err(DeltaFailure::refused(
-                        Trigger::NoRangeCapability,
-                        "no BLE session, CDN .zck URL, or peer range server available",
-                    ))
+                        Trigger::CdnWithoutRange,
+                        format!("{} answers 200 to a range request", request.zck_url),
+                    ));
                 }
+                (Box::new(cdn), SourceKind::Cdn)
             }
-        } else {
-            match CdnSource::open(&request.zck_url, request.budget) {
-                Ok(cdn) => {
-                    // The probe already ran; a WholeOnly result can never serve
-                    // a delta, so refuse the install rather than pulling a full
-                    // image.
-                    if cdn.support() == RangeSupport::WholeOnly {
-                        return Err(DeltaFailure::refused(
-                            Trigger::CdnWithoutRange,
-                            format!("{} answers 200 to a range request", request.zck_url),
-                        ));
-                    }
-                    (Box::new(cdn), SourceKind::Cdn)
-                }
-                Err(e) => match &request.peer_url {
-                    Some(url) => match CdnSource::open_as(url.clone(), request.budget, SourceKind::Peer)
-                    {
+            Err(e) => match &request.peer_url {
+                Some(url) => {
+                    match CdnSource::open_as(url.clone(), request.budget, SourceKind::Peer) {
                         Ok(peer) => (Box::new(peer), SourceKind::Peer),
                         Err(peer_error) => {
                             return Err(DeltaFailure::failed(format!(
@@ -333,13 +324,12 @@ pub fn serve_and_install(
                                 request.zck_url
                             )))
                         }
-                    },
-                    None => {
-                        return Err(DeltaFailure::failed(format!("{}: {e}", request.zck_url)))
                     }
-                },
-            }
-        };
+                }
+                None => return Err(DeltaFailure::failed(format!("{}: {e}", request.zck_url))),
+            },
+        }
+    };
     serve(request, source, kind, install)
 }
 
@@ -422,10 +412,14 @@ fn serve(
     }
     debug_assert_eq!(kind, source.kind());
     let expected_transfer = plan_total.saturating_sub(slot_reused);
-    let mut fetch_plan = FetchPlan::new(Arc::from(source), request.component, request.cache_root.clone())
-        .with_missing(missing)
-        .with_plan_total(plan_total)
-        .with_slot_reused(slot_reused);
+    let mut fetch_plan = FetchPlan::new(
+        Arc::from(source),
+        request.component,
+        request.cache_root.clone(),
+    )
+    .with_missing(missing)
+    .with_plan_total(plan_total)
+    .with_slot_reused(slot_reused);
     if let Some(cb) = request.on_progress {
         fetch_plan = fetch_plan.with_progress(expected_transfer, cb);
     }
@@ -452,18 +446,18 @@ fn serve(
         Ok(()) => {
             // The install succeeded: the cached bytes are dead weight and the
             // abandoned-delta retry budget is proven no longer needed.
-            if let Ok(mut cache) =
-                RangeCache::open(&request.cache_root, request.component, RangeSet::full(total))
-            {
+            if let Ok(mut cache) = RangeCache::open(
+                &request.cache_root,
+                request.component,
+                RangeSet::full(total),
+            ) {
                 let _ = cache.install_succeeded();
             }
             Ok(stats)
         }
         Err(e) => {
-            let mut failure = DeltaFailure::refused(
-                Trigger::NonTransportDeltaFailure,
-                format!("install: {e}"),
-            );
+            let mut failure =
+                DeltaFailure::refused(Trigger::NonTransportDeltaFailure, format!("install: {e}"));
             failure.stats = Some(stats);
             Err(failure)
         }

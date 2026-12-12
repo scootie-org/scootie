@@ -72,25 +72,101 @@ pub struct RfTransition {
 /// RF transition table uploaded and verified on every freshly initialised
 /// PN7150 controller.
 pub const RF_TRANSITIONS: &[RfTransition] = &[
-    RfTransition { id: 0x04, offset: 0x35, value: &[0x90, 0x01, 0xf4, 0x01] },
-    RfTransition { id: 0x06, offset: 0x44, value: &[0x01, 0x90, 0x03, 0x00] },
-    RfTransition { id: 0x06, offset: 0x30, value: &[0xb0, 0x01, 0x10, 0x00] },
-    RfTransition { id: 0x06, offset: 0x42, value: &[0x02, 0x00, 0xff, 0xff] },
-    RfTransition { id: 0x06, offset: 0x3f, value: &[0x04] },
-    RfTransition { id: 0x20, offset: 0x42, value: &[0x88, 0x00, 0xff, 0xff] },
-    RfTransition { id: 0x22, offset: 0x44, value: &[0x23, 0x00] },
-    RfTransition { id: 0x22, offset: 0x2d, value: &[0x50, 0x34, 0x0c, 0x00] },
-    RfTransition { id: 0x32, offset: 0x42, value: &[0xf8, 0x00, 0xff, 0xff] },
-    RfTransition { id: 0x34, offset: 0x2d, value: &[0x24, 0x37, 0x0c, 0x00] },
-    RfTransition { id: 0x34, offset: 0x33, value: &[0x86, 0x80, 0x00, 0x70] },
-    RfTransition { id: 0x34, offset: 0x44, value: &[0x22, 0x00] },
-    RfTransition { id: 0x42, offset: 0x2d, value: &[0x15, 0x45, 0x0d, 0x00] },
-    RfTransition { id: 0x46, offset: 0x44, value: &[0x22, 0x00] },
-    RfTransition { id: 0x46, offset: 0x2d, value: &[0x05, 0x59, 0x0e, 0x00] },
-    RfTransition { id: 0x44, offset: 0x42, value: &[0x88, 0x00, 0xff, 0xff] },
-    RfTransition { id: 0x56, offset: 0x2d, value: &[0x05, 0x9f, 0x0c, 0x00] },
-    RfTransition { id: 0x54, offset: 0x42, value: &[0x88, 0x00, 0xff, 0xff] },
-    RfTransition { id: 0x0a, offset: 0x33, value: &[0x86, 0x80, 0x00, 0x70] },
+    RfTransition {
+        id: 0x04,
+        offset: 0x35,
+        value: &[0x90, 0x01, 0xf4, 0x01],
+    },
+    RfTransition {
+        id: 0x06,
+        offset: 0x44,
+        value: &[0x01, 0x90, 0x03, 0x00],
+    },
+    RfTransition {
+        id: 0x06,
+        offset: 0x30,
+        value: &[0xb0, 0x01, 0x10, 0x00],
+    },
+    RfTransition {
+        id: 0x06,
+        offset: 0x42,
+        value: &[0x02, 0x00, 0xff, 0xff],
+    },
+    RfTransition {
+        id: 0x06,
+        offset: 0x3f,
+        value: &[0x04],
+    },
+    RfTransition {
+        id: 0x20,
+        offset: 0x42,
+        value: &[0x88, 0x00, 0xff, 0xff],
+    },
+    RfTransition {
+        id: 0x22,
+        offset: 0x44,
+        value: &[0x23, 0x00],
+    },
+    RfTransition {
+        id: 0x22,
+        offset: 0x2d,
+        value: &[0x50, 0x34, 0x0c, 0x00],
+    },
+    RfTransition {
+        id: 0x32,
+        offset: 0x42,
+        value: &[0xf8, 0x00, 0xff, 0xff],
+    },
+    RfTransition {
+        id: 0x34,
+        offset: 0x2d,
+        value: &[0x24, 0x37, 0x0c, 0x00],
+    },
+    RfTransition {
+        id: 0x34,
+        offset: 0x33,
+        value: &[0x86, 0x80, 0x00, 0x70],
+    },
+    RfTransition {
+        id: 0x34,
+        offset: 0x44,
+        value: &[0x22, 0x00],
+    },
+    RfTransition {
+        id: 0x42,
+        offset: 0x2d,
+        value: &[0x15, 0x45, 0x0d, 0x00],
+    },
+    RfTransition {
+        id: 0x46,
+        offset: 0x44,
+        value: &[0x22, 0x00],
+    },
+    RfTransition {
+        id: 0x46,
+        offset: 0x2d,
+        value: &[0x05, 0x59, 0x0e, 0x00],
+    },
+    RfTransition {
+        id: 0x44,
+        offset: 0x42,
+        value: &[0x88, 0x00, 0xff, 0xff],
+    },
+    RfTransition {
+        id: 0x56,
+        offset: 0x2d,
+        value: &[0x05, 0x9f, 0x0c, 0x00],
+    },
+    RfTransition {
+        id: 0x54,
+        offset: 0x42,
+        value: &[0x88, 0x00, 0xff, 0xff],
+    },
+    RfTransition {
+        id: 0x0a,
+        offset: 0x33,
+        value: &[0x86, 0x80, 0x00, 0x70],
+    },
 ];
 
 /// One `(parameter ID, expected value)` pair written at init.
@@ -100,9 +176,18 @@ pub struct ConfigParam {
 }
 
 pub const INIT_PARAMS: &[ConfigParam] = &[
-    ConfigParam { id: 0xA003, value: &[0x08] },             // CLOCK_SEL_CFG: 27.12 MHz crystal
-    ConfigParam { id: 0xA00E, value: &[0x02, 0x09, 0x00] }, // PMU_CFG
-    ConfigParam { id: 0xA040, value: &[0x01] },             // TAG_DETECTOR_CFG
+    ConfigParam {
+        id: 0xA003,
+        value: &[0x08],
+    }, // CLOCK_SEL_CFG: 27.12 MHz crystal
+    ConfigParam {
+        id: 0xA00E,
+        value: &[0x02, 0x09, 0x00],
+    }, // PMU_CFG
+    ConfigParam {
+        id: 0xA040,
+        value: &[0x01],
+    }, // TAG_DETECTOR_CFG
 ];
 
 /// Parameter ID `TOTAL_DURATION` (the discovery poll period).
@@ -204,9 +289,9 @@ pub fn build_core_init() -> Vec<u8> {
 /// `RF_DISCOVER_CMD`: NFC-A passive poll.
 pub fn build_rf_discover_cmd() -> Vec<u8> {
     let payload = [
-        0x01,                    // Number of technologies
+        0x01, // Number of technologies
         RF_TECH_NFCA_PASSIVE_POLL,
-        0x01,                    // Frequency = 1 (ignored by PN7150)
+        0x01, // Frequency = 1 (ignored by PN7150)
     ];
     let header = build_header(MSG_TYPE_COMMAND, GROUP_RF, RF_DISCOVER, payload.len() as u8);
     build_packet(header, &payload)
@@ -215,15 +300,20 @@ pub fn build_rf_discover_cmd() -> Vec<u8> {
 /// `RF_DISCOVER_MAP_CMD`: map T2T and ISO-DEP, both in poll mode.
 pub fn build_rf_discover_map_cmd() -> Vec<u8> {
     let payload = [
-        0x02,                       // Number of mappings
-        RF_PROTOCOL_T2T,            // T2T
-        0x01,                       // Mode = Poll
-        RF_INTERFACE_FRAME,         // Frame interface for T2T
-        RF_PROTOCOL_ISODEP,         // ISO-DEP
-        0x01,                       // Mode = Poll
-        RF_INTERFACE_ISODEP,        // ISO-DEP interface
+        0x02,                // Number of mappings
+        RF_PROTOCOL_T2T,     // T2T
+        0x01,                // Mode = Poll
+        RF_INTERFACE_FRAME,  // Frame interface for T2T
+        RF_PROTOCOL_ISODEP,  // ISO-DEP
+        0x01,                // Mode = Poll
+        RF_INTERFACE_ISODEP, // ISO-DEP interface
     ];
-    let header = build_header(MSG_TYPE_COMMAND, GROUP_RF, RF_DISCOVER_MAP, payload.len() as u8);
+    let header = build_header(
+        MSG_TYPE_COMMAND,
+        GROUP_RF,
+        RF_DISCOVER_MAP,
+        payload.len() as u8,
+    );
     build_packet(header, &payload)
 }
 
@@ -295,11 +385,11 @@ pub fn build_rf_transitions_cmd() -> Vec<u8> {
 /// len + 2 value bytes).
 pub fn build_set_total_duration_cmd(poll_period_ms: u16) -> Vec<u8> {
     let payload = [
-        0x01,                                   // Number of parameter TLVs
-        PARAM_TOTAL_DURATION as u8,             // Parameter ID
-        0x02,                                   // Parameter length
-        (poll_period_ms & 0xFF) as u8,          // LSB
-        (poll_period_ms >> 8) as u8,            // MSB
+        0x01,                          // Number of parameter TLVs
+        PARAM_TOTAL_DURATION as u8,    // Parameter ID
+        0x02,                          // Parameter length
+        (poll_period_ms & 0xFF) as u8, // LSB
+        (poll_period_ms >> 8) as u8,   // MSB
     ];
     let header = build_header(
         MSG_TYPE_COMMAND,

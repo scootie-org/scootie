@@ -17,7 +17,7 @@ IMAGE_FEATURES = " \
 
 # Deliberately the same supervisor and bus as the full image: the bootstrap has
 # to reach the bus, and the bus is the same bus. On the MDB, the nRF52840
-# enforces a 2-minute boot check-in watchdog (BLE-02,
+# enforces a 2-minute boot check-in watchdog (
 # POWER_MANAGEMENT_IMX6_BOOT_UP_TME = 120 s) and hard power-cycles the i.MX6UL
 # if `scootie-bluetooth` does not send the USOCK VERSION request in time.
 # Therefore the MDB bootstrap carries `scootie-bluetooth` alongside the common
@@ -32,7 +32,7 @@ IMAGE_INSTALL = "packagegroup-scootie-base"
 IMAGE_INSTALL:append = " libubootenv-bin bmap-writer zstd android-tools-fastboot"
 IMAGE_INSTALL:append = " scootie-applets-bootstrap"
 # Required on MDB so the nRF52 2-minute boot-up watchdog does not power-cycle
-# the board mid-install (BLE-02).
+# the board mid-install.
 IMAGE_INSTALL:append = " scootie-bluetooth"
 # The installer ships in the bootstrap image and runs on the MDB: it writes
 # the MDB itself and drives the DBC through the trampoline, so it is not in

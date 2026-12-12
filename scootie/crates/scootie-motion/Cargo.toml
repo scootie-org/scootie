@@ -14,3 +14,6 @@ log = { workspace = true }
 scootie-bus = { workspace = true }
 # i2c-dev/SMBus ioctls and the gpio-keys evdev read for the BMX055 backend.
 libc.workspace = true
+
+[lints]
+workspace = true

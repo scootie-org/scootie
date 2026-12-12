@@ -3,9 +3,12 @@
 #
 #   tools/verify.sh
 #
-# Runs, in order: toolchain check, `cargo build --workspace`, `cargo test
-# --workspace`, `cargo build -p scootie-harness`, then the oracle-free scenario
-# corpus. Prints one compact summary and exits non-zero if any step fails.
+# Runs, in order: toolchain check, `cargo fmt --all -- --check`, `cargo clippy
+# --workspace --all-targets -- -D warnings`, `cargo check -p scootie-ui
+# --features desktop,software`, `cargo build --workspace`, `cargo test
+# --workspace` (skipping the corpus test to avoid double execution), then the
+# integration scenario corpus via `scootie-harness --record`. Prints one compact
+# summary and exits non-zero if any step fails.
 #
 # Everything is offline (CI/bench hosts have no crates.io access) and
 # dependency-free (bash + coreutils, no jq). Logs and the corpus record land
@@ -35,6 +38,36 @@ fi
 printf 'toolchain: %s / %s\n' "$(cargo --version)" "$(rustc --version)"
 step_ok "toolchain"
 
+# ------------------------------------------------------------------- rustfmt
+echo "== cargo fmt --all -- --check"
+if cargo fmt --all --manifest-path "$SCOOTIE/Cargo.toml" -- --check \
+        >"$OUT/fmt.log" 2>&1; then
+    step_ok "fmt"
+else
+    step_fail "fmt (see $OUT/fmt.log)"
+    tail -n 30 "$OUT/fmt.log" >&2
+fi
+
+# ------------------------------------------------------------------- clippy
+echo "== cargo clippy --workspace --all-targets"
+if cargo clippy --workspace --all-targets --offline --manifest-path "$SCOOTIE/Cargo.toml" -- -D warnings \
+        >"$OUT/clippy-workspace.log" 2>&1; then
+    step_ok "clippy workspace"
+else
+    step_fail "clippy workspace (see $OUT/clippy-workspace.log)"
+    tail -n 30 "$OUT/clippy-workspace.log" >&2
+fi
+
+# -------------------------------------------------------- desktop ui check
+echo "== cargo check -p scootie-ui --features desktop,software"
+if cargo check -p scootie-ui --features desktop,software --offline --manifest-path "$SCOOTIE/Cargo.toml" \
+        >"$OUT/check-ui-desktop.log" 2>&1; then
+    step_ok "check scootie-ui (desktop,software)"
+else
+    step_fail "check scootie-ui (desktop,software) (see $OUT/check-ui-desktop.log)"
+    tail -n 30 "$OUT/check-ui-desktop.log" >&2
+fi
+
 # -------------------------------------------------------------------- build
 echo "== cargo build --workspace"
 if cargo build --workspace --offline --manifest-path "$SCOOTIE/Cargo.toml" \
@@ -53,7 +86,10 @@ fi
 echo "== cargo test --workspace"
 # `--no-fail-fast`: report every failing target in one run instead of stopping
 # at the first one — a gate that hides reds behind an earlier red is useless.
+# Skip `corpus_scenarios_all_pass` here because the next step runs the exact
+# same corpus via `scootie-harness --record "$CORPUS"`.
 cargo test --workspace --offline --no-fail-fast --manifest-path "$SCOOTIE/Cargo.toml" \
+    -- --skip corpus_scenarios_all_pass \
     >"$OUT/test-workspace.log" 2>&1
 test_rc=$?
 # One "test result:" line per test binary (lib, bins, integration, doctests).
@@ -99,9 +135,9 @@ corpus_blocked=0
 corpus_ids=""
 # Never run the corpus from a stale binary when this build failed.
 if [ "$harness_ok" -eq 1 ] && [ -x "$SCOOTIE/target/debug/scootie-harness" ]; then
-    echo "== scootie-harness --oracle-free"
+    echo "== scootie-harness"
     rm -f "$CORPUS"
-    "$SCOOTIE/target/debug/scootie-harness" --oracle-free --record "$CORPUS" \
+    "$SCOOTIE/target/debug/scootie-harness" --record "$CORPUS" \
         >"$OUT/corpus.log" 2>&1
     corpus_rc=$?
     if [ -f "$CORPUS" ]; then

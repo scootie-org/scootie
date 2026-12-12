@@ -1,24 +1,21 @@
-//! `scootie-harness` — the behaviour-scenario harness.
+//! `scootie-harness` — the integration behaviour-scenario harness.
 //!
-//! Pick a scenario id from the behaviour corpus, run it against a **real
-//! process** over the typed bus, and get a comparable observable trace plus a
-//! verdict that fails on a violated expectation. Nothing here mocks the system
-//! under test: the hardware sits behind the [`devices::Devices`] facade, the
-//! service is the shipped `scootie-broker` binary, and time is the injected
+//! Pick a scenario id from the integration corpus, run it against a **real
+//! process** over the typed bus, and get an observable trace plus a verdict
+//! that fails on a violated expectation. Nothing here mocks the system under
+//! test: the hardware sits behind the [`devices::Devices`] facade, the service
+//! is the shipped `scootie-broker` binary, and time is the injected
 //! [`clock::Clock`].
 //!
 //! ```text
 //! cargo build --workspace
 //! cargo run -p scootie-harness -- --list
-//! cargo run -p scootie-harness -- SET-01 SET-02
-//! cargo run -p scootie-harness -- --oracle-free SET-02
-//! cargo run -p scootie-harness -- --oracle SET-02      # blocked without SCOOTIE_ORACLE_CMD
+//! cargo run -p scootie-harness -- settings-seed-barrier settings-write-sync
 //! ```
 
 pub mod broker_proc;
 pub mod clock;
 pub mod devices;
-pub mod oracle;
 pub mod run;
 pub mod scenario;
 pub mod scenarios;
@@ -26,7 +23,7 @@ pub mod trace;
 
 pub use clock::Clock;
 pub use devices::{DeviceAction, Devices};
-pub use run::{record_json, record_text, run_scenario, write_records, Mode, Outcome, RunOpts, RunRecord};
+pub use run::{record_json, record_text, run_scenario, write_records, Outcome, RunOpts, RunRecord};
 pub use scenario::{find, scenarios, Ctx, Fail, Hw, Layer, Scenario};
 pub use trace::{Trace, TraceEvent};
 

@@ -1,38 +1,29 @@
 //! The ECU service: the controller decode wired to the bus, the KERS policy, the
 //! fault debounce and the CAN link watcher.
 //!
-//! Ported from `ecu-service/app.go`, `ipc_tx.go` and `ipc_rx.go`. The
-//! subscription the Go service ran as goroutines is here an explicit
-//! [`Service::pump`]: the scenario writes bus state and calls `pump`, which diffs
-//! the watched keys and dispatches the same change events. Timers (the KERS
-//! engine-on delay, the fault debounce, the 1 Hz link sample) fire from
-//! [`Service::advance_to`] on the injected clock. Observably identical, and
-//! deterministic — nothing sleeps.
+//! Bus state changes are polled explicitly via [`Service::pump`], which drains
+//! received CAN frames, diffs the watched keys, and dispatches change events.
+//! Timers (the KERS engine-on delay, the fault debounce, the 1 Hz link sample)
+//! fire from [`Service::advance_to`] on the injected clock so the core stays
+//! deterministic and testable without sleeping.
 
 use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::{field_text, Val};
 use scootie_bus::client::Client;
+use scootie_bus::sys::boottime_ms;
 
 use crate::bus::FAULT_GROUP;
 use crate::can::{CanDevice, Frame, LinkEvent, LinkWatcher, ID_STATUS1, ID_STATUS3};
 use crate::decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
-use crate::faults::{
-    map_fault, DiagEvent, Diagnostics, Fault, FAULT_ECU_COMM_LOST, FAULT_NONE,
-};
+use crate::faults::{map_fault, DiagEvent, Diagnostics, Fault, FAULT_ECU_COMM_LOST, FAULT_NONE};
 use crate::kers::{
     apply_observed_regen, compute_regen, parse_temp_state, BatteryTracker, KersActions,
     KersController, KersReason, RegenState, TempState,
 };
 use crate::odometer::Store;
 use crate::watchdog::{CommLostWatcher, WatchdogEvent, COMM_LOST_TICK_MS};
-
-fn boottime_ms() -> u64 {
-    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) }, 0);
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
-}
 
 /// Runtime configuration: only what varies between the shipped invocation and a
 /// test (there is no config for things that do not vary).
@@ -44,11 +35,14 @@ pub struct ServiceConfig {
 
 impl Default for ServiceConfig {
     fn default() -> Self {
-        ServiceConfig { can_device: "can0".to_string(), gear_ratios: Vec::new() }
+        ServiceConfig {
+            can_device: "can0".to_string(),
+            gear_ratios: Vec::new(),
+        }
     }
 }
 
-/// The subset of the ECU configuration sent on change (`ECUConfigStatus`).
+/// The subset of the ECU configuration sent on change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EcuConfigStatus {
     over_voltage_threshold_mv: u32,
@@ -72,7 +66,7 @@ impl From<ConfigReport> for EcuConfigStatus {
     }
 }
 
-/// Everything published about the controller (`ipc_tx.go:25-72`).
+/// Everything published about the controller.
 #[derive(Clone, Debug, Default)]
 struct Status {
     voltage: i32,
@@ -223,7 +217,7 @@ impl Service {
         &self.kers
     }
 
-    /// Every CAN link edge observed so far (the log lines `canlink.go` writes).
+    /// Every CAN link edge observed so far.
     pub fn link_events(&self) -> &[LinkEvent] {
         self.link.events()
     }
@@ -275,18 +269,24 @@ impl Service {
 
     // ------------------------------------------------------------------ lifecycle
 
-    /// `NewApp`'s start-up: restore the cached odometer, clear stale config
+    /// Start-up initialization: restore the cached odometer, clear stale config
     /// fields, load settings, and record the initial KERS reason.
     pub fn start(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
-        let _ = bus.state_push(StateKey::EngineEcu, &[
-            ("motion:source".into(), Val::Text(self.motion_source.clone())),
-            ("motion:sequence".into(), Val::Int(0)),
-            ("motion:stopped".into(), Val::Bool(false)),
-            ("motion:sample-boottime-ms".into(), Val::Absent),
-        ]);
+        let _ = bus.state_push(
+            StateKey::EngineEcu,
+            &[
+                (
+                    "motion:source".into(),
+                    Val::Text(self.motion_source.clone()),
+                ),
+                ("motion:sequence".into(), Val::Int(0)),
+                ("motion:stopped".into(), Val::Bool(false)),
+                ("motion:sample-boottime-ms".into(), Val::Absent),
+            ],
+        );
         self.load_cached_odometer(bus);
-        // A zero config HDELs whatever a previous instance left behind; real
-        // values reappear as soon as the ECU broadcasts them (`app.go:109-114`).
+        // Publishing a zero config clears any stale fields left by a previous
+        // instance; real values reappear as soon as the ECU broadcasts them.
         let _ = self.send_ecu_config(bus, EcuConfigStatus::default());
         self.load_settings(bus, dev, now);
         let _ = self.set_kers_reason_off(self.kers.reason(), bus);
@@ -309,8 +309,7 @@ impl Service {
     /// Fire the timers whose deadline has elapsed by `now`, and sample the link.
     pub fn advance_to(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
         // The 500 ms power tick, before anything that may transmit. It owns the
-        // watchdog evaluation too: both act on the same `vehicle` read
-        // (`watchdog.go:91-112`).
+        // watchdog evaluation too so both act on the same `vehicle` read.
         if self.refresh_power(bus, dev, now) {
             self.watchdog_tick(bus, dev, now);
         }
@@ -326,17 +325,28 @@ impl Service {
         self.sample_frame_summary(now);
     }
 
-    /// The bus "subscription" step: drain received frames, then diff the watched
-    /// keys and dispatch the change events the Go subscriber would have seen.
-    pub fn use_realtime_motion_clock(&mut self) { self.realtime_motion = true; }
+    /// Use the real monotonic boot clock for motion freshness timestamps.
+    pub fn use_realtime_motion_clock(&mut self) {
+        self.realtime_motion = true;
+    }
 
+    /// Drain received CAN frames, then diff watched bus keys and dispatch any
+    /// resulting state changes.
     pub fn pump(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
         // If this task was stalled, discard this batch as motion evidence.
         // CAN's queued frames may predate the stall; only the next promptly
         // serviced batch can prove standstill again.
-        let poll_time = if self.realtime_motion { boottime_ms() } else { now };
-        self.motion_batch_fresh = self.last_pump_ms.is_some_and(|last| now >= last && now - last <= 200)
-            && self.last_motion_poll_ms.is_some_and(|last| poll_time >= last && poll_time - last <= 200);
+        let poll_time = if self.realtime_motion {
+            boottime_ms()
+        } else {
+            now
+        };
+        self.motion_batch_fresh = self
+            .last_pump_ms
+            .is_some_and(|last| now >= last && now - last <= 200)
+            && self
+                .last_motion_poll_ms
+                .is_some_and(|last| poll_time >= last && poll_time - last <= 200);
         // A queued frame arrived no earlier than the previous complete drain.
         // Use that conservative lower bound, never the time after a slow bus
         // publish, so draining backlog cannot make old motion appear fresh.
@@ -347,7 +357,9 @@ impl Service {
         // An incomplete drain cannot establish a new arrival-time lower bound.
         let mut frames = Vec::with_capacity(256);
         for _ in 0..256 {
-            let Some(frame) = dev.recv() else { break; };
+            let Some(frame) = dev.recv() else {
+                break;
+            };
             frames.push(frame);
         }
         if frames.len() == 256 {
@@ -355,7 +367,13 @@ impl Service {
             self.last_motion_poll_ms = None;
         }
         if !self.motion_batch_fresh {
-            let _ = bus.state_push(StateKey::EngineEcu, &[("motion:stopped".into(), Val::Bool(false)), ("motion:sample-boottime-ms".into(), Val::Absent)]);
+            let _ = bus.state_push(
+                StateKey::EngineEcu,
+                &[
+                    ("motion:stopped".into(), Val::Bool(false)),
+                    ("motion:sample-boottime-ms".into(), Val::Absent),
+                ],
+            );
         }
         for frame in frames {
             // Raw traffic, including IDs the decoder does not consume: the
@@ -369,7 +387,7 @@ impl Service {
     }
 
     /// Emit one summary per elapsed 60 s period and reset the counts. A period
-    /// with no frames logs nothing (`app.go:317-345`).
+    /// with no frames logs nothing.
     fn sample_frame_summary(&mut self, now: u64) {
         while now >= self.next_frame_summary_ms {
             self.next_frame_summary_ms += FRAME_SUMMARY_INTERVAL_MS;
@@ -380,8 +398,10 @@ impl Service {
             let total: u64 = counts.values().sum();
             let ids = counts.len();
             // BTreeMap iterates in ascending ID order.
-            let per_id: Vec<String> =
-                counts.iter().map(|(id, n)| format!("{id:03X} x{n}")).collect();
+            let per_id: Vec<String> = counts
+                .iter()
+                .map(|(id, n)| format!("{id:03X} x{n}"))
+                .collect();
             self.frame_summaries.push(format!(
                 "CAN {}s: {total} frames from {ids} IDs: {}",
                 FRAME_SUMMARY_INTERVAL_MS / 1_000,
@@ -404,12 +424,24 @@ impl Service {
         if frame.id == ID_STATUS1 && frame.len >= 8 && self.motion_batch_fresh {
             self.motion_sequence = self.motion_sequence.saturating_add(1);
             let sample = self.motion_batch_sample_ms;
-            let _ = bus.state_push(StateKey::EngineEcu, &[
-                ("motion:source".into(), Val::Text(self.motion_source.clone())),
-                ("motion:sequence".into(), Val::Int(self.motion_sequence as i64)),
-                ("motion:sample-boottime-ms".into(), Val::Int(sample as i64)),
-                ("motion:stopped".into(), Val::Bool(self.ecu.raw_speed() == 0 && self.ecu.rpm() == 0)),
-            ]);
+            let _ = bus.state_push(
+                StateKey::EngineEcu,
+                &[
+                    (
+                        "motion:source".into(),
+                        Val::Text(self.motion_source.clone()),
+                    ),
+                    (
+                        "motion:sequence".into(),
+                        Val::Int(self.motion_sequence as i64),
+                    ),
+                    ("motion:sample-boottime-ms".into(), Val::Int(sample as i64)),
+                    (
+                        "motion:stopped".into(),
+                        Val::Bool(self.ecu.raw_speed() == 0 && self.ecu.rpm() == 0),
+                    ),
+                ],
+            );
         }
         let genuine_status3 = frame.id == ID_STATUS3;
         let notify_odometer = genuine_status3 && self.accept_status3_odometer();
@@ -418,7 +450,8 @@ impl Service {
         let published = self.send_status(bus, &status).is_ok();
 
         let ecu_config: EcuConfigStatus = self.ecu.config_report().into();
-        if Some(ecu_config) != self.last_ecu_config && self.send_ecu_config(bus, ecu_config).is_ok() {
+        if Some(ecu_config) != self.last_ecu_config && self.send_ecu_config(bus, ecu_config).is_ok()
+        {
             self.last_ecu_config = Some(ecu_config);
         }
 
@@ -452,7 +485,7 @@ impl Service {
         );
         // While E20 is active the watchdog owns the fault surface: the status
         // carries the synthetic code even if a frame slipped in before the next
-        // tick confirmed recovery (`app.go:469-471`).
+        // tick confirmed recovery.
         let (fault_code, fault_desc) = if self.watchdog.active() {
             (
                 FAULT_ECU_COMM_LOST,
@@ -504,8 +537,7 @@ impl Service {
 
     // ------------------------------------------------------------------- publish
 
-    /// The `engine-ecu` hash fields, but only those whose value changed since the
-    /// previous call; the first call writes everything (`ipc_tx.go:122-209`).
+    /// Publish changed `engine-ecu` state fields; the first call writes all fields.
     fn send_status(&mut self, bus: &mut Client, s: &Status) -> Result<(), String> {
         let first = !self.tx_has_last;
         let l = &self.tx_last;
@@ -517,20 +549,55 @@ impl Service {
             }
         };
 
-        add(&mut fields, "motor:voltage", Val::Int(s.voltage as i64), s.voltage != l.voltage);
-        add(&mut fields, "motor:current", Val::Int(s.current as i64), s.current != l.current);
+        add(
+            &mut fields,
+            "motor:voltage",
+            Val::Int(s.voltage as i64),
+            s.voltage != l.voltage,
+        );
+        add(
+            &mut fields,
+            "motor:current",
+            Val::Int(s.current as i64),
+            s.current != l.current,
+        );
         add(&mut fields, "rpm", Val::Int(s.rpm as i64), s.rpm != l.rpm);
-        add(&mut fields, "speed", Val::Int(s.speed as i64), s.speed != l.speed);
-        add(&mut fields, "raw-speed", Val::Int(s.raw_speed as i64), s.raw_speed != l.raw_speed);
+        add(
+            &mut fields,
+            "speed",
+            Val::Int(s.speed as i64),
+            s.speed != l.speed,
+        );
+        add(
+            &mut fields,
+            "raw-speed",
+            Val::Int(s.raw_speed as i64),
+            s.raw_speed != l.raw_speed,
+        );
         add(
             &mut fields,
             "corrected-speed",
             Val::Int(s.corrected_speed as i64),
             s.corrected_speed != l.corrected_speed,
         );
-        add(&mut fields, "throttle", text(on_off(s.throttle_on)), s.throttle_on != l.throttle_on);
-        add(&mut fields, "brake", text(on_off(s.brake_on)), s.brake_on != l.brake_on);
-        add(&mut fields, "power", Val::Int(s.power_mw), s.power_mw != l.power_mw);
+        add(
+            &mut fields,
+            "throttle",
+            text(on_off(s.throttle_on)),
+            s.throttle_on != l.throttle_on,
+        );
+        add(
+            &mut fields,
+            "brake",
+            text(on_off(s.brake_on)),
+            s.brake_on != l.brake_on,
+        );
+        add(
+            &mut fields,
+            "power",
+            Val::Int(s.power_mw),
+            s.power_mw != l.power_mw,
+        );
         add(
             &mut fields,
             "energy:consumed",
@@ -543,14 +610,39 @@ impl Service {
             Val::Int(s.energy_recovered_mwh as i64),
             s.energy_recovered_mwh != l.energy_recovered_mwh,
         );
-        add(&mut fields, "temperature", Val::Int(s.temperature as i64), s.temperature != l.temperature);
-        add(&mut fields, "fault:code", Val::Int(s.fault_code as i64), s.fault_code != l.fault_code);
-        add(&mut fields, "fault:description", text(&s.fault_desc), s.fault_desc != l.fault_desc);
+        add(
+            &mut fields,
+            "temperature",
+            Val::Int(s.temperature as i64),
+            s.temperature != l.temperature,
+        );
+        add(
+            &mut fields,
+            "fault:code",
+            Val::Int(s.fault_code as i64),
+            s.fault_code != l.fault_code,
+        );
+        add(
+            &mut fields,
+            "fault:description",
+            text(&s.fault_desc),
+            s.fault_desc != l.fault_desc,
+        );
         if s.odometer_valid && (first || !l.odometer_valid || s.odometer != l.odometer) {
             fields.push(("odometer".to_string(), Val::Int(s.odometer as i64)));
         }
-        add(&mut fields, "kers", text(on_off(s.kers_active)), s.kers_active != l.kers_active);
-        add(&mut fields, "boost", text(on_off(s.boost_enabled)), s.boost_enabled != l.boost_enabled);
+        add(
+            &mut fields,
+            "kers",
+            text(on_off(s.kers_active)),
+            s.kers_active != l.kers_active,
+        );
+        add(
+            &mut fields,
+            "boost",
+            text(on_off(s.boost_enabled)),
+            s.boost_enabled != l.boost_enabled,
+        );
         add(
             &mut fields,
             "kers-accepted-voltage",
@@ -569,14 +661,24 @@ impl Service {
             text(on_off(s.regen_available)),
             s.regen_available != l.regen_available,
         );
-        add(&mut fields, "regen-reason", text(s.regen_reason), s.regen_reason != l.regen_reason);
+        add(
+            &mut fields,
+            "regen-reason",
+            text(s.regen_reason),
+            s.regen_reason != l.regen_reason,
+        );
         add(
             &mut fields,
             "regen-expected",
             Val::Int(s.regen_expected_ma),
             s.regen_expected_ma != l.regen_expected_ma,
         );
-        add(&mut fields, "gear", Val::Int(s.gear as i64), s.gear != l.gear);
+        add(
+            &mut fields,
+            "gear",
+            Val::Int(s.gear as i64),
+            s.gear != l.gear,
+        );
         add(
             &mut fields,
             "ecu-status",
@@ -597,31 +699,72 @@ impl Service {
         );
         // firmware / motor spec block, only once the ECU has reported it.
         if s.firmware_version != 0 && (first || s.firmware_version != l.firmware_version) {
-            fields.push(("fw-version".to_string(), text(&format!("{:08X}", s.firmware_version))));
-            fields.push(("motor:rated-power-kw".to_string(), Val::Int(s.software_version.motor_rated_power_kw as i64)));
-            fields.push(("motor:max-speed-kmh".to_string(), Val::Int(s.software_version.motor_max_speed_kmh as i64)));
-            fields.push(("fw:base-version".to_string(), text(&s.software_version.base_version)));
-            fields.push(("fw:app-version".to_string(), text(&s.software_version.app_version)));
+            fields.push((
+                "fw-version".to_string(),
+                text(&format!("{:08X}", s.firmware_version)),
+            ));
+            fields.push((
+                "motor:rated-power-kw".to_string(),
+                Val::Int(s.software_version.motor_rated_power_kw as i64),
+            ));
+            fields.push((
+                "motor:max-speed-kmh".to_string(),
+                Val::Int(s.software_version.motor_max_speed_kmh as i64),
+            ));
+            fields.push((
+                "fw:base-version".to_string(),
+                text(&s.software_version.base_version),
+            ));
+            fields.push((
+                "fw:app-version".to_string(),
+                text(&s.software_version.app_version),
+            ));
         }
         if s.warranty_date != 0 && (first || s.warranty_date != l.warranty_date) {
-            fields.push(("warranty-date".to_string(), text(&format!("{:08X}", s.warranty_date))));
+            fields.push((
+                "warranty-date".to_string(),
+                text(&format!("{:08X}", s.warranty_date)),
+            ));
         }
         let r = s.gear_ratios;
-        if r.high_current != 0 || r.mid_current != 0 || r.low_current != 0 || r.high_torque != 0 || r.mid_torque != 0 || r.low_torque != 0 {
-            fields.push(("gear:high-current-ratio".to_string(), Val::Int(r.high_current as i64)));
-            fields.push(("gear:mid-current-ratio".to_string(), Val::Int(r.mid_current as i64)));
-            fields.push(("gear:low-current-ratio".to_string(), Val::Int(r.low_current as i64)));
-            fields.push(("gear:high-torque-ratio".to_string(), Val::Int(r.high_torque as i64)));
-            fields.push(("gear:mid-torque-ratio".to_string(), Val::Int(r.mid_torque as i64)));
-            fields.push(("gear:low-torque-ratio".to_string(), Val::Int(r.low_torque as i64)));
+        if r.high_current != 0
+            || r.mid_current != 0
+            || r.low_current != 0
+            || r.high_torque != 0
+            || r.mid_torque != 0
+            || r.low_torque != 0
+        {
+            fields.push((
+                "gear:high-current-ratio".to_string(),
+                Val::Int(r.high_current as i64),
+            ));
+            fields.push((
+                "gear:mid-current-ratio".to_string(),
+                Val::Int(r.mid_current as i64),
+            ));
+            fields.push((
+                "gear:low-current-ratio".to_string(),
+                Val::Int(r.low_current as i64),
+            ));
+            fields.push((
+                "gear:high-torque-ratio".to_string(),
+                Val::Int(r.high_torque as i64),
+            ));
+            fields.push((
+                "gear:mid-torque-ratio".to_string(),
+                Val::Int(r.mid_torque as i64),
+            ));
+            fields.push((
+                "gear:low-torque-ratio".to_string(),
+                Val::Int(r.low_torque as i64),
+            ));
         }
 
         if !fields.is_empty() {
             bus.state_push(StateKey::EngineEcu, &fields)?;
         }
 
-        // Only suppress unchanged fields after the bus has confirmed the update
-        // (`ipc_tx.go:202-207`).
+        // Only suppress unchanged fields after the bus has confirmed the update.
         let mut stored = s.clone();
         if !stored.odometer_valid && self.tx_last.odometer_valid {
             stored.odometer = self.tx_last.odometer;
@@ -632,52 +775,75 @@ impl Service {
         Ok(())
     }
 
-    /// `SendECUConfig`: a group whose canonical value is zero is published as
-    /// `Absent`, so callers can distinguish "not reported" from a real zero
-    /// (`ipc_tx.go:211-260`).
+    /// Publish ECU config fields: any group whose canonical value is zero is
+    /// published as `Absent`, so callers can distinguish "not reported" from a
+    /// real zero.
     fn send_ecu_config(&mut self, bus: &mut Client, c: EcuConfigStatus) -> Result<(), String> {
         let mut fields: Vec<(String, Val)> = Vec::new();
         let absent = Val::Absent;
         if c.over_voltage_threshold_mv != 0 {
-            fields.push(("config:ov-threshold-mv".to_string(), Val::Int(c.over_voltage_threshold_mv as i64)));
-            fields.push(("config:uv-threshold-mv".to_string(), Val::Int(c.under_voltage_threshold_mv as i64)));
+            fields.push((
+                "config:ov-threshold-mv".to_string(),
+                Val::Int(c.over_voltage_threshold_mv as i64),
+            ));
+            fields.push((
+                "config:uv-threshold-mv".to_string(),
+                Val::Int(c.under_voltage_threshold_mv as i64),
+            ));
         } else {
             fields.push(("config:ov-threshold-mv".to_string(), absent.clone()));
             fields.push(("config:uv-threshold-mv".to_string(), absent.clone()));
         }
         if c.speed_limit_ratio != 0 {
-            fields.push(("config:speed-limit-ratio".to_string(), Val::Int(c.speed_limit_ratio as i64)));
+            fields.push((
+                "config:speed-limit-ratio".to_string(),
+                Val::Int(c.speed_limit_ratio as i64),
+            ));
         } else {
             fields.push(("config:speed-limit-ratio".to_string(), absent.clone()));
         }
         if c.wheel_circumference_cm != 0 {
-            fields.push(("config:wheel-circumference-cm".to_string(), Val::Int(c.wheel_circumference_cm as i64)));
+            fields.push((
+                "config:wheel-circumference-cm".to_string(),
+                Val::Int(c.wheel_circumference_cm as i64),
+            ));
         } else {
             fields.push(("config:wheel-circumference-cm".to_string(), absent.clone()));
         }
         if c.max_phase_current_ma != 0 {
-            fields.push(("config:max-phase-current-ma".to_string(), Val::Int(c.max_phase_current_ma as i64)));
-            fields.push(("config:startup-phase-current-ma".to_string(), Val::Int(c.startup_phase_current_ma as i64)));
+            fields.push((
+                "config:max-phase-current-ma".to_string(),
+                Val::Int(c.max_phase_current_ma as i64),
+            ));
+            fields.push((
+                "config:startup-phase-current-ma".to_string(),
+                Val::Int(c.startup_phase_current_ma as i64),
+            ));
         } else {
             fields.push(("config:max-phase-current-ma".to_string(), absent.clone()));
-            fields.push(("config:startup-phase-current-ma".to_string(), absent.clone()));
+            fields.push((
+                "config:startup-phase-current-ma".to_string(),
+                absent.clone(),
+            ));
         }
-        bus.state_push(StateKey::EngineEcu, &fields).map(|_| ())
+        bus.state_push(StateKey::EngineEcu, &fields)?;
+        Ok(())
     }
 
-    /// Store the reason before notifying subscribers; `Unknown` reports as
-    /// `none` on the wire (`ipc_tx.go:303-323`).
+    /// Store the KERS inhibit reason; `Unknown` reports as `none` on the wire.
     fn set_kers_reason_off(&self, reason: KersReason, bus: &mut Client) -> Result<(), String> {
         let wire = reason.wire();
-        bus.state_push(StateKey::EngineEcu, &[("kers-reason-off".to_string(), text(wire))])?;
+        bus.state_push(
+            StateKey::EngineEcu,
+            &[("kers-reason-off".to_string(), text(wire))],
+        )?;
         Ok(())
     }
 
     // ------------------------------------------------------------------ odometer
 
-    /// `acceptStatus3Odometer`: persist and decide whether the change must be
-    /// notified. Public because the Go tests drive it directly
-    /// (`app_odometer_test.go`), and so does ours.
+    /// Persist a Status3 odometer reading and return whether the live value
+    /// changed and should be notified.
     pub fn accept_status3_odometer(&mut self) -> bool {
         if !self.ecu.odometer_valid() {
             return false;
@@ -687,7 +853,7 @@ impl Service {
         self.odometer_valid = true;
         if !self.persisted_valid || odometer != self.persisted_odometer {
             // A failed save is retried on the next Status3; nothing else
-            // remembers it (`app.go:401-417`).
+            // remembers it.
             if self.store.save(odometer).is_ok() {
                 self.persisted_odometer = odometer;
                 self.persisted_valid = true;
@@ -704,28 +870,35 @@ impl Service {
                 self.persisted_odometer = odometer;
                 self.persisted_valid = true;
                 // The bus push is the notification: it emits the changed field.
-                let _ = bus.state_push(StateKey::EngineEcu, &[("odometer".to_string(), Val::Int(odometer as i64))]);
+                let _ = bus.state_push(
+                    StateKey::EngineEcu,
+                    &[("odometer".to_string(), Val::Int(odometer as i64))],
+                );
             }
             Ok(None) | Err(_) => {
                 // No valid cache: clear whatever a previous process left, so
                 // consumers do not trust a stale odometer.
                 self.odometer = 0;
                 self.odometer_valid = false;
-                let _ = bus.state_push(StateKey::EngineEcu, &[("odometer".to_string(), Val::Absent)]);
+                let _ = bus.state_push(
+                    StateKey::EngineEcu,
+                    &[("odometer".to_string(), Val::Absent)],
+                );
             }
         }
     }
 
     // -------------------------------------------------------------------- faults
 
-    /// `ReportFault`: the broker's fault script owns the set and the topic, so a
-    /// clear has to name the code it clears; both an A → B transition and an
-    /// A → none clear retire A (`ipc_tx.go:354-408`).
+    /// Update the broker's fault state: a clear names the code being cleared, so
+    /// both an A → B transition and an A → none clear retire A.
     fn report_fault(&mut self, fault: Fault, bus: &mut Client) {
         let prev = self.last_fault;
         self.last_fault = fault;
         let cleared = prev != FAULT_NONE && prev != fault;
-        if cleared { log::info!("ECU fault {} cleared", prev); }
+        if cleared {
+            log::info!("ECU fault {} cleared", prev);
+        }
         if fault == FAULT_NONE {
             if prev != FAULT_NONE {
                 let _ = bus.fault_clear(FAULT_GROUP, &prev.to_string());
@@ -759,7 +932,10 @@ impl Service {
             let _ = self.set_kers_reason_off(reason, bus);
         }
         if let Some(enabled) = actions.enable {
-            log::debug!("KERS command: {}", if enabled { "enabled" } else { "disabled" });
+            log::debug!(
+                "KERS command: {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
             self.ecu.set_kers_enabled(enabled, now, dev);
         }
     }
@@ -781,9 +957,9 @@ impl Service {
         let Ok(vehicle) = bus.state_get(StateKey::Vehicle) else {
             return false;
         };
-        // Expected to talk iff vehicle-service commanded engine-power ON and the
-        // battery supplies the 48 V rail. Both must hold; an absent key is the
-        // empty string and compares false.
+        // Expected to talk iff `scootie-vehicle` commanded engine-power ON and
+        // the battery supplies the 48 V rail. Both must hold; an absent key is
+        // the empty string and compares false.
         let on = field_text(&vehicle, "engine-power").as_deref() == Some("on")
             && field_text(&vehicle, "main-power").as_deref() == Some("on");
         let state = if on { PowerState::On } else { PowerState::Off };
@@ -828,9 +1004,8 @@ impl Service {
         }
     }
 
-    /// `onCommLostChange(true)` (`app.go:188-204`): the cached ECU fault is
-    /// invalidated, any pending debounce is dropped, and E20 is raised once on
-    /// the fault surface.
+    /// Handle comm-lost activation: invalidate the cached ECU fault, drop any
+    /// pending debounce, and raise E20 once on the fault surface.
     fn raise_comm_lost(&mut self, bus: &mut Client) {
         self.ecu.invalidate_fault();
         self.diag.reset();
@@ -838,8 +1013,8 @@ impl Service {
         self.report_fault(FAULT_ECU_COMM_LOST, bus);
     }
 
-    /// `onCommLostChange(false)` (`app.go:205-214`): republish whatever the ECU
-    /// last reported (0 clears) and hand the code back to the debounce.
+    /// Handle comm-lost clear: republish whatever the ECU last reported (0
+    /// clears) and hand the code back to the debounce.
     fn clear_comm_lost(&mut self, bus: &mut Client, now: u64) {
         let code = self.ecu.fault_code();
         self.write_fault_fields(bus, code);
@@ -847,9 +1022,9 @@ impl Service {
         self.diag.update(code, now);
     }
 
-    /// `SetFault`: overwrite the `engine-ecu` fault fields while no frames are
-    /// arriving, and keep the publish-on-change baseline consistent so the next
-    /// status does not repeat them (`ipc_tx.go:338-352`).
+    /// Overwrite the `engine-ecu` fault fields while no frames are arriving, and
+    /// keep the publish-on-change baseline consistent so the next status does
+    /// not repeat them.
     fn write_fault_fields(&mut self, bus: &mut Client, code: u32) {
         let desc = map_fault(code).1.description.into_owned();
         self.tx_last.fault_code = code;
@@ -873,14 +1048,20 @@ impl Service {
         }
         self.seen_vehicle_state = state.clone();
         let state = state.as_deref().unwrap_or("");
-        log::info!("vehicle state: {}", if state.is_empty() { "unknown" } else { state });
+        log::info!(
+            "vehicle state: {}",
+            if state.is_empty() { "unknown" } else { state }
+        );
         self.ecu.set_parked(state == "parked");
         let actions = self.kers.set_ready_to_drive(state == "ready-to-drive", now);
         self.apply_kers_actions(actions, bus, dev, now);
     }
 
     fn sync_batteries(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
-        for (idx, key) in [StateKey::Battery0, StateKey::Battery1].into_iter().enumerate() {
+        for (idx, key) in [StateKey::Battery0, StateKey::Battery1]
+            .into_iter()
+            .enumerate()
+        {
             let Ok(h) = bus.state_get(key) else {
                 continue;
             };
@@ -899,28 +1080,59 @@ impl Service {
 
     fn load_settings(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
         let settings = bus.state_get(StateKey::Settings).unwrap_or_default();
-        for key in [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL, S_KERS_VOLTAGE] {
+        for key in [
+            S_BOOST,
+            S_KERS,
+            S_KERS_POWER,
+            S_KERS_POWER_DUAL,
+            S_KERS_VOLTAGE,
+        ] {
             if let Some(v) = field_text(&settings, key) {
                 self.seen_settings.insert(key.to_string(), v);
             }
         }
         self.apply_setting(S_BOOST, field_text(&settings, S_BOOST), bus, dev, now);
         self.apply_setting(S_KERS, field_text(&settings, S_KERS), bus, dev, now);
-        self.apply_setting(S_KERS_POWER, field_text(&settings, S_KERS_POWER), bus, dev, now);
-        self.apply_setting(S_KERS_POWER_DUAL, field_text(&settings, S_KERS_POWER_DUAL), bus, dev, now);
-        self.apply_setting(S_KERS_VOLTAGE, field_text(&settings, S_KERS_VOLTAGE), bus, dev, now);
+        self.apply_setting(
+            S_KERS_POWER,
+            field_text(&settings, S_KERS_POWER),
+            bus,
+            dev,
+            now,
+        );
+        self.apply_setting(
+            S_KERS_POWER_DUAL,
+            field_text(&settings, S_KERS_POWER_DUAL),
+            bus,
+            dev,
+            now,
+        );
+        self.apply_setting(
+            S_KERS_VOLTAGE,
+            field_text(&settings, S_KERS_VOLTAGE),
+            bus,
+            dev,
+            now,
+        );
     }
 
     fn sync_settings(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
         let Ok(settings) = bus.state_get(StateKey::Settings) else {
             return;
         };
-        let watched = [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL, S_KERS_VOLTAGE];
+        let watched = [
+            S_BOOST,
+            S_KERS,
+            S_KERS_POWER,
+            S_KERS_POWER_DUAL,
+            S_KERS_VOLTAGE,
+        ];
         let mut changed: Vec<(&str, Option<String>)> = Vec::new();
         for key in watched {
             let v = field_text(&settings, key);
             if v != self.seen_settings.get(key).cloned() {
-                self.seen_settings.insert(key.to_string(), v.clone().unwrap_or_default());
+                self.seen_settings
+                    .insert(key.to_string(), v.clone().unwrap_or_default());
                 changed.push((key, v));
             }
         }
@@ -939,17 +1151,26 @@ impl Service {
     ) {
         match key {
             S_BOOST => {
-                if value.is_some() { log::info!("boost setting: enabled={}", value.as_deref() == Some("true")); }
-                self.ecu.set_boost_enabled(value.as_deref() == Some("true"), now, dev);
+                if value.is_some() {
+                    log::info!(
+                        "boost setting: enabled={}",
+                        value.as_deref() == Some("true")
+                    );
+                }
+                self.ecu
+                    .set_boost_enabled(value.as_deref() == Some("true"), now, dev);
             }
             S_KERS => {
                 let enabled = kers_setting_enabled(value.as_deref().unwrap_or(""));
-                if value.is_some() { log::info!("KERS setting: enabled={enabled}"); }
+                if value.is_some() {
+                    log::info!("KERS setting: enabled={enabled}");
+                }
                 let actions = self.kers.set_settings_enabled(enabled);
                 self.apply_kers_actions(actions, bus, dev, now);
             }
             S_KERS_POWER => {
-                self.kers_power_single = parse_u16(value.as_deref()).unwrap_or(crate::can::DEFAULT_KERS_CURRENT_MA);
+                self.kers_power_single =
+                    parse_u16(value.as_deref()).unwrap_or(crate::can::DEFAULT_KERS_CURRENT_MA);
                 self.apply_kers_power();
             }
             S_KERS_POWER_DUAL => match parse_u16(value.as_deref()) {
@@ -970,8 +1191,8 @@ impl Service {
         }
     }
 
-    /// `applyKersPower`: the dual value is only used once explicitly configured
-    /// and two batteries are active (`ipc_rx.go:229-242`).
+    /// Select the KERS current cap: the dual value is only used once explicitly
+    /// configured and two batteries are active.
     fn apply_kers_power(&mut self) {
         let current = if self.has_dual_power && self.battery.dual_active() {
             self.kers_power_dual
@@ -982,9 +1203,8 @@ impl Service {
     }
 }
 
-/// `kersSettingEnabled`: the schema declares the field an enum over
-/// enabled/disabled, and `disabled`/`false` mean off; anything else (including
-/// unset) means enabled (`ipc_rx.go:217-227`).
+/// Interpret the `engine-ecu.kers` setting: `disabled` and `false` mean off;
+/// anything else (including unset) means enabled.
 pub fn kers_setting_enabled(val: &str) -> bool {
     val != "disabled" && val != "false"
 }
@@ -1012,4 +1232,3 @@ fn enabled_disabled(b: bool) -> &'static str {
         "disabled"
     }
 }
-

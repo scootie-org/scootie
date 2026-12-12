@@ -216,7 +216,7 @@ pub const HIBERNATION_MANUAL: u16 = 1;
 /// The nRF52's `POWER_MANAGEMENT_IMX6_BOOT_UP_TME`
 /// (`mdb-nrf52/src/power_management.c:53`): the board power-cycles the iMX if
 /// it has not received a `BLE_SCOOTER_SERVICE_VERSION` request within this
-/// window. This is the 2-minute check-in (BLE-02): without it the board power-cycles.
+/// window. This is the 2-minute check-in: without it the board power-cycles.
 pub const CHECKIN_DEADLINE_MS: u64 = 120_000;
 /// The nRF re-sends RESET_INFO every 10 s until the iMX ACKs it
 /// (`mdb-nrf52/src/main.c:57`); the port debounces its resync on this.
@@ -263,11 +263,8 @@ pub const Q_BLINKER: &str = "scooter:blinker";
 pub const Q_KEYCARD: &str = "scooter:keycard";
 pub const Q_ALARM: &str = "scooter:alarm";
 
-/// Wake interrupts reach the alarm FSM on this topic. The catalogue row BLE-07
-/// still names the superseded `bmx:interrupt`; the shipped service publishes
-/// `motion:interrupt` for accelerometer wakes where alarm-service listens,
-/// which is what alarm-service consumes (AL-03). The port follows the running
-/// system, not the stale doc name.
+/// Wake interrupts reach the alarm FSM on this topic: accelerometer wakes are
+/// published on `motion:interrupt`, which `scootie-alarm` consumes.
 pub const T_MOTION_INTERRUPT: &str = "motion:interrupt";
 
 // ------------------------------------------------------------------ firmware
@@ -519,7 +516,11 @@ mod tests {
         assert!(rows.len() > 50, "parsed {} CDDL rows", rows.len());
         for (id, name, scope, ..) in &rows {
             let entry = METHODS.iter().find(|(m, ..)| m == id);
-            assert_eq!(entry.map(|(_, n, _)| *n), Some(name.as_str()), "id {id:#06x}");
+            assert_eq!(
+                entry.map(|(_, n, _)| *n),
+                Some(name.as_str()),
+                "id {id:#06x}"
+            );
             assert_eq!(
                 entry.map(|(_, _, s)| *s),
                 Some(scope_bit(scope)),
@@ -527,8 +528,14 @@ mod tests {
             );
         }
         assert_eq!(METHODS.len(), rows.len(), "one METHODS entry per CDDL row");
-        assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "CDDL table is in id order");
-        assert!(METHODS.windows(2).all(|w| w[0].0 < w[1].0), "METHODS is in id order");
+        assert!(
+            rows.windows(2).all(|w| w[0].0 < w[1].0),
+            "CDDL table is in id order"
+        );
+        assert!(
+            METHODS.windows(2).all(|w| w[0].0 < w[1].0),
+            "METHODS is in id order"
+        );
     }
 
     #[test]
@@ -550,7 +557,10 @@ mod tests {
         assert_eq!((entry.1, entry.2), ("access.pairing_open", SCOPE_MANAGE));
         assert_eq!(M_ACCESS_PAIRING_OPEN, 0x0015);
         assert_eq!(
-            METHODS.iter().filter(|(id, ..)| *id == M_ACCESS_PAIRING_OPEN).count(),
+            METHODS
+                .iter()
+                .filter(|(id, ..)| *id == M_ACCESS_PAIRING_OPEN)
+                .count(),
             1,
             "the id must appear exactly once"
         );
@@ -577,9 +587,12 @@ mod tests {
         assert_eq!(PAIRING_BOOTSTRAP_TTL_S, 60);
         // 120 fits the single-byte payload; the bootstrap TTL is inside it.
         assert_eq!(u8::try_from(PAIRING_WINDOW_MAX_S), Ok(120));
-        assert!(PAIRING_BOOTSTRAP_TTL_S >= 1);
+        const { assert!(PAIRING_BOOTSTRAP_TTL_S >= 1) };
         assert!(u32::from(PAIRING_BOOTSTRAP_TTL_S) <= PAIRING_WINDOW_MAX_S);
         // No link event may be promised for the window.
-        assert!(!CDDL.contains("event 0x08"), "a new 0xB8 event was invented");
+        assert!(
+            !CDDL.contains("event 0x08"),
+            "a new 0xB8 event was invented"
+        );
     }
 }

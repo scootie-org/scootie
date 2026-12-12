@@ -15,6 +15,12 @@ fn incremental_size_matches_capnp_multisegment_serialization_and_limits() {
         assert_eq!(frame_size(&bytes[..end]).unwrap(), None);
     }
     assert_eq!(frame_size(&bytes).unwrap(), Some(bytes.len()));
-    assert!(frame_size(&[255, 255, 255, 255, 0, 0, 0, 0]).is_err());
-    assert!(frame_size(&[0, 0, 0, 0, 255, 255, 255, 255]).is_err());
+    assert!(matches!(
+        frame_size(&[255, 255, 255, 255, 0, 0, 0, 0]),
+        Err(BusError::Protocol(_))
+    ));
+    assert!(matches!(
+        frame_size(&[0, 0, 0, 0, 255, 255, 255, 255]),
+        Err(BusError::Protocol(_))
+    ));
 }

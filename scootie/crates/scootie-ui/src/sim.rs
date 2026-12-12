@@ -22,7 +22,6 @@ use crate::notification::Severity;
 mod route;
 pub use route::SimRoute;
 
-
 /// One bus mutation, in the shipped `scootie-bus` client's vocabulary.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
@@ -53,7 +52,13 @@ fn i(v: i64) -> Val {
 }
 
 fn push(key: StateKey, fields: &[(&str, Val)]) -> Op {
-    Op::Push(key, fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    Op::Push(
+        key,
+        fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
 }
 
 /// Everything the simulator can write, accumulated as a list of [`Op`]s.
@@ -88,13 +93,13 @@ impl Sim {
         self
     }
 
-    /// Raw topic publish (the vehicle port's edge channel).
+    /// Raw topic publish (the button-edge channel).
     pub fn topic(mut self, topic: &str, payload: impl Into<Vec<u8>>) -> Self {
         self.ops.push(Op::Topic(topic.to_string(), payload.into()));
         self
     }
 
-    /// A settings write (`settings` key; the broker validates it; SET-03).
+    /// A settings write (`settings` key; validated by `scootie-broker`).
     pub fn setting(self, key: &str, value: &str) -> Self {
         self.field(StateKey::Settings, key, t(value))
     }
@@ -106,9 +111,9 @@ impl Sim {
         self.field(StateKey::EngineEcu, "speed", i(kmh))
     }
 
-    /// `gps.latitude` / `.longitude` / `.eph` — the fix. The map camera
-    /// (`Service::map_position`) and the marker's accuracy circle and fix state
-    /// (`VehicleMarker.qml`: `hasRecentFix`, `eph`) are the consumers.
+    /// `gps.latitude` / `.longitude` / `.eph` — the fix. Consumed by the map
+    /// camera (`Service::map_position`) and the map vehicle chevron's accuracy
+    /// circle and fix-freshness styling (`has-recent-fix`, `eph-circle`).
     pub fn gps(self, lat: f64, lon: f64, eph: f64) -> Self {
         self.field(StateKey::Gps, "latitude", t(format!("{lat:.6}")))
             .field(StateKey::Gps, "longitude", t(format!("{lon:.6}")))
@@ -139,7 +144,11 @@ impl Sim {
     /// `battery:<slot>` charge plus derived fields (`voltage` 42.0–58.8 V,
     /// `remaining-capacity`, `low-soc`).
     pub fn battery(mut self, slot: u8, pct: i64) -> Self {
-        let key = if slot == 0 { StateKey::Battery0 } else { StateKey::Battery1 };
+        let key = if slot == 0 {
+            StateKey::Battery0
+        } else {
+            StateKey::Battery1
+        };
         let mv = 42_000 + pct * 168;
         self.ops.push(push(
             key,
@@ -155,7 +164,11 @@ impl Sim {
 
     /// `battery:<slot>.present`.
     pub fn battery_present(self, slot: u8, present: bool) -> Self {
-        let key = if slot == 0 { StateKey::Battery0 } else { StateKey::Battery1 };
+        let key = if slot == 0 {
+            StateKey::Battery0
+        } else {
+            StateKey::Battery1
+        };
         self.field(key, "present", t(if present { "true" } else { "false" }))
     }
 
@@ -197,7 +210,11 @@ impl Sim {
 
     /// `vehicle.main-power` (`on`/`off`).
     pub fn main_power(self, on: bool) -> Self {
-        self.field(StateKey::Vehicle, "main-power", t(if on { "on" } else { "off" }))
+        self.field(
+            StateKey::Vehicle,
+            "main-power",
+            t(if on { "on" } else { "off" }),
+        )
     }
 
     /// `vehicle.seatbox:lock` (`open`/`closed`).
@@ -205,18 +222,17 @@ impl Sim {
         self.field(StateKey::Vehicle, "seatbox:lock", t(lock))
     }
 
-    /// A raw momentary input level on the `vehicle` hash — the fields the Rust
-    /// vehicle port's `publish_input_level` writes (`brake:left`, `brake:right`,
-    /// `seatbox:button`, `horn:button`) and the UI reads for *state*.
+    /// A raw momentary input level on the `vehicle` hash — the fields
+    /// `scootie-vehicle`'s `publish_input_level` writes (`brake:left`,
+    /// `brake:right`, `seatbox:button`, `horn:button`) and the UI reads for *state*.
     pub fn input(self, name: &str, on: bool) -> Self {
         self.field(StateKey::Vehicle, name, t(if on { "on" } else { "off" }))
     }
 
-    /// A momentary-button **edge**, the way the vehicle port emits it: the
-    /// `vehicle` hash level (`publish_input_level`'s `state_push`) **and** the
-    /// `buttons` topic event (`"<input>:on"`/`"<input>:off"`) in one `Op` pair.
-    /// `name` is the hash field name; the topic event name drops the `:button`
-    /// suffix the port's `publish_input_level` matches on.
+    /// A momentary-button **edge**, matching `scootie-vehicle`'s output: the
+    /// `vehicle` hash level (`state_push`) **and** the `buttons` topic event
+    /// (`"<input>:on"`/`"<input>:off"`) in one `Op` pair. `name` is the hash
+    /// field name; the topic event name drops the `:button` suffix.
     pub fn button(self, name: &str, on: bool) -> Self {
         let event = match name {
             "seatbox:button" => "seatbox",
@@ -307,7 +323,8 @@ impl Sim {
         if code == 0 {
             self.ops.push(Op::SetClear(fault_set(source)));
         } else {
-            self.ops.push(Op::SetRemove(fault_set(source), code.to_string()));
+            self.ops
+                .push(Op::SetRemove(fault_set(source), code.to_string()));
         }
         self
     }
@@ -327,14 +344,20 @@ impl Sim {
             "parked" => self.parked(),
             "ready" => self.parked().ready(),
             // The genuine offline preview is route1 at Schillerstraße, Berlin.
-            "navigation" => self.parked().ready().speed(21).power(800_000)
-                .gps(52.50993, 13.305006, 0.0).road("Schillerstraße")
+            "navigation" => self
+                .parked()
+                .ready()
+                .speed(21)
+                .power(800_000)
+                .gps(52.50993, 13.305006, 0.0)
+                .road("Schillerstraße")
                 .topic("simulator:view", b"map".to_vec()),
             "driving" => self.parked().ready().apply_autodrive(25.0),
             "driving-fast" => self.parked().ready().apply_autodrive(45.0),
             "low-battery" => self.parked().battery(0, 8).battery(1, 5),
             "single-battery" => self.parked().battery_present(1, false),
-            "charging" => self.parked()
+            "charging" => self
+                .parked()
                 .field(StateKey::Battery0, "charging", Val::Bool(true))
                 .field(StateKey::Battery1, "charging", Val::Bool(true)),
             // `no-gps` / `offline` map to `parked`.
@@ -371,7 +394,9 @@ impl Sim {
     }
 
     fn ready(self) -> Sim {
-        self.vehicle_state("ready-to-drive").kickstand("up").seatbox("closed")
+        self.vehicle_state("ready-to-drive")
+            .kickstand("up")
+            .seatbox("closed")
     }
 }
 
@@ -431,12 +456,10 @@ pub const VEHICLE_STATES: &[&str] = &[
 /// Fields a control writes but the running `scootie-ui` still does not render:
 /// `(field, why)`. The simulator still writes them (the bus stays truthful);
 /// they are not claimed as visible until a UI consumer is wired.
-pub const NO_CONSUMER: &[(&str, &str)] = &[
-    (
-        "aux-battery.charge",
-        "the designer AUX warning uses voltage below 11700 mV; use aux-voltage to exercise it",
-    ),
-];
+pub const NO_CONSUMER: &[(&str, &str)] = &[(
+    "aux-battery.charge",
+    "the designer AUX warning uses voltage below 11700 mV; use aux-voltage to exercise it",
+)];
 
 // ------------------------------------------------------------------ auto-drive
 
@@ -568,7 +591,11 @@ impl AutoDrive {
                 t(progress.instruction),
             )
             .field(StateKey::Navigation, "next-street", t(progress.next_street))
-            .field(StateKey::Navigation, "route-arrived", Val::Bool(self.finished()))
+            .field(
+                StateKey::Navigation,
+                "route-arrived",
+                Val::Bool(self.finished()),
+            )
     }
 
     /// Advance by `dt_ms` and return the ops to publish, or an empty list when
@@ -660,13 +687,13 @@ pub const CONTROLS: &[(&str, &str)] = &[
     ("seatbox <open|closed>", "vehicle.seatbox:lock"),
     (
         "press <input> / release <input>",
-        "vehicle.<input>=on|off  AND  buttons topic \"<input>:on|off\" — the vehicle \
-         port's publish_input_level (both)  (brake:left|brake:right|seatbox:button|horn:button)",
+        "vehicle.<input>=on|off  AND  buttons topic \"<input>:on|off\" — matches \
+         scootie-vehicle publish_input_level (brake:left|brake:right|seatbox:button|horn:button)",
     ),
     (
         "tap <input> / double-tap <input>",
         "a whole down+up (or down+up+down+up) edge pair, sub-second by construction — \
-         the input the old hash pump could sample away",
+         exercising the event-driven buttons topic path",
     ),
     ("temp <c>", "scooter.temperature"),
     ("temp-clear", "clear scooter.temperature"),

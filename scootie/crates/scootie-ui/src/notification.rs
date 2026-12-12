@@ -42,7 +42,7 @@ impl Severity {
     }
 }
 
-/// Port of `NotificationService.cpp:10` `notificationPriority()`.
+/// Map a raw priority and notification kind string to the normalized card priority (0..=5).
 pub fn notification_priority(priority: i32, kind: &str) -> i32 {
     if priority == 0 || kind == "critical" || kind == "error" {
         return 0;

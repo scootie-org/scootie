@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Controller off / no timing armed: the old loop woke every 20 ms.
+    // Controller off with no timers armed: sleep up to the 500 ms idle cap.
     assert_eq!(idle_sleep_ms(false, None, 1_000), 500);
     // The 60 s summary does not pull the idle loop below the cap.
     assert_eq!(idle_sleep_ms(false, Some(60_000), 1_000), 500);

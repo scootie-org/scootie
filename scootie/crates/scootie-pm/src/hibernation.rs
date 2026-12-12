@@ -312,7 +312,9 @@ impl Scheduler {
         if !self.enabled || !self.time_synced || self.duration_ms <= 0 || !self.clock_valid {
             return false;
         }
-        let Some(nf) = self.next_fire else { return false };
+        let Some(nf) = self.next_fire else {
+            return false;
+        };
         if now_wall < nf {
             return false;
         }
@@ -341,7 +343,11 @@ impl Scheduler {
             self.pending_wake = None;
             let secs = (self.duration_ms / 1000) as u64;
             let secs = secs.max(1);
-            let secs = if self.max_seconds > 0 { secs.min(self.max_seconds as u64) } else { secs };
+            let secs = if self.max_seconds > 0 {
+                secs.min(self.max_seconds as u64)
+            } else {
+                secs
+            };
             Some(secs as u32)
         } else {
             self.pending_wake = Some(target);
@@ -446,9 +452,14 @@ fn validate_schedule(c: &Cron, now_wall: i64) -> Result<(), String> {
         None => return Ok(()),
     };
     for _ in 0..1000 {
-        let Some(next) = c.next_after(prev) else { break };
+        let Some(next) = c.next_after(prev) else {
+            break;
+        };
         if next - prev < MIN_SCHEDULE_INTERVAL_MS {
-            return Err(format!("consecutive occurrences are only {} ms apart", next - prev));
+            return Err(format!(
+                "consecutive occurrences are only {} ms apart",
+                next - prev
+            ));
         }
         prev = next;
     }

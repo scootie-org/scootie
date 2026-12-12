@@ -84,9 +84,9 @@ impl HttpTransport {
     /// (`{"stable": Release, ...}` / `[Release]`).
     pub fn release_index(&mut self) -> Result<ReleaseIndex, DeviceError> {
         let latest = self.fetch_json("latest.json")?;
-        let obj = latest.as_object().ok_or_else(|| {
-            DeviceError::Network("latest.json: expected a JSON object".into())
-        })?;
+        let obj = latest
+            .as_object()
+            .ok_or_else(|| DeviceError::Network("latest.json: expected a JSON object".into()))?;
         if is_publisher_index(obj) {
             return self.release_index_publisher(&latest);
         }
@@ -136,9 +136,7 @@ impl HttpTransport {
                     if let Some(release) = self.publisher_release_from(channel, &value) {
                         seen_channels.insert(channel.to_string());
                         index.latest.push(release.clone());
-                        index
-                            .per_channel
-                            .insert(channel.to_string(), vec![release]);
+                        index.per_channel.insert(channel.to_string(), vec![release]);
                     }
                 }
                 Err(DeviceError::Missing(_)) => {}
@@ -160,11 +158,7 @@ impl HttpTransport {
 
     /// Decode one `tools/release-publish.py` release document:
     /// `{"version": "...", "board": "mdb"|"dbc", "assets": {"swu": {...}, "zck": {...}}}`.
-    fn publisher_release_from(
-        &self,
-        channel: &str,
-        value: &serde_json::Value,
-    ) -> Option<Release> {
+    fn publisher_release_from(&self, channel: &str, value: &serde_json::Value) -> Option<Release> {
         let tag = value.get("version")?.as_str()?.trim().to_string();
         if tag.is_empty() {
             return None;
@@ -268,7 +262,11 @@ impl HttpTransport {
             .header("Content-Length")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let total = if status == 206 { offset + length } else { length };
+        let total = if status == 206 {
+            offset + length
+        } else {
+            length
+        };
 
         let file = if offset > 0 {
             OpenOptions::new().append(true).open(&part)
@@ -374,7 +372,11 @@ impl HttpTransport {
 
     fn fetch_json(&self, name: &str) -> Result<serde_json::Value, DeviceError> {
         let url = format!("{}/{}", self.base_url.trim_end_matches('/'), name);
-        let response = self.agent.get(&url).call().map_err(|e| http_error(&url, e))?;
+        let response = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|e| http_error(&url, e))?;
         let body = response
             .into_string()
             .map_err(|e| DeviceError::Network(format!("{url}: read: {e}")))?;
@@ -459,7 +461,10 @@ fn select_asset<'a>(
         let Some(url) = asset.get("url").and_then(|value| value.as_str()) else {
             continue;
         };
-        let size = asset.get("size").and_then(|value| value.as_u64()).unwrap_or(0);
+        let size = asset
+            .get("size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
         let sha256 = asset
             .get("sha256")
             .and_then(|value| value.as_str())

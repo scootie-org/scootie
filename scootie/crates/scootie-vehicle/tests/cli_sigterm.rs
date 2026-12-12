@@ -1,8 +1,8 @@
 //! The shipped binary against a real broker: it reaches its loop, accepts
-//! SIGTERM and exits 0 after `Service::stop` ran. This is the process-level half
-//! of `system.Shutdown()` (`core/system.go:2159`); the cleanup itself is
-//! asserted in `service.rs::stop_turns_every_output_off_and_disarms_every_timer`
-//! against the scripted device.
+//! SIGTERM and exits 0 after `Service::stop` runs. This is the process-level
+//! half of graceful shutdown; the cleanup itself is asserted in
+//! `service.rs::stop_turns_every_output_off_and_disarms_every_timer` against
+//! the scripted device.
 //!
 //! No board is present here, so `BoardHardware::open()` yields the
 //! "every line fails" backend the service already models; that is the same host

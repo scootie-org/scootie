@@ -17,6 +17,11 @@ path = "src/bin/scootie-battery.rs"
 scootie-bus = { workspace = true }
 scootie-pn7150 = { path = "../scootie-pn7150" }
 log = { workspace = true }
+parking_lot = { workspace = true }
 scootie-log = { workspace = true }
-# `libc` for the SIGTERM/SIGINT handler the s6 supervisor's stop sends.
+
+[dev-dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

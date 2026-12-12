@@ -131,16 +131,15 @@ impl Rig {
 
     fn ota(&mut self, name: &str) -> Option<String> {
         let key = format!("{name}:mdb");
-        self.client
-            .state_get(StateKey::Ota)
-            .ok()
-            .and_then(|h| h.get(&key).map(|v| match v {
+        self.client.state_get(StateKey::Ota).ok().and_then(|h| {
+            h.get(&key).map(|v| match v {
                 Val::Text(t) => t.clone(),
                 Val::Int(i) => i.to_string(),
                 Val::Bool(b) => b.to_string(),
                 Val::Absent => String::new(),
                 Val::Float(f) => f.to_string(),
-            }))
+            })
+        })
     }
 
     fn preview(&mut self, svc: &mut Service, model: &Rc<RefCell<Model>>, channel: &str) {
@@ -159,9 +158,10 @@ impl Rig {
 }
 
 fn index_of(releases: Vec<Release>) -> ReleaseIndex {
-    let mut index = ReleaseIndex::default();
-    index.latest = releases;
-    index
+    ReleaseIndex {
+        latest: releases,
+        ..ReleaseIndex::default()
+    }
 }
 
 // -------------------------------------------------------------------- tests
@@ -244,14 +244,10 @@ fn preview_plans_the_delta_swu_by_default() {
     let base = release("testing", "testing-20260926T000000", 200_000_000);
     let target = release("testing", "testing-20260927T000000", 220_000_000);
     let mut index = index_of(vec![target.clone()]);
-    index.per_channel.insert(
-        "testing".to_string(),
-        vec![base, target],
-    );
-    let model = Rc::new(RefCell::new(Model::new(
-        "testing-20260926T000000",
-        index,
-    )));
+    index
+        .per_channel
+        .insert("testing".to_string(), vec![base, target]);
+    let model = Rc::new(RefCell::new(Model::new("testing-20260926T000000", index)));
     let mut rig = Rig::new();
     let mut svc = Rig::service();
     rig.preview(&mut svc, &model, "testing");
@@ -354,10 +350,7 @@ fn a_preview_leaves_the_update_status_alone() {
         )
         .unwrap();
     rig.client
-        .queue_send(
-            &update_queue(Component::Mdb),
-            b"preview-channel:stable",
-        )
+        .queue_send(&update_queue(Component::Mdb), b"preview-channel:stable")
         .expect("queue preview");
     svc.advance_to(1_000, &mut rig.client, &mut dev);
 

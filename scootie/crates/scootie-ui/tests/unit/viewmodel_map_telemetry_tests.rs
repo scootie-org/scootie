@@ -8,9 +8,9 @@ fn gps_rejects_invalid_fix_and_normalizes_heading() {
     h.insert("longitude".into(), Val::Text("181".into()));
     h.insert("course".into(), Val::Text("-1".into()));
     cluster.apply(StateKey::Gps, &h);
-    assert_eq!(cluster.gps_lat, None);
-    assert_eq!(cluster.gps_lon, None);
-    assert_eq!(cluster.gps_course, Some(359.0));
+    assert_eq!(cluster.gps.lat, None);
+    assert_eq!(cluster.gps.lon, None);
+    assert_eq!(cluster.gps.course, Some(359.0));
 }
 
 #[cfg(feature = "desktop")]
@@ -22,11 +22,11 @@ fn route_snapshot_updates_and_clear_removes_the_fixture() {
     h.insert("maneuver-distance-m".into(), Val::Int(106));
     h.insert("maneuver-type".into(), Val::Text("turn-right".into()));
     cluster.apply(StateKey::Navigation, &h);
-    assert!(cluster.simulator_navigation.route.is_some());
-    assert_eq!(cluster.simulator_navigation.maneuver_m, 106);
+    assert!(cluster.nav.simulator.route.is_some());
+    assert_eq!(cluster.nav.simulator.maneuver_m, 106);
     h.insert("simulator-route".into(), Val::Text("".into()));
     h.insert("maneuver-distance-m".into(), Val::Int(12));
     cluster.apply(StateKey::Navigation, &h);
-    assert!(cluster.simulator_navigation.route.is_none());
-    assert_eq!(cluster.simulator_navigation.maneuver_m, 12);
+    assert!(cluster.nav.simulator.route.is_none());
+    assert_eq!(cluster.nav.simulator.maneuver_m, 12);
 }

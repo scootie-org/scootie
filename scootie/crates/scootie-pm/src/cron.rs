@@ -44,7 +44,10 @@ impl Cron {
     pub fn parse(expr: &str) -> Result<Cron, CronError> {
         let fields: Vec<&str> = expr.split_whitespace().collect();
         if fields.len() != 5 {
-            return Err(CronError(format!("expected 5 fields, got {}", fields.len())));
+            return Err(CronError(format!(
+                "expected 5 fields, got {}",
+                fields.len()
+            )));
         }
         Ok(Cron {
             minutes: parse_field(fields[0], 0, 59)?,
@@ -121,7 +124,9 @@ fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, CronError> {
     for part in s.split(',') {
         let (range, step) = match part.split_once('/') {
             Some((r, st)) => {
-                let step: u32 = st.parse().map_err(|_| CronError(format!("bad step {st:?}")))?;
+                let step: u32 = st
+                    .parse()
+                    .map_err(|_| CronError(format!("bad step {st:?}")))?;
                 if step == 0 {
                     return Err(CronError("zero step".into()));
                 }
@@ -135,14 +140,20 @@ fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, CronError> {
             wildcard |= step == 1;
             (lo, hi)
         } else if let Some((a, b)) = range.split_once('-') {
-            let a: u32 = a.parse().map_err(|_| CronError(format!("bad range {range:?}")))?;
-            let b: u32 = b.parse().map_err(|_| CronError(format!("bad range {range:?}")))?;
+            let a: u32 = a
+                .parse()
+                .map_err(|_| CronError(format!("bad range {range:?}")))?;
+            let b: u32 = b
+                .parse()
+                .map_err(|_| CronError(format!("bad range {range:?}")))?;
             if a > b {
                 return Err(CronError(format!("inverted range {range:?}")));
             }
             (a, b)
         } else {
-            let v: u32 = range.parse().map_err(|_| CronError(format!("bad value {range:?}")))?;
+            let v: u32 = range
+                .parse()
+                .map_err(|_| CronError(format!("bad value {range:?}")))?;
             (v, v)
         };
         if start < lo || end > hi {

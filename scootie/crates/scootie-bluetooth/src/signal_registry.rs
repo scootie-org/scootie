@@ -118,7 +118,8 @@ pub struct Registry {
 impl Registry {
     /// Validate and index a registry document.
     pub fn parse(text: &str) -> Result<Registry, RegistryError> {
-        let doc: Document = toml::from_str(text).map_err(|e| RegistryError::Parse(e.to_string()))?;
+        let doc: Document =
+            toml::from_str(text).map_err(|e| RegistryError::Parse(e.to_string()))?;
         if doc.signal.is_empty() {
             return Err(RegistryError::Parse("no [[signal]] rows".to_string()));
         }
@@ -150,10 +151,7 @@ impl Registry {
                 (_, None) => Vec::new(),
             };
             if scootie_bus::state_key_from_wire(&raw.key).is_none() {
-                return Err(RegistryError::UnknownWireKey {
-                    id,
-                    key: raw.key,
-                });
+                return Err(RegistryError::UnknownWireKey { id, key: raw.key });
             }
             for hz in [raw.default_hz, raw.max_hz] {
                 if !RATES.contains(&hz) {
@@ -258,7 +256,10 @@ max_hz = 1
     fn registry_lookup_by_id() {
         let reg = Registry::load().unwrap();
         let rpm = reg.get(0x0203).unwrap();
-        assert_eq!((rpm.key.as_str(), rpm.field.as_str()), ("engine-ecu", "rpm"));
+        assert_eq!(
+            (rpm.key.as_str(), rpm.field.as_str()),
+            ("engine-ecu", "rpm")
+        );
         assert_eq!(rpm.ty, SignalType::Int);
         assert_eq!((rpm.default_hz, rpm.max_hz), (2, 10));
         assert_eq!(reg.get(0x0708).unwrap().ty, SignalType::Float);

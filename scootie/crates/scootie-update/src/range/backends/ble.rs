@@ -46,10 +46,7 @@ pub struct Session {
 
 impl Session {
     /// Read the capability for `component`. `None` when no session is open.
-    pub fn from_fields(
-        component: Component,
-        fields: &BTreeMap<String, Val>,
-    ) -> Option<Session> {
+    pub fn from_fields(component: Component, fields: &BTreeMap<String, Val>) -> Option<Session> {
         let text = |name: &str| -> Option<String> {
             match fields.get(&format!("{name}:{}", component.wire())) {
                 Some(Val::Text(t)) => Some(t.clone()),

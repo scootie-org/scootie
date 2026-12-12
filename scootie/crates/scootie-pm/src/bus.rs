@@ -1,6 +1,6 @@
 //! The state-key handles, wire names and field names the power manager reads
-//! and writes. Callers pass the shipped `scootie-bus` client directly — there is
-//! one implementation, so no trait.
+//! and writes, plus the [`Bus`] abstraction and [`LiveBus`] (backed by a
+//! push-based [`scootie_bus::StateMirror`]).
 //!
 //! ## State keys
 //!
@@ -115,3 +115,212 @@ pub const WAKEUP_SOURCES: &[&str] = &["ttymxc0", "ttymxc1"];
 /// `/data/pm-scheduled-hibernate` — the "last shutdown was a scheduled
 /// hibernation" flag (uptime-based cooldown input).
 pub const SCHEDULED_MARKER: &str = "/data/pm-scheduled-hibernate";
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use scootie_bus::broker::{Hash, Val};
+use scootie_bus::client::Client;
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{BusError, StateMirror};
+
+/// Every state key read by `scootie-pm` and kept hot in memory by [`LiveBus`].
+pub const WATCHED_STATE_KEYS: &[StateKey] = &[
+    StateKey::Vehicle,
+    StateKey::Battery0,
+    StateKey::Battery1,
+    StateKey::CbBattery,
+    StateKey::AuxBattery,
+    StateKey::RemoteAccess,
+    StateKey::PowerManager,
+    StateKey::PowerManagerBusy,
+    StateKey::Settings,
+    StateKey::Gps,
+    StateKey::Clock,
+];
+
+/// Bus surface used by [`crate::Service`].
+///
+/// Tests and the scenario harness pass a raw [`Client`] directly; production
+/// [`crate::applet_main`] passes [`LiveBus`], which serves watched state and
+/// inhibitor reads from an in-memory [`StateMirror`].
+pub trait Bus {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError>;
+    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError>;
+    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError>;
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError>;
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, BusError>;
+}
+
+impl Bus for Client {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        Client::state_get(self, key)
+    }
+
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        Client::state_push(self, key, fields)
+    }
+
+    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError> {
+        Client::set_all(self, name)
+    }
+
+    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError> {
+        Client::queue_receive(self, queue, timeout_ms)
+    }
+
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+        Client::queue_send(self, queue, payload)
+    }
+
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, BusError> {
+        Client::rpc_call(self, method, payload, timeout_ms)
+    }
+}
+
+/// Production bus adapter for `scootie-pm`: writes, queues and RPCs go through
+/// a [`Client`], while watched state keys and [`SET_POWER_INHIBITS`] are served
+/// in memory from a push-based [`StateMirror`].
+pub struct LiveBus {
+    client: Client,
+    mirror: StateMirror,
+    mirror_stop: Arc<AtomicBool>,
+}
+
+impl LiveBus {
+    /// Connect to the broker at `socket`, start the push-based [`StateMirror`]
+    /// for all [`WATCHED_STATE_KEYS`] and [`SET_POWER_INHIBITS`], and wait
+    /// briefly for the initial snapshot seed.
+    pub fn connect(socket: impl AsRef<Path>) -> Result<Self, BusError> {
+        let socket = socket.as_ref();
+        let client = Client::connect(socket).map_err(BusError::from_io)?;
+        let mirror_stop = Arc::new(AtomicBool::new(false));
+        let mut builder = StateMirror::builder();
+        for &key in WATCHED_STATE_KEYS {
+            builder = builder.state_all(key);
+        }
+        builder = builder.set(SET_POWER_INHIBITS);
+        let mirror = builder.start(socket, Arc::clone(&mirror_stop));
+        wait_for_seed(&mirror, Duration::from_secs(2));
+        Ok(Self {
+            client,
+            mirror,
+            mirror_stop,
+        })
+    }
+
+    pub fn mirror(&self) -> &StateMirror {
+        &self.mirror
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.mirror.generation()
+    }
+
+    pub fn wait_change(&self, since_gen: u64, timeout: Duration) -> u64 {
+        self.mirror.wait_change(since_gen, timeout)
+    }
+
+    pub fn stop(&self) {
+        self.mirror_stop.store(true, Ordering::SeqCst);
+        self.mirror.stop();
+    }
+}
+
+impl Bus for LiveBus {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        if WATCHED_STATE_KEYS.contains(&key) {
+            if !self.mirror.is_connected() {
+                return Err(BusError::Disconnected(
+                    "state mirror not connected".to_string(),
+                ));
+            }
+            let hash = self
+                .mirror
+                .get_state(key)
+                .into_iter()
+                .map(|(k, v)| (k, Val::Text(v)))
+                .collect();
+            return Ok(hash);
+        }
+        self.client.state_get(key)
+    }
+
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        let before = self.mirror.generation();
+        let changed = self.client.state_push(key, fields)?;
+        if !changed.is_empty() && WATCHED_STATE_KEYS.contains(&key) && self.mirror.is_connected() {
+            self.mirror.wait_change(before, Duration::from_millis(20));
+        }
+        Ok(changed)
+    }
+
+    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError> {
+        if name == SET_POWER_INHIBITS {
+            if !self.mirror.is_connected() {
+                return Err(BusError::Disconnected(
+                    "state mirror not connected".to_string(),
+                ));
+            }
+            return Ok(self.mirror.get_set(name).into_iter().collect());
+        }
+        self.client.set_all(name)
+    }
+
+    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError> {
+        self.client.queue_receive(queue, timeout_ms)
+    }
+
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+        self.client.queue_send(queue, payload)
+    }
+
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, BusError> {
+        self.client.rpc_call(method, payload, timeout_ms)
+    }
+}
+
+fn wait_for_seed(mirror: &StateMirror, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gen = mirror.generation();
+        if mirror.is_connected() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        mirror.wait_change(gen, remaining.min(Duration::from_millis(50)));
+    }
+}

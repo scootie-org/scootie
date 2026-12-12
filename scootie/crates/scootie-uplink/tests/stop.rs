@@ -58,8 +58,10 @@ impl Rig {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("scootie-uplink-stop-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-uplink-stop-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("bus.sock");
         let broker = Broker::new(Schema::load(), dir.join("settings.toml"));
@@ -170,13 +172,13 @@ fn broker_fault_and_ota_topics_reach_cloud_with_existing_event_names() {
     assert_eq!(rig.svc.stats().events_sent, count);
 }
 
-
 #[test]
 fn rejected_authentication_closes_then_retries_and_can_recover() {
     let mut rig = Rig::new();
     let mut link = FakeLink::default();
     rig.svc.advance_to(0, &mut rig.bus, &mut link);
-    link.inbound.push(r#"{"type":"auth_response","status":"error","error":"invalid credentials"}"#.into());
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"error","error":"invalid credentials"}"#.into());
     rig.svc.pump(&mut rig.bus, &mut link);
     assert!(!rig.svc.connected());
     assert_eq!(link.closes, 1);
@@ -185,7 +187,8 @@ fn rejected_authentication_closes_then_retries_and_can_recover() {
     assert_eq!(link.frames.len(), frames);
     rig.svc.advance_to(1000, &mut rig.bus, &mut link);
     assert_eq!(link.frames.len(), frames + 1);
-    link.inbound.push(r#"{"type":"auth_response","status":"success"}"#.into());
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
     rig.svc.pump(&mut rig.bus, &mut link);
     assert!(rig.svc.connected());
 }
@@ -199,13 +202,15 @@ fn silent_authentication_has_a_deadline_and_late_replies_do_not_authenticate() {
     assert_eq!(link.closes, 0);
     rig.svc.advance_to(10_000, &mut rig.bus, &mut link);
     assert_eq!(link.closes, 1);
-    link.inbound.push(r#"{"type":"auth_response","status":"success"}"#.into());
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
     rig.svc.pump(&mut rig.bus, &mut link);
     assert!(!rig.svc.connected());
     let frames = link.frames.len();
     rig.svc.advance_to(11_000, &mut rig.bus, &mut link);
     assert_eq!(link.frames.len(), frames + 1);
-    link.inbound.push(r#"{"type":"auth_response","status":"success"}"#.into());
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
     rig.svc.pump(&mut rig.bus, &mut link);
     assert!(rig.svc.connected());
     // The old deadline must not terminate the newly authenticated session.

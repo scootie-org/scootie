@@ -1,3 +1,3 @@
 pub mod netlink;
-pub mod socketcan;
 pub mod reconnect;
+pub mod socketcan;

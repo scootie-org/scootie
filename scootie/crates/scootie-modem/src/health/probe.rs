@@ -41,12 +41,7 @@ pub trait Datagram {
 
 /// The socket seam: UDP for DNS, TCP for the fallback dials.
 pub trait Net {
-    fn udp(
-        &mut self,
-        addr: &str,
-        iface: &str,
-        timeout: Duration,
-    ) -> io::Result<Box<dyn Datagram>>;
+    fn udp(&mut self, addr: &str, iface: &str, timeout: Duration) -> io::Result<Box<dyn Datagram>>;
     fn tcp(&mut self, addr: &str, iface: &str, timeout: Duration) -> io::Result<()>;
 }
 
@@ -55,12 +50,7 @@ pub trait Net {
 pub struct RealNet;
 
 impl Net for RealNet {
-    fn udp(
-        &mut self,
-        addr: &str,
-        iface: &str,
-        timeout: Duration,
-    ) -> io::Result<Box<dyn Datagram>> {
+    fn udp(&mut self, addr: &str, iface: &str, timeout: Duration) -> io::Result<Box<dyn Datagram>> {
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         #[cfg(target_os = "linux")]
         if !iface.is_empty() {
@@ -79,9 +69,10 @@ impl Net for RealNet {
         // `std` exposes no pre-connect socket, so the TCP fallback uses the
         // system routing table while the resolver leg is SO_BINDTODEVICE-bound.
         let _ = iface;
-        let target = addr.to_socket_addrs()?.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "no socket address")
-        })?;
+        let target = addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no socket address"))?;
         TcpStream::connect_timeout(&target, timeout).map(|_| ())
     }
 }
@@ -143,11 +134,7 @@ impl Prober {
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    fn with_net(
-        net: Box<dyn Net>,
-        targets: Vec<String>,
-        iface: impl Into<String>,
-    ) -> Prober {
+    fn with_net(net: Box<dyn Net>, targets: Vec<String>, iface: impl Into<String>) -> Prober {
         let targets = if targets.is_empty() {
             DEFAULT_TARGETS.iter().map(|t| t.to_string()).collect()
         } else {
@@ -184,7 +171,6 @@ impl Prober {
             return Ok(()); // any rcode counts
         }
     }
-
 }
 
 impl NetProbe for Prober {

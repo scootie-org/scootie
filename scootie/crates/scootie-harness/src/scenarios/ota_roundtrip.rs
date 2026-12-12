@@ -1,8 +1,8 @@
-//! `OTA-RT-01` — integrated OTA round-trip scenario.
+//! `ota-full-roundtrip` — integrated OTA round-trip scenario.
 //!
-//! Composes the per-service OTA behaviour across `scootie-update` (OTA-01…10),
-//! `scootie-vehicle` (VS-13), `scootie-pm` (`scooter:power`), and
-//! `scootie-link::put` (`dbc_put`, LNK-05). Nothing about those services is
+//! Composes the per-service OTA behaviour across `scootie-update`,
+//! `scootie-vehicle`, `scootie-pm` (`scooter:power`), and
+//! `scootie-link::put` (`dbc_put`). Nothing about those services is
 //! re-implemented here: the real `scootie_update::Service`,
 //! `scootie_vehicle::Service`, and `scootie_pm::Service` all run in-process
 //! against one real `scootie-broker`, and every boundary is read back out of
@@ -49,7 +49,6 @@ use scootie_link::tools::Tools;
 use scootie_vehicle::consts::*;
 use scootie_vehicle::device::{HwError, VehicleHardware};
 use scootie_vehicle::{Service as VehicleService, ServiceConfig as VehicleConfig};
-
 
 use scootie_pm::device::{PlatformError, PmDevice, PowerCmd};
 use scootie_pm::{Service as PmService, ServiceConfig as PmConfig};
@@ -372,9 +371,8 @@ fn step_pm(
 
 // ------------------------------------------------------------------ scenario
 
-/// `OTA-RT-01` — the OTA round-trip, integrated across `update` × `pm` ×
-/// `vehicle` × the SSH delivery seam.
-fn ota_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
+/// Integrated OTA round-trip across `update` × `pm` × `vehicle` × SSH delivery.
+fn ota_full_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
     let socket = ctx.socket.clone();
     let clock = ctx.clock.clone();
     let dir = ctx.dir.clone();
@@ -392,8 +390,16 @@ fn ota_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
     // The settings the MDB board would seed (pm's default state) and the absent
     // main batteries, before pm reads them at start.
     push(client, StateKey::Settings, &[("pm.default-state", "run")])?;
-    push(client, StateKey::Battery0, &[("present", "false"), ("charge", "0")])?;
-    push(client, StateKey::Battery1, &[("present", "false"), ("charge", "0")])?;
+    push(
+        client,
+        StateKey::Battery0,
+        &[("present", "false"), ("charge", "0")],
+    )?;
+    push(
+        client,
+        StateKey::Battery1,
+        &[("present", "false"), ("charge", "0")],
+    )?;
 
     let mut vbus = connect(&socket)?;
     let mut vhw = ScriptedVehicleHw { dev };
@@ -513,7 +519,7 @@ fn ota_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
     // ---- boundary: verification ----------------------------------------
     // The published checksum is verified before install; a wrong digest is
     // refused. This is the checksum-verified fetch path
-    // (`update-from-url:<url>#sha256=<hex>`, OTA-07), driven against the same
+    // (`update-from-url:<url>#sha256=<hex>`), driven against the same
     // published artifact.
     steps.push("the published sha256 is verified before install".into());
     dev.inject("rt:download-chunk", "4096"); // one step
@@ -673,8 +679,8 @@ fn ota_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
 
     // =====================================================================
     steps.push(
-        "OPEN (board): the real `swupdate` A/B write + reboot — HARDWARE-CHECKLIST.md \
-         OTA-H2/H3/H4, `update-service` on the board with `--boot-update`; not faked here"
+        "OPEN (board): the real `swupdate` A/B write + reboot on the board with \
+         `--boot-update`; not faked here"
             .into(),
     );
     Ok(())
@@ -684,7 +690,7 @@ fn ota_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
 /// the trampoline already uses (`dbc_put` ⇒ `scootie_link::put`), and no HTTP file
 /// server exists. The far board's `sshd` is a stub that runs the remote command
 /// locally and logs it, so what crossed the link is read back from the log —
-/// outside the unit under test (the same stub LNK-05 and `peer`'s own test use).
+/// outside the unit under test (the same stub used by the link peer transfer tests).
 fn ssh_delivery(dev: &crate::Devices, dir: &std::path::Path) -> Result<(), Fail> {
     let tools = dir.join("rt-tools");
     std::fs::create_dir_all(&tools).map_err(|e| Fail::new(format!("tools dir: {e}")))?;
@@ -764,11 +770,11 @@ fn ssh_delivery(dev: &crate::Devices, dir: &std::path::Path) -> Result<(), Fail>
 /// End-to-end OTA round-trip integration scenario (it
 /// re-runs the integrated OTA group across `update` × `pm` × `vehicle`).
 pub static SCENARIOS: &[Scenario] = &[Scenario {
-    id: "OTA-RT-01",
+    id: "ota-full-roundtrip",
     title: "integrated OTA round-trip: publish -> fetch -> verify -> stage -> pm reboot + vehicle handoff (+ SSH)",
     layer: Layer::H2,
     hw: Hw::N,
     corpus: true,
     settings_toml: || String::new(),
-    run: ota_roundtrip,
+    run: ota_full_roundtrip,
 }];

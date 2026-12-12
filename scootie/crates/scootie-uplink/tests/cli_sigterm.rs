@@ -37,7 +37,16 @@ fn the_binary_exits_zero_on_sigterm() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_scootie-uplink"))
         .arg("--socket")
         .arg(&socket)
-        .args(["--log-level", "debug", "--server-url", "https://user:secret-url@127.0.0.1/path?token=secret-query", "--token", "secret-token", "--identifier", "secret-identifier"])
+        .args([
+            "--log-level",
+            "debug",
+            "--server-url",
+            "https://user:secret-url@127.0.0.1/path?token=secret-query",
+            "--token",
+            "secret-token",
+            "--identifier",
+            "secret-identifier",
+        ])
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn the scootie-uplink binary");
@@ -57,7 +66,9 @@ fn the_binary_exits_zero_on_sigterm() {
             Ok(line) => {
                 let failed = line.contains("connection attempt failed");
                 logs.push(line);
-                if failed { break; }
+                if failed {
+                    break;
+                }
             }
             Err(_) => {
                 let _ = child.kill();
@@ -66,9 +77,16 @@ fn the_binary_exits_zero_on_sigterm() {
         }
     }
     // The first connection attempt runs after signal handlers are installed.
-    assert!(logs.iter().any(|line| line.contains("INFO") && line.contains("service running")));
-    assert!(logs.iter().any(|line| line.contains("WARN") && line.contains("endpoint configuration")));
-    assert!(!logs.iter().any(|line| line.contains("secret-")), "credentials leaked: {logs:?}");
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("INFO") && line.contains("service running")));
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("WARN") && line.contains("endpoint configuration")));
+    assert!(
+        !logs.iter().any(|line| line.contains("secret-")),
+        "credentials leaked: {logs:?}"
+    );
 
     let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "failed to signal the service");
@@ -86,12 +104,21 @@ fn the_binary_exits_zero_on_sigterm() {
     };
     assert!(status.success(), "exit status: {status:?}");
     logs.extend(rx.try_iter());
-    assert!(!logs.iter().any(|line| line.contains("secret-")), "credentials leaked: {logs:?}");
+    assert!(
+        !logs.iter().any(|line| line.contains("secret-")),
+        "credentials leaked: {logs:?}"
+    );
     let silent = Command::new(env!("CARGO_BIN_EXE_scootie-uplink"))
-        .arg("--socket").arg(&socket)
-        .args(["-log", "0", "--config"]).arg(dir.join("missing-config"))
-        .output().unwrap();
+        .arg("--socket")
+        .arg(&socket)
+        .args(["-log", "0", "--config"])
+        .arg(dir.join("missing-config"))
+        .output()
+        .unwrap();
     assert_eq!(silent.status.code(), Some(2));
-    assert!(silent.stderr.is_empty(), "off logging produced output: {silent:?}");
+    assert!(
+        silent.stderr.is_empty(),
+        "off logging produced output: {silent:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

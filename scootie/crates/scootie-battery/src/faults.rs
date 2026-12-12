@@ -1,6 +1,6 @@
-//! The fault manager: a debounced, change-detecting mirror of
-//! `battery-service/battery/fault.go`. Pure — it returns the activation /
-//! deactivation events and lets the reader do the bus side effects.
+//! The fault manager: debounced, change-detecting fault tracking. Pure — it
+//! returns activation and deactivation events and lets the reader perform bus
+//! side effects.
 
 use std::collections::BTreeMap;
 

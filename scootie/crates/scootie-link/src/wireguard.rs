@@ -124,16 +124,14 @@ impl Summary {
 pub fn parse_config_mtu(contents: &str) -> Option<u32> {
     let mut in_interface = false;
     for raw in contents.lines() {
-        let line = raw
-            .split(['#', ';'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_interface = line[1..line.len() - 1].trim().eq_ignore_ascii_case("interface");
+            in_interface = line[1..line.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("interface");
             continue;
         }
         if !in_interface {

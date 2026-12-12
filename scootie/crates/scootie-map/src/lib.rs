@@ -106,8 +106,15 @@ extern "C" {
     fn scootie_map_render_frame(
         renderer: *mut std::ffi::c_void,
         style_url: *const std::os::raw::c_char,
-        lat: f64, lon: f64, zoom: f64, pitch: f64, bearing: f64, offset_y: f64,
-        settle_ms: i32, out: *mut u8, out_cap: i32,
+        lat: f64,
+        lon: f64,
+        zoom: f64,
+        pitch: f64,
+        bearing: f64,
+        offset_y: f64,
+        settle_ms: i32,
+        out: *mut u8,
+        out_cap: i32,
     ) -> i32;
 }
 
@@ -136,12 +143,20 @@ impl Renderer {
             return Err(MapError::BadArgs(-1));
         }
         #[cfg(scootie_map_unavailable)]
-        { Err(MapError::Unavailable) }
+        {
+            Err(MapError::Unavailable)
+        }
         #[cfg(not(scootie_map_unavailable))]
         {
-            let native = std::ptr::NonNull::new(unsafe { scootie_map_create(width as i32, height as i32) })
-                .ok_or(MapError::BadFrame)?;
-            Ok(Self { native, width, height, _thread_bound: std::marker::PhantomData })
+            let native =
+                std::ptr::NonNull::new(unsafe { scootie_map_create(width as i32, height as i32) })
+                    .ok_or(MapError::BadFrame)?;
+            Ok(Self {
+                native,
+                width,
+                height,
+                _thread_bound: std::marker::PhantomData,
+            })
         }
     }
 
@@ -149,7 +164,12 @@ impl Renderer {
     /// its tiles before returning; warm updates normally use `settle_ms = 0`.
     /// A nonzero settle value also waits for all tiles, useful on the final
     /// camera frame before the worker goes idle.
-    pub fn render(&mut self, style_url: &str, camera: Camera, settle_ms: u32) -> Result<MapFrame, MapError> {
+    pub fn render(
+        &mut self,
+        style_url: &str,
+        camera: Camera,
+        settle_ms: u32,
+    ) -> Result<MapFrame, MapError> {
         #[cfg(scootie_map_unavailable)]
         {
             let _ = (style_url, camera, settle_ms);
@@ -160,12 +180,26 @@ impl Renderer {
             let c_url = CString::new(style_url).map_err(|_| MapError::BadArgs(-1))?;
             let mut rgba = vec![0; self.width as usize * self.height as usize * 4];
             let n = unsafe {
-                scootie_map_render_frame(self.native.as_ptr(), c_url.as_ptr(),
-                    camera.lat, camera.lon, camera.zoom, camera.pitch, camera.bearing, camera.offset_y,
-                    settle_ms.min(i32::MAX as u32) as i32, rgba.as_mut_ptr(), rgba.len() as i32)
+                scootie_map_render_frame(
+                    self.native.as_ptr(),
+                    c_url.as_ptr(),
+                    camera.lat,
+                    camera.lon,
+                    camera.zoom,
+                    camera.pitch,
+                    camera.bearing,
+                    camera.offset_y,
+                    settle_ms.min(i32::MAX as u32) as i32,
+                    rgba.as_mut_ptr(),
+                    rgba.len() as i32,
+                )
             };
             match n {
-                n if n == rgba.len() as i32 => Ok(MapFrame { width: self.width, height: self.height, rgba }),
+                n if n == rgba.len() as i32 => Ok(MapFrame {
+                    width: self.width,
+                    height: self.height,
+                    rgba,
+                }),
                 -2 => Err(MapError::StyleTimeout),
                 -3 => Err(MapError::BadFrame),
                 other => Err(MapError::BadArgs(other)),
@@ -177,12 +211,20 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         #[cfg(not(scootie_map_unavailable))]
-        unsafe { scootie_map_destroy(self.native.as_ptr()) };
+        unsafe {
+            scootie_map_destroy(self.native.as_ptr())
+        };
     }
 }
 
 /// Render one settled frame for a capture. Live views retain a [`Renderer`].
-pub fn render(style_url: &str, camera: Camera, width: u32, height: u32, settle_ms: u32) -> Result<MapFrame, MapError> {
+pub fn render(
+    style_url: &str,
+    camera: Camera,
+    width: u32,
+    height: u32,
+    settle_ms: u32,
+) -> Result<MapFrame, MapError> {
     Renderer::new(width, height)?.render(style_url, camera, settle_ms)
 }
 

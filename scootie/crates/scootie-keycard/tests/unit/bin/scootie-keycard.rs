@@ -85,7 +85,7 @@ fn blink_defaults_to_green_before_any_colour_is_set() {
 
 #[test]
 fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Reader down, nothing armed: the old loop woke every 20 ms.
+    // Reader down, nothing armed: sleep up to the 500 ms idle cap.
     assert_eq!(sleep_budget(None, 1_000, false), 500);
     assert_eq!(sleep_budget(Some(60_000), 1_000, false), 500);
     // Reader up: the presence probe is the real 100 ms cadence.

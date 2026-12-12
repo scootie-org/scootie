@@ -346,8 +346,7 @@ fn version_check_plans_and_the_tick_runs_the_updater() {
     assert_eq!(runner.calls(), 0, "handler ran the tool");
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("updating".into())
     );
     assert!(svc.dfu_plan().is_some());
@@ -357,8 +356,7 @@ fn version_check_plans_and_the_tick_runs_the_updater() {
     assert_eq!(runner.calls(), 4);
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("success".into())
     );
     assert!(!bus.client.set_has("power:inhibits", "ble-dfu").unwrap());
@@ -368,18 +366,19 @@ fn version_check_plans_and_the_tick_runs_the_updater() {
 #[test]
 fn firmware_command_runs_the_updater_and_failures_surface_status_and_fault() {
     let (mut bus, mut svc, mut link, runner, _dir) = firmware_service("command");
-    *runner.outcomes.borrow_mut() = VecDeque::from(vec![
-        RunOutcome::Failed {
-            code: Some(127),
-            output: "python3: script not found".into(),
-        },
-    ]);
+    *runner.outcomes.borrow_mut() = VecDeque::from(vec![RunOutcome::Failed {
+        code: Some(127),
+        output: "python3: script not found".into(),
+    }]);
     svc.start(0, &mut bus.client, &mut link).unwrap();
 
     bus.client
         .state_push(
             StateKey::System,
-            &[("nrf-fw-version".into(), scootie_bus::broker::Val::Text("v2.0.0-ls".into()))],
+            &[(
+                "nrf-fw-version".into(),
+                scootie_bus::broker::Val::Text("v2.0.0-ls".into()),
+            )],
         )
         .unwrap();
     bus.client
@@ -392,8 +391,7 @@ fn firmware_command_runs_the_updater_and_failures_surface_status_and_fault() {
     assert_eq!(runner.calls(), 1, "the entry attempt reached the tool");
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("failed:nrfupdate".into())
     );
     assert_eq!(bus.faults(), vec!["3".to_string()]);
@@ -408,7 +406,10 @@ fn firmware_command_force_flashes_even_when_the_version_matches() {
     bus.client
         .state_push(
             StateKey::System,
-            &[("nrf-fw-version".into(), scootie_bus::broker::Val::Text("v2.1.0".into()))],
+            &[(
+                "nrf-fw-version".into(),
+                scootie_bus::broker::Val::Text("v2.1.0".into()),
+            )],
         )
         .unwrap();
     bus.client
@@ -418,11 +419,14 @@ fn firmware_command_force_flashes_even_when_the_version_matches() {
     assert_eq!(runner.calls(), 0, "the handler must not block on the tool");
 
     svc.advance_to(1_000, &mut bus.client, &mut link);
-    assert_eq!(runner.calls(), 4, "equal version must still be force-flashed");
+    assert_eq!(
+        runner.calls(),
+        4,
+        "equal version must still be force-flashed"
+    );
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("success".into())
     );
     assert!(!bus.client.set_has("power:inhibits", "ble-dfu").unwrap());
@@ -442,8 +446,7 @@ fn firmware_command_force_flashes_without_a_reported_version() {
     assert_eq!(runner.calls(), 4, "unknown version must still force-flash");
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("success".into())
     );
 }
@@ -531,8 +534,7 @@ fn version_check_with_an_equal_version_still_skips() {
     assert_eq!(runner.calls(), 0, "an equal version is up to date");
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("idle".into())
     );
 }
@@ -603,7 +605,10 @@ fn compatible_firmware_takes_the_normal_update_path() {
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert!(!ble.contains_key("service-health"));
     assert!(!ble.contains_key("service-error"));
-    assert!(!svc.is_fatal(), "a supported version must not park the service");
+    assert!(
+        !svc.is_fatal(),
+        "a supported version must not park the service"
+    );
 
     svc.advance_to(1_000, &mut bus.client, &mut link);
     assert_eq!(runner.calls(), 4, "the compatible path still updates");
@@ -690,9 +695,7 @@ impl WriteObserver {
         loop {
             match self.client.next_notification().unwrap() {
                 Notification::StateDelta { key, changed } => {
-                    if key == StateKey::System
-                        && changed.iter().any(|(name, _)| *name == field)
-                    {
+                    if key == StateKey::System && changed.iter().any(|(name, _)| *name == field) {
                         return writes;
                     }
                     writes.push(format!("{key:?} {changed:?}"));
@@ -712,7 +715,10 @@ fn fatal_incompatibility_parks_the_service_for_the_rest_of_the_process() {
     complete_upshift(&mut svc, &mut link, 0);
 
     feed_version(&mut svc, &mut bus.client, &mut link, "v0.9.0");
-    assert!(svc.is_fatal(), "an unupgradable incompatible version is fatal");
+    assert!(
+        svc.is_fatal(),
+        "an unupgradable incompatible version is fatal"
+    );
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
         ble.get("service-health").map(|v| v.to_string()),
@@ -731,7 +737,10 @@ fn fatal_incompatibility_parks_the_service_for_the_rest_of_the_process() {
     bus.client
         .state_push(
             StateKey::Vehicle,
-            &[("state".into(), scootie_bus::broker::Val::Text("parked".into()))],
+            &[(
+                "state".into(),
+                scootie_bus::broker::Val::Text("parked".into()),
+            )],
         )
         .unwrap();
     let frames = link.frames.len();
@@ -750,7 +759,10 @@ fn fatal_incompatibility_parks_the_service_for_the_rest_of_the_process() {
 
     assert_eq!(link.frames.len(), frames, "the parked service wrote frames");
     let writes = observer.writes_before_marker(&mut bus.client, "parked");
-    assert!(writes.is_empty(), "the parked service wrote to the bus: {writes:?}");
+    assert!(
+        writes.is_empty(),
+        "the parked service wrote to the bus: {writes:?}"
+    );
     assert_eq!(runner.calls(), 0, "the parked service ran the updater");
     // The published status is still the one the fatal gate wrote.
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
@@ -812,7 +824,11 @@ fn fatal_state_still_shuts_down_cleanly() {
     let frames = link.frames.len();
     svc.shutdown(&mut bus.client, &mut link);
     let written = &link.frames[frames..];
-    assert_eq!(written.len(), 1, "only the data-stream disable: {written:?}");
+    assert_eq!(
+        written.len(),
+        1,
+        "only the data-stream disable: {written:?}"
+    );
     assert_eq!(written[0].0 as u16, T_DATA_STREAM);
     assert_eq!(
         written[0].1,
@@ -840,8 +856,7 @@ fn bootstrap_recovery_runs_when_the_bootloader_answers() {
     assert_eq!(runner.calls(), 4, "recovery flashed the pair");
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("success".into())
     );
     assert!(!bus.client.set_has("power:inhibits", "ble-dfu").unwrap());
@@ -868,8 +883,7 @@ fn bootstrap_recovery_failure_still_starts_the_service() {
 
     let ble = bus.client.state_get(StateKey::Ble).unwrap();
     assert_eq!(
-        ble.get("firmware-update-status")
-            .map(|v| v.to_string()),
+        ble.get("firmware-update-status").map(|v| v.to_string()),
         Some("failed:nrfupdate".into())
     );
     assert_eq!(bus.faults(), vec!["3".to_string()]);

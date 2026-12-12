@@ -4,8 +4,8 @@
 //! crate's serializer — no bespoke length prefix to get wrong.
 
 use capnp::message::{Builder, Reader, ReaderOptions};
-use capnp::serialize::OwnedSegments;
 use capnp::serialize;
+use capnp::serialize::OwnedSegments;
 
 use crate::bus_capnp::envelope;
 

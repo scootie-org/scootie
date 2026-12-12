@@ -1,0 +1,738 @@
+//! Actuators: seatbox/handlebar lock/unlock/verify/coast/safety-cut, power rails
+//! (`set_power_ex`, `hardware_request`), horn rules, and ECU motion observation.
+
+use scootie_bus::broker::{field_text, Val};
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::sys::boottime_ms;
+
+use crate::bus::Bus;
+use crate::consts::*;
+use crate::device::VehicleHardware;
+
+use super::{on_off, remove_inhibitors_by_who, Service, Usb0Gate};
+
+/// Fault code mapping for digital outputs: only the rails a rider or mechanic
+/// can act on are fault-reported.
+fn output_fault_code(line: &str) -> Option<u8> {
+    match line {
+        OUT_ENGINE_POWER => Some(FAULT_ENGINE_POWER_OUTPUT),
+        OUT_DASHBOARD_POWER => Some(FAULT_DASHBOARD_POWER_OUTPUT),
+        OUT_ENGINE_BRAKE => Some(FAULT_ENGINE_BRAKE_OUTPUT),
+        _ => None,
+    }
+}
+
+impl Service {
+    pub(super) fn write_output(
+        &mut self,
+        dev: &mut dyn VehicleHardware,
+        line: &str,
+        value: bool,
+    ) -> bool {
+        self.refresh_clock();
+        // The invariant is at the common actuator boundary, including restore,
+        // maintenance requests and every retry, rather than only FSM commands.
+        if line == OUT_HANDLEBAR_LOCK_CLOSE && value && !self.steering_close_allowed(dev) {
+            self.note(
+                "handlebar:close refused (ride, motion unknown/moving, or unsafe physical position)",
+            );
+            return false;
+        }
+        let coil = [
+            OUT_SEATBOX_LOCK,
+            OUT_HANDLEBAR_LOCK_CLOSE,
+            OUT_HANDLEBAR_LOCK_OPEN,
+        ]
+        .iter()
+        .position(|candidate| *candidate == line);
+        if value {
+            if let Some(index) = coil {
+                if !self.pulse_permitted {
+                    return false;
+                }
+                self.pulse_permitted = false;
+                self.coil_maybe_high[index] = true;
+            }
+        }
+        self.note(format!("gpio:{line}={}", u8::from(value)));
+        let value = if line == OUT_ENGINE_BRAKE && !dev.ready() {
+            true
+        } else {
+            value
+        };
+        let ok = dev.write_output(line, value).is_ok();
+        if coil.is_some() && ok && value {
+            log::info!("actuator {line} pulse accepted");
+        }
+        if let Some(index) = coil {
+            if ok {
+                self.coil_maybe_high[index] = value;
+            }
+        }
+        if line == OUT_HANDLEBAR_LOCK_CLOSE && ok {
+            self.lock_close_active = value;
+        }
+        self.refresh_clock(); // dwell starts after the completed GPIO operation
+        ok
+    }
+
+    /// Write a digital output and report/clear its fault code when applicable:
+    /// a failed write to one of the three rider-relevant rails raises its fault
+    /// code, and a successful write clears it. Other channels pass straight
+    /// through.
+    pub(super) fn write_output_faulted(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        line: &str,
+        value: bool,
+    ) -> bool {
+        let ok = self.write_output(dev, line, value);
+        match output_fault_code(line) {
+            None => {}
+            Some(code) => {
+                if ok {
+                    let _ = bus.fault_clear(FAULT_GROUP, &code.to_string());
+                } else {
+                    let _ = bus.fault_raise(
+                        FAULT_GROUP,
+                        &code.to_string(),
+                        &format!("{line} output write failed"),
+                    );
+                }
+            }
+        }
+        ok
+    }
+
+    pub(super) fn resync_handlebar_latch(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        // Sensor true = unlocked; the latch stores locked.
+        let unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
+        self.handlebar_unlocked = unlocked;
+        self.set_handlebar_latch(bus, !unlocked);
+    }
+
+    // ACK the hold, then read the PM announcement. PM publishes that announcement
+    // before its final inhibitor check, closing the check/suspend race in either order.
+    //
+    // Bookkeeping must never veto a physical control: a failed inhibit write
+    // or an unreadable pm state only costs the hold — logged, pulse continues.
+    // The one refusal is a pm already committed to sleeping, where the coil
+    // would stay energised across the suspend; the caller publishes that reason
+    // so a refused press is never silent.
+    fn permit_pulse(&mut self, bus: &mut dyn Bus) -> Result<(), &'static str> {
+        self.pulse_permitted = false;
+        self.pulse_inhibit_owned = true; // even a failed call may have been applied/cached
+        if bus.set_add(SET_POWER_INHIBITS, "vehicle-actuator").is_err() {
+            self.note(
+                "power:inhibits: vehicle-actuator not acquired (bus error); pulsing without the hold",
+            );
+        }
+        let state = match bus.state_get_fresh(StateKey::PowerManager) {
+            Ok(pm) => field_text(&pm, "state").unwrap_or_default(),
+            Err(_) => {
+                // Unknown is not sleeping: a failed read must not disable a
+                // user-facing button.
+                self.note("power-manager state unreadable; pulsing without the sleep check");
+                String::new()
+            }
+        };
+        let reason = match state.as_str() {
+            "suspending" => Some("suspending"),
+            "hibernating" | "hibernating-manual" | "hibernating-timer" | "hibernating-for" => {
+                Some("hibernating")
+            }
+            "reboot" => Some("reboot"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return Err(reason);
+        }
+        self.pulse_permitted = true;
+        Ok(())
+    }
+
+    pub(super) fn reconcile_pulse_hold(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        for (i, line) in [
+            OUT_SEATBOX_LOCK,
+            OUT_HANDLEBAR_LOCK_CLOSE,
+            OUT_HANDLEBAR_LOCK_OPEN,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let pulse_pending = if i == 0 {
+                self.seatbox_pulse_off_at.is_some()
+            } else {
+                self.handlebar_coast_at.is_some()
+            };
+            if self.coil_maybe_high[i] && !pulse_pending {
+                self.write_output(dev, line, false);
+            }
+        }
+        if self.pulse_inhibit_owned && !self.coil_maybe_high.iter().any(|high| *high) {
+            self.pulse_permitted = false;
+            if bus
+                .set_remove(SET_POWER_INHIBITS, "vehicle-actuator")
+                .is_ok()
+            {
+                self.pulse_inhibit_owned = false;
+            }
+        }
+    }
+
+    pub(super) fn open_seatbox(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+        if let Err(reason) = self.permit_pulse(bus) {
+            // The rider pressed a physical button: say why nothing happens, in
+            // the log and on the bus, instead of a silent no-op.
+            self.note(format!("seatbox pulse refused: power-manager={reason}"));
+            let _ = bus.state_push(
+                StateKey::Vehicle,
+                &[(
+                    "seatbox:refused".into(),
+                    Val::Text(format!("reason={reason}")),
+                )],
+            );
+            return;
+        }
+        // A permitted press clears the last refusal reason.
+        let _ = bus.state_push(
+            StateKey::Vehicle,
+            &[("seatbox:refused".into(), Val::Text(String::new()))],
+        );
+        self.note("bus:topic:vehicle=seatbox:opened");
+        let _ = bus.topic_publish(TOPIC_VEHICLE, b"seatbox:opened", TOPIC_MAX_LEN);
+        self.write_output(dev, OUT_SEATBOX_LOCK, true);
+        self.seatbox_pulse_off_at = Some(self.now + self.cfg.seatbox_pulse_ms);
+    }
+
+    /// Cancel any lock attempt, re-read the raw sensor, and — only if it still
+    /// reads locked — start the unlock retry loop.
+    pub(super) fn unlock_handlebar_if_needed(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        self.cancel_handlebar_lock();
+        self.handlebar_unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
+        if !self.handlebar_unlocked {
+            self.unlock_handlebar(bus, dev);
+        }
+    }
+
+    /// Pulse the handlebar lock solenoid: drive the active side high with the
+    /// complementary side low, dwell, then coast both low.
+    pub(super) fn pulse_handlebar_lock(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        lock: bool,
+    ) -> bool {
+        self.refresh_clock();
+        if lock && !self.steering_close_allowed(dev) {
+            self.note("handlebar:lock refused (no fresh stopped proof or unsafe state)");
+            return false;
+        }
+        if let Err(reason) = self.permit_pulse(bus) {
+            self.note(format!("steering pulse refused: power-manager={reason}"));
+            return false;
+        }
+        // Complementary coil goes low before energizing the requested side.
+        if !self.write_output(
+            dev,
+            if lock {
+                OUT_HANDLEBAR_LOCK_OPEN
+            } else {
+                OUT_HANDLEBAR_LOCK_CLOSE
+            },
+            false,
+        ) {
+            self.pulse_permitted = false;
+            return false;
+        }
+        let ok = self.write_output(
+            dev,
+            if lock {
+                OUT_HANDLEBAR_LOCK_CLOSE
+            } else {
+                OUT_HANDLEBAR_LOCK_OPEN
+            },
+            true,
+        );
+        self.handlebar_coast_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms);
+        ok
+    }
+
+    pub(super) fn steering_close_allowed(&mut self, dev: &mut dyn VehicleHardware) -> bool {
+        let motion_now = if self.realtime {
+            boottime_ms()
+        } else {
+            self.now
+        };
+        !matches!(
+            self.state,
+            VehicleState::ReadyToDrive
+                | VehicleState::HibernationInitialHold
+                | VehicleState::HibernationAwaitingConfirm
+                | VehicleState::HibernationSeatbox
+                | VehicleState::HibernationConfirm
+        ) && self.motion_sample.is_some_and(|(sample, stopped)| {
+            stopped && sample <= motion_now && motion_now - sample <= 500
+        }) && dev.read_input(IN_KICKSTAND) == Ok(true)
+            && dev.read_input(IN_HANDLEBAR_POSITION) == Ok(true)
+    }
+
+    pub(super) fn cancel_unsafe_close(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+        self.write_output(dev, OUT_HANDLEBAR_LOCK_CLOSE, false);
+        if self.handlebar_lock_window_at.is_some() && self.state != VehicleState::ReadyToDrive {
+            self.handlebar_lock_verify_at = Some(self.now + 100);
+        } else {
+            self.cancel_handlebar_lock();
+        }
+        let _ = bus.fault_raise(
+            FAULT_GROUP,
+            &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
+            "steering close cancelled: stopped proof lost",
+        );
+        self.note("handlebar:close cancelled (stopped proof lost)");
+    }
+
+    pub(super) fn finish_engine_poweroff(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        if self.pending_engine_poweroff
+            && self.handlebar_lock_window_at.is_none()
+            && self.handlebar_lock_verify_at.is_none()
+            && self.handlebar_coast_at.is_none()
+        {
+            self.pending_engine_poweroff = false;
+            self.set_power(bus, dev, OUT_ENGINE_POWER, false);
+        }
+    }
+
+    pub(super) fn observe_motion(&mut self, bus: &mut dyn Bus) {
+        let Ok(h) = bus.state_get(StateKey::EngineEcu) else {
+            self.motion_sample = None;
+            return;
+        };
+        let source = field_text(&h, "motion:source").filter(|s| !s.is_empty());
+        let sequence = field_text(&h, "motion:sequence").and_then(|v| v.parse::<u64>().ok());
+        let sample =
+            field_text(&h, "motion:sample-boottime-ms").and_then(|v| v.parse::<u64>().ok());
+        let stopped = field_text(&h, "motion:stopped").as_deref() == Some("true");
+        if source.is_none() || sample.is_none() || sequence.is_none() {
+            self.motion_sample = None;
+            return;
+        }
+        let sequence = sequence.unwrap();
+        if source != self.motion_source {
+            self.motion_source = source;
+            self.motion_sequence = sequence;
+            self.motion_sample = None; // first observation after restart is not continuity proof
+            return;
+        }
+        if sequence < self.motion_sequence {
+            self.motion_sample = None;
+            return;
+        }
+        if sequence == self.motion_sequence && self.motion_sample.is_none() {
+            return;
+        }
+        self.motion_sequence = sequence;
+        self.motion_sample = Some((sample.unwrap(), stopped));
+    }
+
+    /// Drop any active handlebar positioning window and pending lock
+    /// verification.
+    pub(super) fn cancel_handlebar_lock(&mut self) {
+        self.handlebar_lock_window_at = None;
+        self.handlebar_lock_verify_at = None;
+        self.handlebar_lock_attempts = 0;
+    }
+
+    /// Cancel any pending handlebar unlock verification and retry counter.
+    pub(super) fn cancel_handlebar_unlock(&mut self) {
+        self.handlebar_unlock_at = None;
+        self.handlebar_unlock_attempts = 0;
+    }
+
+    /// Lock the handlebar immediately when the bars are in the detent,
+    /// otherwise arm the 60 s positioning window and lock when
+    /// `handlebar_position` reports arrival.
+    pub(super) fn lock_handlebar(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+        self.cancel_handlebar_lock();
+        if self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) == Some(false) {
+            return;
+        }
+        self.handlebar_lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
+        match self.read_opt(dev, IN_HANDLEBAR_POSITION) {
+            Some(true) => self.lock_handlebar_attempt(bus, dev),
+            Some(false) => {
+                self.note("handlebar:lock window armed (bars out of position)");
+                self.handlebar_lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
+            }
+            None => self.note("handlebar:lock skipped (position read failed)"),
+        }
+    }
+
+    /// Execute one handlebar lock attempt: pulse, then schedule sensor
+    /// verification after [`T_HANDLEBAR_RETRY_DELAY`].
+    pub(super) fn lock_handlebar_attempt(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        self.refresh_clock();
+        if !self.steering_close_allowed(dev) {
+            // Await fresh proof without spending an actuator attempt. The
+            // initial positioning deadline still bounds this wait.
+            self.handlebar_lock_verify_at = Some(self.now + 100);
+            return;
+        }
+        self.handlebar_lock_attempts += 1;
+        self.note(format!(
+            "handlebar:lock attempt {}/{}",
+            self.handlebar_lock_attempts, HANDLEBAR_LOCK_RETRIES
+        ));
+        self.pulse_handlebar_lock(bus, dev, true);
+        self.handlebar_lock_verify_at =
+            Some(self.now + self.cfg.handlebar_lock_pulse_ms + T_HANDLEBAR_RETRY_DELAY);
+    }
+
+    /// Verify the handlebar lock sensor after a lock pulse and retry or fault.
+    pub(super) fn verify_handlebar_lock(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        let Some(unlocked) = self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) else {
+            self.note("handlebar:lock verify skipped (sensor read failed)");
+            let _ = bus.fault_raise(
+                FAULT_GROUP,
+                &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
+                "steering lock sensor unavailable",
+            );
+            self.cancel_handlebar_lock();
+            return;
+        };
+        self.handlebar_unlocked = unlocked;
+        if !unlocked {
+            self.note("handlebar:locked (sensor confirmed)");
+            let _ = bus.fault_clear(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
+            self.set_handlebar_latch(bus, true);
+            if self.state == VehicleState::HopOn || self.state == VehicleState::HopOnLearning {
+                self.hop_on_lock_owned = true;
+            }
+            self.cancel_handlebar_lock();
+        } else if self.handlebar_lock_attempts < HANDLEBAR_LOCK_RETRIES {
+            self.lock_handlebar_attempt(bus, dev);
+        } else {
+            let _ = bus.fault_raise(
+                FAULT_GROUP,
+                &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
+                "steering lock not confirmed",
+            );
+            self.note("handlebar:lock failed (sensor still unlocked)");
+            self.cancel_handlebar_lock();
+        }
+    }
+
+    /// Unlock the handlebar: pulse, verify after the settle delay, retry the
+    /// first three attempts back-to-back and then with a growing (capped at
+    /// 5 s) backoff for as long as the vehicle stays in parked or
+    /// ready-to-drive.
+    pub(super) fn unlock_handlebar(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+        self.cancel_handlebar_unlock();
+        self.note("handlebar:unlock");
+        self.handlebar_unlock_attempts = 1;
+        self.pulse_handlebar_lock(bus, dev, false);
+        self.handlebar_unlock_at =
+            Some(self.now + self.cfg.handlebar_lock_pulse_ms + T_HANDLEBAR_UNLOCK_DELAY);
+    }
+
+    pub(super) fn verify_handlebar_unlock(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        let Some(unlocked) = self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) else {
+            self.note("handlebar:unlock verify skipped (sensor read failed)");
+            self.cancel_handlebar_unlock();
+            return;
+        };
+        self.handlebar_unlocked = unlocked;
+        if unlocked {
+            self.note("handlebar:unlocked (sensor confirmed)");
+            self.set_handlebar_latch(bus, false);
+            self.cancel_handlebar_unlock();
+            return;
+        }
+        if !matches!(
+            self.state,
+            VehicleState::Parked | VehicleState::ReadyToDrive
+        ) {
+            self.note("handlebar:unlock stopped (state changed)");
+            self.cancel_handlebar_unlock();
+            return;
+        }
+        let delay = if self.handlebar_unlock_attempts <= HANDLEBAR_UNLOCK_RETRIES {
+            T_HANDLEBAR_UNLOCK_DELAY
+        } else {
+            (u64::from(self.handlebar_unlock_attempts - HANDLEBAR_UNLOCK_RETRIES) * 1_000)
+                .min(5_000)
+        };
+        self.handlebar_unlock_attempts += 1;
+        self.note(format!(
+            "handlebar:unlock retry {} in {delay} ms",
+            self.handlebar_unlock_attempts
+        ));
+        self.pulse_handlebar_lock(bus, dev, false);
+        self.handlebar_unlock_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms + delay);
+    }
+
+    /// Publish the latched (commanded/confirmed) handlebar lock state.
+    pub(super) fn set_handlebar_latch(&mut self, bus: &mut dyn Bus, locked: bool) {
+        self.handlebar_latched_locked = locked;
+        self.note(format!(
+            "bus:vehicle.handlebar.lock-state={}",
+            if locked { "locked" } else { "unlocked" }
+        ));
+        let _ = bus.state_push(
+            StateKey::Vehicle,
+            &[(
+                "handlebar:lock-state".into(),
+                Val::Text(if locked { "locked" } else { "unlocked" }.into()),
+            )],
+        );
+    }
+
+    /// Check whether the horn is enabled under the current `scooter.enable-horn`
+    /// mode.
+    pub(super) fn horn_allowed(&self) -> bool {
+        match self.horn_enable_mode.as_str() {
+            "false" => false,
+            "in-drive" => self.state == VehicleState::ReadyToDrive,
+            _ => true,
+        }
+    }
+
+    /// Check whether an open seatbox lid mutes the manual horn while unlocked.
+    pub(super) fn seatbox_blocks_horn(&mut self, dev: &mut dyn VehicleHardware) -> bool {
+        if self.horn_when_seatbox_open || self.read(dev, IN_SEATBOX_LOCK_SENSOR) {
+            return false;
+        }
+        self.state != VehicleState::Standby
+    }
+
+    /// `scooter.handlebar-unlocked` (service mode): release the latch and
+    /// suppress auto re-lock; clearing it re-locks only in stand-by.
+    pub(super) fn apply_handlebar_override(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        unlock: bool,
+    ) {
+        self.handlebar_unlocked_override = unlock;
+        if unlock {
+            self.note("service-mode: handlebar stays unlocked");
+            self.cancel_handlebar_lock();
+            self.pulse_handlebar_lock(bus, dev, false);
+            self.set_handlebar_latch(bus, false);
+        } else if self.state == VehicleState::Standby {
+            self.note("service-mode off: re-locking in stand-by");
+            self.lock_handlebar(bus, dev);
+        }
+    }
+
+    pub(super) fn set_power(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        component: &str,
+        enabled: bool,
+    ) -> bool {
+        self.set_power_ex(bus, dev, component, enabled, false)
+    }
+
+    /// Drive a power rail, with an optional `force` override
+    /// (`dashboard:off:force`) that bypasses the in-progress-update guard.
+    pub(super) fn set_power_ex(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        component: &str,
+        enabled: bool,
+        force: bool,
+    ) -> bool {
+        // An update in progress holds the dashboard rail for both shutdown and
+        // manual `dashboard:off`; only `:force` overrides it.
+        if component == OUT_DASHBOARD_POWER && !enabled && !force && self.dbc_updating {
+            self.note("bus:dashboard-power=held (update in progress)");
+            return true;
+        }
+
+        if component == OUT_DASHBOARD_POWER && !enabled && self.dashboard_ready {
+            // The dashboard cannot clear its own flag before losing power.
+            self.dashboard_ready = false;
+            self.note("bus:dashboard.ready=false");
+            let _ = bus.state_push(StateKey::Dashboard, &[("ready".into(), Val::Bool(false))]);
+        }
+
+        // Drive the GPIO line before any bus state reflects the new rail level.
+        let ok = self.write_output_faulted(bus, dev, component, enabled);
+
+        // Cutting the dashboard rail is the only reliable place to release the
+        // DBC's transfer inhibitor: its owner dies with this cut and its deferred
+        // removal never runs.
+        if component == OUT_DASHBOARD_POWER && !enabled {
+            self.note(format!(
+                "bus:set:{SET_POWER_INHIBITS} remove download-transfer:dbc"
+            ));
+            remove_inhibitors_by_who(bus, "download-transfer:dbc");
+        }
+
+        if component == OUT_DASHBOARD_POWER {
+            let wire = on_off(enabled);
+            self.note(format!("bus:vehicle.dashboard:power={wire}"));
+            let _ = bus.state_push(
+                StateKey::Vehicle,
+                &[("dashboard:power".into(), Val::Text(wire.into()))],
+            );
+            // Publish dashboard power on `system` so the PPP link manager can
+            // slave the link to the dashboard rail.
+            self.note(format!("bus:system.dashboard-power={wire}"));
+            let _ = bus.state_push(
+                StateKey::System,
+                &[("dashboard-power".into(), Val::Text(wire.into()))],
+            );
+
+            // An open gate keeps usb0 up regardless of dashboard power.
+            if self.usb0_gate_state() == Usb0Gate::Open {
+                self.note("usb0:link=up (gate open)");
+                let _ = dev.set_usb0(true);
+            } else {
+                self.note(format!("usb0:link={}", if enabled { "up" } else { "down" }));
+                let _ = dev.set_usb0(enabled);
+            }
+            self.record_usb0_gate(bus, self.usb0_gate_state());
+        }
+
+        if component == OUT_ENGINE_POWER {
+            let wire = on_off(enabled);
+            self.note(format!("bus:vehicle.engine-power={wire}"));
+            let _ = bus.state_push(
+                StateKey::Vehicle,
+                &[("engine-power".into(), Val::Text(wire.into()))],
+            );
+            // The controller is powered again, so the brake-ordering interlock
+            // no longer holds it dark — the only condition that resolves
+            // fault 7.
+            if enabled {
+                let _ = bus.fault_clear(FAULT_GROUP, &FAULT_ECU_HELD_UNPOWERED.to_string());
+            }
+        }
+        ok
+    }
+
+    /// Handle a `scooter:hardware` command (`component:action[:force]`).
+    /// `force` only changes `dashboard:off`: it overrides the
+    /// in-progress-update refusal and skips the clean `dbc:command poweroff`
+    /// plus its grace window.
+    pub(super) fn hardware_request(
+        &mut self,
+        payload: &str,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+    ) {
+        let mut parts = payload.split(':');
+        let (Some(component), Some(action), third) = (parts.next(), parts.next(), parts.next())
+        else {
+            self.note(format!("hardware:invalid command format {payload:?}"));
+            return;
+        };
+        if parts.next().is_some() {
+            self.note(format!("hardware:invalid command format {payload:?}"));
+            return;
+        }
+        let force = third == Some("force");
+        match (component, action) {
+            ("dashboard", "on") => {
+                self.set_power(bus, dev, OUT_DASHBOARD_POWER, true);
+            }
+            ("dashboard", "off") => {
+                if !force && self.dbc_updating {
+                    self.note(
+                        "hardware:dashboard:off refused (DBC update in progress; use :force)",
+                    );
+                    return;
+                }
+                if !force {
+                    // Ask the DBC to halt cleanly and give it the grace window
+                    // before cutting the rail; `:force` skips both.
+                    self.note("queue:dbc:command=poweroff");
+                    let _ = bus.queue_send(Q_DBC_COMMAND, b"poweroff");
+                    let at = self.now + T_DBC_POWEROFF_GRACE;
+                    self.dashboard_cut_at = Some(at);
+                    self.note(format!("timer:dashboard-cut={at}"));
+                    return;
+                }
+                self.set_power_ex(bus, dev, OUT_DASHBOARD_POWER, false, force);
+            }
+            ("engine", "on") => {
+                self.set_power(bus, dev, OUT_ENGINE_POWER, true);
+            }
+            ("engine", "off") => {
+                self.set_power(bus, dev, OUT_ENGINE_POWER, false);
+            }
+            ("handlebar", "lock") => {
+                if self.steering_close_allowed(dev) {
+                    self.lock_handlebar(bus, dev);
+                } else {
+                    self.note("hardware:handlebar lock refused (unsafe state or motion)");
+                }
+            }
+            ("handlebar", "unlock") => {
+                self.pulse_handlebar_lock(bus, dev, false);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn maintain_hardware(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+        self.refresh_clock();
+        if self.lock_close_active && !self.steering_close_allowed(dev) {
+            self.cancel_unsafe_close(bus, dev);
+        }
+        let ready = dev.ready();
+        if self.hardware_ready != Some(ready) {
+            self.hardware_ready = Some(ready);
+            if ready {
+                log::info!("mandatory vehicle hardware ready");
+            } else {
+                log::error!("mandatory vehicle hardware unavailable; propulsion inhibited");
+            }
+            let _ = bus.state_push(
+                StateKey::Vehicle,
+                &[("hardware:ready".into(), Val::Bool(ready))],
+            );
+            if !ready {
+                self.write_output(dev, OUT_ENGINE_BRAKE, true);
+                let _ = bus.fault_raise(FAULT_GROUP, "9", "mandatory vehicle hardware unavailable");
+            } else {
+                let _ = bus.fault_clear(FAULT_GROUP, "9");
+            }
+        }
+        self.reconcile_pulse_hold(bus, dev);
+        self.finish_engine_poweroff(bus, dev);
+    }
+}

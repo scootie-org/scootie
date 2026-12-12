@@ -36,6 +36,8 @@ pub struct RpcCtx<'a> {
     /// Who this request came from, copied from the latch in
     /// `Service::handle_frame`. Only vehicle-queue writes use it.
     pub origin: scootie_bus::Origin,
+    /// Root-password file paths and SSH restart hook.
+    pub root_password: &'a crate::root_password::RootPasswordPaths,
 }
 
 /// A guest's grant is re-checked on every scoped method. Revocation
@@ -44,11 +46,7 @@ pub struct RpcCtx<'a> {
 ///
 /// The verdict is `scootie_access::check_grant`'s, not a local comparison: the
 /// grant store only supplies the state.
-pub fn recheck_grant(
-    session: &mut Session,
-    shares: &GrantStore,
-    now_s: u64,
-) -> Option<u16> {
+pub fn recheck_grant(session: &mut Session, shares: &GrantStore, now_s: u64) -> Option<u16> {
     use scootie_access::GrantState;
     let id = session.grant?;
     // The store caps live grants at MAX_GRANTS (32), so this snapshot of the
@@ -214,15 +212,15 @@ pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> 
 }
 
 fn root_password_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
-    if ctx.session.role != crate::mux::Role::Owner {
-        return Err(E_DENIED);
-    }
+    scootie_access::authorize_owner_path(&ctx.session.principal())?;
     let password = p.text_field("password").ok_or(E_INVALID)?;
     crate::root_password::validate_password(password).map_err(|_| E_INVALID)?;
-    crate::root_password::set_default(password).map_err(|e| {
-        log::warn!("system.root_password_set failed: {e}");
-        E_INTERNAL
-    })?;
+    crate::root_password::set_root_password_with_paths(password, ctx.root_password).map_err(
+        |e| {
+            log::warn!("system.root_password_set failed: {e}");
+            E_INTERNAL
+        },
+    )?;
     log::info!("system.root_password_set: MDB root password updated");
     Ok(crate::ble_cbor::map([]))
 }
@@ -265,7 +263,10 @@ fn capabilities(ctx: &mut RpcCtx) -> Result<Value, u16> {
         ("signals", Value::Array(signals)),
         ("max_file", Value::U64(crate::bulk::MAX_FILE_SIZE)),
         ("chunk", Value::U64(ctx.bulk.chunk() as u64)),
-        ("max_fragment", Value::U64(ctx.session.max_fragment() as u64)),
+        (
+            "max_fragment",
+            Value::U64(ctx.session.max_fragment() as u64),
+        ),
         ("grant_scopes", Value::U64(GRANT_SCOPES as u64)),
         ("telemetry", Value::Bool(ctx.session.telemetry_enabled())),
     ]))
@@ -364,9 +365,8 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         let Some(key) = key.as_text() else {
             return Err(E_INVALID);
         };
-        if scootie_access::settings_read_requires_manage(key)
-            && !ctx.session.has_scope(SCOPE_MANAGE)
-        {
+        let required = scootie_access::settings_read_scope(key);
+        if !ctx.session.has_scope(required) {
             return Err(E_DENIED);
         }
         if let Some(value) = hash.get(key) {
@@ -379,9 +379,8 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 fn settings_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let key = p.text_field("key").ok_or(E_INVALID)?;
     let value = p.text_field("value").ok_or(E_INVALID)?;
-    if scootie_access::settings_write_requires_manage(key)
-        && !ctx.session.has_scope(SCOPE_MANAGE)
-    {
+    let required = scootie_access::settings_write_scope(key);
+    if !ctx.session.has_scope(required) {
         return Err(E_DENIED);
     }
     ctx.bus
@@ -445,11 +444,7 @@ fn nav_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 
 fn nav_clear(ctx: &mut RpcCtx) -> Result<Value, u16> {
     ctx.bus
-        .rpc_call(
-            &nav::method(NAV_CHANNEL, "destination.clear"),
-            b"{}",
-            5_000,
-        )
+        .rpc_call(&nav::method(NAV_CHANNEL, "destination.clear"), b"{}", 5_000)
         .map_err(|_| E_UNAVAILABLE)?;
     Ok(crate::ble_cbor::map([]))
 }
@@ -522,8 +517,7 @@ fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         "destination.save",
         serde_json::json!({ "latitude": lat, "longitude": lon, "label": label }),
     )?;
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&reply).map_err(|_| E_INTERNAL)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| E_INTERNAL)?;
     let uuid = parsed["uuid"].as_str().unwrap_or("").to_string();
     Ok(crate::ble_cbor::map([("id", Value::Text(uuid))]))
 }
@@ -575,9 +569,18 @@ fn keycard_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         buckets.entry(field).or_default().push(value);
     }
     let mut out = vec![
-        (Value::Text("cards".into()), Value::Array(buckets.remove(&Field::Cards).unwrap_or_default())),
-        (Value::Text("phones".into()), Value::Array(buckets.remove(&Field::Phones).unwrap_or_default())),
-        (Value::Text("master".into()), Value::Array(buckets.remove(&Field::Master).unwrap_or_default())),
+        (
+            Value::Text("cards".into()),
+            Value::Array(buckets.remove(&Field::Cards).unwrap_or_default()),
+        ),
+        (
+            Value::Text("phones".into()),
+            Value::Array(buckets.remove(&Field::Phones).unwrap_or_default()),
+        ),
+        (
+            Value::Text("master".into()),
+            Value::Array(buckets.remove(&Field::Master).unwrap_or_default()),
+        ),
     ];
     if let Some(next) = next {
         out.push((Value::Text("next".into()), Value::U64(next as u64)));
@@ -634,7 +637,10 @@ fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
 }
 
 fn reset_info(ctx: &mut RpcCtx) -> Result<Value, u16> {
-    let hash = ctx.bus.state_get(StateKey::PowerManager).unwrap_or_default();
+    let hash = ctx
+        .bus
+        .state_get(StateKey::PowerManager)
+        .unwrap_or_default();
     let num = |key: &str| -> u64 {
         hash.get(key)
             .and_then(|v| v.to_string().parse::<u64>().ok())
@@ -648,9 +654,17 @@ fn reset_info(ctx: &mut RpcCtx) -> Result<Value, u16> {
 
 fn service_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let enabled = p.bool_field("enabled").ok_or(E_INVALID)?;
-    let request = if enabled { "apply:service" } else { "clear:service" };
+    let request = if enabled {
+        "apply:service"
+    } else {
+        "clear:service"
+    };
     ctx.bus
-        .rpc_call(scootie_bus::settings::OVERLAY_METHOD, request.as_bytes(), 2_000)
+        .rpc_call(
+            scootie_bus::settings::OVERLAY_METHOD,
+            request.as_bytes(),
+            2_000,
+        )
         .map_err(|_| E_UNAVAILABLE)?;
     Ok(crate::ble_cbor::map([]))
 }
@@ -681,7 +695,9 @@ fn random_entropy() -> [u8; 40] {
     let pid = std::process::id() as u128;
     let mut seed = nanos ^ (pid << 64);
     for (i, byte) in out.iter_mut().enumerate() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *byte = (seed >> (i % 16 * 8)) as u8;
     }
     out
@@ -746,9 +762,17 @@ mod tests {
         let parsed = table.len();
         for (id, name) in table {
             let found = METHODS.iter().find(|(m, _, _)| *m == id);
-            assert_eq!(found.map(|(_, n, _)| *n), Some(name.as_str()), "id {id:#06x}");
+            assert_eq!(
+                found.map(|(_, n, _)| *n),
+                Some(name.as_str()),
+                "id {id:#06x}"
+            );
         }
-        assert_eq!(METHODS.len(), parsed, "every non-reserved method is in consts.rs");
+        assert_eq!(
+            METHODS.len(),
+            parsed,
+            "every non-reserved method is in consts.rs"
+        );
     }
 
     #[test]

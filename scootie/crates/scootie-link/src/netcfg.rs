@@ -56,7 +56,9 @@ impl Netcfg {
             if !summary.is_empty() {
                 log::info!(
                     "scootie-link: wireguard: {} up, {} re-applied, {} removed",
-                    summary.up, summary.refreshed, summary.removed
+                    summary.up,
+                    summary.refreshed,
+                    summary.removed
                 );
             }
         }
@@ -155,7 +157,9 @@ impl Netcfg {
         // appearance, so polling here would only ever elapse in the absent
         // case — pure boot cost.
         if !self.paths.exists("/sys/class/net/usb0") {
-            log::warn!("scootie-link: usb0 absent; the udev rule will configure it when it appears");
+            log::warn!(
+                "scootie-link: usb0 absent; the udev rule will configure it when it appears"
+            );
             return;
         }
         apply_iface_with(&self.paths, &self.tools, plan);

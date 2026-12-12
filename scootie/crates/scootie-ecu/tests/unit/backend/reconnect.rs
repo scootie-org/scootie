@@ -440,8 +440,8 @@ fn send_is_a_noop_while_unavailable() {
     assert_eq!(transport.written().len(), 1);
 }
 
-/// `app.Run`'s deferred `a.bus.Close()` on SIGTERM: the socket is closed,
-/// the reopen deadline is dropped, and a late tick cannot revive it.
+/// Graceful shutdown on SIGTERM: the socket is closed, the reopen deadline is
+/// dropped, and a late tick cannot revive it.
 #[test]
 fn shutdown_closes_the_socket_and_stays_closed() {
     let (now, _clock) = fake_clock();

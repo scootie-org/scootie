@@ -116,7 +116,7 @@ fn a_positional_nonexistent_socket_fails_to_connect() {
 }
 
 #[test]
-fn debug_flag_is_accepted_and_removed_flags_are_rejected() {
+fn debug_flag_is_accepted_and_unknown_flags_are_rejected() {
     let out = run(&["--debug", "--version"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
@@ -125,26 +125,16 @@ fn debug_flag_is_accepted_and_removed_flags_are_rejected() {
         stdout(&out)
     );
 
-    for removed in [
-        "-redis-server",
-        "-redis-port",
-        "-heartbeat-timeout",
-        "-off-update-time",
-        "-device0",
-        "-device1",
-        "-log0",
-        "-log1",
-        "-keep-active-on-seatbox-open",
-    ] {
-        let out = run(&[removed]);
+    for unknown in ["--unknown-flag", "-unknown-flag", "-bogus-option"] {
+        let out = run(&[unknown]);
         assert_eq!(
             out.status.code(),
             Some(2),
-            "expected {removed} to be rejected"
+            "expected {unknown} to be rejected"
         );
         assert!(
             stderr(&out).contains("flag provided but not defined"),
-            "stderr for {removed}: {}",
+            "stderr for {unknown}: {}",
             stderr(&out)
         );
     }

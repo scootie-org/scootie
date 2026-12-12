@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use scootie_bus::client::Client;
+use scootie_bus::client::{BusError, Client};
 use scootie_bus::Origin;
 
 const SCOPE_RIDE: u16 = 0x0002;
@@ -77,11 +77,21 @@ fn an_untagged_command_round_trips_as_local_with_unchanged_bytes() {
 
     sender.queue_send("scooter:horn", b"on").unwrap();
     // The wire bytes are exactly what a plain `queue send` always wrote.
-    assert_eq!(reader.queue_receive("scooter:horn", 5).unwrap(), Some(b"on".to_vec()));
+    assert_eq!(
+        reader.queue_receive("scooter:horn", 5).unwrap(),
+        Some(b"on".to_vec())
+    );
 
-    sender.queue_send_tagged("scooter:horn", Origin::Local, b"on").unwrap();
-    assert_eq!(reader.queue_receive("scooter:horn", 5).unwrap(), Some(b"on".to_vec()));
-    sender.queue_send_tagged("scooter:horn", Origin::Local, b"on").unwrap();
+    sender
+        .queue_send_tagged("scooter:horn", Origin::Local, b"on")
+        .unwrap();
+    assert_eq!(
+        reader.queue_receive("scooter:horn", 5).unwrap(),
+        Some(b"on".to_vec())
+    );
+    sender
+        .queue_send_tagged("scooter:horn", Origin::Local, b"on")
+        .unwrap();
     assert_eq!(
         reader.queue_receive_tagged("scooter:horn", 5).unwrap(),
         Some((Origin::Local, b"on".to_vec()))
@@ -98,7 +108,10 @@ fn a_tagged_remote_command_round_trips_to_its_verb() {
     sender
         .queue_send_tagged(
             "scooter:state",
-            Origin::Remote { role: 2, scopes: SCOPE_RIDE },
+            Origin::Remote {
+                role: 2,
+                scopes: SCOPE_RIDE,
+            },
             b"unlock",
         )
         .unwrap();
@@ -110,13 +123,22 @@ fn a_tagged_remote_command_round_trips_to_its_verb() {
     sender
         .queue_send_tagged(
             "scooter:state",
-            Origin::Remote { role: 2, scopes: SCOPE_RIDE },
+            Origin::Remote {
+                role: 2,
+                scopes: SCOPE_RIDE,
+            },
             b"unlock",
         )
         .unwrap();
     assert_eq!(
         reader.queue_receive_tagged("scooter:state", 5).unwrap(),
-        Some((Origin::Remote { role: 2, scopes: SCOPE_RIDE }, b"unlock".to_vec()))
+        Some((
+            Origin::Remote {
+                role: 2,
+                scopes: SCOPE_RIDE
+            },
+            b"unlock".to_vec()
+        ))
     );
 }
 
@@ -133,7 +155,9 @@ fn a_printable_first_byte_is_never_a_tag() {
         reader.queue_receive_tagged("scooter:horn", 5).unwrap(),
         Some((Origin::Local, b" on".to_vec()))
     );
-    sender.queue_send_tagged("scooter:horn", Origin::Local, b" 2 0").unwrap();
+    sender
+        .queue_send_tagged("scooter:horn", Origin::Local, b" 2 0")
+        .unwrap();
     assert_eq!(
         reader.queue_receive_tagged("scooter:horn", 5).unwrap(),
         Some((Origin::Local, b" 2 0".to_vec()))
@@ -155,7 +179,9 @@ fn a_truncated_tag_is_read_as_local_with_untouched_bytes() {
         Some((Origin::Local, vec![0x01, 0x2a]))
     );
     // Header with no verb is equally not a command.
-    sender.queue_send("scooter:horn", &[0x03, 0x00, 0x00]).unwrap();
+    sender
+        .queue_send("scooter:horn", &[0x03, 0x00, 0x00])
+        .unwrap();
     assert_eq!(
         reader.queue_receive_tagged("scooter:horn", 5).unwrap(),
         Some((Origin::Local, vec![0x03, 0x00, 0x00]))
@@ -169,15 +195,26 @@ fn a_remote_tag_that_cannot_be_decoded_is_not_emitted() {
     let mut sender = Client::connect(&rig.path()).unwrap();
 
     // Role 0 and role 4 have no on-wire tag; an empty verb could never decode.
-    assert!(sender
-        .queue_send_tagged("scooter:state", Origin::Remote { role: 0, scopes: 0 }, b"unlock")
-        .is_err());
-    assert!(sender
-        .queue_send_tagged("scooter:state", Origin::Remote { role: 4, scopes: 0 }, b"unlock")
-        .is_err());
-    assert!(sender
-        .queue_send_tagged("scooter:state", Origin::Remote { role: 1, scopes: 0 }, b"")
-        .is_err());
+    assert!(matches!(
+        sender.queue_send_tagged(
+            "scooter:state",
+            Origin::Remote { role: 0, scopes: 0 },
+            b"unlock"
+        ),
+        Err(BusError::Protocol(_))
+    ));
+    assert!(matches!(
+        sender.queue_send_tagged(
+            "scooter:state",
+            Origin::Remote { role: 4, scopes: 0 },
+            b"unlock"
+        ),
+        Err(BusError::Protocol(_))
+    ));
+    assert!(matches!(
+        sender.queue_send_tagged("scooter:state", Origin::Remote { role: 1, scopes: 0 }, b""),
+        Err(BusError::Protocol(_))
+    ));
 }
 
 #[test]
@@ -192,6 +229,5 @@ fn a_local_token_exists_only_for_an_accepted_connection() {
     // runtime half — the seal names the connection that produced it.
     rig.start();
     let client = Client::connect(&rig.path()).unwrap();
-    let token = client.local_token();
-    drop(token);
+    let _token = client.local_token();
 }

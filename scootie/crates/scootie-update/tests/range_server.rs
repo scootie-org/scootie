@@ -116,7 +116,10 @@ impl Client {
     fn fill(&mut self) {
         let mut chunk = [0u8; 8192];
         let n = self.stream.read(&mut chunk).expect("read response");
-        assert!(n > 0, "server closed the connection before the response ended");
+        assert!(
+            n > 0,
+            "server closed the connection before the response ended"
+        );
         self.buf.extend_from_slice(&chunk[..n]);
     }
 }
@@ -132,9 +135,7 @@ fn get(path: &str, extra: &str) -> String {
 }
 
 fn head(path: &str) -> String {
-    format!(
-        "HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
-    )
+    format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
 }
 
 /// One multipart part: the header block text (without the leading `--b`) and
@@ -278,9 +279,15 @@ fn multipart_ranges_are_206() {
     assert_eq!(r.status, 206);
     let parts = multipart_parts(&r);
     assert_eq!(parts.len(), 2, "two disjoint ranges are two parts");
-    assert_eq!(parts[0].headers, "Content-Type: application/octet-stream\r\nContent-Range: bytes 0-9/4096");
+    assert_eq!(
+        parts[0].headers,
+        "Content-Type: application/octet-stream\r\nContent-Range: bytes 0-9/4096"
+    );
     assert_eq!(parts[0].data, h.body[0..10]);
-    assert_eq!(parts[1].headers, "Content-Type: application/octet-stream\r\nContent-Range: bytes 2000-2009/4096");
+    assert_eq!(
+        parts[1].headers,
+        "Content-Type: application/octet-stream\r\nContent-Range: bytes 2000-2009/4096"
+    );
     assert_eq!(parts[1].data, h.body[2000..2010]);
     assert_eq!(
         r.body.len(),
@@ -289,7 +296,10 @@ fn multipart_ranges_are_206() {
             .parse::<usize>()
             .expect("numeric")
     );
-    assert!(strip_tail(&r.body, b"--\r\n").len() > 0, "closing delimiter");
+    assert!(
+        !strip_tail(&r.body, b"--\r\n").is_empty(),
+        "closing delimiter"
+    );
     h.server.stop();
 }
 
@@ -404,7 +414,10 @@ fn stats_count_fetched_total_and_cache_reuse() {
     let r = c.request(&get(PATH, "Range: bytes=0-99\r\n"), false);
     assert_eq!(r.status, 206);
     let s = h.server.stats();
-    assert_eq!(s.fetched, 100, "the second identical range comes from the cache");
+    assert_eq!(
+        s.fetched, 100,
+        "the second identical range comes from the cache"
+    );
     assert_eq!(s.reused, 100);
     h.server.stop();
 }
@@ -438,7 +451,11 @@ fn progress_callback_advances_monotonically_and_caps_at_99() {
     assert_eq!(stats.reused, 3096);
     assert_eq!(stats.total, 4096);
     let pcts = reported.lock().unwrap().clone();
-    assert_eq!(pcts, vec![49, 99], "expected 49% after 500/1000 B and 99% after 1000/1000 B");
+    assert_eq!(
+        pcts,
+        vec![49, 99],
+        "expected 49% after 500/1000 B and 99% after 1000/1000 B"
+    );
 }
 
 #[test]
@@ -460,14 +477,12 @@ fn stop_closes_the_listener() {
     drop(c);
     h.server.stop();
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match TcpStream::connect(addr) {
-            Ok(_) => {
-                assert!(Instant::now() < deadline, "listener still accepting after stop()");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
+    while TcpStream::connect(addr).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "listener still accepting after stop()"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -601,8 +616,16 @@ fn trickling_client_is_dropped_at_the_request_deadline() {
         let mut buf = [0u8; 16];
         match stream.read(&mut buf) {
             Ok(0) => dropped = true,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
-                panic!("trickling client still holds a worker after {:?}", started.elapsed())
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                panic!(
+                    "trickling client still holds a worker after {:?}",
+                    started.elapsed()
+                )
             }
             Err(_) => dropped = true, // reset by the server
             Ok(n) => panic!("server answered a half-trickled request: {:?}", &buf[..n]),
@@ -643,7 +666,9 @@ fn slow_consumer_backpressure_does_not_drop_response() {
 
     std::thread::sleep(Duration::from_millis(2500));
 
-    stream.read_to_end(&mut got).expect("read remaining response");
+    stream
+        .read_to_end(&mut got)
+        .expect("read remaining response");
     let sep = got
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -651,7 +676,11 @@ fn slow_consumer_backpressure_does_not_drop_response() {
     let head = std::str::from_utf8(&got[..sep]).expect("utf8 head");
     assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head:?}");
     let body = &got[sep + 4..];
-    assert_eq!(body.len(), payload.len(), "truncated response under backpressure");
+    assert_eq!(
+        body.len(),
+        payload.len(),
+        "truncated response under backpressure"
+    );
     assert_eq!(body, payload.as_slice());
     h.server.stop();
 }

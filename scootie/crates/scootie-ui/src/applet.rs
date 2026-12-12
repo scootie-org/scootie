@@ -1,6 +1,6 @@
 //! `scootie-ui` — the DBC dashboard binary.
 //!
-//! One process: the bus client, the dashboard service, the folded backlight
+//! One process: the bus client, the dashboard service, the in-process backlight
 //! controller, the Valhalla routing worker, the MapLibre worker, and the Slint
 //! window. All blocking bus RPCs, backlight I/O, Valhalla HTTP queries, and map
 //! rendering run off the Slint UI thread so the dashboard never stalls.
@@ -9,16 +9,18 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use scootie_bus::client::{Client, Inbound, Notification};
-use scootie_bus::state_keys_capnp::StateKey;
+use parking_lot::Mutex;
+use scootie_bus::client::{Client, Inbound};
+use scootie_bus::BusError;
 use slint::{ModelRc, VecModel};
 
 use crate::address_search::AddressView;
 use crate::backlight::{Service as Backlight, ServiceConfig as BacklightConfig};
+use crate::bus::{start_mirror, LiveBus};
 use crate::geocoder::{Geocoder, DEFAULT_GEOCODER_BIN};
 use crate::routing::{
     format_distance_m, format_duration_s, valhalla_tiles_present, LatLng, NavState, RoutingInput,
@@ -35,19 +37,18 @@ mod navigation_preview;
 
 static SIGTERM: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_sigterm(_sig: libc::c_int) {
-    SIGTERM.store(true, Ordering::SeqCst);
-}
-
 const RECONNECT_START: Duration = Duration::from_millis(200);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const DEFAULT_MAP_DIR: &str = "/run/maps";
 const DEFAULT_MBTILES: &str = "/run/maps/map.mbtiles";
-const LEGACY_MBTILES: &str = "/data/maps/map.mbtiles";
+const FALLBACK_MBTILES: &str = "/data/maps/map.mbtiles";
 
 fn resolve_mbtiles_path() -> String {
     if let Ok(p) = std::env::var("SCOOTIE_MAP_MBTILES") {
-        if std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+        if std::fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
             return p;
         }
     }
@@ -57,11 +58,11 @@ fn resolve_mbtiles_path() -> String {
     {
         return DEFAULT_MBTILES.into();
     }
-    if std::fs::metadata(LEGACY_MBTILES)
+    if std::fs::metadata(FALLBACK_MBTILES)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
     {
-        return LEGACY_MBTILES.into();
+        return FALLBACK_MBTILES.into();
     }
     std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| DEFAULT_MBTILES.into())
 }
@@ -79,10 +80,10 @@ fn read_map_manifest() -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// Events delivered from the bus reader thread to the background bus worker.
+/// Events delivered to the background bus worker.
 enum WorkerEvent {
     Inbound(u64, Inbound),
-    TelemetryReady,
+    StateChanged,
     RoutingUpdated(NavState),
 }
 
@@ -238,9 +239,7 @@ struct UiBridge {
 
 impl UiBridge {
     fn publish(&self, snap: UiSnapshot) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = Some(snap);
-        }
+        *self.slot.lock() = Some(snap);
         if self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -250,7 +249,7 @@ impl UiBridge {
     }
 }
 
-/// Persistent reader thread subscribed to `buttons` and `EngineEcu` deltas.
+/// Persistent reader thread subscribed to `buttons` (and desktop `simulator:view`).
 fn reader_loop(socket: PathBuf, tx: mpsc::Sender<WorkerEvent>, started: Instant) {
     let mut backoff = RECONNECT_START;
     let mut reader = loop {
@@ -266,37 +265,25 @@ fn reader_loop(socket: PathBuf, tx: mpsc::Sender<WorkerEvent>, started: Instant)
         }
     };
     let _ = reader.topic_subscribe(crate::consts::TOPIC_BUTTONS, 0);
-    let _ = reader.state_subscribe(StateKey::EngineEcu, "");
     #[cfg(feature = "desktop")]
     let _ = reader.topic_subscribe("simulator:view", 0);
 
     let mut generation = reader.generation();
-    if tx.send(WorkerEvent::TelemetryReady).is_err() {
-        return;
-    }
 
     loop {
         if SIGTERM.load(Ordering::SeqCst) {
             return;
         }
         let message = reader.read();
-        if (message.is_ok() || message.as_ref().err().is_some_and(|e| e == "broker idle"))
+        if (message.is_ok() || matches!(message, Err(BusError::Idle)))
             && reader.generation() != generation
         {
             generation = reader.generation();
-            if tx.send(WorkerEvent::TelemetryReady).is_err() {
+            if tx.send(WorkerEvent::StateChanged).is_err() {
                 return;
             }
         }
         match message {
-            Ok(Inbound::Notification(Notification::StateDelta {
-                key: StateKey::EngineEcu,
-                ..
-            })) => {
-                if tx.send(WorkerEvent::TelemetryReady).is_err() {
-                    return;
-                }
-            }
             Ok(m) => {
                 if tx
                     .send(WorkerEvent::Inbound(
@@ -308,7 +295,7 @@ fn reader_loop(socket: PathBuf, tx: mpsc::Sender<WorkerEvent>, started: Instant)
                     return;
                 }
             }
-            Err(e) if e == "broker idle" => {}
+            Err(BusError::Idle) => {}
             Err(_) => thread::sleep(RECONNECT_START),
         }
     }
@@ -321,7 +308,7 @@ fn bus_worker_loop(
     socket: PathBuf,
     backlight_cfg: BacklightConfig,
     rx: mpsc::Receiver<WorkerEvent>,
-    tx_routing: mpsc::Sender<WorkerEvent>,
+    tx_worker: mpsc::Sender<WorkerEvent>,
     started: Instant,
     indicator_state: Arc<Mutex<(Blinker, Screen)>>,
     bridge: UiBridge,
@@ -331,12 +318,13 @@ fn bus_worker_loop(
 
     let valhalla_url =
         std::env::var("SCOOTIE_VALHALLA_URL").unwrap_or_else(|_| DEFAULT_VALHALLA_URL.into());
+    let tx_routing = tx_worker.clone();
     let router = RoutingWorker::start(valhalla_url, move |nav| {
         let _ = tx_routing.send(WorkerEvent::RoutingUpdated(nav));
     });
 
     let mut backoff = RECONNECT_START;
-    let mut bus = loop {
+    let client = loop {
         if SIGTERM.load(Ordering::SeqCst) {
             backlight.stop();
             return;
@@ -350,6 +338,24 @@ fn bus_worker_loop(
             }
         }
     };
+
+    let mirror_stop = Arc::new(AtomicBool::new(false));
+    let state_wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_tx = tx_worker.clone();
+    let wake_flag = Arc::clone(&state_wake_pending);
+    let mirror = Arc::new(start_mirror(
+        socket.clone(),
+        Arc::clone(&mirror_stop),
+        Some(Arc::new(move || {
+            if !wake_flag.swap(true, Ordering::AcqRel) {
+                let _ = wake_tx.send(WorkerEvent::StateChanged);
+            }
+        })),
+    ));
+    // Wait briefly for the initial StateMirror seed so the first pump already
+    // sees all 20 watched keys and 3 fault sets without polling the broker.
+    mirror.wait_change(0, Duration::from_millis(500));
+    let mut bus = LiveBus::new(client, mirror);
 
     let mut svc = Service::new();
     let gc_path = resolve_geocoder_path();
@@ -389,34 +395,27 @@ fn bus_worker_loop(
         let timeout = next_wakeup.saturating_duration_since(now_inst);
 
         let mut dirty = false;
-        let mut telemetry_only = false;
+        let mut state_changed = false;
 
         let handle_event = |event: WorkerEvent,
-                                svc: &mut Service,
-                                bus: &mut Client,
-                                dev: &mut WorkerDisplay,
-                                nav_state: &mut NavState,
-                                dirty: &mut bool,
-                                telemetry_only: &mut bool| match event {
+                            svc: &mut Service,
+                            bus: &mut LiveBus,
+                            dev: &mut WorkerDisplay,
+                            nav_state: &mut NavState,
+                            dirty: &mut bool,
+                            state_changed: &mut bool| match event {
             WorkerEvent::Inbound(at, msg) => {
                 if let Err(e) = svc.handle_inbound_at(at, bus, dev, msg) {
                     eprintln!("scootie-ui: inbound: {e}");
                 }
                 *dirty = true;
-                *telemetry_only = false;
             }
-            WorkerEvent::TelemetryReady => {
-                if svc.refresh_engine(bus).is_ok() {
-                    if !*dirty {
-                        *telemetry_only = true;
-                    }
-                    *dirty = true;
-                }
+            WorkerEvent::StateChanged => {
+                *state_changed = true;
             }
             WorkerEvent::RoutingUpdated(nav) => {
                 *nav_state = nav;
                 *dirty = true;
-                *telemetry_only = false;
             }
         };
 
@@ -429,7 +428,7 @@ fn bus_worker_loop(
                     &mut dev,
                     &mut nav_state,
                     &mut dirty,
-                    &mut telemetry_only,
+                    &mut state_changed,
                 );
                 while let Ok(more) = rx.try_recv() {
                     handle_event(
@@ -439,23 +438,26 @@ fn bus_worker_loop(
                         &mut dev,
                         &mut nav_state,
                         &mut dirty,
-                        &mut telemetry_only,
+                        &mut state_changed,
                     );
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                backlight.stop();
+                bus.mirror().stop();
+                return;
+            }
         }
 
         let now_inst = Instant::now();
         if SIGTERM.load(Ordering::SeqCst) {
             backlight.stop();
+            bus.mirror().stop();
             if svc.phase() != Phase::ShuttingDown {
                 let _ = svc.shutdown(&mut dev);
             }
-            if let Ok(mut guard) = indicator_state.lock() {
-                *guard = (svc.cluster().blinker, svc.screen());
-            }
+            *indicator_state.lock() = (svc.cluster().vehicle.blinker, svc.screen());
             bridge.publish(UiSnapshot::from_service(&svc, nav_state.clone(), true));
             return;
         }
@@ -472,10 +474,13 @@ fn bus_worker_loop(
             next_bl_at = now_inst + Duration::from_millis(step_ms);
         }
 
-        // Periodic 200 ms service pump. Drain any queued button/inbound events
-        // first so `advance_to(now_ms)` cannot fire a spurious LongTap or push
-        // gesture timestamps forward past an already-delivered release edge.
-        if now_inst >= next_pump_at {
+        // Push-driven state sync (immediate on StateMirror wake) OR periodic
+        // 200 ms service pump (for timers/countdowns). Drain any queued
+        // button/inbound events first so `advance_to(now_ms)` cannot fire a
+        // spurious LongTap or push gesture timestamps forward past an
+        // already-delivered release edge.
+        let due_periodic = now_inst >= next_pump_at;
+        if state_changed || due_periodic {
             while let Ok(more) = rx.try_recv() {
                 handle_event(
                     more,
@@ -484,9 +489,10 @@ fn bus_worker_loop(
                     &mut dev,
                     &mut nav_state,
                     &mut dirty,
-                    &mut telemetry_only,
+                    &mut state_changed,
                 );
             }
+            state_wake_pending.store(false, Ordering::Release);
             if !first_tick_logged {
                 first_tick_logged = true;
                 eprintln!(
@@ -498,36 +504,33 @@ fn bus_worker_loop(
             if let Err(e) = svc.advance_to(now_ms, &mut bus, &mut dev) {
                 eprintln!("scootie-ui: pump: {e}");
             }
-            next_pump_at = now_inst + Duration::from_millis(200);
+            if due_periodic {
+                next_pump_at = now_inst + Duration::from_millis(200);
+            }
             dirty = true;
-            telemetry_only = false;
         }
 
         if dirty {
-            if let Ok(mut guard) = indicator_state.lock() {
-                *guard = (svc.cluster().blinker, svc.screen());
-            }
-            if !telemetry_only {
-                let c = svc.cluster();
-                let routing_input = RoutingInput {
-                    destination: match (c.nav_active, c.nav_dest_lat, c.nav_dest_lon) {
-                        (true, Some(lat), Some(lon)) => Some((
-                            LatLng::new(lat, lon),
-                            c.nav_dest_address.clone().unwrap_or_default(),
-                        )),
-                        _ => None,
-                    },
-                    position: match (c.gps_lat, c.gps_lon) {
-                        (Some(lat), Some(lon)) => Some(LatLng::new(lat, lon)),
-                        _ => None,
-                    },
-                    heading: c.gps_course,
-                    has_fix: svc.gps_recent_fix(),
-                };
-                if last_routing_input.as_ref() != Some(&routing_input) {
-                    last_routing_input = Some(routing_input.clone());
-                    router.submit(routing_input);
-                }
+            *indicator_state.lock() = (svc.cluster().vehicle.blinker, svc.screen());
+            let c = svc.cluster();
+            let routing_input = RoutingInput {
+                destination: match (c.nav.active, c.nav.dest_lat, c.nav.dest_lon) {
+                    (true, Some(lat), Some(lon)) => Some((
+                        LatLng::new(lat, lon),
+                        c.nav.dest_address.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                },
+                position: match (c.gps.lat, c.gps.lon) {
+                    (Some(lat), Some(lon)) => Some(LatLng::new(lat, lon)),
+                    _ => None,
+                },
+                heading: c.gps.course,
+                has_fix: svc.gps_recent_fix(),
+            };
+            if last_routing_input.as_ref() != Some(&routing_input) {
+                last_routing_input = Some(routing_input.clone());
+                router.submit(routing_input);
             }
             bridge.publish(UiSnapshot::from_service(&svc, nav_state.clone(), false));
         }
@@ -543,18 +546,14 @@ fn ms_since_exec() -> u128 {
             after_comm.split_whitespace().nth(19)?.parse().ok()
         })
         .unwrap_or(0);
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let boot_s = if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
-        ts.tv_sec as f64 + ts.tv_nsec as f64 / 1_000_000_000.0
-    } else {
-        std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
-            .unwrap_or(0.0)
-    };
+    let boot_s = scootie_bus::sys::try_boottime_ms()
+        .map(|ms| ms as f64 / 1_000.0)
+        .unwrap_or_else(|| {
+            std::fs::read_to_string("/proc/uptime")
+                .ok()
+                .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
+                .unwrap_or(0.0)
+        });
     ((boot_s - start_ticks as f64 / 100.0).max(0.0) * 1000.0) as u128
 }
 
@@ -598,10 +597,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         backlight_cfg.sensor_path = iio.exists().then_some(iio);
     }
 
-    unsafe {
-        libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_sigterm as *const () as libc::sighandler_t);
-    }
+    scootie_bus::sys::install_shutdown_handlers(&SIGTERM);
 
     let ui = Dashboard::new().expect("slint window");
     eprintln!(
@@ -666,7 +662,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         ui.on_input_ready(move || {
             pending.store(false, Ordering::Release);
             let Some(ui) = weak.upgrade() else { return };
-            let Some(snap) = slot.lock().ok().and_then(|mut g| g.take()) else {
+            let Some(snap) = slot.lock().take() else {
                 return;
             };
             apply_snapshot(&ui, &snap, &mut cache.borrow_mut(), &shown_shortcut);
@@ -726,35 +722,38 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         let mut previous = Blinker::Off;
         let mut since = Instant::now();
         let mut loading_tick = false;
-        indicators.start(slint::TimerMode::Repeated, Duration::from_millis(40), move || {
-            let Some(ui) = ui.upgrade() else {
-                return;
-            };
-            let (current, screen) = indicator_state
-                .lock()
-                .map(|g| *g)
-                .unwrap_or((Blinker::Off, Screen::Cluster));
-            let map = ui.global::<Map>();
-            if screen == Screen::Map && !map.get_map_ready() && map.get_load_error().is_empty() {
-                // Pace the loading pulse at 12.5 Hz (every other 40 ms tick) so
-                // FemtoVG redraws compete less with MapLibre's cold start on CPU 1 / GC880.
-                loading_tick = !loading_tick;
-                if loading_tick {
-                    map.set_loading_phase((started.elapsed().as_millis() % 1600) as f32 / 1600.0);
+        indicators.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(40),
+            move || {
+                let Some(ui) = ui.upgrade() else {
+                    return;
+                };
+                let (current, screen) = *indicator_state.lock();
+                let map = ui.global::<Map>();
+                if screen == Screen::Map && !map.get_map_ready() && map.get_load_error().is_empty()
+                {
+                    // Pace the loading pulse at 12.5 Hz (every other 40 ms tick) so
+                    // FemtoVG redraws compete less with MapLibre's cold start on CPU 1 / GC880.
+                    loading_tick = !loading_tick;
+                    if loading_tick {
+                        map.set_loading_phase(
+                            (started.elapsed().as_millis() % 1600) as f32 / 1600.0,
+                        );
+                    }
                 }
-            }
-            if current != previous {
-                since = Instant::now();
-                previous = current;
-            }
-            ui.global::<DesignState>().set_indicator_level(
-                if current == Blinker::Off {
-                    0.0
-                } else {
-                    crate::design_arc::blink_level(since.elapsed().as_millis() as u64)
-                },
-            );
-        });
+                if current != previous {
+                    since = Instant::now();
+                    previous = current;
+                }
+                ui.global::<DesignState>()
+                    .set_indicator_level(if current == Blinker::Off {
+                        0.0
+                    } else {
+                        crate::design_arc::blink_level(since.elapsed().as_millis() as u64)
+                    });
+            },
+        );
     }
 
     if let Err(e) = ui.run() {
@@ -864,13 +863,13 @@ impl MapScheduler {
 fn map_request(snap: &UiSnapshot) -> MapRequest {
     let c = &snap.cluster;
     let (lat, lon) = snap.map_position;
-    let course = c.gps_course.unwrap_or(0.0);
+    let course = c.gps.course.unwrap_or(0.0);
 
     #[cfg(feature = "desktop")]
-    let (route, nav_maneuver_m) = if c.simulator_navigation.route.is_some() {
+    let (route, nav_maneuver_m) = if c.nav.simulator.route.is_some() {
         (
-            c.simulator_navigation.route.clone(),
-            Some(c.simulator_navigation.maneuver_m as f64),
+            c.nav.simulator.route.clone(),
+            Some(c.nav.simulator.maneuver_m as f64),
         )
     } else {
         (
@@ -932,7 +931,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
             }
             pending = false;
             while rx.try_recv().is_ok() {}
-            let Some(job) = worker_latest.lock().unwrap().take() else {
+            let Some(job) = worker_latest.lock().take() else {
                 continue;
             };
             let prewarm = job.prewarm;
@@ -946,7 +945,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                 };
                 if prewarm {
                     if !error.is_empty() {
-                        pending = worker_latest.lock().unwrap().is_some();
+                        pending = worker_latest.lock().is_some();
                         continue;
                     }
                 } else {
@@ -990,7 +989,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     Err(e) => {
                         eprintln!("scootie-ui: map renderer: {e}");
                         if prewarm {
-                            pending = worker_latest.lock().unwrap().is_some();
+                            pending = worker_latest.lock().is_some();
                             continue;
                         }
                         report_map_error(&ui, &mut last_error, "Map could not load");
@@ -1032,7 +1031,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     Err(e) => {
                         eprintln!("scootie-ui: map style: {e}");
                         if prewarm {
-                            pending = worker_latest.lock().unwrap().is_some();
+                            pending = worker_latest.lock().is_some();
                             continue;
                         }
                         report_map_error(&ui, &mut last_error, "Map could not load");
@@ -1078,16 +1077,14 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                         }
                         report_map_error(&ui, &mut last_error, "");
                         shown = Some(camera);
-                        *frame_slot.lock().unwrap() = Some((camera, request.course, frame));
+                        *frame_slot.lock() = Some((camera, request.course, frame));
                         if !frame_pending.swap(true, Ordering::AcqRel) {
                             let slot = frame_slot.clone();
                             let flag = frame_pending.clone();
                             if ui
                                 .upgrade_in_event_loop(move |ui| {
                                     flag.store(false, Ordering::Release);
-                                    if let Some((camera, course, frame)) =
-                                        slot.lock().unwrap().take()
-                                    {
+                                    if let Some((camera, course, frame)) = slot.lock().take() {
                                         apply_map_frame(&ui, camera, course, frame);
                                     }
                                 })
@@ -1100,7 +1097,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     Err(e) => {
                         eprintln!("scootie-ui: map render: {e}");
                         if prewarm {
-                            pending = worker_latest.lock().unwrap().is_some();
+                            pending = worker_latest.lock().is_some();
                             break;
                         }
                         if !matches!(e, scootie_map::MapError::StyleTimeout) {
@@ -1160,7 +1157,7 @@ fn retry_map_request(
     latest: &Mutex<Option<MapJob>>,
     job: MapJob,
 ) -> bool {
-    latest.lock().unwrap().get_or_insert(job);
+    latest.lock().get_or_insert(job);
     !matches!(
         wake.recv_timeout(Duration::from_secs(1)),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -1176,7 +1173,7 @@ struct MapWorker {
 #[cfg(feature = "map")]
 impl MapWorker {
     fn submit(&self, job: MapJob) {
-        *self.latest.lock().unwrap() = Some(job);
+        *self.latest.lock() = Some(job);
         let _ = self.wake.try_send(());
     }
 }
@@ -1222,9 +1219,9 @@ fn apply_snapshot(
 
     let c = &snap.cluster;
     let clock = local_hhmm();
-    let modem_state = if c.internet_status.as_deref() == Some("connected") {
-        2 + (c.signal_quality.unwrap_or(0).clamp(0, 100) * 4 / 100) as i32
-    } else if c.modem_power_state.as_deref() == Some("off") {
+    let modem_state = if c.connectivity.internet_status.as_deref() == Some("connected") {
+        2 + (c.connectivity.signal_quality.unwrap_or(0).clamp(0, 100) * 4 / 100) as i32
+    } else if c.connectivity.modem_power_state.as_deref() == Some("off") {
         0
     } else {
         1
@@ -1236,35 +1233,42 @@ fn apply_snapshot(
 
     // TopBar (`Cluster` global): populate every status field including clock & modem.
     let g = ui.global::<Cluster>();
-    match c.battery_charge_pct {
+    match c.packs[0].charge_pct {
         Some(pct) => {
             g.set_battery0_present(true);
             g.set_battery0_pct(pct as i32);
         }
         None => g.set_battery0_present(false),
     }
-    match c.battery1_charge_pct {
+    match c.packs[1].charge_pct {
         Some(pct) => {
             g.set_battery1_present(true);
             g.set_battery1_pct(pct as i32);
         }
         None => g.set_battery1_present(false),
     }
-    g.set_cb_visible(c.cb_present);
-    g.set_cb_pct(c.cb_charge_pct.unwrap_or(0) as i32);
-    g.set_aux_visible(c.aux_present && c.aux_charge_pct.is_some());
-    g.set_aux_pct(c.aux_charge_pct.unwrap_or(0) as i32);
+    g.set_cb_visible(c.low_voltage.cb_present);
+    g.set_cb_pct(c.low_voltage.cb_charge_pct.unwrap_or(0) as i32);
+    g.set_aux_visible(c.low_voltage.aux_present && c.low_voltage.aux_charge_pct.is_some());
+    g.set_aux_pct(c.low_voltage.aux_charge_pct.unwrap_or(0) as i32);
     g.set_clock_text(clock.as_str().into());
-    g.set_temp_visible(c.temp_c.is_some());
+    g.set_temp_visible(c.vehicle.temp_c.is_some());
     g.set_temp_text(
-        c.temp_c
+        c.vehicle
+            .temp_c
             .map(|t| format!("{}", t.round() as i64))
             .unwrap_or_default()
             .into(),
     );
-    g.set_modem_visible(c.internet_status.is_some());
+    g.set_modem_visible(c.connectivity.internet_status.is_some());
     g.set_modem_state(modem_state);
-    g.set_access_tech(c.access_tech.clone().unwrap_or_default().into());
+    g.set_access_tech(
+        c.connectivity
+            .access_tech
+            .clone()
+            .unwrap_or_default()
+            .into(),
+    );
 
     // Map & Turn-by-Turn HUD (ALL builds — real Valhalla on DBC + simulator fallback on desktop).
     let map = ui.global::<Map>();
@@ -1344,7 +1348,13 @@ fn apply_snapshot(
                 "info" => "\u{e88e}",
                 "lock" => "\u{e899}",
                 "power" => "\u{f8c7}",
-                "" => if ov.busy { "\u{e863}" } else { "\u{e88e}" },
+                "" => {
+                    if ov.busy {
+                        "\u{e863}"
+                    } else {
+                        "\u{e88e}"
+                    }
+                }
                 _ => ov.icon.as_str(),
             };
             mo.set_visible(true);
@@ -1360,21 +1370,22 @@ fn apply_snapshot(
     }
 
     let vi = ui.global::<VersionInfo>();
-    vi.set_mdb(c.mdb_version.as_deref().unwrap_or("—").into());
-    vi.set_dbc(c.dbc_version.as_deref().unwrap_or("—").into());
-    vi.set_nrf(c.nrf_version.as_deref().unwrap_or("—").into());
+    vi.set_mdb(c.firmware.mdb.as_deref().unwrap_or("—").into());
+    vi.set_dbc(c.firmware.dbc.as_deref().unwrap_or("—").into());
+    vi.set_nrf(c.firmware.nrf.as_deref().unwrap_or("—").into());
     vi.set_ecu(
-        c.ecu_fw_version
+        c.firmware
+            .ecu_fw
             .as_deref()
-            .or(c.ecu_app_version.as_deref())
+            .or(c.firmware.ecu_app.as_deref())
             .unwrap_or("—")
             .into(),
     );
-    vi.set_aux_mv(c.aux_voltage_mv.unwrap_or(0) as i32);
-    vi.set_aux_charge(c.aux_charge_pct.unwrap_or(0) as i32);
-    vi.set_cb_charge(c.cb_charge_pct.unwrap_or(0) as i32);
-    vi.set_serial_visible(c.serial_number.is_some());
-    vi.set_serial(c.serial_number.as_deref().unwrap_or("").into());
+    vi.set_aux_mv(c.low_voltage.aux_voltage_mv.unwrap_or(0) as i32);
+    vi.set_aux_charge(c.low_voltage.aux_charge_pct.unwrap_or(0) as i32);
+    vi.set_cb_charge(c.low_voltage.cb_charge_pct.unwrap_or(0) as i32);
+    vi.set_serial_visible(c.firmware.serial_number.is_some());
+    vi.set_serial(c.firmware.serial_number.as_deref().unwrap_or("").into());
     vi.set_dark(snap.theme_dark);
 
     let hib = ui.global::<Hibernation>();
@@ -1390,14 +1401,24 @@ fn apply_snapshot(
     let about = ui.global::<About>();
     about.set_scroll_offset(snap.about_scroll_px as f32);
     let version_rows = vec![
-        ("MDB:".to_string(), c.mdb_version.clone().unwrap_or_else(|| "—".into())),
-        ("DBC:".to_string(), c.dbc_version.clone().unwrap_or_else(|| "—".into())),
-        ("nRF:".to_string(), c.nrf_version.clone().unwrap_or_else(|| "—".into())),
+        (
+            "MDB:".to_string(),
+            c.firmware.mdb.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "DBC:".to_string(),
+            c.firmware.dbc.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "nRF:".to_string(),
+            c.firmware.nrf.clone().unwrap_or_else(|| "—".into()),
+        ),
         (
             "ECU:".to_string(),
-            c.ecu_fw_version
+            c.firmware
+                .ecu_fw
                 .clone()
-                .or_else(|| c.ecu_app_version.clone())
+                .or_else(|| c.firmware.ecu_app.clone())
                 .unwrap_or_else(|| "—".into()),
         ),
     ];
@@ -1429,7 +1450,7 @@ fn apply_snapshot(
         ))));
     }
 
-    s4.set_bt_pin(c.ble_pin.as_deref().unwrap_or("").into());
+    s4.set_bt_pin(c.connectivity.ble_pin.as_deref().unwrap_or("").into());
 
     s4.set_kc_title(
         if snap.keycard_enrolling {
@@ -1441,9 +1462,9 @@ fn apply_snapshot(
     );
     let kc_status = if snap.keycard_enrolling {
         "Enrollment active. Hold your NFC card or phone against the dashboard reader.".to_string()
-    } else if let Some(ref err) = c.keycard_command_error {
+    } else if let Some(ref err) = c.keycard.command_error {
         format!("Last error: {err}")
-    } else if let Some(ref res) = c.keycard_command_result {
+    } else if let Some(ref res) = c.keycard.command_result {
         format!(
             "{} enrolled. Last status: {res}",
             snap.keycard_enrolled_count
@@ -1455,7 +1476,14 @@ fn apply_snapshot(
         )
     };
     s4.set_kc_body(kc_status.into());
-    s4.set_kc_action(if snap.keycard_enrolling { "Stop" } else { "Start" }.into());
+    s4.set_kc_action(
+        if snap.keycard_enrolling {
+            "Stop"
+        } else {
+            "Start"
+        }
+        .into(),
+    );
 
     s4.set_hopon_title("Hop On / Hop Off".into());
     s4.set_hopon_body1(
@@ -1515,8 +1543,8 @@ fn apply_snapshot(
 
 fn refresh_navigation_hud(map: &Map<'_>, snap: &UiSnapshot) {
     #[cfg(feature = "desktop")]
-    if snap.cluster.simulator_navigation.route.is_some() {
-        let nav = &snap.cluster.simulator_navigation;
+    if snap.cluster.nav.simulator.route.is_some() {
+        let nav = &snap.cluster.nav.simulator;
         map.set_navigating(true);
         map.set_nav_maneuver(nav.maneuver.as_str().into());
         map.set_nav_distance(if nav.arrived {
@@ -1609,20 +1637,56 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
 
     let sig: Vec<(String, String)> = vec![
         ("page".into(), snap.system_info_page.to_string()),
-        ("mdb".into(), c.mdb_version.clone().unwrap_or_default()),
-        ("dbc".into(), c.dbc_version.clone().unwrap_or_default()),
-        ("nrf".into(), c.nrf_version.clone().unwrap_or_default()),
-        ("ecu".into(), c.ecu_fw_version.clone().unwrap_or_default()),
-        ("state".into(), c.vehicle_state.clone()),
-        ("odo".into(), c.odometer_m.to_string()),
-        ("bt".into(), c.bluetooth_status.clone().unwrap_or_default()),
-        ("net".into(), c.internet_status.clone().unwrap_or_default()),
-        ("sig".into(), c.signal_quality.map(|v| v.to_string()).unwrap_or_default()),
-        ("b0".into(), format!("{:?}/{:?}", c.battery_charge_pct, c.battery0_voltage_mv)),
-        ("b1".into(), format!("{:?}/{:?}", c.battery1_charge_pct, c.battery1_voltage_mv)),
-        ("cb".into(), format!("{:?}/{:?}", c.cb_charge_pct, c.cb_voltage_mv)),
-        ("aux".into(), format!("{:?}/{:?}", c.aux_charge_pct, c.aux_voltage_mv)),
-        ("gps".into(), format!("{:?}/{:?}/{:?}", c.gps_fix, c.gps_satellites_used, snap.nav.routing_status)),
+        ("mdb".into(), c.firmware.mdb.clone().unwrap_or_default()),
+        ("dbc".into(), c.firmware.dbc.clone().unwrap_or_default()),
+        ("nrf".into(), c.firmware.nrf.clone().unwrap_or_default()),
+        ("ecu".into(), c.firmware.ecu_fw.clone().unwrap_or_default()),
+        ("state".into(), c.vehicle.state.clone()),
+        ("odo".into(), c.drive.odometer_m.to_string()),
+        (
+            "bt".into(),
+            c.connectivity.bluetooth_status.clone().unwrap_or_default(),
+        ),
+        (
+            "net".into(),
+            c.connectivity.internet_status.clone().unwrap_or_default(),
+        ),
+        (
+            "sig".into(),
+            c.connectivity
+                .signal_quality
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "b0".into(),
+            format!("{:?}/{:?}", c.packs[0].charge_pct, c.packs[0].voltage_mv),
+        ),
+        (
+            "b1".into(),
+            format!("{:?}/{:?}", c.packs[1].charge_pct, c.packs[1].voltage_mv),
+        ),
+        (
+            "cb".into(),
+            format!(
+                "{:?}/{:?}",
+                c.low_voltage.cb_charge_pct, c.low_voltage.cb_voltage_mv
+            ),
+        ),
+        (
+            "aux".into(),
+            format!(
+                "{:?}/{:?}",
+                c.low_voltage.aux_charge_pct, c.low_voltage.aux_voltage_mv
+            ),
+        ),
+        (
+            "gps".into(),
+            format!(
+                "{:?}/{:?}/{:?}",
+                c.gps.fix, c.gps.satellites_used, snap.nav.routing_status
+            ),
+        ),
     ];
     if cache.sysinfo_signature.as_ref() == Some(&sig) {
         return;
@@ -1631,87 +1695,119 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
 
     // Page 0: Components
     si.set_mdb(rows_model(vec![
-        info_row("Version:", c.mdb_version.as_deref().unwrap_or("Unknown")),
-        info_row("State:", if c.vehicle_state.is_empty() { "—" } else { &c.vehicle_state }),
+        info_row("Version:", c.firmware.mdb.as_deref().unwrap_or("Unknown")),
+        info_row(
+            "State:",
+            if c.vehicle.state.is_empty() {
+                "—"
+            } else {
+                &c.vehicle.state
+            },
+        ),
     ]));
     si.set_dbc(rows_model(vec![
-        info_row("Version:", c.dbc_version.as_deref().unwrap_or("Unknown")),
+        info_row("Version:", c.firmware.dbc.as_deref().unwrap_or("Unknown")),
         info_row("UI:", env!("CARGO_PKG_VERSION")),
     ]));
-    si.set_nrf(rows_model(vec![
-        info_row("Firmware:", c.nrf_version.as_deref().unwrap_or("Unknown")),
-    ]));
+    si.set_nrf(rows_model(vec![info_row(
+        "Firmware:",
+        c.firmware.nrf.as_deref().unwrap_or("Unknown"),
+    )]));
     si.set_ecu(rows_model(vec![
-        info_row("Firmware:", c.ecu_fw_version.as_deref().unwrap_or("Unknown")),
+        info_row(
+            "Firmware:",
+            c.firmware.ecu_fw.as_deref().unwrap_or("Unknown"),
+        ),
         info_row(
             "Odometer:",
-            format!("{} km", crate::viewmodel::total_text(c.odometer_m)),
+            format!("{} km", crate::viewmodel::total_text(c.drive.odometer_m)),
         ),
     ]));
 
     // Page 1: Connectivity
     si.set_bluetooth(rows_model(vec![
-        info_row("Status:", c.bluetooth_status.as_deref().unwrap_or("Off")),
-        info_row("Pairing PIN:", c.ble_pin.as_deref().unwrap_or("None")),
+        info_row(
+            "Status:",
+            c.connectivity.bluetooth_status.as_deref().unwrap_or("Off"),
+        ),
+        info_row(
+            "Pairing PIN:",
+            c.connectivity.ble_pin.as_deref().unwrap_or("None"),
+        ),
     ]));
     si.set_identity(rows_model(vec![
-        info_row("IMEI:", c.sim_imei.as_deref().unwrap_or("—")),
-        info_row("ICCID:", c.sim_iccid.as_deref().unwrap_or("—")),
-        info_row("Modem:", c.modem_power_state.as_deref().unwrap_or("—")),
+        info_row("IMEI:", c.connectivity.sim_imei.as_deref().unwrap_or("—")),
+        info_row("ICCID:", c.connectivity.sim_iccid.as_deref().unwrap_or("—")),
+        info_row(
+            "Modem:",
+            c.connectivity.modem_power_state.as_deref().unwrap_or("—"),
+        ),
     ]));
     si.set_network(rows_model(vec![
-        info_row("Internet:", c.internet_status.as_deref().unwrap_or("Disconnected")),
+        info_row(
+            "Internet:",
+            c.connectivity
+                .internet_status
+                .as_deref()
+                .unwrap_or("Disconnected"),
+        ),
         info_row(
             "Signal:",
-            c.signal_quality
-                .map(|q| format!("{q}% {}", c.access_tech.as_deref().unwrap_or("")))
+            c.connectivity
+                .signal_quality
+                .map(|q| {
+                    format!(
+                        "{q}% {}",
+                        c.connectivity.access_tech.as_deref().unwrap_or("")
+                    )
+                })
                 .unwrap_or_else(|| "—".into()),
         ),
-        info_row("Cloud:", c.cloud_status.as_deref().unwrap_or("—")),
-        info_row("APN:", c.modem_apn.as_deref().unwrap_or("—")),
+        info_row(
+            "Cloud:",
+            c.connectivity.cloud_status.as_deref().unwrap_or("—"),
+        ),
+        info_row("APN:", c.connectivity.modem_apn.as_deref().unwrap_or("—")),
     ]));
 
     // Page 2: Batteries
-    let fmt_pack = |charge: Option<i64>, health: Option<i64>, mv: Option<i64>, faults: usize| {
+    let fmt_pack = |pack: &crate::viewmodel::MainBatteryPack, faults: usize| {
         vec![
             info_row(
                 "Charge:",
-                charge.map(|p| format!("{p}%")).unwrap_or_else(|| "Absent".into()),
+                pack.charge_pct
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "Absent".into()),
             ),
             info_row(
                 "Health:",
-                health.map(|h| format!("{h}%")).unwrap_or_else(|| "—".into()),
+                pack.health_pct
+                    .map(|h| format!("{h}%"))
+                    .unwrap_or_else(|| "—".into()),
             ),
             info_row(
                 "Voltage:",
-                mv.map(|v| format!("{:.2} V", v as f64 / 1000.0))
+                pack.voltage_mv
+                    .map(|v| format!("{:.2} V", v as f64 / 1000.0))
                     .unwrap_or_else(|| "—".into()),
             ),
             info_row("Faults:", faults.to_string()),
         ]
     };
-    si.set_battery0(rows_model(fmt_pack(
-        c.battery_charge_pct,
-        c.battery0_health_pct,
-        c.battery0_voltage_mv,
-        c.battery0_faults,
-    )));
-    si.set_battery1(rows_model(fmt_pack(
-        c.battery1_charge_pct,
-        c.battery1_health_pct,
-        c.battery1_voltage_mv,
-        c.battery1_faults,
-    )));
+    si.set_battery0(rows_model(fmt_pack(&c.packs[0], c.faults.battery0.len())));
+    si.set_battery1(rows_model(fmt_pack(&c.packs[1], c.faults.battery1.len())));
     si.set_cbb(rows_model(vec![
         info_row(
             "Charge:",
-            c.cb_charge_pct
+            c.low_voltage
+                .cb_charge_pct
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "—".into()),
         ),
         info_row(
             "Voltage:",
-            c.cb_voltage_mv
+            c.low_voltage
+                .cb_voltage_mv
                 .map(|v| format!("{v} mV"))
                 .unwrap_or_else(|| "—".into()),
         ),
@@ -1719,47 +1815,71 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
     si.set_aux(rows_model(vec![
         info_row(
             "Charge:",
-            c.aux_charge_pct
+            c.low_voltage
+                .aux_charge_pct
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "—".into()),
         ),
         info_row(
             "Voltage:",
-            c.aux_voltage_mv
+            c.low_voltage
+                .aux_voltage_mv
                 .map(|v| format!("{v} mV"))
                 .unwrap_or_else(|| "—".into()),
         ),
     ]));
 
     // Page 3: Maps & Routing
-    let sats = match (c.gps_satellites_used, c.gps_satellites_visible) {
+    let sats = match (c.gps.satellites_used, c.gps.satellites_visible) {
         (Some(u), Some(v)) => format!("{u} / {v}"),
         (Some(u), None) => u.to_string(),
         _ => "—".into(),
     };
     si.set_region(rows_model(vec![
-        info_row("Map Pack:", pack_region.as_deref().unwrap_or("Not installed")),
+        info_row(
+            "Map Pack:",
+            pack_region.as_deref().unwrap_or("Not installed"),
+        ),
         info_row("Version:", pack_version.as_deref().unwrap_or("—")),
-        info_row("GPS Fix:", c.gps_fix.as_deref().unwrap_or("None")),
+        info_row("GPS Fix:", c.gps.fix.as_deref().unwrap_or("None")),
         info_row("Satellites:", sats),
     ]));
     si.set_display(rows_model(vec![
         info_row(
             "Map Tiles:",
-            if map_tiles_installed { "Installed" } else { "Not installed" },
+            if map_tiles_installed {
+                "Installed"
+            } else {
+                "Not installed"
+            },
         ),
         info_row(
             "Addresses:",
-            pack_addrs
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| if snap.address.mode == "unavailable" { "Not installed".into() } else { "Ready".into() }),
+            pack_addrs.map(|n| n.to_string()).unwrap_or_else(|| {
+                if snap.address.mode == "unavailable" {
+                    "Not installed".into()
+                } else {
+                    "Ready".into()
+                }
+            }),
         ),
-        info_row("View:", if snap.map_view_2d { "2D North-Up" } else { "3D Follow" }),
+        info_row(
+            "View:",
+            if snap.map_view_2d {
+                "2D North-Up"
+            } else {
+                "3D Follow"
+            },
+        ),
     ]));
     si.set_routing(rows_model(vec![
         info_row(
             "Routing Tiles:",
-            if valhalla_tiles_installed { "Installed" } else { "Not installed" },
+            if valhalla_tiles_installed {
+                "Installed"
+            } else {
+                "Not installed"
+            },
         ),
         info_row(
             "Engine:",
@@ -1776,16 +1896,16 @@ fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
 fn refresh_driving(ui: &Dashboard, snap: &UiSnapshot) {
     let c = &snap.cluster;
     let d = ui.global::<DesignState>();
-    let parked = c.parked() && c.speed_kmh <= 0;
+    let parked = c.parked() && c.drive.speed_kmh <= 0;
     d.set_speed_text(if parked {
         "P".into()
     } else {
-        c.speed_kmh.max(0).to_string().into()
+        c.drive.speed_kmh.max(0).to_string().into()
     });
     d.set_energy_pct(c.energy_pct());
     d.set_speed_unit_visible(!parked);
     d.set_power_text(format!("{:.1} KW", c.power_kw().abs()).into());
-    d.set_power_chevron(c.power_w != 0);
+    d.set_power_chevron(c.drive.power_w != 0);
     d.set_reku_active(c.regenerating());
     d.set_reku_pct(c.regen_frac() * 100.0);
     d.set_overspeed(c.overspeed());
@@ -1797,7 +1917,7 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
     refresh_driving(ui, snap);
     d.set_ambient_halo(false);
     d.set_indicator_mode(
-        match c.blinker {
+        match c.vehicle.blinker {
             Blinker::Off => "off",
             Blinker::Left => "left",
             Blinker::Right => "right",
@@ -1805,7 +1925,7 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
         }
         .into(),
     );
-    let battery = c.battery_charge_pct.or(c.battery1_charge_pct);
+    let battery = c.packs[0].charge_pct.or(c.packs[1].charge_pct);
     d.set_battery_present(battery.is_some());
     d.set_battery_pct(battery.unwrap_or(0) as f32);
     d.set_battery_big_text(
@@ -1816,7 +1936,7 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
     );
     d.set_battery_small_text(
         if c.dual_battery() {
-            format!("{}%", c.battery1_charge_pct.unwrap())
+            format!("{}%", c.packs[1].charge_pct.unwrap())
         } else {
             String::new()
         }
@@ -1826,35 +1946,46 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
     d.set_charging(c.charging());
 
     d.set_clock_text(clock.into());
-    d.set_temperature_visible(c.temp_c.is_some());
+    d.set_temperature_visible(c.vehicle.temp_c.is_some());
     d.set_temperature_text(
-        c.temp_c
+        c.vehicle
+            .temp_c
             .map(|t| format!("{}°", t.round() as i64))
             .unwrap_or_default()
             .into(),
     );
-    d.set_cold(c.temp_c.is_some_and(|t| t <= 3.0));
-    d.set_aux_visible(c.aux_voltage_mv.is_some_and(|mv| mv < 11700));
-    d.set_cbb_visible(c.cb_present && c.cb_charge_pct.is_some_and(|p| p < 50));
+    d.set_cold(c.vehicle.temp_c.is_some_and(|t| t <= 3.0));
+    d.set_aux_visible(c.low_voltage.aux_voltage_mv.is_some_and(|mv| mv < 11700));
+    d.set_cbb_visible(
+        c.low_voltage.cb_present && c.low_voltage.cb_charge_pct.is_some_and(|p| p < 50),
+    );
     d.set_fault_visible(c.engine_fault() || c.has_battery_fault());
     d.set_lamps_visible(false);
     d.set_engine_visible(c.engine_fault());
-    d.set_hazard_visible(c.blinker == Blinker::Both);
-    d.set_turtle_visible(c.low_battery);
-    d.set_bluetooth_visible(c.bluetooth_status.is_some());
-    d.set_bluetooth_connected(c.bluetooth_status.as_deref() == Some("connected"));
-    d.set_cloud_visible(c.cloud_status.is_some());
-    d.set_cloud_connected(c.cloud_status.as_deref() == Some("connected"));
-    d.set_modem_visible(c.internet_status.is_some());
+    d.set_hazard_visible(c.vehicle.blinker == Blinker::Both);
+    d.set_turtle_visible(c.packs[0].low_soc);
+    d.set_bluetooth_visible(c.connectivity.bluetooth_status.is_some());
+    d.set_bluetooth_connected(c.connectivity.bluetooth_status.as_deref() == Some("connected"));
+    d.set_cloud_visible(c.connectivity.cloud_status.is_some());
+    d.set_cloud_connected(c.connectivity.cloud_status.as_deref() == Some("connected"));
+    d.set_modem_visible(c.connectivity.internet_status.is_some());
     d.set_modem_state(modem_state);
-    d.set_access_tech(c.access_tech.clone().unwrap_or_default().into());
+    d.set_access_tech(
+        c.connectivity
+            .access_tech
+            .clone()
+            .unwrap_or_default()
+            .into(),
+    );
     let effective_road_name = c
+        .nav
         .road_name
         .as_deref()
         .filter(|s| !s.is_empty())
         .or(snap.nav.current_road_name.as_deref())
         .unwrap_or("");
     let effective_speed_limit = c
+        .nav
         .speed_limit
         .as_deref()
         .filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
@@ -1882,12 +2013,13 @@ fn refresh_design(ui: &Dashboard, snap: &UiSnapshot, clock: &str, modem_state: i
             .into(),
     );
     d.set_trip_text(
-        c.trip_distance_m
+        c.drive
+            .trip_distance_m
             .map(|m| format!("{:.1}", m.max(0) as f64 / 1000.0))
             .unwrap_or_else(|| "—".into())
             .into(),
     );
-    d.set_total_text(format!("{} KM", crate::viewmodel::total_text(c.odometer_m)).into());
+    d.set_total_text(format!("{} KM", crate::viewmodel::total_text(c.drive.odometer_m)).into());
 }
 
 fn local_hhmm() -> String {
@@ -1922,7 +2054,13 @@ mod map_scheduler_tests {
 
     fn req(lat: f64, lon: f64) -> MapRequest {
         MapRequest {
-            camera: crate::mapstate::dash_camera(lat, lon, crate::mapstate::ZOOM_DEFAULT, 0.0, false),
+            camera: crate::mapstate::dash_camera(
+                lat,
+                lon,
+                crate::mapstate::ZOOM_DEFAULT,
+                0.0,
+                false,
+            ),
             course: 0.0,
             dark: true,
             view2d: false,
@@ -1939,9 +2077,18 @@ mod map_scheduler_tests {
         let munich2 = req(48.138, 11.577);
 
         // Too early after boot: stay silent so boot sweep is untouched.
-        assert_eq!(sched.next_job(t0, false, false, false, berlin.clone()), None);
         assert_eq!(
-            sched.next_job(t0 + Duration::from_millis(1000), false, false, false, berlin.clone()),
+            sched.next_job(t0, false, false, false, berlin.clone()),
+            None
+        );
+        assert_eq!(
+            sched.next_job(
+                t0 + Duration::from_millis(1000),
+                false,
+                false,
+                false,
+                berlin.clone()
+            ),
             None
         );
 
@@ -1955,13 +2102,25 @@ mod map_scheduler_tests {
 
         // Subsequent cluster frames without GPS fix do not re-render.
         assert_eq!(
-            sched.next_job(t0 + Duration::from_secs(5), false, false, true, berlin.clone()),
+            sched.next_job(
+                t0 + Duration::from_secs(5),
+                false,
+                false,
+                true,
+                berlin.clone()
+            ),
             None
         );
 
         // First real GPS fix triggers one warm refresh in Cluster mode.
         let fix_job = sched
-            .next_job(t0 + Duration::from_secs(6), false, true, true, munich.clone())
+            .next_job(
+                t0 + Duration::from_secs(6),
+                false,
+                true,
+                true,
+                munich.clone(),
+            )
             .expect("first GPS fix prewarm refresh");
         assert!(fix_job.prewarm);
         assert!(fix_job.snap_camera);
@@ -1969,13 +2128,25 @@ mod map_scheduler_tests {
 
         // Ongoing GPS movement while still in Cluster mode does zero background rendering.
         assert_eq!(
-            sched.next_job(t0 + Duration::from_secs(7), false, true, true, munich2.clone()),
+            sched.next_job(
+                t0 + Duration::from_secs(7),
+                false,
+                true,
+                true,
+                munich2.clone()
+            ),
             None
         );
 
         // Switching to Map view snaps directly to the latest position.
         let live = sched
-            .next_job(t0 + Duration::from_secs(8), true, true, true, munich2.clone())
+            .next_job(
+                t0 + Duration::from_secs(8),
+                true,
+                true,
+                true,
+                munich2.clone(),
+            )
             .expect("live map switch");
         assert!(!live.prewarm);
         assert!(live.snap_camera);
@@ -1984,7 +2155,13 @@ mod map_scheduler_tests {
         // Subsequent updates while staying on Map view interpolate smoothly.
         let munich3 = req(48.139, 11.578);
         let pan = sched
-            .next_job(t0 + Duration::from_secs(9), true, true, true, munich3.clone())
+            .next_job(
+                t0 + Duration::from_secs(9),
+                true,
+                true,
+                true,
+                munich3.clone(),
+            )
             .expect("smooth pan on map");
         assert!(!pan.prewarm);
         assert!(!pan.snap_camera);
@@ -1996,7 +2173,10 @@ mod map_scheduler_tests {
         let t0 = Instant::now();
         let berlin = req(52.52, 13.405);
 
-        assert_eq!(sched.next_job(t0, false, false, false, berlin.clone()), None);
+        assert_eq!(
+            sched.next_job(t0, false, false, false, berlin.clone()),
+            None
+        );
         let pre = sched
             .next_job(t0 + MAP_PREWARM_DELAY, false, false, false, berlin.clone())
             .expect("prewarm");
@@ -2005,7 +2185,13 @@ mod map_scheduler_tests {
         // Prewarm skipped (e.g. map.mbtiles absent -> map_ready is still false).
         // Opening Map with the exact same request must submit a live job so errors/retries run.
         let live = sched
-            .next_job(t0 + Duration::from_secs(3), true, false, false, berlin.clone())
+            .next_job(
+                t0 + Duration::from_secs(3),
+                true,
+                false,
+                false,
+                berlin.clone(),
+            )
             .expect("live job must run when map is not ready");
         assert!(!live.prewarm);
         assert!(live.snap_camera);

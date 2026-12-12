@@ -1,6 +1,6 @@
 #!/usr/bin/execlineb -P
 # The bluetooth service — one longrun owning the nRF52 USOCK link. It reaches
-# the bus BEFORE it opens the UART (BLE-02): with no bus the process exits
+# the bus BEFORE it opens the UART: with no bus the process exits
 # FATAL and the nRF's 2-minute boot-up timer power-cycles the board, which is
 # exactly why this unit depends on scootie-bus. Restart policy is s6-supervise's
 # default (restart with a backoff); a service that keeps dying must not be

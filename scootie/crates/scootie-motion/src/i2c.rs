@@ -29,6 +29,18 @@ struct SmbusIoctlData {
     data: *mut [u8; 34],
 }
 
+/// An i2c-dev open, bind, or SMBus ioctl error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct I2cError;
+
+impl std::fmt::Display for I2cError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("i2c transfer failed")
+    }
+}
+
+impl std::error::Error for I2cError {}
+
 /// One bound i2c slave address on a bus.
 pub struct I2cDevice {
     fd: c_int,
@@ -36,34 +48,40 @@ pub struct I2cDevice {
 
 impl I2cDevice {
     /// Open `path` and bind `addr`.
-    pub fn open(path: &str, addr: u8) -> Result<I2cDevice, ()> {
-        let c_path = CString::new(Path::new(path).as_os_str().as_bytes()).map_err(|_| ())?;
+    pub fn open(path: &str, addr: u8) -> Result<I2cDevice, I2cError> {
+        let c_path = CString::new(Path::new(path).as_os_str().as_bytes()).map_err(|_| I2cError)?;
         // SAFETY: `c_path` is a valid NUL-terminated path; the fd is closed by Drop.
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
-            return Err(());
+            return Err(I2cError);
         }
         let dev = I2cDevice { fd };
         let rc = unsafe { libc::ioctl(dev.fd, I2C_SLAVE, addr as libc::c_ulong) };
         if rc < 0 {
-            return Err(());
+            return Err(I2cError);
         }
         Ok(dev)
     }
 
-    fn ioctl(&self, mut data: SmbusIoctlData) -> Result<(), ()> {
+    fn ioctl(&self, mut data: SmbusIoctlData) -> Result<(), I2cError> {
         // SAFETY: the kernel copies the struct and points `data` at the union
         // buffer owned by the caller for the duration of the ioctl.
-        let rc = unsafe { libc::ioctl(self.fd, I2C_SMBUS, &mut data as *mut SmbusIoctlData as *mut c_void) };
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                I2C_SMBUS,
+                &mut data as *mut SmbusIoctlData as *mut c_void,
+            )
+        };
         if rc < 0 {
-            Err(())
+            Err(I2cError)
         } else {
             Ok(())
         }
     }
 
     /// Read a single register byte via `I2C_SMBUS_BYTE_DATA`.
-    pub fn read_byte_data(&self, reg: u8) -> Result<u8, ()> {
+    pub fn read_byte_data(&self, reg: u8) -> Result<u8, I2cError> {
         let mut block = [0u8; 34];
         self.ioctl(SmbusIoctlData {
             read_write: I2C_SMBUS_READ,
@@ -75,7 +93,7 @@ impl I2cDevice {
     }
 
     /// Write a single register byte via `I2C_SMBUS_BYTE_DATA`.
-    pub fn write_byte_data(&self, reg: u8, value: u8) -> Result<(), ()> {
+    pub fn write_byte_data(&self, reg: u8, value: u8) -> Result<(), I2cError> {
         let mut block = [0u8; 34];
         block[0] = value;
         self.ioctl(SmbusIoctlData {
@@ -87,9 +105,9 @@ impl I2cDevice {
     }
 
     /// Read a register block via `I2C_SMBUS_I2C_BLOCK_DATA`.
-    pub fn read_i2c_block_data(&self, reg: u8, count: usize) -> Result<Vec<u8>, ()> {
+    pub fn read_i2c_block_data(&self, reg: u8, count: usize) -> Result<Vec<u8>, I2cError> {
         if count == 0 || count > SMBUS_BLOCK_MAX {
-            return Err(());
+            return Err(I2cError);
         }
         let mut block = [0u8; 34];
         block[0] = count as u8;

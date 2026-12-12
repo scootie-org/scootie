@@ -153,7 +153,7 @@ pub fn validate_cue(data: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `fmt.Sscanf(name, "fade%d", &idx)`: prefix + leading decimal digits.
+/// Parse `<prefix><digits>` to extract the numeric index of a fade or cue file.
 fn file_index(name: &str, prefix: &str) -> Option<usize> {
     let rest = name.strip_prefix(prefix)?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -173,7 +173,7 @@ fn sorted_entries(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
 }
 
 /// Load every `fade<N>` file into one device. Odd-length and oversized files
-/// are logged and skipped, exactly as `loadFades` did.
+/// are logged and skipped.
 pub fn load_fades(device: &mut dyn PwmFd, dir: &Path) -> std::io::Result<()> {
     for path in sorted_entries(dir)? {
         let name = match path.file_name().and_then(|n| n.to_str()) {
@@ -338,18 +338,22 @@ impl Pwm {
         Ok(pwm)
     }
 
-    pub fn ready(&self) -> bool { self.enabled && self.devices.iter().all(Option::is_some) }
+    pub fn ready(&self) -> bool {
+        self.enabled && self.devices.iter().all(Option::is_some)
+    }
 
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
-    /// `ImxPwmLed.Cleanup` (`hardware/leds.go:451`): deactivate every channel so
-    /// no cue keeps a duty latched after the process stops. Failures are logged
-    /// only — a channel that will not deactivate is still a shutdown.
+    /// Deactivate every PWM channel so no cue keeps a duty latched after the
+    /// process stops. Failures are logged only — a channel that will not
+    /// deactivate still allows shutdown to proceed.
     pub fn deactivate_all(&mut self) {
         for (index, slot) in self.devices.iter_mut().enumerate() {
-            let Some(device) = slot.as_mut() else { continue };
+            let Some(device) = slot.as_mut() else {
+                continue;
+            };
             if let Err(e) = set_active(device.as_mut(), false) {
                 log::warn!("failed to deactivate LED {index} during cleanup: {e}");
             }

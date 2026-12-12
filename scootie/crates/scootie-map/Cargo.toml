@@ -8,3 +8,6 @@ description = "scootie-map — the maplibre-native-slint C++ FFI shim for the sc
 [lib]
 name = "scootie_map"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

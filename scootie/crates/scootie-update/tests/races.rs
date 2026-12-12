@@ -148,7 +148,9 @@ impl UpdateTransport for Scripted {
     }
     fn update_state(&mut self) -> Result<UpdateState, DeviceError> {
         let model = self.borrow();
-        if model.observe_error { return Err(DeviceError::InstallFailed("scripted observe".into())); }
+        if model.observe_error {
+            return Err(DeviceError::InstallFailed("scripted observe".into()));
+        }
         Ok(UpdateState::from_observation(
             &model.observation,
             &model.running,
@@ -243,7 +245,10 @@ impl Subscriber {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || loop {
             match client.next_notification() {
-                Ok(Notification::StateDelta { key, changed }) if key == StateKey::Ota => {
+                Ok(Notification::StateDelta {
+                    key: StateKey::Ota,
+                    changed,
+                }) => {
                     if tx.send(Event { delta: changed }).is_err() {
                         break;
                     }
@@ -290,8 +295,8 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let bin =
-            broker_binary(None).expect("scootie-broker not built\nrepro: cargo build -p scootie-bus");
+        let bin = broker_binary(None)
+            .expect("scootie-broker not built\nrepro: cargo build -p scootie-bus");
         let dir = unique_run_dir(&default_base_dir());
         let mut broker = BrokerProc::start(&bin, &dir, "").expect("start broker");
         let client = broker
@@ -333,7 +338,9 @@ impl Rig {
     /// A client whose peer has already gone away: a private socket this test
     /// binds, connects to, and then drops the accepted end of.
     fn closed_bus(&self) -> Client {
-        let path = self.dir.join(format!("dead-{}", self.dir.components().count()));
+        let path = self
+            .dir
+            .join(format!("dead-{}", self.dir.components().count()));
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind closed bus");
         let client = Client::connect(&path).expect("connect closed bus");
@@ -372,7 +379,10 @@ fn version_refresh_before_decision_uses_new_value() {
     let tag = "nightly-20260105-bbb";
 
     // (a) The bus said the old version while the service ran the new one.
-    rig.push(StateKey::VersionMdb, &[("version_id", "nightly-20260101-aaa")]);
+    rig.push(
+        StateKey::VersionMdb,
+        &[("version_id", "nightly-20260101-aaa")],
+    );
     let mut model = Model {
         observation: settled("", ""),
         running: tag.to_string(),
@@ -590,8 +600,15 @@ fn pending_commit_rejects_wrong_running_version() {
     svc.activation_attempt_path = path.clone();
     svc.start(&mut rig.client, &mut dev);
 
-    assert!(dev.borrow().commits.is_empty(), "an unresolved identity committed");
-    assert_eq!(dev.borrow().rollbacks, 0, "an unresolved identity rolled back");
+    assert!(
+        dev.borrow().commits.is_empty(),
+        "an unresolved identity committed"
+    );
+    assert_eq!(
+        dev.borrow().rollbacks,
+        0,
+        "an unresolved identity rolled back"
+    );
     assert_eq!(
         rig.ota(Component::Dbc, "status").as_deref(),
         Some("error"),
@@ -603,7 +620,10 @@ fn pending_commit_rejects_wrong_running_version() {
         "the activation record was mutated on refusal"
     );
     svc.advance_to(180_000, &mut rig.client, &mut dev);
-    assert!(rig.take_queue("scooter:power").is_empty(), "refusal rebooted");
+    assert!(
+        rig.take_queue("scooter:power").is_empty(),
+        "refusal rebooted"
+    );
 }
 
 /// The same refusal on the MDB (no record store involved) must never commit.
@@ -626,9 +646,7 @@ fn unresolved_running_version_refuses_commit() {
         rig.ota(Component::Mdb, "error").as_deref(),
         Some("recovery-failed")
     );
-    let message = rig
-        .ota(Component::Mdb, "error-message")
-        .unwrap_or_default();
+    let message = rig.ota(Component::Mdb, "error-message").unwrap_or_default();
     assert!(message.contains("matches neither"), "{message}");
 }
 
@@ -649,7 +667,10 @@ fn pending_commit_recognises_pre_reboot_committed_rootfs() {
     svc.activation_attempt_path = path.clone();
     svc.start(&mut rig.client, &mut dev);
 
-    assert!(dev.borrow().commits.is_empty(), "a pre-reboot state committed");
+    assert!(
+        dev.borrow().commits.is_empty(),
+        "a pre-reboot state committed"
+    );
     assert_eq!(
         read_attempt(&path),
         Some(ActivationAttempt::new(PENDING, BOOT)),
@@ -661,7 +682,10 @@ fn pending_commit_recognises_pre_reboot_committed_rootfs() {
         1,
         "reboots={reboots:?}, want the one activation reboot"
     );
-    assert!(dev.borrow().installs.is_empty(), "a pre-reboot state installed");
+    assert!(
+        dev.borrow().installs.is_empty(),
+        "a pre-reboot state installed"
+    );
 }
 
 /// Startup with `completion-pending:dbc` naming the observed committed artifact
@@ -672,10 +696,7 @@ fn completion_retry_after_failed_complete_dbc() {
     let mut rig = Rig::new();
     let path = attempt_path(&rig, Component::Dbc);
     dbcstate::save(&path, &ActivationAttempt::new(COMMITTED, BOOT)).unwrap();
-    rig.push(
-        StateKey::Ota,
-        &[("completion-pending:dbc", COMMITTED)],
-    );
+    rig.push(StateKey::Ota, &[("completion-pending:dbc", COMMITTED)]);
     let model = Model {
         observation: settled(COMMITTED, "1.2.3"),
         running: "1.2.3".to_string(),
@@ -691,7 +712,10 @@ fn completion_retry_after_failed_complete_dbc() {
 
     let queue = rig.take_queue("scooter:update");
     assert_eq!(
-        queue.iter().filter(|c| c.as_str() == "complete-dbc").count(),
+        queue
+            .iter()
+            .filter(|c| c.as_str() == "complete-dbc")
+            .count(),
         1,
         "queue={queue:?}, want exactly one complete-dbc"
     );
@@ -749,9 +773,19 @@ fn completion_record_mismatch_fails_closed() {
         Some("recovery-failed"),
         "the mismatch was not refused"
     );
-    assert!(rig.take_queue("scooter:update").is_empty(), "complete-dbc ran");
-    assert_eq!(rig.ota(Component::Dbc, "completion-pending").as_deref(), Some("release-9.9.9"));
-    assert_eq!(std::fs::read(&path).unwrap(), before, "the record was mutated");
+    assert!(
+        rig.take_queue("scooter:update").is_empty(),
+        "complete-dbc ran"
+    );
+    assert_eq!(
+        rig.ota(Component::Dbc, "completion-pending").as_deref(),
+        Some("release-9.9.9")
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the record was mutated"
+    );
     assert!(dev.borrow().commits.is_empty());
     assert!(dev.borrow().installs.is_empty());
     assert_eq!(dev.borrow().rollbacks, 0);
@@ -841,7 +875,10 @@ fn single_flight_serialises_commands() {
     let mut rig = Rig::new();
     rig.push(
         StateKey::VersionMdb,
-        &[("version_id", "nightly-20260101-aaa"), ("variant_id", "mdb")],
+        &[
+            ("version_id", "nightly-20260101-aaa"),
+            ("variant_id", "mdb"),
+        ],
     );
     let model = Model {
         observation: settled("", ""),
@@ -906,7 +943,10 @@ fn single_flight_serialises_commands() {
     let mut rig = Rig::new();
     rig.push(
         StateKey::VersionMdb,
-        &[("version_id", "nightly-20260105-bbb"), ("variant_id", "mdb")],
+        &[
+            ("version_id", "nightly-20260105-bbb"),
+            ("variant_id", "mdb"),
+        ],
     );
     let mut gate_observation = pending_commit(UpdatePhase::NeedsCommit);
     gate_observation.committed_version = "nightly-20260101-aaa".to_string();
@@ -940,7 +980,8 @@ fn single_flight_serialises_commands() {
         .expect("queue check-now");
     svc.pump(&mut rig.client, &mut dev);
     assert_eq!(
-        dev.borrow().index_fetches, 0,
+        dev.borrow().index_fetches,
+        0,
         "a check ran while the commit gate owned the service"
     );
     assert!(dev.borrow().installs.is_empty());
@@ -980,7 +1021,10 @@ fn update_from_file_and_url_commands_install_through_the_tail() {
     let mut svc = service(&rig, Component::Mdb);
     svc.pump(&mut rig.client, &mut dev);
     assert_eq!(installed(&dev), vec![file.to_string()]);
-    assert_eq!(rig.ota(Component::Mdb, "status").as_deref(), Some("pending-reboot"));
+    assert_eq!(
+        rig.ota(Component::Mdb, "status").as_deref(),
+        Some("pending-reboot")
+    );
 
     let url = "https://idx/scootie-mdb-v1.2.6.swu";
     let dest = "/data/ota/mdb/scootie-mdb-v1.2.6.swu";
@@ -996,7 +1040,10 @@ fn update_from_file_and_url_commands_install_through_the_tail() {
     assert_eq!(svc.phase, scootie_update::service::Phase::Downloading);
     svc.advance_to(1_000, &mut rig.client, &mut dev);
     assert_eq!(installed(&dev), vec![dest.to_string()]);
-    assert_eq!(rig.ota(Component::Mdb, "status").as_deref(), Some("pending-reboot"));
+    assert_eq!(
+        rig.ota(Component::Mdb, "status").as_deref(),
+        Some("pending-reboot")
+    );
 }
 
 /// MDB post-reboot return onto the committed slot (U-Boot auto-rollback before
@@ -1090,7 +1137,10 @@ fn quarantine_blocks_channel_check_and_staged_reinstall() {
     let bad_asset = format!("{bad_tag}.swu");
     rig.push(
         StateKey::VersionMdb,
-        &[("version_id", "nightly-20260101-aaa"), ("variant_id", "mdb")],
+        &[
+            ("version_id", "nightly-20260101-aaa"),
+            ("variant_id", "mdb"),
+        ],
     );
     let model = Model {
         observation: settled("", "nightly-20260101-aaa"),

@@ -36,7 +36,9 @@ fn broker_binary() -> PathBuf {
             return p;
         }
     }
-    panic!("scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker");
+    panic!(
+        "scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker"
+    );
 }
 
 static NEXT_DIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -585,10 +587,22 @@ fn healthy_tick_publishes_identity_error_and_sms_state() {
         r.field(StateKey::Modem, "operator-name").as_deref(),
         Some("Telekom.de")
     );
-    assert_eq!(r.field(StateKey::Modem, "operator-code").as_deref(), Some("26201"));
-    assert_eq!(r.field(StateKey::Modem, "is-roaming").as_deref(), Some("false"));
-    assert_eq!(r.field(StateKey::Modem, "registration-fail").as_deref(), Some(""));
-    assert_eq!(r.field(StateKey::Modem, "error-state").as_deref(), Some("ok"));
+    assert_eq!(
+        r.field(StateKey::Modem, "operator-code").as_deref(),
+        Some("26201")
+    );
+    assert_eq!(
+        r.field(StateKey::Modem, "is-roaming").as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        r.field(StateKey::Modem, "registration-fail").as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        r.field(StateKey::Modem, "error-state").as_deref(),
+        Some("ok")
+    );
     assert_eq!(
         r.field(StateKey::Internet, "ip-address").as_deref(),
         Some("10.20.30.40")
@@ -602,7 +616,7 @@ fn healthy_tick_publishes_identity_error_and_sms_state() {
     assert_eq!(r.link.sessions[0].addr, "10.20.30.40");
     assert_eq!(r.link.sessions[0].prefix, 32);
     assert_eq!(r.link.sessions[0].dns, vec!["10.20.30.1".to_string()]);
-    assert!(r.link.calls.iter().any(|c| c == &"dns wwan0 10.20.30.1"));
+    assert!(r.link.calls.iter().any(|c| c == "dns wwan0 10.20.30.1"));
 }
 
 #[test]
@@ -611,7 +625,10 @@ fn roaming_and_a_reject_cause_are_published() {
     r.dev.snap_mut().registration = "roaming".into();
     r.dev.snap_mut().registration_fail = "plmn-not-allowed".into();
     r.tick_at(1_000);
-    assert_eq!(r.field(StateKey::Modem, "is-roaming").as_deref(), Some("true"));
+    assert_eq!(
+        r.field(StateKey::Modem, "is-roaming").as_deref(),
+        Some("true")
+    );
     assert_eq!(
         r.field(StateKey::Modem, "registration-fail").as_deref(),
         Some("plmn-not-allowed")
@@ -622,39 +639,23 @@ fn roaming_and_a_reject_cause_are_published() {
 fn error_state_covers_every_catalogue_value() {
     let mut r = rig("errors", FakeRecovery::new(true));
 
-    let cases: [(&str, Box<dyn Fn(&mut FakeModem)>); 8] = [
-        (
-            "powered-off",
-            Box::new(|m| m.snap_mut().power = "off".into()),
-        ),
-        ("no-modem", Box::new(|m| m.snap_mut().present = false)),
-        (
-            "sim-missing",
-            Box::new(|m| m.snap_mut().sim = "missing".into()),
-        ),
-        (
-            "sim-inactive",
-            Box::new(|m| m.snap_mut().sim = "inactive".into()),
-        ),
-        (
-            "sim-locked",
-            Box::new(|m| m.snap_mut().sim_lock = "sim-pin".into()),
-        ),
-        (
-            "registration-denied",
-            Box::new(|m| m.snap_mut().registration = "denied".into()),
-        ),
-        (
-            "registration-failed",
-            Box::new(|m| m.snap_mut().registration = "failed".into()),
-        ),
-        (
-            "disconnected",
-            Box::new(|m| {
-                m.snap_mut().registration = String::new();
-                m.snap_mut().bearer_up = false;
-            }),
-        ),
+    type ErrorCase = (&'static str, fn(&mut FakeModem));
+    let cases: [ErrorCase; 8] = [
+        ("powered-off", |m| m.snap_mut().power = "off".into()),
+        ("no-modem", |m| m.snap_mut().present = false),
+        ("sim-missing", |m| m.snap_mut().sim = "missing".into()),
+        ("sim-inactive", |m| m.snap_mut().sim = "inactive".into()),
+        ("sim-locked", |m| m.snap_mut().sim_lock = "sim-pin".into()),
+        ("registration-denied", |m| {
+            m.snap_mut().registration = "denied".into()
+        }),
+        ("registration-failed", |m| {
+            m.snap_mut().registration = "failed".into()
+        }),
+        ("disconnected", |m| {
+            m.snap_mut().registration = String::new();
+            m.snap_mut().bearer_up = false;
+        }),
     ];
     let mut now = 1_000;
     for (want, setup) in cases {
@@ -692,7 +693,9 @@ fn error_state_covers_every_catalogue_value() {
 fn sms_send_publishes_sending_then_idle_and_last_sent() {
     let mut r = rig("sms-send", FakeRecovery::new(true));
     let mut observer = bus_connect(&r.broker.socket);
-    observer.state_subscribe(StateKey::Sms, F_SMS_STATE).unwrap();
+    observer
+        .state_subscribe(StateKey::Sms, F_SMS_STATE)
+        .unwrap();
     let mut sender = bus_connect(&r.broker.socket);
     sender
         .queue_send(Q_SMS, br#"{"id":"r1","to":"+4915112345678","text":"ping"}"#)
@@ -707,14 +710,19 @@ fn sms_send_publishes_sending_then_idle_and_last_sent() {
         r.field(StateKey::Sms, "last-sent-to").as_deref(),
         Some("+4915112345678")
     );
-    let at = r.field(StateKey::Sms, "last-sent-at").expect("last-sent-at");
+    let at = r
+        .field(StateKey::Sms, "last-sent-at")
+        .expect("last-sent-at");
     assert!(at.ends_with('Z') && at.len() >= 20, "timestamp {at:?}");
 
     // Subscribe saw the intermediate "sending" then the terminal "idle".
     let mut states = Vec::new();
     for _ in 0..2 {
         match observer.next_notification().expect("state delta") {
-            Notification::StateDelta { key, changed } if key == StateKey::Sms => {
+            Notification::StateDelta {
+                key: StateKey::Sms,
+                changed,
+            } => {
                 for (f, v) in changed {
                     if f == F_SMS_STATE {
                         states.push(v);
@@ -859,7 +867,10 @@ fn modem_unavailable_raises_fault_two_and_a_healthy_tick_clears_it() {
     r.dev.ready = Ok(());
     r.tick_at(2_000);
     assert!(!has_fault(&mut r.bus, faults::CODE_MODEM_UNAVAILABLE));
-    assert_eq!(r.field(StateKey::Modem, "error-state").as_deref(), Some("ok"));
+    assert_eq!(
+        r.field(StateKey::Modem, "error-state").as_deref(),
+        Some("ok")
+    );
 }
 
 #[test]
@@ -1086,7 +1097,10 @@ fn disable_closes_gps_releases_the_inhibitor_and_reenable_restores_it() {
         .pump(&mut r.bus, &mut r.dev, &mut r.link, &mut r.probe);
     assert!(!r.svc.enabled());
     assert_eq!(r.field(StateKey::Gps, "state").as_deref(), Some("off"));
-    assert_eq!(r.field(StateKey::Modem, "power-state").as_deref(), Some("off"));
+    assert_eq!(
+        r.field(StateKey::Modem, "power-state").as_deref(),
+        Some("off")
+    );
     assert!(!r
         .bus
         .set_has("power:inhibits", INHIBIT_MODEM)
@@ -1126,11 +1140,17 @@ fn failed_power_off_keeps_suspend_inhibited_until_retry_succeeds() {
     assert!(!r.svc.enabled());
     assert!(r.svc.next_deadline().is_some());
     assert!(r.bus.set_has(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap());
-    assert_eq!(r.field(StateKey::Modem, F_POWER_STATE).as_deref(), Some("unknown"));
+    assert_eq!(
+        r.field(StateKey::Modem, F_POWER_STATE).as_deref(),
+        Some("unknown")
+    );
 
     r.dev.power_off_error = false;
     r.tick_at(1_000);
-    assert_eq!(r.field(StateKey::Modem, F_POWER_STATE).as_deref(), Some("off"));
+    assert_eq!(
+        r.field(StateKey::Modem, F_POWER_STATE).as_deref(),
+        Some("off")
+    );
     assert!(!r.bus.set_has(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap());
     assert_eq!(r.svc.next_deadline(), None);
 }
@@ -1229,7 +1249,10 @@ fn early_paths_publish_connectivity() {
     let mut r = rig("early-nomodem", FakeRecovery::new(true));
     r.dev.snap_mut().present = false;
     r.tick_at(1_000);
-    assert_eq!(r.field(StateKey::Modem, "error-state").as_deref(), Some("no-modem"));
+    assert_eq!(
+        r.field(StateKey::Modem, "error-state").as_deref(),
+        Some("no-modem")
+    );
     assert_eq!(
         r.field(StateKey::Internet, "connectivity").as_deref(),
         Some("disconnected"),
@@ -1337,7 +1360,10 @@ fn runner_step_pumps_and_advances() {
         500,
     );
     assert!(!r.svc.enabled(), "the pump ran inside the step");
-    assert_eq!(r.field(StateKey::Modem, "power-state").as_deref(), Some("off"));
+    assert_eq!(
+        r.field(StateKey::Modem, "power-state").as_deref(),
+        Some("off")
+    );
 }
 
 // This host has no modem GPIO: SIGTERM must exit promptly but retain the
@@ -1445,7 +1471,10 @@ fn probe_backoff_reachability_and_link_layer_are_published() {
         r.field(StateKey::Internet, "reachability").as_deref(),
         Some("unreachable")
     );
-    assert_eq!(r.field(StateKey::Internet, "link-layer").as_deref(), Some("ok"));
+    assert_eq!(
+        r.field(StateKey::Internet, "link-layer").as_deref(),
+        Some("ok")
+    );
 
     // A local path failure reports no-path and the failing layer.
     r.dev.snap_mut().bearer_up = false;
@@ -1717,7 +1746,10 @@ fn secondary_sim_locks_allow_apn_and_data_without_submitting_a_pin() {
             .iter()
             .any(|call| matches!(call.as_str(), "send_pin" | "enable_pin_lock")));
         assert_eq!(r.field(StateKey::Modem, F_SIM_LOCK).as_deref(), Some(lock));
-        assert_eq!(r.field(StateKey::Modem, F_ERROR_STATE).as_deref(), Some("ok"));
+        assert_eq!(
+            r.field(StateKey::Modem, F_ERROR_STATE).as_deref(),
+            Some("ok")
+        );
         assert_eq!(
             r.field(StateKey::Modem, F_APN).as_deref(),
             Some("internet.lebara.de")
@@ -1761,7 +1793,10 @@ fn primary_or_unknown_sim_locks_do_not_provision_or_connect() {
             .calls
             .iter()
             .any(|call| call == "connect" || call.starts_with("set_profile ")));
-        assert_eq!(r.field(StateKey::Modem, F_APN_KNOWN).as_deref(), Some("false"));
+        assert_eq!(
+            r.field(StateKey::Modem, F_APN_KNOWN).as_deref(),
+            Some("false")
+        );
         assert!(!r.link.up);
     }
 }
@@ -2054,10 +2089,16 @@ fn operator_default_apn_is_distinct_from_an_unreadable_profile() {
     let mut r = rig("apn-known", FakeRecovery::new(true));
     r.tick_at(1_000);
     assert_eq!(r.field(StateKey::Modem, F_APN).as_deref(), Some(""));
-    assert_eq!(r.field(StateKey::Modem, F_APN_KNOWN).as_deref(), Some("true"));
+    assert_eq!(
+        r.field(StateKey::Modem, F_APN_KNOWN).as_deref(),
+        Some("true")
+    );
     r.dev.profile_error = true;
     r.tick_at(2_000);
-    assert_eq!(r.field(StateKey::Modem, F_APN_KNOWN).as_deref(), Some("false"));
+    assert_eq!(
+        r.field(StateKey::Modem, F_APN_KNOWN).as_deref(),
+        Some("false")
+    );
 }
 
 #[test]

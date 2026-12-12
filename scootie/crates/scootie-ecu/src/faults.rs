@@ -1,9 +1,8 @@
 //! Fault codes, their mapping, and the debounce that commits them.
 //!
-//! Ported from `ecu-service/faults.go` and `diag.go`: an unrecognised code is
-//! reported under its own raw number rather than swallowed (faults.go:264-287),
-//! and a committed fault needs 500 ms of stability while a clear needs 5 s of
-//! continuous `FaultNone` (diag.go:9-16).
+//! An unrecognised code is reported under its own raw number rather than
+//! swallowed, and a committed fault needs 500 ms of stability while a clear
+//! needs 5 s of continuous [`FAULT_NONE`].
 
 use std::borrow::Cow;
 
@@ -26,7 +25,7 @@ pub const FAULT_MOTOR_TEMP_PROTECTION: Fault = 13;
 pub const FAULT_THROTTLE_ACTIVE_AT_POWER_UP: Fault = 14;
 pub const FAULT_INTERNAL_15V_ABNORMAL: Fault = 16;
 /// Synthetic E20: raised by the comm-lost watchdog when the ECU should be
-/// powered but has gone silent. Not a CAN-reported code (`faults.go:22-24`).
+/// powered but has gone silent. Not a CAN-reported code.
 pub const FAULT_ECU_COMM_LOST: Fault = 20;
 
 /// A fault's presentation.
@@ -40,12 +39,18 @@ pub struct FaultCfg {
 
 /// Resolve a raw ECU fault code to a fault and its configuration.
 ///
-/// An unrecognised code is **not** treated as "no fault": the `FaultNone`
+/// An unrecognised code is **not** treated as "no fault": the [`FAULT_NONE`]
 /// branch deletes the fault set and clears whatever was raised, so a controller
 /// reporting something we had never seen would be announced as healthy.
 pub fn map_fault(code: u32) -> (Fault, FaultCfg) {
     if code == 0 {
-        return (FAULT_NONE, FaultCfg { description: Cow::Borrowed(""), unknown: false });
+        return (
+            FAULT_NONE,
+            FaultCfg {
+                description: Cow::Borrowed(""),
+                unknown: false,
+            },
+        );
     }
     if let Some((f, cfg)) = known(code) {
         return (f, cfg);
@@ -72,11 +77,20 @@ fn known(code: u32) -> Option<(Fault, FaultCfg)> {
         0x05 => (FAULT_HALL_SENSOR_ABNORMAL, cfg("Hall sensor abnormal")),
         0x06 => (FAULT_MOSFET_CHECK_ERROR, cfg("MOSFET check error")),
         0x07 => (FAULT_MOTOR_OPEN_CIRCUIT, cfg("Motor open-circuit")),
-        0x0A => (FAULT_POWER_ON_SELF_CHECK_ERROR, cfg("Power-on self-check error")),
+        0x0A => (
+            FAULT_POWER_ON_SELF_CHECK_ERROR,
+            cfg("Power-on self-check error"),
+        ),
         0x0B => (FAULT_OVER_TEMPERATURE, cfg("Over-temperature")),
         0x0C => (FAULT_THROTTLE_ABNORMAL, cfg("Throttle abnormal")),
-        0x0D => (FAULT_MOTOR_TEMP_PROTECTION, cfg("Motor temperature protection")),
-        0x0E => (FAULT_THROTTLE_ACTIVE_AT_POWER_UP, cfg("Throttle active at power up")),
+        0x0D => (
+            FAULT_MOTOR_TEMP_PROTECTION,
+            cfg("Motor temperature protection"),
+        ),
+        0x0E => (
+            FAULT_THROTTLE_ACTIVE_AT_POWER_UP,
+            cfg("Throttle active at power up"),
+        ),
         0x10 => (FAULT_INTERNAL_15V_ABNORMAL, cfg("Internal 15V abnormal")),
         20 => (FAULT_ECU_COMM_LOST, cfg("ECU communication lost")),
         _ => return None,
@@ -84,7 +98,7 @@ fn known(code: u32) -> Option<(Fault, FaultCfg)> {
     Some((fault, cfg))
 }
 
-/// Fault commit / clear debounce (`diag.go`).
+/// Fault commit / clear debounce intervals.
 pub const UPDATE_DELAY_MS: u64 = 500;
 pub const CLEAR_DELAY_MS: u64 = 5_000;
 
@@ -96,7 +110,7 @@ pub enum DiagEvent {
 
 /// Tracks the active fault with hysteresis: a new fault commits after
 /// [`UPDATE_DELAY_MS`] of stability, a clear after [`CLEAR_DELAY_MS`] of
-/// continuous `FaultNone`.
+/// continuous [`FAULT_NONE`].
 #[derive(Clone, Debug, Default)]
 pub struct Diagnostics {
     current: Fault,
@@ -142,7 +156,7 @@ impl Diagnostics {
         }
     }
 
-    /// Drop the active fault and any pending debounce (`diag.go:98-106`). The
+    /// Drop the active fault and any pending debounce. The
     /// comm-lost watchdog owns the fault surface while it is active, so a
     /// commit or clear scheduled before the episode must not fire during it.
     pub fn reset(&mut self) {
@@ -175,5 +189,4 @@ impl Diagnostics {
         }
         None
     }
-
 }

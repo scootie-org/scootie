@@ -1,6 +1,6 @@
-//! UID normalization — the single entry point for every card id, ported from
-//! `keycard-service/keycard/uid.go`. A UID stored in any other shape can never
-//! match a tap, so both sides of a comparison go through here.
+//! UID normalization — the single entry point for every card id. A UID stored
+//! in any other shape can never match a tap, so both sides of a comparison go
+//! through here.
 
 /// The sentinel meaning "this vehicle wants no physical master". Unlike an empty
 /// master list it does not re-arm first-boot bootstrap.
@@ -30,7 +30,10 @@ pub fn normalize_uid(input: &str) -> Result<String, UidError> {
     if uid.len() < 2 || uid.len() > 20 || !uid.len().is_multiple_of(2) {
         return Err(UidError::Invalid);
     }
-    if !uid.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)) {
+    if !uid
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
         return Err(UidError::Invalid);
     }
     Ok(uid)

@@ -184,11 +184,8 @@ fn negotiate_to_ping(svc: &mut Service, bus: &mut Client, link: &mut RecordingLi
 
 /// Deliver the power-manager ACK that confirms the suspending state.
 fn ack_suspend(svc: &mut Service, bus: &mut Client, link: &mut RecordingLink) {
-    link.rx.push_back(frame(
-        T_POWER_MANAGEMENT,
-        S_PM_STATE,
-        &Value::U64(0),
-    ));
+    link.rx
+        .push_back(frame(T_POWER_MANAGEMENT, S_PM_STATE, &Value::U64(0)));
     svc.pump(bus, link).unwrap();
 }
 
@@ -201,7 +198,7 @@ fn suspend_ack_downshifts_before_publishing_power_state_sent() {
     link.on_reopen = Some(Box::new(move || {
         let state = probe.state_get(StateKey::PowerManager).unwrap();
         assert!(
-            state.get("power-state-sent").is_none(),
+            !state.contains_key("power-state-sent"),
             "power-state-sent was published before the downshift"
         );
     }));
@@ -220,7 +217,13 @@ fn suspend_ack_downshifts_before_publishing_power_state_sent() {
     );
     assert_eq!(svc.link_manager().current_baud(), LINK_BAUD_DEFAULT);
     assert_eq!(link.reopens.last(), Some(&LINK_BAUD_DEFAULT));
-    assert_eq!(link.reopens.iter().filter(|b| **b == LINK_BAUD_FAST).count(), 1);
+    assert_eq!(
+        link.reopens
+            .iter()
+            .filter(|b| **b == LINK_BAUD_FAST)
+            .count(),
+        1
+    );
 
     let state = bus.client.state_get(StateKey::PowerManager).unwrap();
     assert_eq!(
@@ -297,7 +300,9 @@ fn running_renegotiates_after_stream_enable() {
     let sync = link
         .written
         .iter()
-        .rposition(|(ty, sub, _)| *ty == T_DATA_STREAM && *sub == T_DATA_STREAM + S_DATA_STREAM_SYNC)
+        .rposition(|(ty, sub, _)| {
+            *ty == T_DATA_STREAM && *sub == T_DATA_STREAM + S_DATA_STREAM_SYNC
+        })
         .expect("stream sync");
     let caps = link
         .written
@@ -353,11 +358,7 @@ fn reset_reinit_starts_negotiation() {
     assert_eq!(svc.link_manager().current_baud(), LINK_BAUD_DEFAULT);
     assert_eq!(
         link.written.last(),
-        Some(&(
-            T_LINK,
-            T_LINK + S_LINK_CAPS,
-            Value::U64(0)
-        )),
+        Some(&(T_LINK, T_LINK + S_LINK_CAPS, Value::U64(0))),
         "re-init must end with a negotiation probe: {:?}",
         link.written
     );
@@ -381,7 +382,10 @@ fn wakeup_seq_recovers_stream_and_link_even_when_running_is_never_observed() {
         .state_push(
             StateKey::PowerManager,
             &[
-                ("state".to_string(), Val::Text("suspending-pending".to_string())),
+                (
+                    "state".to_string(),
+                    Val::Text("suspending-pending".to_string()),
+                ),
                 ("wakeup-seq".to_string(), Val::Text("1".to_string())),
             ],
         )
@@ -422,9 +426,9 @@ fn wakeup_seq_recovers_stream_and_link_even_when_running_is_never_observed() {
     svc.pump(&mut bus.client, &mut link).unwrap();
     let running_writes = &link.written[before_running..];
     assert!(
-        !running_writes
-            .iter()
-            .any(|(ty, sub, _)| *ty == T_DATA_STREAM && *sub == T_DATA_STREAM + S_DATA_STREAM_ENABLE),
+        !running_writes.iter().any(
+            |(ty, sub, _)| *ty == T_DATA_STREAM && *sub == T_DATA_STREAM + S_DATA_STREAM_ENABLE
+        ),
         "must not duplicate stream enable for same wakeup-seq: {running_writes:?}"
     );
 
@@ -436,7 +440,10 @@ fn wakeup_seq_recovers_stream_and_link_even_when_running_is_never_observed() {
         .state_push(
             StateKey::PowerManager,
             &[
-                ("state".to_string(), Val::Text("suspending-imminent".to_string())),
+                (
+                    "state".to_string(),
+                    Val::Text("suspending-imminent".to_string()),
+                ),
                 ("wakeup-seq".to_string(), Val::Text("2".to_string())),
             ],
         )
@@ -448,7 +455,11 @@ fn wakeup_seq_recovers_stream_and_link_even_when_running_is_never_observed() {
         .rev()
         .find(|(ty, sub, _)| *ty == T_DATA_STREAM && *sub == T_DATA_STREAM + S_DATA_STREAM_ENABLE)
         .and_then(|(_, _, v)| v.as_u64());
-    assert_eq!(last_enable, Some(1), "RTC wakeup-seq must leave stream enabled: {rtc_writes:?}");
+    assert_eq!(
+        last_enable,
+        Some(1),
+        "RTC wakeup-seq must leave stream enabled: {rtc_writes:?}"
+    );
     assert!(
         rtc_writes
             .iter()
@@ -530,8 +541,16 @@ fn hibernating_states_send_nrf_frames_and_ack_power_state_sent() {
         assert_eq!(
             writes,
             &[
-                (T_POWER_MANAGEMENT, T_POWER_MANAGEMENT + S_PM_STATE, Value::U64(2)),
-                (T_DATA_STREAM, T_DATA_STREAM + S_DATA_STREAM_ENABLE, Value::U64(0)),
+                (
+                    T_POWER_MANAGEMENT,
+                    T_POWER_MANAGEMENT + S_PM_STATE,
+                    Value::U64(2)
+                ),
+                (
+                    T_DATA_STREAM,
+                    T_DATA_STREAM + S_DATA_STREAM_ENABLE,
+                    Value::U64(0)
+                ),
                 (
                     T_POWER_MANAGEMENT,
                     T_POWER_MANAGEMENT + S_PM_POWER_REQUEST,
@@ -563,8 +582,12 @@ fn startup_and_shutdown_clear_owned_inhibitors_without_touching_others() {
     ] {
         bus.client.set_add("power:inhibits", stale).unwrap();
     }
-    bus.client.set_add("power:inhibits", "scootie-modem").unwrap();
-    bus.client.set_add("power:inhibits", "battery-service:0").unwrap();
+    bus.client
+        .set_add("power:inhibits", "scootie-modem")
+        .unwrap();
+    bus.client
+        .set_add("power:inhibits", "battery-service:0")
+        .unwrap();
 
     let mut svc = Service::new(Config::default());
     let mut link = RecordingLink::new();
@@ -612,7 +635,10 @@ fn wakeup_seq_seeded_at_start_and_cleared_on_suspending_imminent_abort() {
         .state_push(
             StateKey::PowerManager,
             &[
-                ("state".to_string(), Val::Text("suspending-pending".to_string())),
+                (
+                    "state".to_string(),
+                    Val::Text("suspending-pending".to_string()),
+                ),
                 ("wakeup-seq".to_string(), Val::Text("5".to_string())),
             ],
         )
@@ -632,7 +658,10 @@ fn wakeup_seq_seeded_at_start_and_cleared_on_suspending_imminent_abort() {
                 && v.as_u64() == Some(1)
         })
         .count();
-    assert_eq!(init_enables, 1, "start() must seed wakeup-seq without duplicating recovery");
+    assert_eq!(
+        init_enables, 1,
+        "start() must seed wakeup-seq without duplicating recovery"
+    );
 
     // Wake #6 triggers recovery.
     let before_6 = link.written.len();
@@ -657,7 +686,10 @@ fn wakeup_seq_seeded_at_start_and_cleared_on_suspending_imminent_abort() {
     bus.client
         .state_push(
             StateKey::PowerManager,
-            &[("state".to_string(), Val::Text("suspending-imminent".to_string()))],
+            &[(
+                "state".to_string(),
+                Val::Text("suspending-imminent".to_string()),
+            )],
         )
         .unwrap();
     svc.pump(&mut bus.client, &mut link).unwrap();
@@ -722,7 +754,10 @@ fn hibernating_write_failure_does_not_publish_power_state_sent() {
             StateKey::PowerManager,
             &[
                 ("power-state-sent".to_string(), Val::Text(String::new())),
-                ("state".to_string(), Val::Text("hibernating-for".to_string())),
+                (
+                    "state".to_string(),
+                    Val::Text("hibernating-for".to_string()),
+                ),
             ],
         )
         .unwrap();
@@ -765,11 +800,15 @@ fn cold_boot_upshift_with_running_state_does_not_loop_rtc_requests() {
                 .flatten()
         })
         .expect("upshift PING");
-    link.rx.push_back(frame(T_LINK, S_LINK_PING, &Value::U64(ping_nonce)));
+    link.rx
+        .push_back(frame(T_LINK, S_LINK_PING, &Value::U64(ping_nonce)));
     svc.pump(&mut bus.client, &mut link).unwrap();
 
     let rtc_after_upshift = link.count(T_RTC, T_RTC + S_RTC_GET);
-    assert_eq!(rtc_after_upshift, 1, "expected exactly one RTC request on upshift");
+    assert_eq!(
+        rtc_after_upshift, 1,
+        "expected exactly one RTC request on upshift"
+    );
 
     // Advancing across subsequent ticks must NOT re-enter negotiation or
     // re-request the retained clock every 500 ms.

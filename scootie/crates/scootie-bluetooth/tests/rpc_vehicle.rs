@@ -8,7 +8,11 @@ use support::*;
 use scootie_bluetooth::ble_cbor::{self, Value};
 use scootie_bluetooth::consts::*;
 
-fn owner_session(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn owner_session(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &connected(247));
     link_event(svc, bus, link, &sec_changed(1, 3, 1));
     link_event(svc, bus, link, &tx_ready(PATH_OWNER, 247));
@@ -56,10 +60,12 @@ fn rpc_vehicle_unlock_lands_on_the_state_queue_before_any_state_change() {
             scopes: SCOPE_ALL,
         }
     );
-    let vehicle = bus.client.state_get(scootie_bus::state_keys_capnp::StateKey::Vehicle);
+    let vehicle = bus
+        .client
+        .state_get(scootie_bus::state_keys_capnp::StateKey::Vehicle);
     let vehicle = vehicle.unwrap_or_default();
     assert!(
-        vehicle.get("state").is_none(),
+        !vehicle.contains_key("state"),
         "the acknowledgement must not assume the state"
     );
 
@@ -136,7 +142,12 @@ fn rpc_blinker_validates_its_state() {
 fn a_guest_session_is_denied_ride_control() {
     let (mut bus, mut svc, mut link) = start_service("rpc-vehicle-guest");
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_SHARE, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_SHARE, 247),
+    );
     rpc(
         &mut svc,
         &mut bus.client,

@@ -235,9 +235,10 @@ pub fn ensure_at(
     };
     if !status.success() {
         let _ = fs::remove_file(scratch);
-        return Err(io::Error::other(
-            format!("{tool} exited {status} for {}", slot.display()),
-        ));
+        return Err(io::Error::other(format!(
+            "{tool} exited {status} for {}",
+            slot.display()
+        )));
     }
 
     // `--header-only` writes only the ~200 KiB header (no chunk body); read
@@ -273,8 +274,6 @@ pub fn ensure_at(
     );
     Ok(true)
 }
-
-
 
 /// Run the indexer at the lowest scheduling priority.
 ///

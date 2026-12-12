@@ -27,8 +27,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// The marker verdicts a *kept* marker can carry. A marker whose decision has
 /// been carried out is removed, and the verdict itself is published in the
@@ -169,7 +169,10 @@ impl Store {
         if !marker.is_complete() {
             return Err(Error::RefusedIncomplete);
         }
-        write_atomic(&self.marker_path, &serde_json::to_value(marker).map_err(Error::Decode)?)
+        write_atomic(
+            &self.marker_path,
+            &serde_json::to_value(marker).map_err(Error::Decode)?,
+        )
     }
 
     /// Remove the marker. A carried-out decision has no further use: the next
@@ -236,10 +239,7 @@ impl Store {
             "artifacts".to_string(),
             Value::Array(list.iter().map(|a| Value::String(a.clone())).collect()),
         );
-        write_atomic(
-            &self.quarantine_path,
-            &Value::Object(obj),
-        )
+        write_atomic(&self.quarantine_path, &Value::Object(obj))
     }
 }
 
@@ -253,9 +253,13 @@ fn remove_if_present(path: &Path) -> Result<(), Error> {
 
 fn marker_from_json(data: &[u8]) -> Result<Marker, Error> {
     let value: Value = serde_json::from_slice(data).map_err(Error::Decode)?;
-    if !value.is_object() { return Err(Error::Incomplete); }
+    if !value.is_object() {
+        return Err(Error::Incomplete);
+    }
     let marker: Marker = serde_json::from_value(value).map_err(Error::Decode)?;
-    if !marker.is_complete() { return Err(Error::Incomplete); }
+    if !marker.is_complete() {
+        return Err(Error::Incomplete);
+    }
     Ok(marker)
 }
 

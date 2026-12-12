@@ -53,7 +53,9 @@ fn asset_names_carry_their_release_tag() {
         "1.2.3-rc1"
     );
     assert_eq!(
-        version_from_asset_name("/data/ota/dbc/scootie-dbc-custom-nightly-20261022T123456-feat.swu"),
+        version_from_asset_name(
+            "/data/ota/dbc/scootie-dbc-custom-nightly-20261022T123456-feat.swu"
+        ),
         "custom-nightly-20261022T123456-feat"
     );
     assert_eq!(

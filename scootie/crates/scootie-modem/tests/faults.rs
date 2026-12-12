@@ -40,7 +40,11 @@ fn broker_binary() -> PathBuf {
     }
     panic!(
         "scootie-broker binary not found (looked in: {}).\n{}",
-        looked.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
+        looked
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         "repro: cargo build -p scootie-bus --bin scootie-broker"
     );
 }
@@ -58,10 +62,8 @@ impl Drop for BrokerProc {
 }
 
 fn start_broker(tag: &str) -> BrokerProc {
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-modem-faults-{tag}-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("scootie-modem-faults-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("bus.sock");
@@ -78,7 +80,11 @@ fn start_broker(tag: &str) -> BrokerProc {
         .expect("spawning scootie-broker");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
-        assert!(Instant::now() < deadline, "broker never bound {}", socket.display());
+        assert!(
+            Instant::now() < deadline,
+            "broker never bound {}",
+            socket.display()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     BrokerProc { child, socket }
@@ -90,7 +96,11 @@ fn connect(socket: &Path) -> Client {
         match Client::connect(socket) {
             Ok(c) => return c,
             Err(e) => {
-                assert!(Instant::now() < deadline, "connect {}: {e}", socket.display());
+                assert!(
+                    Instant::now() < deadline,
+                    "connect {}: {e}",
+                    socket.display()
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

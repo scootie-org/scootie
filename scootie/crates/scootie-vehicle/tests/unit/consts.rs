@@ -12,15 +12,15 @@ fn the_dbc_install_hold_is_matched_by_who_and_only_by_who() {
     // Other producer member forms and unrelated holds must not be mistaken
     // for the installer's block.
     assert!(!holds_dbc_install(&[
-        "update-service:install:dbc:delay".to_string(),
+        "scootie-update:install:dbc:delay".to_string(),
         "install:dbc-boot".to_string(),
         "scootie-modem".to_string(),
     ]));
     assert_eq!(inhibitor_who("install:dbc:block"), "install:dbc");
     assert_eq!(inhibitor_who("install:dbc"), "install:dbc");
     assert_eq!(
-        inhibitor_who("update-service:install:dbc:delay"),
-        "update-service:install:dbc",
+        inhibitor_who("scootie-update:install:dbc:delay"),
+        "scootie-update:install:dbc",
         "an unknown-suffix `who` keeps its colons"
     );
 }

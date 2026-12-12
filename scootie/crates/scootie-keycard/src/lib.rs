@@ -40,13 +40,14 @@ pub use service::{Mode, Service};
 // `ledcontrol.sh` for the learn-mode indicators.
 
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use crate::device::{LedDevice, NfcDevice, NfcError, NfcTag, Rgb, TagProtocol};
+use parking_lot::Mutex;
 use scootie_pn7150::hal::Pn7150 as Reader;
 use scootie_pn7150::Error as PnError;
 
@@ -54,13 +55,17 @@ use scootie_pn7150::Error as PnError;
 /// time, so this is a real 100 ms timer, not an idle tick).
 const PRESENCE_PROBE_MS: u64 = 100;
 /// Idle cap while the reader is down: only the reopen backoff and LED/auth
-/// deadlines matter (the old loop woke every 20 ms).
+/// deadlines matter.
 const IDLE_CAP_MS: u64 = 500;
 
 /// Sleep before the next pass: to the earliest armed deadline, bounded by the
 /// presence probe while the reader is up and by the idle cap otherwise.
 fn sleep_budget(next_deadline: Option<u64>, now_ms: u64, reader_up: bool) -> u64 {
-    let cap = if reader_up { PRESENCE_PROBE_MS } else { IDLE_CAP_MS };
+    let cap = if reader_up {
+        PRESENCE_PROBE_MS
+    } else {
+        IDLE_CAP_MS
+    };
     next_deadline
         .map(|due| due.saturating_sub(now_ms).clamp(1, cap))
         .unwrap_or(cap)
@@ -194,10 +199,26 @@ struct LpColor {
     red: u8,
 }
 
-const COLOR_OFF: LpColor = LpColor { amber: 0, green: 0, red: 0 };
-const COLOR_RED: LpColor = LpColor { amber: 0, green: 0, red: 255 };
-const COLOR_GREEN: LpColor = LpColor { amber: 0, green: 255, red: 0 };
-const COLOR_AMBER: LpColor = LpColor { amber: 255, green: 0, red: 0 };
+const COLOR_OFF: LpColor = LpColor {
+    amber: 0,
+    green: 0,
+    red: 0,
+};
+const COLOR_RED: LpColor = LpColor {
+    amber: 0,
+    green: 0,
+    red: 255,
+};
+const COLOR_GREEN: LpColor = LpColor {
+    amber: 0,
+    green: 255,
+    red: 0,
+};
+const COLOR_AMBER: LpColor = LpColor {
+    amber: 255,
+    green: 0,
+    red: 0,
+};
 
 const REG_ENABLE: u8 = 0x00;
 const REG_MISC_CONFIG: u8 = 0x01;
@@ -362,7 +383,9 @@ impl LedDevice for Lp5562Led {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => {
                         // Stopping a blink leaves the LED off.
                         let inner = inner.lock();
-                        let _ = inner.apply_config().and_then(|()| inner.set_color(COLOR_OFF));
+                        let _ = inner
+                            .apply_config()
+                            .and_then(|()| inner.set_color(COLOR_OFF));
                         return;
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -418,7 +441,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     log::info!("keycard service starting");
     let mut service = Service::new();
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    let mirror_stop = Arc::new(AtomicBool::new(false));
+    let mut bus = match crate::bus::LiveBus::connect(&socket, mirror_stop) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
@@ -433,6 +457,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("keycard service running");
 
     loop {
+        let mirror_gen = bus.mirror().generation();
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus, &mut nfc, &mut led);
         let sleep = sleep_budget(
@@ -440,7 +465,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             start.elapsed().as_millis() as u64,
             service.reader_is_up(),
         );
-        std::thread::sleep(Duration::from_millis(sleep));
+        bus.mirror()
+            .wait_change(mirror_gen, Duration::from_millis(sleep));
     }
 }
 

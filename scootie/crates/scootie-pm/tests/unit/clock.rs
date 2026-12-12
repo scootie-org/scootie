@@ -127,7 +127,10 @@ fn production_probes_never_panic_and_boottime_ignores_the_root() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = ClockSources::production(dir.path().to_path_buf());
     // Boot time is a system clock reading, not a file under the fake root.
-    assert!(src.boot_elapsed_ms().is_some(), "CLOCK_BOOTTIME unavailable");
+    assert!(
+        src.boot_elapsed_ms().is_some(),
+        "CLOCK_BOOTTIME unavailable"
+    );
     // A missing binary is evidence `false`, not a panic.
     let _ = src.chrony_tracking();
     assert_eq!(load_floor(dir.path()), None);
@@ -148,7 +151,7 @@ fn parsers_reject_bad_shapes_and_accept_unknown_refids() {
 }
 
 /// `/proc/uptime`'s first field and `CLOCK_BOOTTIME` are the same clock, so the
-/// libc reading must agree with the text the old implementation parsed.
+/// libc reading must agree with `/proc/uptime`.
 #[test]
 fn boot_elapsed_agrees_with_proc_uptime() {
     let text = std::fs::read_to_string("/proc/uptime").expect("/proc/uptime");
@@ -179,7 +182,9 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 #[test]
 fn tracking_probe_handles_success_failure_and_timeout() {
-    let _guard = crate::TEST_SCRIPT_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::TEST_SCRIPT_EXEC_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("tempdir");
     let ok = script(
         dir.path(),

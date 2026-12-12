@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 log = { workspace = true }
 libc.workspace = true
+
+[lints]
+workspace = true

@@ -177,11 +177,7 @@ fn http_swu_url_is_accepted() {
         vec!["ota-install:https://cdn.example/scootie-mdb-v6.swu".to_string()]
     );
 
-    let out = rig.cli(&[
-        "ota",
-        "install",
-        "https://cdn.example/scootie-dbc-v6.swu",
-    ]);
+    let out = rig.cli(&["ota", "install", "https://cdn.example/scootie-dbc-v6.swu"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("dbc"), "{}", stdout(&out));
     assert_eq!(
@@ -213,11 +209,7 @@ fn local_swu_is_accepted() {
 
     let out = rig.cli(&["ota", "install", path_str(&swu)]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        stdout(&out).contains("accepted"),
-        "{}",
-        stdout(&out)
-    );
+    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
     assert_eq!(
         rig.queued("scooter:update:mdb"),
         vec![format!("ota-install:{}", swu.display())]
@@ -244,8 +236,14 @@ fn rejected(rig: &mut Rig, args: &[&str], reason: &str) {
         "{args:?}: expected {reason:?} in {:?}",
         stderr(&out)
     );
-    assert!(rig.queued("scooter:update:mdb").is_empty(), "nothing queued");
-    assert!(rig.queued("scooter:update:dbc").is_empty(), "nothing queued");
+    assert!(
+        rig.queued("scooter:update:mdb").is_empty(),
+        "nothing queued"
+    );
+    assert!(
+        rig.queued("scooter:update:dbc").is_empty(),
+        "nothing queued"
+    );
 }
 
 /// Every statically unusable source is refused with a readable reason and a
@@ -359,7 +357,11 @@ fn a_matching_digest_and_a_swu_named_identity_are_accepted() {
     assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
     assert_eq!(
         rig.queued("scooter:update:mdb"),
-        vec![format!("ota-install:{}#sha256={digest}\n{}", anonymous.display(), swu.display())]
+        vec![format!(
+            "ota-install:{}#sha256={digest}\n{}",
+            anonymous.display(),
+            swu.display()
+        )]
     );
 }
 
@@ -371,7 +373,11 @@ fn usage_errors_do_not_dispatch() {
     rejected(&mut rig, &["ota", "install"], "usage");
     rejected(&mut rig, &["ota", "install", "--component"], "usage");
     rejected(&mut rig, &["ota", "check", "--component"], "usage");
-    rejected(&mut rig, &["ota", "check", "--component", "xyz"], "mdb, dbc or all");
+    rejected(
+        &mut rig,
+        &["ota", "check", "--component", "xyz"],
+        "mdb, dbc or all",
+    );
     rejected(&mut rig, &["ota", "check", "extra"], "unexpected argument");
     rejected(&mut rig, &["ota"], "usage");
 }
@@ -384,7 +390,11 @@ fn ota_check_dispatches_check_now_to_selected_components() {
 
     let out = rig.cli(&["ota", "check"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("ota check queued"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("ota check queued"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
     assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
 

@@ -54,17 +54,41 @@ pub(crate) fn sample_geocoder_bytes() -> Vec<u8> {
         houses.extend_from_slice(&dlon.to_le_bytes());
     }
     let h0_len = houses.len() as u32 - h0_off;
-    streets.push((s0_no, s0_nl, s0_do, s0_dl, s0_po, s0_pl, 52_521_900i32, 13_413_200i32, h0_off, h0_len));
+    streets.push((
+        s0_no,
+        s0_nl,
+        s0_do,
+        s0_dl,
+        s0_po,
+        s0_pl,
+        52_521_900i32,
+        13_413_200i32,
+        h0_off,
+        h0_len,
+    ));
 
     // Street 1 & 2: Hauptstraße in two postcodes (tests postcode disambiguation)
-    for (pc, lat_e6, lon_e6) in [("10317", 52_500_000i32, 13_490_000i32), ("10827", 52_485_000i32, 13_355_000i32)] {
+    for (pc, lat_e6, lon_e6) in [
+        ("10317", 52_500_000i32, 13_490_000i32),
+        ("10827", 52_485_000i32, 13_355_000i32),
+    ] {
         let (no, nl) = fb.intern(&normalize("Hauptstraße"));
         let (do_, dl) = fb.intern("Hauptstraße");
         let (po, pl) = fb.intern(pc);
         streets.push((no, nl, do_, dl, po, pl, lat_e6, lon_e6, 0, 0));
     }
 
-    places.push((b_off, b_len, 4u8, 3_700_000u32, 3u32, 52_520_008i32, 13_404_954i32, b_street_start, 3u32));
+    places.push((
+        b_off,
+        b_len,
+        4u8,
+        3_700_000u32,
+        3u32,
+        52_520_008i32,
+        13_404_954i32,
+        b_street_start,
+        3u32,
+    ));
     aliases.push((normalize("Berlin"), "Berlin".into(), 0));
 
     // Place 1: München (pop 1_500_000) with alias Munich
@@ -81,8 +105,20 @@ pub(crate) fn sample_geocoder_bytes() -> Vec<u8> {
     houses.extend_from_slice(&48_600_000i32.to_le_bytes());
     houses.extend_from_slice(&11_900_000i32.to_le_bytes());
     let hm_len = houses.len() as u32 - hm_off;
-    streets.push((sm_no, sm_nl, sm_do, sm_dl, sm_po, sm_pl, 48_137_430, 11_575_490, hm_off, hm_len));
-    places.push((m_off, m_len, 6u8, 1_500_000u32, 1u32, 48_137_154, 11_576_124, m_street_start, 1u32));
+    streets.push((
+        sm_no, sm_nl, sm_do, sm_dl, sm_po, sm_pl, 48_137_430, 11_575_490, hm_off, hm_len,
+    ));
+    places.push((
+        m_off,
+        m_len,
+        6u8,
+        1_500_000u32,
+        1u32,
+        48_137_154,
+        11_576_124,
+        m_street_start,
+        1u32,
+    ));
     aliases.push((normalize("München"), "München".into(), 1));
     aliases.push((normalize("Munich"), "Munich".into(), 1));
 
@@ -129,7 +165,7 @@ pub(crate) fn sample_geocoder_bytes() -> Vec<u8> {
     }
 
     let strings_len = fb.strings.len() as u32;
-    while fb.strings.len() % 4 != 0 {
+    while !fb.strings.len().is_multiple_of(4) {
         fb.strings.push(0);
     }
 
@@ -250,16 +286,40 @@ fn rejects_corrupted_crc() {
 }
 
 #[test]
-fn valid_city_chars_excludes_leading_digits_from_legacy_packs() {
+fn valid_city_chars_excludes_leading_digits_from_numbered_district_aliases() {
     let mut fb = FixtureBuilder::new();
     let (p0_off, p0_len) = fb.intern("Altstadt-Lehel");
     let (p1_off, p1_len) = fb.intern("Bezirk 1");
     let places = [
-        (p0_off, p0_len, 9u8, 20_000u32, 0u32, 48_137_000i32, 11_575_000i32, 0u32, 0u32),
-        (p1_off, p1_len, 9u8, 10_000u32, 0u32, 48_138_000i32, 11_576_000i32, 0u32, 0u32),
+        (
+            p0_off,
+            p0_len,
+            9u8,
+            20_000u32,
+            0u32,
+            48_137_000i32,
+            11_575_000i32,
+            0u32,
+            0u32,
+        ),
+        (
+            p1_off,
+            p1_len,
+            9u8,
+            10_000u32,
+            0u32,
+            48_138_000i32,
+            11_576_000i32,
+            0u32,
+            0u32,
+        ),
     ];
     let mut aliases: Vec<(String, String, u32)> = vec![
-        (normalize("01 Altstadt-Lehel"), "01 Altstadt-Lehel".into(), 0),
+        (
+            normalize("01 Altstadt-Lehel"),
+            "01 Altstadt-Lehel".into(),
+            0,
+        ),
         (normalize("Altstadt-Lehel"), "Altstadt-Lehel".into(), 0),
         (normalize("1. Bezirk"), "1. Bezirk".into(), 1),
         (normalize("Bezirk 1"), "Bezirk 1".into(), 1),
@@ -291,7 +351,7 @@ fn valid_city_chars_excludes_leading_digits_from_legacy_packs() {
     }
 
     let strings_len = fb.strings.len() as u32;
-    while fb.strings.len() % 4 != 0 {
+    while !fb.strings.len().is_multiple_of(4) {
         fb.strings.push(0);
     }
     let strings_off = HEADER_SIZE as u32;

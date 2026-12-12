@@ -1,9 +1,8 @@
 //! nRF52 firmware: version comparison, the shipped DFU zip pair and the staged
-//! update plan (BLE-06).
+//! update plan.
 //!
-//! The plan decision — queue the bootloader stage only when the installed
-//! bootloader is older than the shipped one, always queue the application
-//! stage — is the behaviour the catalogue row names. The
+//! The plan queues the bootloader stage only when the installed bootloader is
+//! older than the shipped one, and always queues the application stage. The
 //! shipped versions are read out of the Nordic DFU zips' init packets; those
 //! entries are stored (not deflated) in every zip `nrfutil` produces, so the
 //! reader is a std-only central-directory walk with no decompressor.
@@ -243,10 +242,13 @@ fn split_dfu_name(name: &str) -> Option<(String, String, String)> {
             let prefix = &stem[..idx];
             let version = &stem[idx + sep.len()..];
             // `.+` needs a non-empty prefix; `v[^/]+` needs a non-empty tail.
-            if !prefix.is_empty() && version.len() > 1 && version.starts_with('v')
-                && best.is_none_or(|(b, _, _)| idx > b) {
-                    best = Some((idx, kind, version));
-                }
+            if !prefix.is_empty()
+                && version.len() > 1
+                && version.starts_with('v')
+                && best.is_none_or(|(b, _, _)| idx > b)
+            {
+                best = Some((idx, kind, version));
+            }
             from = idx + 1;
         }
     }
@@ -462,8 +464,7 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
 /// beats silently reporting "no firmware".
 fn read_stored_entries(path: &Path, suffix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let buf = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    read_stored_entries_from_bytes(&buf, suffix)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    read_stored_entries_from_bytes(&buf, suffix).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read_stored_entries_from_bytes(
@@ -490,10 +491,19 @@ fn read_stored_entries_from_bytes(
         if header_end > buf.len() || read_u32_le(buf, lh) != Some(0x0403_4b50) {
             return Err(format!("bad local header for {}", e.name));
         }
-        let name_len = read_u16_le(buf, lh.checked_add(26).ok_or_else(|| format!("bad local header for {}", e.name))?)
-            .ok_or_else(|| format!("bad local header for {}", e.name))? as usize;
-        let extra_len = read_u16_le(buf, lh.checked_add(28).ok_or_else(|| format!("bad local header for {}", e.name))?)
-            .ok_or_else(|| format!("bad local header for {}", e.name))? as usize;
+        let name_len = read_u16_le(
+            buf,
+            lh.checked_add(26)
+                .ok_or_else(|| format!("bad local header for {}", e.name))?,
+        )
+        .ok_or_else(|| format!("bad local header for {}", e.name))? as usize;
+        let extra_len = read_u16_le(
+            buf,
+            lh.checked_add(28)
+                .ok_or_else(|| format!("bad local header for {}", e.name))?,
+        )
+        .ok_or_else(|| format!("bad local header for {}", e.name))?
+            as usize;
         let start = header_end
             .checked_add(name_len)
             .and_then(|v| v.checked_add(extra_len))

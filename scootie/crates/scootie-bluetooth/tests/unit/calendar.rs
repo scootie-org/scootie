@@ -1,6 +1,6 @@
 use super::add_years;
 
-// Epochs pinned to Go `time.Date(...).Unix()`.
+// UTC epoch timestamps for exact calendar-year arithmetic.
 #[test]
 fn years_are_calendar_years_not_365_day_steps() {
     // 2025-01-01 + 5 years spans leap day 2028: 2030-01-01.
@@ -10,7 +10,7 @@ fn years_are_calendar_years_not_365_day_steps() {
 }
 
 #[test]
-fn missing_leap_day_normalizes_forward_like_go_date() {
+fn missing_leap_day_normalizes_forward_to_march_first() {
     // 2024-02-29 + 5 years: 2029-03-01, not 2029-02-28.
     assert_eq!(add_years(1_709_164_800, 5), 1_867_017_600);
     // 2024-02-29 + 4 years lands on the 2028 leap day.
@@ -20,6 +20,6 @@ fn missing_leap_day_normalizes_forward_like_go_date() {
 }
 
 #[test]
-fn negative_years_match_go_add_date() {
+fn negative_years_subtract_calendar_years() {
     assert_eq!(add_years(1_735_689_600, -5), 1_577_836_800); // 2020-01-01
 }

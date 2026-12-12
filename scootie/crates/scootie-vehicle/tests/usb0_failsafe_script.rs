@@ -82,8 +82,8 @@ fn execlineb() -> Option<PathBuf> {
 }
 
 /// The tests execute the real execline script, so a missing interpreter is a
-/// missing host prerequisite, not a product failure: skip loudly (same policy
-/// as the Go e2e test in `scootie-bus`) instead of panicking. Nothing is stubbed.
+/// missing host prerequisite, not a product failure: skip loudly instead of
+/// panicking. Nothing is stubbed.
 fn require_execlineb(test: &str) -> Option<PathBuf> {
     match execlineb() {
         Some(p) => Some(p),

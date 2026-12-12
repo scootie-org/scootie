@@ -566,6 +566,7 @@ enum CallErr {
     Dbus(dbus::Error),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_cancellable<R: ReadAll, A: AppendAll>(
     channel: &Channel,
     dest: &str,

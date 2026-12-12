@@ -48,21 +48,6 @@ use std::time::{Duration, Instant};
 /// context.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Async-signal-safe: one relaxed atomic store, nothing else.
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGTERM/SIGINT handlers; `false` if the kernel refused.
-fn install_signal_handlers() -> bool {
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe.
-    unsafe {
-        let handler = on_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
-}
-
 /// Read the YAML config file. An explicitly requested file must exist and be
 /// readable; the default path is allowed to be absent on a dev host, where the
 /// bridge then reports "no cloud" until configured.
@@ -178,7 +163,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     let topics = topics::TopicReader::start(std::path::PathBuf::from(&socket));
     log::info!("service running");
-    if !install_signal_handlers() {
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
 
@@ -195,9 +180,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
         let dropped = topics.take_dropped();
         if dropped > 0 {
-            log::warn!(
-                "dropped {dropped} broker events (bounded queue/payload limit)"
-            );
+            log::warn!("dropped {dropped} broker events (bounded queue/payload limit)");
         }
         service.pump(&mut bus, &mut link);
         std::thread::sleep(Duration::from_millis(250));

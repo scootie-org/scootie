@@ -1,5 +1,4 @@
-//! GPIO output lines, ported from `internal/hardware/io.go`
-//! (`Initialize`, `requestLineWithRetry`, `WriteDigitalOutput`).
+//! GPIO output line driver.
 //!
 //! The board kernel is 5.4, so this speaks the **v1** character-device uAPI:
 //! `GPIO_GET_LINEHANDLE_IOCTL` to request one line as an output with an initial
@@ -13,7 +12,7 @@ use std::os::unix::io::AsRawFd;
 
 use crate::device::HwError;
 
-/// `DoMappings` (`internal/hardware/constants.go`).
+/// Digital output channel to `(gpiochip, line)` mappings.
 pub const OUTPUT_MAPPINGS: [(&str, u32, u32); 7] = [
     ("seatbox_lock", 2, 10),
     ("horn", 2, 9),
@@ -51,7 +50,7 @@ struct GpioHandleData {
     values: [u8; 64],
 }
 
-/// Find a channel's `(chip, line)` in `DoMappings`.
+/// Find a channel's `(chip, line)` in [`OUTPUT_MAPPINGS`].
 pub fn mapping(channel: &str) -> Option<(u32, u32)> {
     OUTPUT_MAPPINGS
         .iter()
@@ -125,8 +124,23 @@ impl GpioOutputs {
             return Err(HwError::UnknownChannel);
         };
         // Retain steady rail intent for recovery, but never replay an old pulse.
-        self.desired.insert(name, if matches!(name, "seatbox_lock" | "horn" | "handlebar_lock_close" | "handlebar_lock_open") { false } else { value });
-        let GpioOutputs { writer, requested, failed, .. } = self;
+        self.desired.insert(
+            name,
+            if matches!(
+                name,
+                "seatbox_lock" | "horn" | "handlebar_lock_close" | "handlebar_lock_open"
+            ) {
+                false
+            } else {
+                value
+            },
+        );
+        let GpioOutputs {
+            writer,
+            requested,
+            failed,
+            ..
+        } = self;
         let Some(writer) = writer.as_mut() else {
             return Err(HwError::LineFailed);
         };
@@ -141,7 +155,9 @@ impl GpioOutputs {
             // Never sleep in the hardware owner. A busy/missing line is retried
             // by the bounded recovery tick while healthy handles stay open.
             if let Err(e) = writer.request(name, chip, line, initial) {
-                if failed.insert(name) { log::warn!("failed to request GPIO {name} (chip {chip}, line {line}): {e:?}"); }
+                if failed.insert(name) {
+                    log::warn!("failed to request GPIO {name} (chip {chip}, line {line}): {e:?}");
+                }
                 return Err(e);
             }
             requested.insert(name);
@@ -149,20 +165,40 @@ impl GpioOutputs {
         }
 
         match writer.set(name, u8::from(value)) {
-            Ok(()) => { if failed.remove(name) { log::info!("GPIO {name} recovered"); } Ok(()) }
-            Err(e) => { if failed.insert(name) { log::warn!("GPIO {name} write failed: {e:?}"); } requested.remove(name); writer.release(name); Err(e) }
+            Ok(()) => {
+                if failed.remove(name) {
+                    log::info!("GPIO {name} recovered");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if failed.insert(name) {
+                    log::warn!("GPIO {name} write failed: {e:?}");
+                }
+                requested.remove(name);
+                writer.release(name);
+                Err(e)
+            }
         }
     }
 
     /// Retry only failed outputs, preserving every healthy handle and rail.
     pub fn recover(&mut self) {
-        let retry: Vec<_> = self.failed.iter().filter_map(|name| self.desired.get(name).map(|value| (*name, *value))).collect();
-        for (name, value) in retry { let _ = self.write(name, value); }
+        let retry: Vec<_> = self
+            .failed
+            .iter()
+            .filter_map(|name| self.desired.get(name).map(|value| (*name, *value)))
+            .collect();
+        for (name, value) in retry {
+            let _ = self.write(name, value);
+        }
     }
 
     pub fn healthy(&self) -> bool {
-        self.failed.is_empty() && ["engine_brake", "engine_power", "dashboard_power"]
-            .iter().all(|name| self.requested.contains(name))
+        self.failed.is_empty()
+            && ["engine_brake", "engine_power", "dashboard_power"]
+                .iter()
+                .all(|name| self.requested.contains(name))
     }
 
     /// Whether the line has been requested (written at least once).
@@ -254,7 +290,9 @@ impl LinuxLineWriter {
 }
 
 impl LineWriter for LinuxLineWriter {
-    fn release(&mut self, channel: &str) { self.handles.remove(channel); }
+    fn release(&mut self, channel: &str) {
+        self.handles.remove(channel);
+    }
 
     fn chip_available(&self, chip: u32) -> bool {
         std::path::Path::new(&format!("/dev/gpiochip{chip}")).exists()

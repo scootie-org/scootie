@@ -43,7 +43,11 @@ impl TestBus {
             let _ = broker::serve(serving, listener);
         });
         let client = Client::connect(&dir.join("bus.sock")).unwrap();
-        TestBus { dir, broker, client }
+        TestBus {
+            dir,
+            broker,
+            client,
+        }
     }
 
     /// The active members of the `ble` fault set (`ble:fault`).
@@ -140,13 +144,7 @@ fn negotiate(link: &mut KeepaliveLink, lm: &mut LinkManager, now: u64) {
         link,
     );
     assert_eq!(link.reopens.last(), Some(&LINK_BAUD_FAST));
-    let nonce = link
-        .pings()
-        .pop()
-        .expect("PING verify")
-        .2
-        .as_u64()
-        .unwrap() as u32;
+    let nonce = link.pings().pop().expect("PING verify").2.as_u64().unwrap() as u32;
     lm.on_link_message(
         now + 30,
         T_LINK + S_LINK_PING,
@@ -188,8 +186,8 @@ fn failed_keepalive_write_counts_misses_and_falls_back_at_the_limit() {
     );
 }
 
-/// The write error must reach the service and raise `ble`/1; recording no miss
-/// also meant no fallback, so both assertions fail on the old code.
+/// A keepalive write error must reach the service, raise `ble`/1, and count as
+/// a miss toward baud fallback.
 #[test]
 fn failed_keepalive_write_raises_the_serial_fault() {
     let mut bus = TestBus::new("write-fault");
@@ -214,23 +212,14 @@ fn failed_keepalive_write_raises_the_serial_fault() {
             &mut link,
         );
     }
-    let nonce = link
-        .pings()
-        .pop()
-        .expect("PING verify")
-        .2
-        .as_u64()
-        .unwrap() as u32;
+    let nonce = link.pings().pop().expect("PING verify").2.as_u64().unwrap() as u32;
     service.link_manager_mut().on_link_message(
         30,
         T_LINK + S_LINK_PING,
         &Value::U64(nonce as u64),
         &mut link,
     );
-    assert_eq!(
-        service.link_manager_mut().current_baud(),
-        LINK_BAUD_FAST
-    );
+    assert_eq!(service.link_manager_mut().current_baud(), LINK_BAUD_FAST);
 
     link.writes_fail = true;
     let t = 30 + KEEPALIVE_PERIOD_MS;

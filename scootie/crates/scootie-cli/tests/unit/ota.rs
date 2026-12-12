@@ -30,7 +30,10 @@ fn source_suffixes_split_into_path_and_digest() {
     );
     assert_eq!(
         split_digest("https://h/x.swu:sha256:def"),
-        ("https://h/x.swu".to_string(), Some("sha256:def".to_string()))
+        (
+            "https://h/x.swu".to_string(),
+            Some("sha256:def".to_string())
+        )
     );
     assert_eq!(
         split_digest("https://h/x.swu"),
@@ -84,14 +87,7 @@ fn an_explicit_swu_rides_on_the_second_line() {
     let dir = scratch();
     let zck = file(&dir, "scootie-dbc-v6.img.zck");
     let swu = file(&dir, "scootie-dbc-v6.swu");
-    let request = parse(&argv(&[
-        &zck,
-        "--component",
-        "dbc",
-        "--swu",
-        &swu,
-    ]))
-    .expect("accepted");
+    let request = parse(&argv(&[&zck, "--component", "dbc", "--swu", &swu])).expect("accepted");
     assert_eq!(request.queue, "scooter:update:dbc");
     assert_eq!(request.command, format!("ota-install:{zck}\n{swu}"));
 }

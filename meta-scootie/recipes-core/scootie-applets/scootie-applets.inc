@@ -130,10 +130,6 @@ addtask validate_applets after do_configure before do_compile
 # device must not carry the software renderer at all. Drop the
 # `--no-default-features` and a board that selects `ui` silently becomes
 # software-only again, which is exactly the regression this line prevents.
-# [build-host-unverified] The feature/backend combination is the linuxkms
-# bring-up spike's outcome (07-dashboard-ui-slint.md §4): confirm it compiles for
-# armhf before the first DBC image, and pick femtovg-vs-software for the GC880's
-# GLES2 there.
 #
 # The features are named bare under `-p scootie` (the only package selected):
 # the `package/feature` spelling is resolved against whatever packages cargo has

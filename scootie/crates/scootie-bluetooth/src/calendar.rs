@@ -1,16 +1,16 @@
-//! UTC calendar arithmetic, matching Go's `time` package.
+//! UTC calendar arithmetic.
 
-/// Go `Time.AddDate(years, 0, 0)` for a UTC epoch.
+/// Add `years` calendar years to a UTC epoch timestamp.
 ///
-/// Calendar years, not `365 * years` days, and the result is normalized like
-/// `time.Date`: 2024-02-29 plus five years is 2029-03-01, because 2029 has no
-/// Feb 29. The time of day is preserved.
+/// Uses calendar years rather than `365 * years` days, and normalizes
+/// out-of-range dates forward: 2024-02-29 plus five years is 2029-03-01,
+/// because 2029 has no Feb 29. The time of day is preserved.
 pub(crate) fn add_years(epoch: i64, years: i64) -> i64 {
     let day = epoch.div_euclid(86_400);
     let secs = epoch.rem_euclid(86_400);
     let (year, month, dom) = civil_from_days(day);
-    // A month's first day plus `dom - 1` lets an out-of-range day roll into the
-    // next month exactly as `time.Date` does.
+    // A month's first day plus `dom - 1` rolls an out-of-range day forward into
+    // the next month.
     (days_from_civil(year + years, month, 1) + dom - 1) * 86_400 + secs
 }
 

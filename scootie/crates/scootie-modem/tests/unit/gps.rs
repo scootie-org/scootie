@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
-use scootie_bus::client::Notification;
+use scootie_bus::client::{Client, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
 
 use gpsd::{GpsdSession, Report, Satellite, Sky, Tpv};
@@ -829,7 +829,9 @@ fn broker_binary() -> PathBuf {
             return p;
         }
     }
-    panic!("scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker");
+    panic!(
+        "scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker"
+    );
 }
 
 struct Broker {
@@ -1026,7 +1028,10 @@ fn events_that_do_not_set_the_clock_write_no_clock_hash() {
     );
     g.tick(NOW, &mut gpsd, &mut at, &mut clock, &mut restarter);
     g.publish(&mut bus);
-    assert!(bus.state_get(StateKey::Clock).unwrap().get("source").is_none());
+    assert!(!bus
+        .state_get(StateKey::Clock)
+        .unwrap()
+        .contains_key("source"));
 
     // A fix whose settime fails is not a GPS-confirmed clock set.
     let broker = start_broker("clock-failed");
@@ -1043,7 +1048,10 @@ fn events_that_do_not_set_the_clock_write_no_clock_hash() {
     let mut g = connected(&mut gpsd, &mut at, &mut clock, &mut restarter);
     assert!(!g.is_active());
     g.publish(&mut bus);
-    assert!(bus.state_get(StateKey::Clock).unwrap().get("source").is_none());
+    assert!(!bus
+        .state_get(StateKey::Clock)
+        .unwrap()
+        .contains_key("source"));
 }
 
 #[test]

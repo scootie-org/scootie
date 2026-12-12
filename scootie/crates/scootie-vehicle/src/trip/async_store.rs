@@ -3,8 +3,10 @@
 //! abrupt power loss; ride end and reset commands request an immediate save.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
 
 use super::counter::{BusStore, CounterState, Store};
 
@@ -35,20 +37,30 @@ impl AsyncStore {
     fn with_store(store: Box<dyn Store + Send>) -> Self {
         let shared = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let worker = Arc::clone(&shared);
-        std::thread::Builder::new().name("trip-store".into()).spawn(move || run(store, worker))
+        std::thread::Builder::new()
+            .name("trip-store".into())
+            .spawn(move || run(store, worker))
             .expect("create trip persistence worker");
-        Self { shared, last_active: false, last_generation: -1, last_commands: 0 }
+        Self {
+            shared,
+            last_active: false,
+            last_generation: -1,
+            last_commands: 0,
+        }
     }
 
     pub fn loaded(&self) -> bool {
-        self.shared.0.lock().unwrap().initial.is_some()
+        self.shared.0.lock().initial.is_some()
     }
-
 }
 
 impl Store for AsyncStore {
     fn load(&mut self) -> Result<Option<CounterState>, String> {
-        self.shared.0.lock().unwrap().initial.take()
+        self.shared
+            .0
+            .lock()
+            .initial
+            .take()
             .ok_or_else(|| "trip checkpoint still loading".into())
     }
 
@@ -60,7 +72,7 @@ impl Store for AsyncStore {
         self.last_generation = state.generation;
         self.last_commands = state.commands.len();
         let (lock, wake) = &*self.shared;
-        let mut pending = lock.lock().unwrap();
+        let mut pending = lock.lock();
         pending.state = Some(state.clone()); // One replaceable slot, never an unbounded queue.
         pending.urgent |= urgent;
         wake.notify_one();
@@ -68,19 +80,21 @@ impl Store for AsyncStore {
     }
 
     fn command_durable(&self, id: &str) -> bool {
-        self.shared.0.lock().unwrap().persisted_commands.contains(id)
+        self.shared.0.lock().persisted_commands.contains(id)
     }
 
     fn flush(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (lock, wake) = &*self.shared;
-        let mut pending = lock.lock().unwrap();
+        let mut pending = lock.lock();
         pending.urgent = true;
         wake.notify_one();
         while pending.state.is_some() || pending.writing {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { return false; }
-            pending = wake.wait_timeout(pending, remaining).unwrap().0;
+            if remaining.is_zero() {
+                return false;
+            }
+            wake.wait_for(&mut pending, remaining);
         }
         true
     }
@@ -88,7 +102,7 @@ impl Store for AsyncStore {
 
 impl Drop for AsyncStore {
     fn drop(&mut self) {
-        let mut pending = self.shared.0.lock().unwrap();
+        let mut pending = self.shared.0.lock();
         pending.stop = true;
         pending.urgent = true;
         self.shared.1.notify_one();
@@ -102,40 +116,56 @@ fn run(mut store: Box<dyn Store + Send>, shared: Shared) {
     // an empty counter overwrite a durable one. Retry hydration before writes.
     let mut reported = false;
     loop {
-        if lock.lock().unwrap().stop { return; }
+        if lock.lock().stop {
+            return;
+        }
         match store.load() {
             Ok(initial) => {
-                let mut pending = lock.lock().unwrap();
-                pending.persisted_commands = initial.as_ref()
-                    .map(|s| s.commands.keys().cloned().collect()).unwrap_or_default();
+                let mut pending = lock.lock();
+                pending.persisted_commands = initial
+                    .as_ref()
+                    .map(|s| s.commands.keys().cloned().collect())
+                    .unwrap_or_default();
                 pending.initial = Some(initial);
                 wake.notify_all();
                 break;
             }
             Err(e) => {
-                if !reported { log::warn!("trip checkpoint load failed; retrying: {e}"); reported = true; }
-                let pending = lock.lock().unwrap();
-                if pending.stop { return; }
-                let _ = wake.wait_timeout(pending, Duration::from_secs(1)).unwrap();
+                if !reported {
+                    log::warn!("trip checkpoint load failed; retrying: {e}");
+                    reported = true;
+                }
+                let mut pending = lock.lock();
+                if pending.stop {
+                    return;
+                }
+                wake.wait_for(&mut pending, Duration::from_secs(1));
             }
         }
     }
     let mut next = Instant::now();
     loop {
-        let mut pending = lock.lock().unwrap();
-        while !pending.stop && (pending.state.is_none() || (!pending.urgent && Instant::now() < next)) {
-            if pending.state.is_none() { pending = wake.wait(pending).unwrap(); }
-            else { pending = wake.wait_timeout(pending, next.saturating_duration_since(Instant::now())).unwrap().0; }
+        let mut pending = lock.lock();
+        while !pending.stop
+            && (pending.state.is_none() || (!pending.urgent && Instant::now() < next))
+        {
+            if pending.state.is_none() {
+                wake.wait(&mut pending);
+            } else {
+                wake.wait_for(&mut pending, next.saturating_duration_since(Instant::now()));
+            }
         }
         let Some(state) = pending.state.take() else {
-            if pending.stop { return; }
+            if pending.stop {
+                return;
+            }
             continue;
         };
         pending.writing = true;
         pending.urgent = false;
         drop(pending);
         let result = store.save(&state);
-        let mut pending = lock.lock().unwrap();
+        let mut pending = lock.lock();
         pending.writing = false;
         match result {
             Ok(()) => {
@@ -144,12 +174,16 @@ fn run(mut store: Box<dyn Store + Send>, shared: Shared) {
             }
             Err(e) => {
                 log::error!("trip checkpoint failed: {e}");
-                if pending.state.is_none() { pending.state = Some(state); }
+                if pending.state.is_none() {
+                    pending.state = Some(state);
+                }
                 next = Instant::now() + Duration::from_secs(1);
             }
         }
         wake.notify_all();
-        if pending.stop { return; }
+        if pending.stop {
+            return;
+        }
     }
 }
 

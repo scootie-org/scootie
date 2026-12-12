@@ -3,8 +3,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-
-
 /// One lux→brightness mapping on the interpolation curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {

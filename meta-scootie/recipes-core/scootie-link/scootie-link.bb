@@ -1,8 +1,8 @@
-SUMMARY = "scootie-link — the board-to-board link and its boot steps (LNK-01…LNK-07)"
-DESCRIPTION = "Replaces the two board netconfig scripts and the networkd \
-*.network files, the PPP link unit, the link route monitor, the version one-shot \
-and the HTTP file server's transfer job. One binary, several entry points, so the \
-fold of version-service does not come back as its own binary, unit and recipe."
+SUMMARY = "scootie-link — the board-to-board link and its boot steps"
+DESCRIPTION = "Configures board networking, firewall rules, and WireGuard \
+profiles; manages the PPP backup link and route failover; publishes firmware \
+version metadata; and handles board-to-board SSH file transfers from a single \
+applet with multiple entry points."
 HOMEPAGE = ""
 LICENSE = "CC-BY-NC-SA-4.0"
 LIC_FILES_CHKSUM = "file://${SCOOTIE_LAYERDIR}/files/common-licenses/CC-BY-NC-SA-4.0;md5=8d649ac9d684ced179cbad40ff105852"

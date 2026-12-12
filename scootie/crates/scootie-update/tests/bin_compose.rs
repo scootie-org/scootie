@@ -13,7 +13,10 @@ fn bin_composes_the_http_transport_before_connecting() {
         .arg(&socket)
         .output()
         .expect("run scootie-update");
-    assert!(!output.status.success(), "a missing broker socket must exit non-zero");
+    assert!(
+        !output.status.success(),
+        "a missing broker socket must exit non-zero"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("connect"), "unexpected stderr: {stderr}");
 }

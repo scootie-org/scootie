@@ -38,5 +38,6 @@ impl Bus for scootie_bus::client::Client {
             )],
         )
         .map(|_| ())
+        .map_err(Into::into)
     }
 }

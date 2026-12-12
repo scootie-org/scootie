@@ -55,8 +55,8 @@ impl TopicReader {
                                 }
                             }
                             Ok(_) => {}
-                            Err(e) if e == "broker idle" => {}
-                            Err(e) => return Err(e),
+                            Err(scootie_bus::BusError::Idle) => {}
+                            Err(e) => return Err(e.to_string()),
                         }
                     }
                     Ok(())

@@ -96,7 +96,10 @@ impl SocketCanDevice {
             return Err(io::Error::last_os_error());
         }
         // Every failure below drops `dev`, closing the socket.
-        let dev = SocketCanDevice { fd, ifname: ifname.to_string() };
+        let dev = SocketCanDevice {
+            fd,
+            ifname: ifname.to_string(),
+        };
 
         let zero: libc::c_int = 0;
         for option in [CAN_RAW_LOOPBACK, CAN_RAW_RECV_OWN_MSGS] {
@@ -230,7 +233,7 @@ impl CanDevice for SocketCanDevice {
         match self.read_frame() {
             Ok(frame) => frame,
             Err(e) => {
-                // No lifecycle owner here (L5's reconnect wrapper reads
+                // No lifecycle owner here (the reconnect wrapper reads
                 // `read_frame` directly); a bare device only reports.
                 log::debug!("CAN receive on {}: {e}", self.ifname);
                 None

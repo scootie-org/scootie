@@ -1,9 +1,9 @@
-//! SET-01…07 — broker settings behaviour.
+//! Broker settings scenarios — seeding, persistence, validation, and overlays.
 //!
 //! The settings owner is the broker's settings capability, not a separate
 //! process, so these scenarios run against the real `scootie-broker` binary and
-//! need no service or hardware (`HW = N`). `SET-05` is exercised by the link
-//! scenarios (`scenarios/lnk.rs`).
+//! need no service or hardware (`HW = N`). WireGuard sync is exercised by the
+//! link scenarios (`scenarios/lnk.rs`).
 
 use crate::check;
 use crate::scenario::{Ctx, Fail, Hw, Layer, Scenario};
@@ -22,19 +22,24 @@ fn empty_section() -> String {
     "[scooter]\n".to_string()
 }
 
-/// SET-01 — boot with `/data/settings.toml` present: the settings state is
-/// seeded from TOML plus defaults, and a consumer can never observe an unseeded
-/// state (the settings state-ready barrier: the broker binds its socket only after
-/// seeding, so a successful connect *is* the seeded state).
-fn set_01(ctx: &mut Ctx) -> Result<(), Fail> {
+/// Boot with `/data/settings.toml` present: the settings state is seeded from
+/// TOML plus defaults, and a consumer can never observe an unseeded state (the
+/// broker binds its socket only after seeding).
+fn settings_seed_barrier(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("connect (socket is bound only after the settings capability is seeded)");
     let (ready, seeded) = ctx
         .client
         .status()
         .map_err(|e| Fail::new(format!("status: {e}")))?;
-    check!(ready, "broker reports settings not ready after a successful connect");
+    check!(
+        ready,
+        "broker reports settings not ready after a successful connect"
+    );
     // Revision 10: 70 schema keys, 58 of them with defaults.
-    check!(seeded == 58, "expected the schema defaults to be seeded, got {seeded}");
+    check!(
+        seeded == 58,
+        "expected the schema defaults to be seeded, got {seeded}"
+    );
 
     ctx.step("read the TOML override and an untouched default");
     let override_val = ctx.setting("scooter.auto-standby-seconds")?;
@@ -53,13 +58,15 @@ fn set_01(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SET-02 — a settings write (`HSET`+`PUBLISH` → `State.push`) is persisted to
-/// TOML with sections/keys split correctly, and notifies subscribers; a write
-/// that changes nothing persists nothing.
-fn set_02(ctx: &mut Ctx) -> Result<(), Fail> {
+/// A settings write (`State.push`) is persisted to TOML with sections/keys
+/// split correctly, and notifies subscribers; a no-op write persists nothing.
+fn settings_write_sync(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("subscribe to the field, then write it");
     ctx.client
-        .state_subscribe(scootie_bus::state_keys_capnp::StateKey::Settings, "scooter.auto-standby-seconds")
+        .state_subscribe(
+            scootie_bus::state_keys_capnp::StateKey::Settings,
+            "scooter.auto-standby-seconds",
+        )
         .map_err(|e| Fail::new(format!("state_subscribe: {e}")))?;
     let changed = ctx.write_setting("scooter.auto-standby-seconds", "450")?;
     check!(
@@ -87,7 +94,11 @@ fn set_02(ctx: &mut Ctx) -> Result<(), Fail> {
                 "subscriber did not receive the new value: {changed:?}"
             );
         }
-        other => return Err(Fail::new(format!("expected a settings state delta, got {other:?}"))),
+        other => {
+            return Err(Fail::new(format!(
+                "expected a settings state delta, got {other:?}"
+            )))
+        }
     }
 
     ctx.step("the change is persisted to /data/settings.toml, section split intact");
@@ -113,13 +124,15 @@ fn set_02(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SET-03 — an unknown key, a malformed value, an out-of-enum value or a
-/// read-only key is rejected at the boundary: never written to state, never
-/// persisted (schema validation at the broker).
-fn set_03(ctx: &mut Ctx) -> Result<(), Fail> {
+/// Unknown, malformed, out-of-enum, or read-only settings keys are rejected at
+/// the broker boundary: never written to state, never persisted.
+fn settings_reject_invalid(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("unknown key is rejected");
     let e = ctx.write_setting_err("scooter.not-a-real-key", "1")?;
-    check!(e.contains("unknown settings key"), "unexpected rejection: {e:?}");
+    check!(
+        e.contains("unknown settings key"),
+        "unexpected rejection: {e:?}"
+    );
 
     ctx.step("a value that does not parse as its kind is rejected");
     let e = ctx.write_setting_err("scooter.auto-standby-seconds", "not-a-number")?;
@@ -140,7 +153,11 @@ fn set_03(ctx: &mut Ctx) -> Result<(), Fail> {
         "a rejected key reached the settings state"
     );
     check!(
-        state.get("dashboard.theme").map(|v| v.to_string()).as_deref() != Some("nonsense"),
+        state
+            .get("dashboard.theme")
+            .map(|v| v.to_string())
+            .as_deref()
+            != Some("nonsense"),
         "a rejected enum value reached the settings state"
     );
     let toml = std::fs::read_to_string(&ctx.settings_file).unwrap_or_default();
@@ -151,10 +168,9 @@ fn set_03(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SET-04 — `cellular.apn` is a settings key and publishes; there is no
-/// `wwan.nmconnection` key (NetworkManager is removed). Applying the APN is
-/// `modem-service`'s step (MDM-03), owned by that unit.
-fn set_04(ctx: &mut Ctx) -> Result<(), Fail> {
+/// `cellular.apn` is a settings key and publishes; there is no
+/// `wwan.nmconnection` key (NetworkManager is removed).
+fn settings_cellular_apn(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("write cellular.apn");
     let changed = ctx.write_setting("cellular.apn", "internet.unu")?;
     check!(
@@ -177,11 +193,9 @@ fn set_04(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SET-06 — an empty `[scooter]` section is treated as a factory reset: the
-/// state is seeded from schema defaults only, with no persisted override.
-/// (An absent or wholly empty file takes the same `load_overrides` early return
-/// — proven by the bus unit's own test.)
-fn set_06(ctx: &mut Ctx) -> Result<(), Fail> {
+/// An empty `[scooter]` section is treated as a factory reset: state is seeded
+/// from schema defaults only, with no persisted override.
+fn settings_factory_reset(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("read a key that has a schema default and no TOML value");
     let v = ctx.setting("scooter.auto-standby-seconds")?;
     check!(
@@ -197,10 +211,10 @@ fn set_06(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SET-07 — service mode is a broker RPC (`settings:overlay`): apply snapshots
-/// and forces the seven service-mode keys, clear restores them, and the
-/// read-only status key stays unwritable from outside.
-fn set_07(ctx: &mut Ctx) -> Result<(), Fail> {
+/// Service mode is a broker RPC (`settings:overlay`): apply snapshots and
+/// forces the seven service-mode keys, clear restores them, and the read-only
+/// status key stays unwritable from outside.
+fn settings_service_overlay(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("service-mode:on applies the seven-key overlay through the broker RPC");
     let before = ctx.settings()?;
     let before_key = |key: &str| before.get(key).map(|v| v.to_string()).unwrap_or_default();
@@ -213,7 +227,9 @@ fn set_07(ctx: &mut Ctx) -> Result<(), Fail> {
         .map_err(|e| Fail::new(format!("overlay apply: {e}")))?;
     let applied = ctx.settings()?;
     check!(
-        applied.get(scootie_bus::settings::OVERLAY_STATUS).map(|v| v.to_string())
+        applied
+            .get(scootie_bus::settings::OVERLAY_STATUS)
+            .map(|v| v.to_string())
             == Some("true".into()),
         "apply must set dashboard.service-mode-active=true"
     );
@@ -227,7 +243,10 @@ fn set_07(ctx: &mut Ctx) -> Result<(), Fail> {
 
     ctx.step("the status key remains read-only to external writers");
     let err = ctx.write_setting_err("dashboard.service-mode-active", "false")?;
-    check!(err.contains("read-only"), "status key rejection was {err:?}");
+    check!(
+        err.contains("read-only"),
+        "status key rejection was {err:?}"
+    );
 
     ctx.step("an external edit to an overlaid key updates the base, not the effective value");
     ctx.write_setting("alarm.enabled", "true")?;
@@ -246,7 +265,9 @@ fn set_07(ctx: &mut Ctx) -> Result<(), Fail> {
         .map_err(|e| Fail::new(format!("overlay clear: {e}")))?;
     let restored = ctx.settings()?;
     check!(
-        restored.get(scootie_bus::settings::OVERLAY_STATUS).map(|v| v.to_string())
+        restored
+            .get(scootie_bus::settings::OVERLAY_STATUS)
+            .map(|v| v.to_string())
             == Some("false".into()),
         "clear must set dashboard.service-mode-active=false"
     );
@@ -268,8 +289,12 @@ fn set_07(ctx: &mut Ctx) -> Result<(), Fail> {
     let err = ctx
         .client
         .rpc_call(scootie_bus::settings::OVERLAY_METHOD, b"explode", 1_000)
-        .expect_err("invalid overlay command accepted");
-    check!(err.contains("unknown service overlay command"), "unexpected rejection: {err:?}");
+        .expect_err("invalid overlay command accepted")
+        .to_string();
+    check!(
+        err.contains("unknown service overlay command"),
+        "unexpected rejection: {err:?}"
+    );
     Ok(())
 }
 
@@ -279,57 +304,57 @@ fn no_toml() -> String {
 
 pub static SCENARIOS: &[Scenario] = &[
     Scenario {
-        id: "SET-01",
+        id: "settings-seed-barrier",
         title: "settings seeded from /data/settings.toml before any consumer connects",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: scooter_override,
-        run: set_01,
+        run: settings_seed_barrier,
     },
     Scenario {
-        id: "SET-02",
+        id: "settings-write-sync",
         title: "settings write syncs to TOML (sections/keys) and notifies; no-op writes persist nothing",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: no_toml,
-        run: set_02,
+        run: settings_write_sync,
     },
     Scenario {
-        id: "SET-03",
+        id: "settings-reject-invalid",
         title: "unknown/malformed/enum/read-only settings keys are rejected at the boundary",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: no_toml,
-        run: set_03,
+        run: settings_reject_invalid,
     },
     Scenario {
-        id: "SET-04",
+        id: "settings-cellular-apn",
         title: "cellular.apn is a settings key and publishes; no wwan.nmconnection exists",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: no_toml,
-        run: set_04,
+        run: settings_cellular_apn,
     },
     Scenario {
-        id: "SET-06",
+        id: "settings-factory-reset",
         title: "empty [scooter] section is a factory reset: defaults only, nothing persisted",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: empty_section,
-        run: set_06,
+        run: settings_factory_reset,
     },
     Scenario {
-        id: "SET-07",
+        id: "settings-service-overlay",
         title: "service-mode overlay RPC: apply forces seven keys, clear restores, status is read-only",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: no_toml,
-        run: set_07,
+        run: settings_service_overlay,
     },
 ];

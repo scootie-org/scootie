@@ -13,12 +13,13 @@ exits non-zero if anything is red. In order it:
 
 1. checks `cargo`/`rustc` are on `PATH`;
 2. `cargo build --workspace`;
-3. `cargo test --workspace --no-fail-fast`, summing the `test result:` lines of
-   every test binary (lib, bins, integration tests, doctests) — no-fail-fast so
-   one red target cannot hide the rest;
+3. `cargo test --workspace --no-fail-fast -- --skip corpus_scenarios_all_pass`,
+   summing the `test result:` lines of every test binary (lib, bins, integration
+   tests, doctests) — no-fail-fast so one red target cannot hide the rest, while
+   avoiding running the harness corpus twice;
 4. `cargo build -p scootie-harness`;
-5. runs the acceptance scenarios:
-   `scootie/target/debug/scootie-harness --oracle-free --record target/verify/corpus.jsonl`.
+5. runs the integration scenarios:
+   `scootie/target/debug/scootie-harness --record target/verify/corpus.jsonl`.
 
 The summary looks like:
 
@@ -37,7 +38,7 @@ under `target/verify/` (`build-workspace.log`, `test-workspace.log`,
 `build-harness.log`, `corpus.log`, `corpus.jsonl`).
 
 What it proves: the workspace compiles, every host unit/integration test
-passes, and every scenario passes oracle-free against the real `scootie-broker`.
+passes, and every integration scenario passes against the real `scootie-broker`.
 What it does **not** prove: Yocto/image builds, on-hardware behaviour, or
 bench-only hardware tests. Those are covered by board/build-host scripts below.
 
@@ -298,7 +299,7 @@ console for the DFU imports/scootie-cli (non-fatal).
 ## `bench-check.sh` — the hardware bench gate
 
 ```sh
-tools/bench-check.sh --board mdb --ip 192.168.7.1 [--user root] [--timeout 5]   # 18 checklist rows
+tools/bench-check.sh --board mdb --ip 192.168.7.1 [--user root] [--timeout 5]   # 17 checklist rows
 tools/bench-check.sh --self-test
 ```
 

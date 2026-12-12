@@ -4,11 +4,8 @@
 //! [`crate::backend::socketcan`] (raw `AF_CAN` socket, link sampling from
 //! [`crate::backend::netlink`]) and the harness' scripted fake. The service is
 //! never mocked — only the controller bus is.
-//!
-//! Ported from `ecu-service/bosch.go` (frame IDs, calibration factors) and
-//! `canlink.go` (state names, counter summary, edge-triggered log lines).
 
-/// Receive frame IDs (`bosch.go:15-27`).
+/// Receive frame IDs.
 pub const ID_STATUS1: u32 = 0x7E0;
 pub const ID_STATUS2: u32 = 0x7E1;
 pub const ID_STATUS3: u32 = 0x7E2;
@@ -29,24 +26,24 @@ pub const TX_GEAR_CONTROL: u32 = 0x4E1;
 pub const TX_EBS_SET: u32 = 0x4E2;
 pub const TX_STATUS_REQUEST: u32 = 0x4EF;
 
-/// Calibration factors (empirically derived, `bosch.go:35-41`).
+/// Empirically derived calibration factors.
 pub const CALIBRATION_FACTOR: f64 = 1.03;
 pub const SPEED_TOLERANCE_FACTOR: f64 = 1.155556;
 pub const ODOMETER_CALIBRATION: f64 = 1.07;
 
-/// Moving-average window for the reported speed (`bosch.go:44`).
+/// Moving-average window for the reported speed.
 pub const SPEED_WINDOW: usize = 3;
 
-/// Prevents energy integration across gaps, e.g. ECU off (`bosch.go:50-51`).
+/// Prevents energy integration across gaps, e.g. when the ECU is off.
 pub const MAX_POWER_DELTA_SECONDS: f64 = 2.0;
 
-/// EBS regen defaults and safe voltage range (`bosch.go:53-58`).
+/// EBS regen defaults and safe voltage range.
 pub const DEFAULT_KERS_VOLTAGE_MV: u16 = 56_000;
 pub const DEFAULT_KERS_CURRENT_MA: u16 = 10_000;
 pub const MIN_KERS_VOLTAGE_MV: u16 = 42_000;
 pub const MAX_KERS_VOLTAGE_MV: u16 = 58_000;
 
-/// One CAN frame, at most 8 data bytes (`can.Frame`).
+/// One CAN frame, at most 8 data bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
     pub id: u32,
@@ -61,7 +58,11 @@ impl Frame {
         let mut data = [0u8; 8];
         let n = bytes.len().min(8);
         data[..n].copy_from_slice(&bytes[..n]);
-        Frame { id, len: n as u8, data }
+        Frame {
+            id,
+            len: n as u8,
+            data,
+        }
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -107,7 +108,7 @@ impl LinkState {
 }
 
 /// `struct can_device_stats`: the six cumulative controller counters reported
-/// as `IFLA_INFO_XSTATS` (`canlink.go` `canDeviceStats`).
+/// as `IFLA_INFO_XSTATS`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceStats {
     pub bus_error: u32,
@@ -119,7 +120,7 @@ pub struct DeviceStats {
 }
 
 /// `struct can_berr_counter`: the controller's TX/RX error counters at sample
-/// time (`canlink.go` `canBerrCounter`).
+/// time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BerrCounter {
     pub tx: u16,
@@ -140,9 +141,8 @@ pub struct LinkCounters {
 }
 
 impl LinkCounters {
-    /// The counter summary the transition line carries, in the Go order
-    /// (`canlink.go:83-107`): xstats only when reported, stats64 always, berr
-    /// only when reported.
+    /// Format the counter summary carried by link transition lines: xstats only
+    /// when reported, stats64 always, and berr only when reported.
     pub fn to_text(self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(12);
         if let Some(s) = self.stats {
@@ -198,14 +198,13 @@ pub trait CanDevice {
     /// transport-failure latch.
     fn note_frame_accepted(&mut self) {}
 
-    /// Close the transport for a graceful stop (`main.go:70` SIGTERM →
-    /// `app.Run`'s deferred socket close). A restarted process opens its own;
-    /// a device with nothing to close keeps the no-op default.
+    /// Close the transport for a graceful stop (e.g. on SIGTERM). A restarted
+    /// process opens its own; a device with nothing to close keeps the no-op
+    /// default.
     fn shutdown(&mut self) {}
 }
 
-/// Log level of a link transition (`canlink.go` `observe`): BUS-OFF warns,
-/// every other edge is info.
+/// Log level of a link transition: BUS-OFF warns, every other edge is info.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LinkLevel {
     Warn,
@@ -213,7 +212,7 @@ pub enum LinkLevel {
 }
 
 /// One edge-triggered link log line. A latched state emits nothing, so the
-/// sequence is exactly the transitions (`canlink.go:325-347`).
+/// sequence contains only state transitions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkEvent {
     pub level: LinkLevel,
@@ -234,7 +233,7 @@ pub struct LinkWatcher {
     prev: LinkState,
     events: Vec<LinkEvent>,
     /// When the most recent successful sample was taken, for failure
-    /// attribution (`canlink.go:139-151`).
+    /// attribution.
     sampled_at: Option<u64>,
     interface: String,
 }
@@ -270,7 +269,7 @@ impl LinkWatcher {
         std::mem::take(&mut self.events)
     }
 
-    /// Sample once per elapsed tick up to `now` (`canlink.go` `Run` + `check`).
+    /// Sample once per elapsed tick up to `now`.
     /// A failed read is skipped and does not reset the baseline.
     pub fn poll(&mut self, dev: &mut dyn CanDevice, now: u64) {
         while self.next_tick_ms <= now {
@@ -282,8 +281,8 @@ impl LinkWatcher {
         }
     }
 
-    /// The transport cause of frame starvation, if the link is unusable
-    /// (`canlink.go:139-151`). Only a sample at most three ticks old counts: a
+    /// The transport cause of frame starvation, if the link is unusable.
+    /// Only a sample at most three ticks old counts: a
     /// failed monitor must not latch E20, and a stale BUS-OFF is not evidence
     /// about the current bus.
     pub fn failure(&self, now: u64) -> Option<String> {
@@ -292,9 +291,11 @@ impl LinkWatcher {
             return None;
         }
         match self.prev {
-            LinkState::BusOff | LinkState::Stopped | LinkState::Sleeping => {
-                Some(format!("CAN link {} is {}", self.interface, self.prev.name()))
-            }
+            LinkState::BusOff | LinkState::Stopped | LinkState::Sleeping => Some(format!(
+                "CAN link {} is {}",
+                self.interface,
+                self.prev.name()
+            )),
             _ => None,
         }
     }
@@ -306,15 +307,33 @@ impl LinkWatcher {
         if !self.have_prev {
             self.have_prev = true;
             self.prev = s.state;
-            let level = if s.state == LinkState::BusOff { LinkLevel::Warn } else { LinkLevel::Info };
-            self.push(LinkEvent { level, from: None, to: s.state, counters: s.counters });
+            let level = if s.state == LinkState::BusOff {
+                LinkLevel::Warn
+            } else {
+                LinkLevel::Info
+            };
+            self.push(LinkEvent {
+                level,
+                from: None,
+                to: s.state,
+                counters: s.counters,
+            });
             return;
         }
         if s.state != self.prev {
             let from = self.prev;
-            let level = if s.state == LinkState::BusOff { LinkLevel::Warn } else { LinkLevel::Info };
+            let level = if s.state == LinkState::BusOff {
+                LinkLevel::Warn
+            } else {
+                LinkLevel::Info
+            };
             self.prev = s.state;
-            self.push(LinkEvent { level, from: Some(from), to: s.state, counters: s.counters });
+            self.push(LinkEvent {
+                level,
+                from: Some(from),
+                to: s.state,
+                counters: s.counters,
+            });
         }
     }
 

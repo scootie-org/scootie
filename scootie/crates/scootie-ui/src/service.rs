@@ -13,11 +13,11 @@
 use std::sync::Arc;
 
 use scootie_bus::broker::Val;
-use scootie_bus::client::{Client, Inbound, Notification};
+use scootie_bus::client::{Inbound, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::address_search::{AddressAction, AddressSearch, AddressView};
-use crate::bus::Q_HOP_ON;
+use crate::bus::{UiBus, Q_HOP_ON};
 use crate::consts::{
     AUTO_LOCK_OVERLAY_WINDOW_SECS, DEFAULT_SHORTCUT_ITEMS, FAULT_BATTERY0, FAULT_BATTERY1,
     FAULT_ENGINE_ECU, GPS_FIX_STALE_MS, MOMENTARY_INPUTS, Q_KEYCARD, Q_UPDATE_DBC, Q_UPDATE_MDB,
@@ -93,7 +93,7 @@ impl Screen {
     }
 }
 
-/// A dock entry the service publishes (`NotificationService` condition/event).
+/// An attention-dock notification entry produced by the dashboard service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
@@ -140,6 +140,8 @@ pub struct Service {
     hopon: HopOn,
     inputs: Inputs,
     seen_ready: bool,
+    dash_ready: bool,
+    dash_menu_open: Option<bool>,
     seen_combo: Option<String>,
     /// `dashboard.theme`: `false` = light skin.
     theme_dark: bool,
@@ -216,6 +218,8 @@ impl Service {
             hopon: HopOn::new(),
             inputs: Inputs::default(),
             seen_ready: false,
+            dash_ready: false,
+            dash_menu_open: None,
             seen_combo: None,
             theme_dark: true,
             backlight_mode: "auto".into(),
@@ -256,7 +260,7 @@ impl Service {
     }
 
     pub fn address_view(&self) -> AddressView {
-        let gps = match (self.cluster.gps_lat, self.cluster.gps_lon) {
+        let gps = match (self.cluster.gps.lat, self.cluster.gps.lon) {
             (Some(lat), Some(lon)) if self.gps_recent_fix() => Some(LatLng::new(lat, lon)),
             _ => None,
         };
@@ -281,9 +285,8 @@ impl Service {
     }
 
     fn wall_time_s(&self) -> i64 {
-        self.wall_time_override_s.unwrap_or_else(|| unsafe {
-            libc::time(std::ptr::null_mut()) as i64
-        })
+        self.wall_time_override_s
+            .unwrap_or_else(|| unsafe { libc::time(std::ptr::null_mut()) as i64 })
     }
 
     pub fn cluster(&self) -> &Cluster {
@@ -291,7 +294,7 @@ impl Service {
     }
 
     /// Read the complete ECU snapshot on a telemetry notification.
-    pub fn refresh_engine(&mut self, bus: &mut Client) -> Result<(), String> {
+    pub fn refresh_engine(&mut self, bus: &mut (impl UiBus + ?Sized)) -> Result<(), String> {
         let snapshot = bus.state_get(StateKey::EngineEcu)?;
         self.cluster.apply(StateKey::EngineEcu, &snapshot);
         Ok(())
@@ -335,7 +338,7 @@ impl Service {
 
     /// Hibernation overlay mode: 0 = prompt, 1 = seatbox warning, 2 = confirming.
     pub fn hibernation_mode(&self) -> i32 {
-        match self.cluster.vehicle_state.as_str() {
+        match self.cluster.vehicle.state.as_str() {
             STATE_WAITING_HIBERNATION_SEATBOX => 1,
             STATE_WAITING_HIBERNATION_CONFIRM => 2,
             _ => 0,
@@ -368,7 +371,7 @@ impl Service {
     /// The map camera's position: the GPS fix, or Berlin when there is none.
     #[cfg(feature = "map")]
     pub fn map_position(&self) -> (f64, f64) {
-        match (self.cluster.gps_lat, self.cluster.gps_lon) {
+        match (self.cluster.gps.lat, self.cluster.gps.lon) {
             (Some(lat), Some(lon)) => (lat, lon),
             _ => crate::mapstate::FALLBACK,
         }
@@ -376,11 +379,10 @@ impl Service {
 
     /// Whether the GPS fix is active and recent (within [`GPS_FIX_STALE_MS`]).
     pub fn gps_recent_fix(&self) -> bool {
-        if self.cluster.gps_lat.is_none() || self.cluster.gps_lon.is_none() {
+        if self.cluster.gps.lat.is_none() || self.cluster.gps.lon.is_none() {
             return false;
         }
-        if self.cluster.gps_active == Some(false)
-            || self.cluster.gps_fix.as_deref() == Some("none")
+        if self.cluster.gps.active == Some(false) || self.cluster.gps.fix.as_deref() == Some("none")
         {
             return false;
         }
@@ -394,7 +396,7 @@ impl Service {
         if !self.gps_recent_fix() {
             return 70.0;
         }
-        let eph = self.cluster.gps_eph.unwrap_or(10.0);
+        let eph = self.cluster.gps.eph.unwrap_or(10.0);
         (20.0 + eph * 0.8).clamp(30.0, 60.0) as f32
     }
 
@@ -459,20 +461,21 @@ impl Service {
                     "None".into()
                 }
             }
-            "settings_bluetooth_pin" => self.cluster.ble_pin.clone().unwrap_or_default(),
+            "settings_bluetooth_pin" => self
+                .cluster
+                .connectivity
+                .ble_pin
+                .clone()
+                .unwrap_or_default(),
             "settings_updates" => self.cluster.ota_summary_label(),
-            "hazard_lights" => {
-                if self.cluster.blinker == crate::viewmodel::Blinker::Both {
-                    "On"
-                } else {
-                    "Off"
-                }
-                .into()
+            "hazard_lights" => if self.cluster.vehicle.blinker == crate::viewmodel::Blinker::Both {
+                "On"
+            } else {
+                "Off"
             }
+            .into(),
             "faults" => {
-                let n = self.cluster.ecu_faults
-                    + self.cluster.battery0_faults
-                    + self.cluster.battery1_faults;
+                let n = self.cluster.total_fault_count();
                 if n > 0 {
                     format!("{n} active")
                 } else {
@@ -576,7 +579,7 @@ impl Service {
     /// Boot the UI: paint cluster as the first frame, then publish `dashboard.ready=true`.
     pub fn start(
         &mut self,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
         now_ms: u64,
     ) -> Result<(), DisplayError> {
@@ -590,7 +593,7 @@ impl Service {
         Ok(())
     }
 
-    pub fn subscribe(&mut self, bus: &mut Client) -> Result<(), String> {
+    pub fn subscribe(&mut self, bus: &mut (impl UiBus + ?Sized)) -> Result<(), String> {
         bus.topic_subscribe(TOPIC_BUTTONS, 0)?;
         note!(self, "bus:subscribe=buttons");
         Ok(())
@@ -599,7 +602,7 @@ impl Service {
     pub fn handle_inbound_at(
         &mut self,
         at_ms: u64,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
         inbound: Inbound,
     ) -> Result<(), DisplayError> {
@@ -614,7 +617,7 @@ impl Service {
 
     pub fn handle_inbound(
         &mut self,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
         inbound: Inbound,
     ) -> Result<(), DisplayError> {
@@ -624,7 +627,7 @@ impl Service {
     fn handle_inbound_with_ts(
         &mut self,
         at_ms: u64,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
         inbound: Inbound,
     ) -> Result<(), DisplayError> {
@@ -673,7 +676,7 @@ impl Service {
     pub fn advance_to(
         &mut self,
         target: u64,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
         loop {
@@ -693,51 +696,87 @@ impl Service {
     }
 
     /// One step at the current virtual time: bus state in, state machines & overlays out.
-    pub fn pump(&mut self, bus: &mut Client, dev: &mut dyn Display) -> Result<(), DisplayError> {
-        let dash = bus.state_get(StateKey::Dashboard).unwrap_or_default();
-        if field_text(&dash, "ready").as_deref() != Some("true") {
-            self.publish_ready(bus);
-        }
-        let want_menu_open = if self.menu.open() { "true" } else { "false" };
-        if field_text(&dash, "menu-open").as_deref() != Some(want_menu_open) {
-            let _ = bus.state_push(
-                StateKey::Dashboard,
-                &[("menu-open".to_string(), Val::Text(want_menu_open.into()))],
-            );
-        }
-        let overlay_title = field_text(&dash, "overlay-title")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        self.message_overlay = if overlay_title.is_empty() {
-            None
-        } else {
-            let busy = field_bool(&dash, "overlay-busy").unwrap_or(false);
-            let body = field_text(&dash, "overlay-body")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let caption = field_text(&dash, "overlay-caption")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let icon = field_text(&dash, "overlay-icon")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            Some(MessageOverlayState {
-                title: overlay_title,
-                body,
-                caption,
-                busy,
-                icon,
-            })
+    pub fn pump(
+        &mut self,
+        bus: &mut (impl UiBus + ?Sized),
+        dev: &mut dyn Display,
+    ) -> Result<(), DisplayError> {
+        let dirty = bus.take_dirty();
+        let key_dirty = |key: StateKey| -> bool {
+            match &dirty {
+                None => true,
+                Some((keys, _)) => keys.contains(&key),
+            }
+        };
+        let set_dirty = |set: &str| -> bool {
+            match &dirty {
+                None => true,
+                Some((_, sets)) => sets.contains(set),
+            }
         };
 
-        if let Ok(h) = bus.state_get(StateKey::Vehicle) {
-            self.cluster.apply(StateKey::Vehicle, &h);
-            self.inputs = inputs_from(&h);
-            if self.menu.open() && !self.inputs.parked {
-                self.close_menu();
+        if key_dirty(StateKey::Dashboard) {
+            let dash = bus.state_get(StateKey::Dashboard).unwrap_or_default();
+            self.dash_ready = field_text(&dash, "ready").as_deref() == Some("true");
+            self.dash_menu_open = match field_text(&dash, "menu-open").as_deref() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            };
+            let overlay_title = field_text(&dash, "overlay-title")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            self.message_overlay = if overlay_title.is_empty() {
+                None
+            } else {
+                let busy = field_bool(&dash, "overlay-busy").unwrap_or(false);
+                let body = field_text(&dash, "overlay-body")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let caption = field_text(&dash, "overlay-caption")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let icon = field_text(&dash, "overlay-icon")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                Some(MessageOverlayState {
+                    title: overlay_title,
+                    body,
+                    caption,
+                    busy,
+                    icon,
+                })
+            };
+        }
+        if !self.dash_ready {
+            self.publish_ready(bus);
+        }
+        let want_menu_open = self.menu.open();
+        if self.dash_menu_open != Some(want_menu_open) {
+            let wire = if want_menu_open { "true" } else { "false" };
+            if bus
+                .state_push(
+                    StateKey::Dashboard,
+                    &[("menu-open".to_string(), Val::Text(wire.into()))],
+                )
+                .is_ok()
+            {
+                self.dash_menu_open = Some(want_menu_open);
             }
         }
-        let _ = self.refresh_engine(bus);
+
+        if key_dirty(StateKey::Vehicle) {
+            if let Ok(h) = bus.state_get(StateKey::Vehicle) {
+                self.cluster.apply(StateKey::Vehicle, &h);
+                self.inputs = inputs_from(&h);
+                if self.menu.open() && !self.inputs.parked {
+                    self.close_menu();
+                }
+            }
+        }
+        if key_dirty(StateKey::EngineEcu) {
+            let _ = self.refresh_engine(bus);
+        }
         for key in [
             StateKey::Battery0,
             StateKey::Battery1,
@@ -755,27 +794,46 @@ impl Service {
             StateKey::Ota,
             StateKey::Keycard,
         ] {
-            if let Ok(h) = bus.state_get(key) {
-                self.cluster.apply(key, &h);
+            if key_dirty(key) {
+                if let Ok(h) = bus.state_get(key) {
+                    self.cluster.apply(key, &h);
+                }
             }
         }
         if !self.cluster.navigating() {
             self.route_overview = false;
         }
 
-        if let Ok(h) = bus.state_get(StateKey::Gps) {
-            self.cluster.apply(StateKey::Gps, &h);
-            self.update_gps_freshness();
+        if key_dirty(StateKey::Gps) {
+            if let Ok(h) = bus.state_get(StateKey::Gps) {
+                self.cluster.apply(StateKey::Gps, &h);
+            }
+        }
+        self.update_gps_freshness();
+
+        let ecu_dirty = set_dirty(FAULT_ENGINE_ECU);
+        let bat0_dirty = set_dirty(FAULT_BATTERY0);
+        let bat1_dirty = set_dirty(FAULT_BATTERY1);
+        if ecu_dirty && bat0_dirty && bat1_dirty {
+            self.cluster.set_faults(
+                &read_set(bus, FAULT_ENGINE_ECU),
+                &read_set(bus, FAULT_BATTERY0),
+                &read_set(bus, FAULT_BATTERY1),
+            );
+        } else {
+            if ecu_dirty {
+                self.cluster.faults.ecu = read_set(bus, FAULT_ENGINE_ECU);
+            }
+            if bat0_dirty {
+                self.cluster.faults.battery0 = read_set(bus, FAULT_BATTERY0);
+            }
+            if bat1_dirty {
+                self.cluster.faults.battery1 = read_set(bus, FAULT_BATTERY1);
+            }
         }
 
-        self.cluster.set_faults(
-            &read_set(bus, FAULT_ENGINE_ECU),
-            &read_set(bus, FAULT_BATTERY0),
-            &read_set(bus, FAULT_BATTERY1),
-        );
-
-        // BOT-04: vehicle shutting down -> black display out.
-        if self.cluster.vehicle_state == STATE_SHUTTING_DOWN && self.phase != Phase::ShuttingDown {
+        // Vehicle shutting down -> black display out.
+        if self.cluster.vehicle.state == STATE_SHUTTING_DOWN && self.phase != Phase::ShuttingDown {
             self.shutdown(dev)?;
             return Ok(());
         }
@@ -784,65 +842,67 @@ impl Service {
             return Ok(());
         }
 
-        if let Ok(settings) = bus.state_get(StateKey::Settings) {
-            if let Some(theme) = field_text(&settings, THEME) {
-                self.theme_dark = theme != "light";
-            }
-            if let Some(mode) = field_text(&settings, BACKLIGHT_MODE) {
-                let m = mode.trim().to_ascii_lowercase();
-                if matches!(m.as_str(), "auto" | "low" | "medium" | "high") {
-                    self.backlight_mode = m;
+        if key_dirty(StateKey::Settings) {
+            if let Ok(settings) = bus.state_get(StateKey::Settings) {
+                if let Some(theme) = field_text(&settings, THEME) {
+                    self.theme_dark = theme != "light";
                 }
-            }
-            if let Some(enabled) = field_bool(&settings, ALARM_ENABLED) {
-                self.alarm_enabled = enabled;
-            }
-            if let Some(done) = field_bool(&settings, ONBOARDING_COMPLETED) {
-                self.onboarding_completed = done;
-            }
-            if let Some(mode) = field_text(&settings, MAP_VIEW_MODE) {
-                let m = mode.trim().to_ascii_lowercase();
-                self.map_view_2d = m == "2d" || m == "1";
-            }
-            if let Some(mode) = field_text(&settings, ROAD_DISPLAY) {
-                if matches!(mode.as_str(), "street" | "limit" | "overspeed" | "none") {
-                    self.road_display = mode;
-                }
-            }
-            // Count enrolled NFC cards + enrolled phone keys for Settings & KeycardEnroll.
-            let cards = field_text(&settings, "keycard.authorized")
-                .map(|s| s.split(',').filter(|p| !p.trim().is_empty()).count())
-                .unwrap_or(0);
-            let phones = field_text(&settings, "keycard.phone-keys")
-                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-                .unwrap_or(0);
-            self.keycard_enrolled_count = cards + phones;
-
-            if let Some(raw) = field_text(&settings, SHORTCUT_MENU_ITEMS) {
-                if self.seen_shortcut_items.as_deref() != Some(raw.as_str()) {
-                    self.seen_shortcut_items = Some(raw.clone());
-                    self.shortcut_items =
-                        parse_shortcut_items(&raw).unwrap_or_else(default_shortcut_items);
-                    let count = self.shortcut_actions().len();
-                    if count == 0 {
-                        self.shortcut_visible = false;
-                        self.shortcut_deadline_ms = None;
-                        self.shortcut_selected = 0;
-                    } else if self.shortcut_selected >= count {
-                        self.shortcut_selected = 0;
+                if let Some(mode) = field_text(&settings, BACKLIGHT_MODE) {
+                    let m = mode.trim().to_ascii_lowercase();
+                    if matches!(m.as_str(), "auto" | "low" | "medium" | "high") {
+                        self.backlight_mode = m;
                     }
                 }
-            }
-            let combo = field_text(&settings, HOP_ON_COMBO).unwrap_or_default();
-            if self.seen_combo.as_deref() != Some(combo.as_str()) {
-                self.seen_combo = Some(combo.clone());
-                let actions = self.hopon.set_combo(
-                    self.now_ms,
-                    &combo,
-                    self.inputs.hop_on_active,
-                    self.inputs.parked,
-                );
-                self.apply(actions, bus, dev)?;
+                if let Some(enabled) = field_bool(&settings, ALARM_ENABLED) {
+                    self.alarm_enabled = enabled;
+                }
+                if let Some(done) = field_bool(&settings, ONBOARDING_COMPLETED) {
+                    self.onboarding_completed = done;
+                }
+                if let Some(mode) = field_text(&settings, MAP_VIEW_MODE) {
+                    let m = mode.trim().to_ascii_lowercase();
+                    self.map_view_2d = m == "2d" || m == "1";
+                }
+                if let Some(mode) = field_text(&settings, ROAD_DISPLAY) {
+                    if matches!(mode.as_str(), "street" | "limit" | "overspeed" | "none") {
+                        self.road_display = mode;
+                    }
+                }
+                // Count enrolled NFC cards + enrolled phone keys for Settings & KeycardEnroll.
+                let cards = field_text(&settings, "keycard.authorized")
+                    .map(|s| s.split(',').filter(|p| !p.trim().is_empty()).count())
+                    .unwrap_or(0);
+                let phones = field_text(&settings, "keycard.phone-keys")
+                    .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                    .unwrap_or(0);
+                self.keycard_enrolled_count = cards + phones;
+
+                if let Some(raw) = field_text(&settings, SHORTCUT_MENU_ITEMS) {
+                    if self.seen_shortcut_items.as_deref() != Some(raw.as_str()) {
+                        self.seen_shortcut_items = Some(raw.clone());
+                        self.shortcut_items =
+                            parse_shortcut_items(&raw).unwrap_or_else(default_shortcut_items);
+                        let count = self.shortcut_actions().len();
+                        if count == 0 {
+                            self.shortcut_visible = false;
+                            self.shortcut_deadline_ms = None;
+                            self.shortcut_selected = 0;
+                        } else if self.shortcut_selected >= count {
+                            self.shortcut_selected = 0;
+                        }
+                    }
+                }
+                let combo = field_text(&settings, HOP_ON_COMBO).unwrap_or_default();
+                if self.seen_combo.as_deref() != Some(combo.as_str()) {
+                    self.seen_combo = Some(combo.clone());
+                    let actions = self.hopon.set_combo(
+                        self.now_ms,
+                        &combo,
+                        self.inputs.hop_on_active,
+                        self.inputs.parked,
+                    );
+                    self.apply(actions, bus, dev)?;
+                }
             }
         }
 
@@ -872,22 +932,22 @@ impl Service {
     }
 
     fn update_gps_freshness(&mut self) {
-        let valid = self.cluster.gps_lat.is_some()
-            && self.cluster.gps_lon.is_some()
-            && self.cluster.gps_active != Some(false)
-            && self.cluster.gps_fix.as_deref() != Some("none");
+        let valid = self.cluster.gps.lat.is_some()
+            && self.cluster.gps.lon.is_some()
+            && self.cluster.gps.active != Some(false)
+            && self.cluster.gps.fix.as_deref() != Some("none");
         if !valid {
             self.last_gps_fix_ms = None;
             self.last_gps_sample = None;
             return;
         }
         let sample = (
-            self.cluster.gps_lat.unwrap(),
-            self.cluster.gps_lon.unwrap(),
-            self.cluster.gps_timestamp.clone(),
+            self.cluster.gps.lat.unwrap(),
+            self.cluster.gps.lon.unwrap(),
+            self.cluster.gps.timestamp.clone(),
         );
         if self.last_gps_sample.as_ref() != Some(&sample)
-            || (self.cluster.gps_timestamp.is_none() && self.cluster.gps_active == Some(true))
+            || (self.cluster.gps.timestamp.is_none() && self.cluster.gps.active == Some(true))
         {
             self.last_gps_sample = Some(sample);
             self.last_gps_fix_ms = Some(self.now_ms);
@@ -897,7 +957,7 @@ impl Service {
     /// Arbitrate state-driven overlays (`Maintenance`, `Hibernation`, `BluetoothPin`, `AutoLock`).
     fn sync_state_overlays(&mut self) {
         // Track forced-hibernation countdown while in `waiting-hibernation` with both brakes held.
-        if self.cluster.vehicle_state == STATE_WAITING_HIBERNATION && self.both_brakes_held() {
+        if self.cluster.vehicle.state == STATE_WAITING_HIBERNATION && self.both_brakes_held() {
             if self.hibernation_hold_start_ms.is_none() {
                 self.hibernation_hold_start_ms = Some(self.now_ms);
             }
@@ -906,8 +966,9 @@ impl Service {
         }
 
         // Compute remaining auto-lock seconds from `vehicle.auto-standby-deadline`.
-        self.auto_lock_remaining_s = if self.cluster.vehicle_state == STATE_PARKED {
+        self.auto_lock_remaining_s = if self.cluster.vehicle.state == STATE_PARKED {
             self.cluster
+                .vehicle
                 .auto_standby_deadline_s
                 .map(|dl| (dl - self.wall_time_s()).max(0) as i32)
                 .unwrap_or(0)
@@ -916,12 +977,12 @@ impl Service {
         };
 
         let in_hibernation = matches!(
-            self.cluster.vehicle_state.as_str(),
+            self.cluster.vehicle.state.as_str(),
             STATE_WAITING_HIBERNATION
                 | STATE_WAITING_HIBERNATION_SEATBOX
                 | STATE_WAITING_HIBERNATION_CONFIRM
         );
-        let auto_lock_active = self.cluster.vehicle_state == STATE_PARKED
+        let auto_lock_active = self.cluster.vehicle.state == STATE_PARKED
             && self.auto_lock_remaining_s > 0
             && i64::from(self.auto_lock_remaining_s) <= AUTO_LOCK_OVERLAY_WINDOW_SECS;
 
@@ -932,7 +993,7 @@ impl Service {
             Some(Screen::Hibernation)
         } else if self.screen == Screen::Lock {
             return;
-        } else if self.cluster.ble_pin.is_some() {
+        } else if self.cluster.connectivity.ble_pin.is_some() {
             self.bt_pin_auto_shown = true;
             Some(Screen::BluetoothPin)
         } else if !self.onboarding_completed {
@@ -947,7 +1008,8 @@ impl Service {
             let currently_state_overlay = matches!(
                 self.screen,
                 Screen::Maintenance | Screen::Hibernation | Screen::Onboarding | Screen::AutoLock
-            ) || (self.screen == Screen::BluetoothPin && self.bt_pin_auto_shown);
+            ) || (self.screen == Screen::BluetoothPin
+                && self.bt_pin_auto_shown);
             if !currently_state_overlay {
                 if self.menu.open() {
                     let back = self.menu_from;
@@ -965,7 +1027,8 @@ impl Service {
             let should_restore = matches!(
                 self.screen,
                 Screen::Maintenance | Screen::Hibernation | Screen::Onboarding | Screen::AutoLock
-            ) || (self.screen == Screen::BluetoothPin && self.bt_pin_auto_shown);
+            ) || (self.screen == Screen::BluetoothPin
+                && self.bt_pin_auto_shown);
             if should_restore {
                 self.bt_pin_auto_shown = false;
                 self.screen = self.state_overlay_return.take().unwrap_or(Screen::Cluster);
@@ -988,7 +1051,7 @@ impl Service {
     fn dispatch_gestures(
         &mut self,
         events: Vec<Event>,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
         if self.message_overlay.is_some() || self.screen == Screen::Onboarding {
@@ -1094,7 +1157,7 @@ impl Service {
                     }
                 }
                 ("seatbox", Gesture::LongTap) => {
-                    if self.cluster.vehicle_state == STATE_READY_TO_DRIVE
+                    if self.cluster.vehicle.state == STATE_READY_TO_DRIVE
                         && !self.shortcut_visible
                         && !self.shortcut_actions().is_empty()
                     {
@@ -1129,7 +1192,11 @@ impl Service {
         );
     }
 
-    fn menu_select(&mut self, bus: &mut Client, dev: &mut dyn Display) -> Result<(), DisplayError> {
+    fn menu_select(
+        &mut self,
+        bus: &mut (impl UiBus + ?Sized),
+        dev: &mut dyn Display,
+    ) -> Result<(), DisplayError> {
         let ctx = self.menu_ctx();
         match self.menu.select(ctx) {
             Selected::Screen(s) => {
@@ -1154,7 +1221,12 @@ impl Service {
         Ok(())
     }
 
-    fn verb(&mut self, v: Verb, bus: &mut Client, dev: &mut dyn Display) -> Result<(), DisplayError> {
+    fn verb(
+        &mut self,
+        v: Verb,
+        bus: &mut (impl UiBus + ?Sized),
+        dev: &mut dyn Display,
+    ) -> Result<(), DisplayError> {
         match v {
             Verb::ActivateHopOn => {
                 self.hop_on_activate(bus, dev)?;
@@ -1168,7 +1240,7 @@ impl Service {
                 note!(self, "queue:scooter:state=lock");
             }
             Verb::ToggleHazards => {
-                let both = self.cluster.blinker == crate::viewmodel::Blinker::Both;
+                let both = self.cluster.vehicle.blinker == crate::viewmodel::Blinker::Both;
                 let cmd = if both { "off" } else { "both" };
                 let _ = bus.queue_send("scooter:blinker", cmd.as_bytes());
                 note!(self, format!("queue:scooter:blinker={cmd}"));
@@ -1203,14 +1275,17 @@ impl Service {
         Ok(())
     }
 
-    fn toggle_theme(&mut self, bus: &mut Client) {
+    fn toggle_theme(&mut self, bus: &mut (impl UiBus + ?Sized)) {
         self.theme_dark = !self.theme_dark;
         let val = if self.theme_dark { "dark" } else { "light" };
-        let _ = bus.state_push(StateKey::Settings, &[(THEME.to_string(), Val::Text(val.into()))]);
+        let _ = bus.state_push(
+            StateKey::Settings,
+            &[(THEME.to_string(), Val::Text(val.into()))],
+        );
         note!(self, format!("settings:{THEME}={val}"));
     }
 
-    fn cycle_backlight(&mut self, bus: &mut Client) {
+    fn cycle_backlight(&mut self, bus: &mut (impl UiBus + ?Sized)) {
         let next = match self.backlight_mode.as_str() {
             "auto" => "low",
             "low" => "medium",
@@ -1225,7 +1300,7 @@ impl Service {
         note!(self, format!("settings:{BACKLIGHT_MODE}={next}"));
     }
 
-    fn toggle_alarm(&mut self, bus: &mut Client) {
+    fn toggle_alarm(&mut self, bus: &mut (impl UiBus + ?Sized)) {
         self.alarm_enabled = !self.alarm_enabled;
         let val = if self.alarm_enabled { "true" } else { "false" };
         let _ = bus.state_push(
@@ -1235,7 +1310,13 @@ impl Service {
         note!(self, format!("settings:{ALARM_ENABLED}={val}"));
     }
 
-    fn start_navigation(&mut self, bus: &mut Client, lat: f64, lon: f64, label: &str) {
+    fn start_navigation(
+        &mut self,
+        bus: &mut (impl UiBus + ?Sized),
+        lat: f64,
+        lon: f64,
+        label: &str,
+    ) {
         let payload = serde_json::json!({
             "lat": lat,
             "lon": lon,
@@ -1243,10 +1324,10 @@ impl Service {
         })
         .to_string();
         let _ = bus.rpc_call("navigation.destination.set", payload.as_bytes(), 1_000);
-        self.cluster.nav_active = true;
-        self.cluster.nav_dest_lat = Some(lat);
-        self.cluster.nav_dest_lon = Some(lon);
-        self.cluster.nav_dest_address = Some(label.to_string());
+        self.cluster.nav.active = true;
+        self.cluster.nav.dest_lat = Some(lat);
+        self.cluster.nav.dest_lon = Some(lon);
+        self.cluster.nav.dest_address = Some(label.to_string());
         self.route_overview = false;
         let ctx = self.menu_ctx();
         self.menu.close(ctx);
@@ -1254,16 +1335,16 @@ impl Service {
         note!(self, format!("nav:start={label}"));
     }
 
-    fn stop_navigation(&mut self, bus: &mut Client) {
+    fn stop_navigation(&mut self, bus: &mut (impl UiBus + ?Sized)) {
         let _ = bus.rpc_call("navigation.destination.clear", b"{}", 1_000);
-        self.cluster.nav_active = false;
-        self.cluster.nav_dest_lat = None;
-        self.cluster.nav_dest_lon = None;
-        self.cluster.nav_dest_address = None;
+        self.cluster.nav.active = false;
+        self.cluster.nav.dest_lat = None;
+        self.cluster.nav.dest_lon = None;
+        self.cluster.nav.dest_address = None;
         self.route_overview = false;
         #[cfg(feature = "desktop")]
-        if self.cluster.simulator_navigation.route.is_some() {
-            self.cluster.simulator_navigation.route = None;
+        if self.cluster.nav.simulator.route.is_some() {
+            self.cluster.nav.simulator.route = None;
             let _ = bus.state_push(
                 StateKey::Navigation,
                 &[("simulator-route".to_string(), Val::Text(String::new()))],
@@ -1296,7 +1377,10 @@ impl Service {
         Ok(())
     }
 
-    pub fn shortcut_confirm(&mut self, bus: &mut Client) -> Result<(), DisplayError> {
+    pub fn shortcut_confirm(
+        &mut self,
+        bus: &mut (impl UiBus + ?Sized),
+    ) -> Result<(), DisplayError> {
         let action = self.shortcut_actions().get(self.shortcut_selected).cloned();
         self.shortcut_visible = false;
         self.shortcut_deadline_ms = None;
@@ -1333,7 +1417,11 @@ impl Service {
     }
 
     /// Both brakes held 3 s while parked raises `VersionOverlay`; releasing drops it.
-    fn version_tick(&mut self, _bus: &mut Client, _dev: &mut dyn Display) -> Result<(), DisplayError> {
+    fn version_tick(
+        &mut self,
+        _bus: &mut (impl UiBus + ?Sized),
+        _dev: &mut dyn Display,
+    ) -> Result<(), DisplayError> {
         let both = self.inputs.brake_left && self.inputs.brake_right;
         if both && self.inputs.parked {
             if self.version_deadline_ms.is_none() && self.screen != Screen::Version {
@@ -1377,7 +1465,7 @@ impl Service {
         self.notice = notice;
     }
 
-    /// BOT-04, SIGTERM path.
+    /// Shutdown blackout (triggered by vehicle shutdown state or SIGTERM).
     pub fn shutdown(&mut self, dev: &mut dyn Display) -> Result<(), DisplayError> {
         if self.phase == Phase::ShuttingDown {
             return Ok(());
@@ -1390,23 +1478,31 @@ impl Service {
         Ok(())
     }
 
-    pub fn hop_on_learn(&mut self, bus: &mut Client, dev: &mut dyn Display) -> Result<(), DisplayError> {
+    pub fn hop_on_learn(
+        &mut self,
+        bus: &mut (impl UiBus + ?Sized),
+        dev: &mut dyn Display,
+    ) -> Result<(), DisplayError> {
         let actions = self.hopon.start_learning(self.now_ms, self.inputs.parked);
         self.apply(actions, bus, dev)
     }
 
     pub fn hop_on_activate(
         &mut self,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
         let actions = self.hopon.activate(self.now_ms, self.inputs.parked);
         self.apply(actions, bus, dev)
     }
 
-    fn publish_ready(&mut self, bus: &mut Client) {
-        match bus.state_push(StateKey::Dashboard, &[("ready".to_string(), Val::Text("true".into()))]) {
+    fn publish_ready(&mut self, bus: &mut (impl UiBus + ?Sized)) {
+        match bus.state_push(
+            StateKey::Dashboard,
+            &[("ready".to_string(), Val::Text("true".into()))],
+        ) {
             Ok(_) => {
+                self.dash_ready = true;
                 if !self.seen_ready {
                     self.seen_ready = true;
                     note!(self, "bus:dashboard.ready=true");
@@ -1421,7 +1517,7 @@ impl Service {
     fn apply(
         &mut self,
         actions: Vec<Action>,
-        bus: &mut Client,
+        bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
         for a in actions {
@@ -1545,7 +1641,7 @@ fn parse_json_string(input: &str) -> Option<(String, &str)> {
     None
 }
 
-fn read_set(bus: &mut Client, set: &str) -> Vec<String> {
+fn read_set(bus: &mut (impl UiBus + ?Sized), set: &str) -> Vec<String> {
     bus.set_all(set).unwrap_or_default()
 }
 

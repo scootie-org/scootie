@@ -1,5 +1,4 @@
-//! The magnetometer calibration, the tilt-compensated heading and the heading
-//! EMAs (`motion.md` "Magnetometer Calibration"; `poller/mag_poller.go`).
+//! Magnetometer calibration, tilt-compensated heading, and heading EMAs.
 //!
 //! Pure arithmetic on the calibrated µT vector, so a unit test pins the heading
 //! a scenario asserts — the raw i²c framing is the H3 seam.
@@ -47,7 +46,11 @@ pub fn to_microtesla(o: &Calibration, comp: [i16; 3]) -> [f64; 3] {
         comp[2] as f64 - o.hard_iron[2],
     ];
     let v = apply_orientation(o, s);
-    [v[0] / MAG_SCALE_UT, v[1] / MAG_SCALE_UT, v[2] / MAG_SCALE_UT]
+    [
+        v[0] / MAG_SCALE_UT,
+        v[1] / MAG_SCALE_UT,
+        v[2] / MAG_SCALE_UT,
+    ]
 }
 
 pub fn magnitude(v: [f64; 3]) -> f64 {
@@ -56,10 +59,7 @@ pub fn magnitude(v: [f64; 3]) -> f64 {
 
 /// Acceleration is specific force: level in vehicle NED is (0, 0, -1 g).
 pub fn tilt_from_specific_force(ax: f64, ay: f64, az: f64) -> (f64, f64) {
-    (
-        (-ay).atan2(-az),
-        ax.atan2((ay * ay + az * az).sqrt()),
-    )
+    ((-ay).atan2(-az), ax.atan2((ay * ay + az * az).sqrt()))
 }
 
 /// `LeveledHorizontal`: rotate the field into the horizontal plane; NaN
@@ -85,7 +85,12 @@ pub fn heading_from_vector(o: &Calibration, mag: [f64; 3], roll: f64, pitch: f64
 }
 
 /// `estimateAccuracyDeg` — the heuristic 1-σ, in degrees.
-pub fn estimate_accuracy_deg(tilt_deg: f64, excess_g: f64, yaw_rate_dps: f64, tilt_compensated: bool) -> f64 {
+pub fn estimate_accuracy_deg(
+    tilt_deg: f64,
+    excess_g: f64,
+    yaw_rate_dps: f64,
+    tilt_compensated: bool,
+) -> f64 {
     let mut a = BASE_ACCURACY_DEG;
     if !tilt_compensated {
         a += (tilt_deg * 0.5).min(45.0);

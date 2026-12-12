@@ -1,5 +1,4 @@
-//! The persistent vehicle-wide trip counter (`trip:counter`), ported from
-//! `trip-service/internal/counter` and `internal/db/counter.go`.
+//! The persistent vehicle-wide trip counter (`trip:counter`).
 //!
 //! Distance is odometer accrual while Ready-to-Drive is active, duration is the
 //! Ready-to-Drive interval, and the average is derived from both. Every
@@ -129,8 +128,12 @@ pub struct CommandResult {
 pub trait Store {
     fn load(&mut self) -> Result<Option<CounterState>, String>;
     fn save(&mut self, state: &CounterState) -> Result<(), String>;
-    fn command_durable(&self, _id: &str) -> bool { true }
-    fn flush(&mut self, _timeout: std::time::Duration) -> bool { true }
+    fn command_durable(&self, _id: &str) -> bool {
+        true
+    }
+    fn flush(&mut self, _timeout: std::time::Duration) -> bool {
+        true
+    }
 }
 
 pub const CHECKPOINT_KEY: &str = "internal.trip-counter";
@@ -151,7 +154,10 @@ pub struct BusStore {
 
 impl BusStore {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into(), client: None }
+        Self {
+            socket: socket.into(),
+            client: None,
+        }
     }
 
     fn client(&mut self) -> Result<&mut Client, String> {
@@ -189,10 +195,13 @@ impl Store for BusStore {
             Some(Val::Text(text)) => text,
             Some(_) => return Err("trip checkpoint is not text".into()),
         };
-        let checkpoint: Checkpoint = serde_json::from_str(text)
-            .map_err(|e| format!("decode trip checkpoint: {e}"))?;
+        let checkpoint: Checkpoint =
+            serde_json::from_str(text).map_err(|e| format!("decode trip checkpoint: {e}"))?;
         if checkpoint.version != CHECKPOINT_VERSION {
-            return Err(format!("unsupported trip checkpoint version {}", checkpoint.version));
+            return Err(format!(
+                "unsupported trip checkpoint version {}",
+                checkpoint.version
+            ));
         }
         Ok(Some(checkpoint.counter))
     }
@@ -201,10 +210,14 @@ impl Store for BusStore {
         let text = serde_json::to_string(&Checkpoint {
             version: CHECKPOINT_VERSION,
             counter: state.clone(),
-        }).map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
         // The broker acknowledges this internal setting only after committing
         // its persistent store. Reset success must never precede that ACK.
-        self.client()?.state_push(StateKey::Settings, &[(CHECKPOINT_KEY.into(), Val::Text(text))])?;
+        self.client()?.state_push(
+            StateKey::Settings,
+            &[(CHECKPOINT_KEY.into(), Val::Text(text))],
+        )?;
         Ok(())
     }
 }
@@ -217,8 +230,12 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn command_durable(&self, id: &str) -> bool { self.store.command_durable(id) }
-    pub fn flush(&mut self, timeout: std::time::Duration) -> bool { self.store.flush(timeout) }
+    pub fn command_durable(&self, id: &str) -> bool {
+        self.store.command_durable(id)
+    }
+    pub fn flush(&mut self, timeout: std::time::Duration) -> bool {
+        self.store.flush(timeout)
+    }
     /// Load the durable state. `hydrate` creates it when the store had none.
     pub fn new(store: Box<dyn Store>) -> Result<Counter, String> {
         let mut store = store;
@@ -264,7 +281,7 @@ impl Counter {
         &self.state
     }
 
-    /// Create the counter row on first use, mirroring `EnsureCounter`.
+    /// Initialize the counter state on first use when no checkpoint exists.
     pub fn hydrate(&mut self, odometer: i64, valid: bool) -> Result<(), String> {
         if self.hydrated {
             return Ok(());

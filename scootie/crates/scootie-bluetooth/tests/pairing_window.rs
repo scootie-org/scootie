@@ -129,7 +129,10 @@ fn keycard(bus: &mut scootie_bus::client::Client, tap: &str) {
     bus.state_push(
         StateKey::Keycard,
         &[
-            ("authentication".to_string(), Val::Text("passed".to_string())),
+            (
+                "authentication".to_string(),
+                Val::Text("passed".to_string()),
+            ),
             ("type".to_string(), Val::Text("scooter".to_string())),
             ("tap".to_string(), Val::Text(tap.to_string())),
         ],
@@ -141,7 +144,14 @@ fn keycard(bus: &mut scootie_bus::client::Client, tap: &str) {
 fn owner_can_arm_and_the_frame_is_one_byte() {
     let (mut bus, mut svc, mut link) = start_service("pair-open-owner");
     owner_session(&mut svc, &mut bus.client, &mut link);
-    let response = pairing_open(&mut svc, &mut bus.client, &mut link, PATH_OWNER, 2, Some(30));
+    let response = pairing_open(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        2,
+        Some(30),
+    );
     assert_eq!(response.bool_field("o"), Some(true), "{response:?}");
     assert_eq!(window_frames(&link), vec![vec![30]]);
 }
@@ -150,8 +160,19 @@ fn owner_can_arm_and_the_frame_is_one_byte() {
 fn guest_with_ride_cannot_arm_a_window() {
     let (mut bus, mut svc, mut link) = start_service("pair-open-ride");
     redeem_guest(&mut svc, &mut bus.client, &mut link, SCOPE_RIDE);
-    let response = pairing_open(&mut svc, &mut bus.client, &mut link, PATH_SHARE, 9, Some(30));
-    assert_eq!(response.u64_field("e"), Some(E_DENIED as u64), "{response:?}");
+    let response = pairing_open(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        9,
+        Some(30),
+    );
+    assert_eq!(
+        response.u64_field("e"),
+        Some(E_DENIED as u64),
+        "{response:?}"
+    );
     assert!(window_frames(&link).is_empty(), "no frame may leave");
 }
 
@@ -159,8 +180,19 @@ fn guest_with_ride_cannot_arm_a_window() {
 fn guest_with_control_cannot_arm_a_window() {
     let (mut bus, mut svc, mut link) = start_service("pair-open-control");
     redeem_guest(&mut svc, &mut bus.client, &mut link, SCOPE_CONTROL);
-    let response = pairing_open(&mut svc, &mut bus.client, &mut link, PATH_SHARE, 9, Some(30));
-    assert_eq!(response.u64_field("e"), Some(E_DENIED as u64), "{response:?}");
+    let response = pairing_open(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        9,
+        Some(30),
+    );
+    assert_eq!(
+        response.u64_field("e"),
+        Some(E_DENIED as u64),
+        "{response:?}"
+    );
     assert!(window_frames(&link).is_empty(), "no frame may leave");
 }
 
@@ -171,7 +203,11 @@ fn owner_path_share_path_and_bad_ttl() {
 
     for (req, ttl) in [(10u32, Some(0u64)), (11, Some(121)), (12, None)] {
         let response = pairing_open(&mut svc, &mut bus.client, &mut link, PATH_OWNER, req, ttl);
-        assert_eq!(response.u64_field("e"), Some(E_INVALID as u64), "{response:?}");
+        assert_eq!(
+            response.u64_field("e"),
+            Some(E_INVALID as u64),
+            "{response:?}"
+        );
     }
     assert!(window_frames(&link).is_empty(), "no frame may leave");
 
@@ -183,8 +219,19 @@ fn owner_path_share_path_and_bad_ttl() {
         session.role = Role::Owner;
         session.scopes = SCOPE_ALL;
     }
-    let response = pairing_open(&mut svc, &mut bus.client, &mut link, PATH_SHARE, 13, Some(30));
-    assert_eq!(response.u64_field("e"), Some(E_DENIED as u64), "{response:?}");
+    let response = pairing_open(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        13,
+        Some(30),
+    );
+    assert_eq!(
+        response.u64_field("e"),
+        Some(E_DENIED as u64),
+        "{response:?}"
+    );
     assert!(window_frames(&link).is_empty(), "no frame may leave");
 }
 
@@ -207,7 +254,11 @@ fn a_repeated_authentication_does_not_rearm() {
     svc.pump(&mut bus.client, &mut link).unwrap();
     keycard(&mut bus.client, "1");
     svc.pump(&mut bus.client, &mut link).unwrap();
-    assert_eq!(window_frames(&link).len(), 1, "an unchanged tap re-arms nothing");
+    assert_eq!(
+        window_frames(&link).len(),
+        1,
+        "an unchanged tap re-arms nothing"
+    );
 }
 
 #[test]
@@ -272,7 +323,14 @@ fn a_ble_unlock_is_tagged_remote_and_a_bus_command_stays_local() {
         ("p", ble_cbor::map([])),
     ]);
     let bytes = ble_cbor::encode(&request);
-    send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_CTRL, &bytes);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_CTRL,
+        &bytes,
+    );
     assert_eq!(
         bus.client.queue_receive(Q_BLUETOOTH, 500).unwrap().unwrap(),
         b"delete-bond",

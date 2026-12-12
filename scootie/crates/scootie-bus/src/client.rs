@@ -1,16 +1,113 @@
 //! Typed Rust client for the scootie bus.
 
-use std::io::{BufReader, Read, Write};
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::broker::{Hash, Val};
 use crate::bus_capnp as cap;
 use crate::state_keys_capnp::StateKey;
 use crate::wire;
 use crate::{LocalToken, Origin};
+
+/// Typed error returned by [`Client`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusError {
+    /// Subscription poll elapsed with no inbound message; the connection is healthy.
+    Idle,
+    /// An exchange or I/O deadline elapsed.
+    Timeout,
+    /// The caller's scheduling slice (`set_work_deadline`) ran out before the
+    /// exchange completed; the session remains intact.
+    WorkBudgetExhausted,
+    /// Transport failure or disconnected broker socket.
+    Disconnected(String),
+    /// Wire framing, Cap'n Proto decode, or unexpected message variant error.
+    Protocol(String),
+    /// The broker processed the request and returned an application-level error.
+    Broker(String),
+}
+
+impl BusError {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// The exchange ran out of time (a missed deadline or an exhausted
+    /// scheduling slice) rather than failing for another reason.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::WorkBudgetExhausted)
+    }
+
+    pub fn is_work_budget_exhausted(&self) -> bool {
+        matches!(self, Self::WorkBudgetExhausted)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected(_))
+    }
+
+    /// Classify an I/O error from the broker transport.
+    pub fn from_io(err: std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::Timeout,
+            _ => Self::Disconnected(err.to_string()),
+        }
+    }
+
+    /// Classify a wire-path string error emitted by `Client` or the broker.
+    pub fn from_wire_str(s: &str) -> Self {
+        match s {
+            BROKER_IDLE => Self::Idle,
+            WORK_BUDGET_EXHAUSTED => Self::WorkBudgetExhausted,
+            EXCHANGE_TIMED_OUT => Self::Timeout,
+            "broker closed the connection"
+            | "broker reconnect pending"
+            | "broker write returned zero" => Self::Disconnected(s.to_string()),
+            _ if s.starts_with("unexpected ")
+                || s == "unknown envelope"
+                || s.starts_with("unknown notify variant:")
+                || s.starts_with("invalid broker ")
+                || s == "broker empty frame"
+                || s == "broker frame exceeds 8MiB"
+                || s == "broker response id mismatch"
+                || s.ends_with(" backlog exceeded") =>
+            {
+                Self::Protocol(s.to_string())
+            }
+            _ if s.contains("Broken pipe")
+                || s.contains("Connection reset")
+                || s.contains("Connection refused")
+                || s.contains("Not connected")
+                || s.contains("No such file or directory") =>
+            {
+                Self::Disconnected(s.to_string())
+            }
+            _ => Self::Broker(s.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for BusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str(BROKER_IDLE),
+            Self::Timeout => f.write_str(EXCHANGE_TIMED_OUT),
+            Self::WorkBudgetExhausted => f.write_str(WORK_BUDGET_EXHAUSTED),
+            Self::Disconnected(s) | Self::Protocol(s) | Self::Broker(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for BusError {}
+
+impl From<BusError> for String {
+    fn from(err: BusError) -> Self {
+        err.to_string()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -21,7 +118,10 @@ pub enum Body {
     Has(bool),
     Payload(Vec<u8>),
     Seq(u64),
-    Status { settings_ready: bool, seeded_fields: u32 },
+    Status {
+        settings_ready: bool,
+        seeded_fields: u32,
+    },
     Seeded(Vec<(String, Val)>),
 }
 
@@ -36,9 +136,20 @@ pub struct Response {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notification {
-    StateDelta { key: StateKey, changed: Vec<(String, Val)> },
-    TopicEntry { topic: String, seq: u64, payload: Vec<u8> },
-    SetChange { set: String, member: String, added: bool },
+    StateDelta {
+        key: StateKey,
+        changed: Vec<(String, Val)>,
+    },
+    TopicEntry {
+        topic: String,
+        seq: u64,
+        payload: Vec<u8>,
+    },
+    SetChange {
+        set: String,
+        member: String,
+        added: bool,
+    },
 }
 
 /// An inbound `rpcInvoke` the broker routed to this connection.
@@ -67,6 +178,7 @@ enum Subscription {
 /// A connection owns publications and registrations, never queued commands.
 /// Transport failure makes the current operation uncertain: it is NOT retried.
 /// The next operation reconnects and restores only idempotent session state.
+const BROKER_IDLE: &str = "broker idle";
 const WORK_BUDGET_EXHAUSTED: &str = "broker work budget exhausted";
 const EXCHANGE_TIMED_OUT: &str = "broker exchange timed out";
 
@@ -144,13 +256,19 @@ const ORIGIN_TAG_MAX_ROLE: u8 = 3;
 const ORIGIN_HEADER_LEN: usize = 3;
 
 /// `Ok(None)` means "send the payload untagged" (local commands).
-fn tag_encode(origin: Origin, payload: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let Origin::Remote { role, scopes } = origin else { return Ok(None) };
+fn tag_encode(origin: Origin, payload: &[u8]) -> Result<Option<Vec<u8>>, BusError> {
+    let Origin::Remote { role, scopes } = origin else {
+        return Ok(None);
+    };
     if !(1..=ORIGIN_TAG_MAX_ROLE).contains(&role) {
-        return Err(format!("origin role {role} has no on-wire tag"));
+        return Err(BusError::Protocol(format!(
+            "origin role {role} has no on-wire tag"
+        )));
     }
     if payload.is_empty() {
-        return Err("a tagged command needs a non-empty verb".into());
+        return Err(BusError::Protocol(
+            "a tagged command needs a non-empty verb".into(),
+        ));
     }
     let mut tagged = Vec::with_capacity(ORIGIN_HEADER_LEN + payload.len());
     tagged.push(role);
@@ -176,17 +294,37 @@ impl Client {
         let stream = super::connection::connect(path, DEFAULT_TIMEOUT)?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Client {
-            stream, reader, path: path.to_owned(), connected: true,
+            stream,
+            reader,
+            path: path.to_owned(),
+            connected: true,
             // The only minting site of the local seal: this constructor just
             // completed the accept on the local bus socket.
             local: LocalToken { _private: () },
-            retry_at: Instant::now(), timeout: DEFAULT_TIMEOUT, generation: 1,
-            work_deadline: None, in_flight: false, pending_exchange: None,
-            receive_bytes: Vec::new(), receive_deadline: None, received_queue: VecDeque::new(), completed: VecDeque::new(), last_frame_size: 0, completed_owned_at: None, restoring: false,
-            restore_owned: false, restore_index: 0, pending_owned: Vec::new(),
-            next_id: 1, queued: Vec::new(), queued_invokes: VecDeque::new(), subscriptions: Vec::new(),
-            publications: BTreeMap::new(), expiries: BTreeMap::new(),
-            sets: BTreeMap::new(), faults: BTreeMap::new(),
+            retry_at: Instant::now(),
+            timeout: DEFAULT_TIMEOUT,
+            generation: 1,
+            work_deadline: None,
+            in_flight: false,
+            pending_exchange: None,
+            receive_bytes: Vec::new(),
+            receive_deadline: None,
+            received_queue: VecDeque::new(),
+            completed: VecDeque::new(),
+            last_frame_size: 0,
+            completed_owned_at: None,
+            restoring: false,
+            restore_owned: false,
+            restore_index: 0,
+            pending_owned: Vec::new(),
+            next_id: 1,
+            queued: Vec::new(),
+            queued_invokes: VecDeque::new(),
+            subscriptions: Vec::new(),
+            publications: BTreeMap::new(),
+            expiries: BTreeMap::new(),
+            sets: BTreeMap::new(),
+            faults: BTreeMap::new(),
         })
     }
 
@@ -207,25 +345,33 @@ impl Client {
         Instant::now() + timeout
     }
 
-    fn work_remaining(&self, deadline: Instant) -> Result<Duration, String> {
+    fn work_remaining(&self, deadline: Instant) -> Result<Duration, BusError> {
         let hard = remaining(deadline)?;
         match self.work_deadline {
-            Some(work) => work.checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero()).map(|left| left.min(hard))
-                .ok_or_else(|| WORK_BUDGET_EXHAUSTED.into()),
+            Some(work) => work
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .map(|left| left.min(hard))
+                .ok_or(BusError::WorkBudgetExhausted),
             None => Ok(hard),
         }
     }
 
-    fn fail_exchange_if_needed(&mut self, result: &Result<Response, String>) {
-        if self.in_flight && result.as_ref().is_err_and(|e| e != WORK_BUDGET_EXHAUSTED) {
+    fn fail_exchange_if_needed(&mut self, result: &Result<Response, BusError>) {
+        if self.in_flight
+            && result
+                .as_ref()
+                .is_err_and(|e| !e.is_work_budget_exhausted())
+        {
             self.failed();
         }
     }
 
     /// A scheduling slice ended with one request still awaiting completion.
     /// Resume the same logical work step next pass, after hardware timers.
-    pub fn work_pending(&self) -> bool { self.pending_exchange.is_some() }
+    pub fn work_pending(&self) -> bool {
+        self.pending_exchange.is_some()
+    }
 
     pub fn is_work_budget_exhausted(error: &str) -> bool {
         error == WORK_BUDGET_EXHAUSTED
@@ -237,7 +383,9 @@ impl Client {
         error == EXCHANGE_TIMED_OUT || error == WORK_BUDGET_EXHAUSTED
     }
 
-    pub fn generation(&self) -> u64 { self.generation }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 
     /// The seal of this client's accepted local bus connection.
     ///
@@ -246,17 +394,22 @@ impl Client {
     /// (which is the only way to obtain `Path::Local`). A caller that never
     /// connected to the local socket has no `Client` to ask.
     pub fn local_token(&self) -> LocalToken {
-        LocalToken { _private: self.local._private }
+        LocalToken {
+            _private: self.local._private,
+        }
     }
 
     /// A dedicated RPC reader has taken ownership of this registration.
     /// Do not steal it back when the former connection is restored.
     pub fn forget_rpc_registration(&mut self, method: &str) {
-        self.subscriptions.retain(|s| !matches!(s, Subscription::Rpc(m) if m == method));
+        self.subscriptions
+            .retain(|s| !matches!(s, Subscription::Rpc(m) if m == method));
     }
 
     fn failed(&mut self) {
-        if self.connected { log::warn!("bus connection lost; scheduling reconnect"); }
+        if self.connected {
+            log::warn!("bus connection lost; scheduling reconnect");
+        }
         self.connected = false;
         self.pending_exchange = None;
         self.receive_bytes.clear();
@@ -269,18 +422,27 @@ impl Client {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn ensure_connected(&mut self, deadline: Instant) -> Result<(), String> {
+    fn ensure_connected(&mut self, deadline: Instant) -> Result<(), BusError> {
         self.work_remaining(deadline)?;
         if self.connected {
             self.settle_pending(deadline)?;
-            return if self.restoring { self.restore_session(deadline) } else { Ok(()) };
+            return if self.restoring {
+                self.restore_session(deadline)
+            } else {
+                Ok(())
+            };
         }
-        if Instant::now() < self.retry_at { return Err("broker reconnect pending".into()); }
+        if Instant::now() < self.retry_at {
+            return Err(BusError::Disconnected("broker reconnect pending".into()));
+        }
         let stream = match super::connection::connect(&self.path, self.work_remaining(deadline)?) {
             Ok(s) => s,
-            Err(e) => { self.retry_at = Instant::now() + RECONNECT_DELAY; return Err(e.to_string()); }
+            Err(e) => {
+                self.retry_at = Instant::now() + RECONNECT_DELAY;
+                return Err(BusError::from_io(e));
+            }
         };
-        self.reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        self.reader = BufReader::new(stream.try_clone().map_err(BusError::from_io)?);
         self.stream = stream;
         self.connected = true;
         self.generation = self.generation.wrapping_add(1);
@@ -293,54 +455,100 @@ impl Client {
         self.restore_session(deadline)
     }
 
-    fn restore_session(&mut self, deadline: Instant) -> Result<(), String> {
+    fn restore_session(&mut self, deadline: Instant) -> Result<(), BusError> {
         let result = self.restore(deadline);
         // A pass may end between complete restoration requests. Continue
         // from that point next pass instead of throwing away a healthy fd.
-        if result.as_ref().is_err_and(|e| e != WORK_BUDGET_EXHAUSTED) && self.in_flight { self.failed(); }
+        if result
+            .as_ref()
+            .is_err_and(|e| !e.is_work_budget_exhausted())
+            && self.in_flight
+        {
+            self.failed();
+        }
         result
     }
 
-    fn restore(&mut self, deadline: Instant) -> Result<(), String> {
+    fn restore(&mut self, deadline: Instant) -> Result<(), BusError> {
         if self.restore_owned {
-        let now = Instant::now();
-        let mut ops = Vec::new();
-        for (id, (key, hash)) in &self.publications {
-            if self.expiries.get(id).is_some_and(|d| *d <= now) { continue; }
-            ops.push(Op::Push(*key, hash.iter().map(|(k,v)| (k.clone(),v.clone())).collect()));
-            if let Some(d) = self.expiries.get(id) {
-                ops.push(Op::Expire(*key, d.saturating_duration_since(now).as_millis().max(1) as u64));
+            let now = Instant::now();
+            let mut ops = Vec::new();
+            for (id, (key, hash)) in &self.publications {
+                if self.expiries.get(id).is_some_and(|d| *d <= now) {
+                    continue;
+                }
+                ops.push(Op::Push(
+                    *key,
+                    hash.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                ));
+                if let Some(d) = self.expiries.get(id) {
+                    ops.push(Op::Expire(
+                        *key,
+                        d.saturating_duration_since(now).as_millis().max(1) as u64,
+                    ));
+                }
             }
-        }
-        for ((set, member), add) in &self.sets {
-            ops.push(if *add { Op::SetAdd(set.clone(), member.clone()) }
-                     else { Op::SetRemove(set.clone(), member.clone()) });
-        }
-        for ((group,code), raised) in &self.faults {
-            ops.push(if *raised { Op::FaultRaise { group:group.clone(), code:code.clone() } }
-                     else { Op::FaultClear { group:group.clone(), code:code.clone() } });
-        }
-        if !ops.is_empty() {
-            let resp = self.exchange(|r| fill_transaction(r.reborrow().init_transaction(), &ops), deadline, ExchangePurpose::RestoreOwned(self.pending_owned.clone()))?;
-            if !resp.ok { return Err(resp.error); }
-        }
-        // The ownership cache includes skipped intents, with freshness
-        // proofs invalidated by remember_push. Never restore pending raw OFF
-        // proof after reconnect on top of that conservative cache.
-        self.clear_pending(&ops);
-        self.restore_owned = false;
+            for ((set, member), add) in &self.sets {
+                ops.push(if *add {
+                    Op::SetAdd(set.clone(), member.clone())
+                } else {
+                    Op::SetRemove(set.clone(), member.clone())
+                });
+            }
+            for ((group, code), raised) in &self.faults {
+                ops.push(if *raised {
+                    Op::FaultRaise {
+                        group: group.clone(),
+                        code: code.clone(),
+                    }
+                } else {
+                    Op::FaultClear {
+                        group: group.clone(),
+                        code: code.clone(),
+                    }
+                });
+            }
+            if !ops.is_empty() {
+                let resp = self.exchange(
+                    |r| fill_transaction(r.reborrow().init_transaction(), &ops),
+                    deadline,
+                    ExchangePurpose::RestoreOwned(self.pending_owned.clone()),
+                )?;
+                if !resp.ok {
+                    return Err(BusError::Broker(resp.error));
+                }
+            }
+            // The ownership cache includes skipped intents, with freshness
+            // proofs invalidated by remember_push. Never restore pending raw OFF
+            // proof after reconnect on top of that conservative cache.
+            self.clear_pending(&ops);
+            self.restore_owned = false;
         }
         while self.restore_index < self.subscriptions.len() {
             let sub = self.subscriptions[self.restore_index].clone();
-            let resp = self.exchange(|r| match &sub {
-                Subscription::State(key, field) => { let mut x=r.reborrow().init_state_subscribe(); x.set_key(*key); x.set_field(field); }
-                // A peer restart resets sequence numbers. Consumers must be
-                // idempotent; replay the retained stream from its new beginning.
-                Subscription::Topic(topic) => { let mut x=r.reborrow().init_topic_subscribe(); x.set_topic(topic); x.set_from_seq(0); }
-                Subscription::Set(set) => r.reborrow().init_set_subscribe().set_set(set),
-                Subscription::Rpc(method) => r.set_rpc_register(method),
-            }, deadline, ExchangePurpose::RestoreSubscription(self.restore_index))?;
-            if !resp.ok { return Err(resp.error); }
+            let resp = self.exchange(
+                |r| match &sub {
+                    Subscription::State(key, field) => {
+                        let mut x = r.reborrow().init_state_subscribe();
+                        x.set_key(*key);
+                        x.set_field(field);
+                    }
+                    // A peer restart resets sequence numbers. Consumers must be
+                    // idempotent; replay the retained stream from its new beginning.
+                    Subscription::Topic(topic) => {
+                        let mut x = r.reborrow().init_topic_subscribe();
+                        x.set_topic(topic);
+                        x.set_from_seq(0);
+                    }
+                    Subscription::Set(set) => r.reborrow().init_set_subscribe().set_set(set),
+                    Subscription::Rpc(method) => r.set_rpc_register(method),
+                },
+                deadline,
+                ExchangePurpose::RestoreSubscription(self.restore_index),
+            )?;
+            if !resp.ok {
+                return Err(BusError::Broker(resp.error));
+            }
             self.restore_index += 1;
         }
         self.restoring = false;
@@ -349,175 +557,315 @@ impl Client {
     }
 
     fn remember_subscription(&mut self, sub: Subscription) {
-        if !self.subscriptions.contains(&sub) { self.subscriptions.push(sub); }
+        if !self.subscriptions.contains(&sub) {
+            self.subscriptions.push(sub);
+        }
     }
 
     fn remember_push(&mut self, key: StateKey, fields: &[(String, Val)]) {
         // Settings are authoritative persisted user intent, not client-owned
         // telemetry. Replaying them could undo changes made by another client.
-        if key == StateKey::Settings { return; }
-        if self.expiries.get(&(key as u16)).is_some_and(|d| *d <= Instant::now()) {
+        if key == StateKey::Settings {
+            return;
+        }
+        if self
+            .expiries
+            .get(&(key as u16))
+            .is_some_and(|d| *d <= Instant::now())
+        {
             self.expiries.remove(&(key as u16));
             self.publications.remove(&(key as u16));
             // A fresh write starts a new hash lifetime. Deferred fields and
             // expiry from the old lifetime must not resurrect stale state or
             // delete the new hash when a later query flushes pending work.
-            self.pending_owned.retain(|(op, _)| !matches!(op,
-                Op::Push(old, _) | Op::Expire(old, _) if *old == key));
+            self.pending_owned.retain(|(op, _)| {
+                !matches!(op,
+                Op::Push(old, _) | Op::Expire(old, _) if *old == key)
+            });
         }
-        let entry = self.publications.entry(key as u16).or_insert_with(|| (key, Hash::new()));
-        for (k,v) in fields {
+        let entry = self
+            .publications
+            .entry(key as u16)
+            .or_insert_with(|| (key, Hash::new()));
+        for (k, v) in fields {
             // An OFF proof is valid only in the current observed session. A
             // broker reconnect must wait for the battery owner to re-confirm it.
-            let value=if matches!(key,StateKey::Battery0|StateKey::Battery1) && k=="power-confirmed-off" {
+            let value = if matches!(key, StateKey::Battery0 | StateKey::Battery1)
+                && k == "power-confirmed-off"
+            {
                 Val::Bool(false)
-            } else { v.clone() };
-            entry.1.insert(k.clone(),value);
+            } else {
+                v.clone()
+            };
+            entry.1.insert(k.clone(), value);
         }
     }
 
     fn remember_ops(&mut self, ops: &[Op], at: Instant) {
         for op in ops {
             match op {
-                Op::Push(k,f) => self.remember_push(*k,f),
-                Op::SetAdd(s,m) => { self.sets.insert((s.clone(),m.clone()),true); }
-                Op::SetRemove(s,m) => { self.sets.insert((s.clone(),m.clone()),false); }
-                Op::FaultRaise {group,code} => { self.faults.insert((group.clone(),code.clone()),true); }
-                Op::FaultClear {group,code} => { self.faults.insert((group.clone(),code.clone()),false); }
-                Op::Expire(k,ms) => { self.expiries.insert(*k as u16,at+Duration::from_millis(*ms)); }
+                Op::Push(k, f) => self.remember_push(*k, f),
+                Op::SetAdd(s, m) => {
+                    self.sets.insert((s.clone(), m.clone()), true);
+                }
+                Op::SetRemove(s, m) => {
+                    self.sets.insert((s.clone(), m.clone()), false);
+                }
+                Op::FaultRaise { group, code } => {
+                    self.faults.insert((group.clone(), code.clone()), true);
+                }
+                Op::FaultClear { group, code } => {
+                    self.faults.insert((group.clone(), code.clone()), false);
+                }
+                Op::Expire(k, ms) => {
+                    self.expiries
+                        .insert(*k as u16, at + Duration::from_millis(*ms));
+                }
                 Op::TopicPublish(..) => {}
             }
         }
     }
 
     /// Read one message, anything the broker sends.
-    pub fn read(&mut self) -> Result<Inbound, String> {
+    pub fn read(&mut self) -> Result<Inbound, BusError> {
         let deadline = self.deadline(self.timeout);
         self.work_remaining(deadline)?;
         self.ensure_connected(deadline)?;
-        if let Some(invoke) = self.queued_invokes.pop_front() { return Ok(Inbound::Invoke(invoke)); }
-        if !self.queued.is_empty() { return Ok(Inbound::Notification(self.queued.remove(0))); }
+        if let Some(invoke) = self.queued_invokes.pop_front() {
+            return Ok(Inbound::Invoke(invoke));
+        }
+        if !self.queued.is_empty() {
+            return Ok(Inbound::Notification(self.queued.remove(0)));
+        }
         self.flush_pending(deadline)?;
-        if let Some(invoke) = self.queued_invokes.pop_front() { return Ok(Inbound::Invoke(invoke)); }
-        if !self.queued.is_empty() { return Ok(Inbound::Notification(self.queued.remove(0))); }
+        if let Some(invoke) = self.queued_invokes.pop_front() {
+            return Ok(Inbound::Invoke(invoke));
+        }
+        if !self.queued.is_empty() {
+            return Ok(Inbound::Notification(self.queued.remove(0)));
+        }
         // Idle subscriptions may wait indefinitely without creating a false
         // disconnect. Once any bytes arrive, the whole frame has a deadline.
         if self.receive_bytes.is_empty() && self.reader.buffer().is_empty() {
             let wait = match self.work_deadline {
-                Some(work) => remaining(work)?.min(Duration::from_secs(1)),
+                Some(work) => work
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or(BusError::WorkBudgetExhausted)?
+                    .min(Duration::from_secs(1)),
                 None => Duration::from_secs(1),
             };
             super::connection::wait_readable(&self.stream, wait)?;
         }
         let result = self.read_frame(self.deadline(self.timeout));
-        if result.as_ref().is_err_and(|e| e != WORK_BUDGET_EXHAUSTED) { self.failed(); }
+        if result
+            .as_ref()
+            .is_err_and(|e| !e.is_work_budget_exhausted())
+        {
+            self.failed();
+        }
         result
     }
 
-    fn read_frame(&mut self, deadline: Instant) -> Result<Inbound, String> {
+    fn read_frame(&mut self, deadline: Instant) -> Result<Inbound, BusError> {
         let frame_deadline = *self.receive_deadline.get_or_insert(deadline);
         let deadline = deadline.min(frame_deadline);
         let size = loop {
             self.work_remaining(deadline)?;
             if let Some(size) = super::connection::frame_size(&self.receive_bytes)? {
-                if self.receive_bytes.len() >= size { break size; }
+                if self.receive_bytes.len() >= size {
+                    break size;
+                }
             }
             let left = self.work_remaining(deadline)?;
-            self.reader.get_ref().set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(left))
+                .map_err(BusError::from_io)?;
             let mut chunk = [0u8; 8192];
             match self.reader.read(&mut chunk) {
-                Ok(0) => return Err("broker closed the connection".into()),
+                Ok(0) => {
+                    return Err(BusError::Disconnected(
+                        "broker closed the connection".into(),
+                    ))
+                }
                 Ok(n) => self.receive_bytes.extend_from_slice(&chunk[..n]),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     self.work_remaining(deadline)?;
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(BusError::from_io(e)),
             }
         };
-        let msg = wire::read(&self.receive_bytes[..size]).map_err(|e| e.to_string())?
-            .ok_or_else(|| "broker empty frame".to_string())?;
+        let msg = wire::read(&self.receive_bytes[..size])
+            .map_err(|e| BusError::Protocol(e.to_string()))?
+            .ok_or_else(|| BusError::Protocol("broker empty frame".into()))?;
         self.receive_bytes.drain(..size);
         self.last_frame_size = size;
-        if self.receive_bytes.is_empty() { self.receive_deadline = None; }
+        if self.receive_bytes.is_empty() {
+            self.receive_deadline = None;
+        }
         let root = msg
             .get_root::<cap::envelope::Reader>()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| BusError::Protocol(e.to_string()))?;
         match root.which() {
-            Ok(cap::envelope::Which::Response(r)) => {
-                Ok(Inbound::Response(decode_response(r.map_err(|e| e.to_string())?)))
-            }
+            Ok(cap::envelope::Which::Response(r)) => Ok(Inbound::Response(decode_response(
+                r.map_err(|e| BusError::Protocol(e.to_string()))?,
+            ))),
             Ok(cap::envelope::Which::Notify(n)) => Ok(Inbound::Notification(decode_notify(
-                n.map_err(|e| e.to_string())?,
+                n.map_err(|e| BusError::Protocol(e.to_string()))?,
             )?)),
             Ok(cap::envelope::Which::Request(r)) => {
-                let r = r.map_err(|e| e.to_string())?;
+                let r = r.map_err(|e| BusError::Protocol(e.to_string()))?;
                 match r.which() {
                     Ok(cap::request::Which::RpcInvoke(i)) => {
-                        let i = i.map_err(|e| e.to_string())?;
+                        let i = i.map_err(|e| BusError::Protocol(e.to_string()))?;
                         Ok(Inbound::Invoke(Invoke {
                             call_id: i.get_call_id(),
                             method: text(i.get_method()),
                             payload: i.get_payload().unwrap_or_default().to_vec(),
                         }))
                     }
-                    _ => Err("unexpected inbound request".to_string()),
+                    _ => Err(BusError::Protocol("unexpected inbound request".into())),
                 }
             }
-            Err(_) => Err("unknown envelope".to_string()),
+            Err(_) => Err(BusError::Protocol("unknown envelope".into())),
         }
     }
 
     /// Blocking `read`, returning the next notification, buffering nothing else.
-    pub fn next_notification(&mut self) -> Result<Notification, String> {
+    pub fn next_notification(&mut self) -> Result<Notification, BusError> {
         if !self.queued.is_empty() {
             return Ok(self.queued.remove(0));
         }
         match self.read()? {
             Inbound::Notification(n) => Ok(n),
-            Inbound::Response(_) | Inbound::Invoke(_) => {
-                Err("unexpected message while awaiting a notification".to_string())
+            Inbound::Response(_) | Inbound::Invoke(_) => Err(BusError::Protocol(
+                "unexpected message while awaiting a notification".into(),
+            )),
+        }
+    }
+
+    /// Non-blocking check for the next notification.
+    ///
+    /// Returns any buffered notification immediately; otherwise probes socket
+    /// readiness via `poll(fd, POLLIN, 0)`. When readable, reads a single frame
+    /// and returns `Ok(Some(n))`; when nothing is pending, returns `Ok(None)`
+    /// without blocking.
+    pub fn try_next_notification(&mut self) -> Result<Option<Notification>, BusError> {
+        if !self.queued.is_empty() {
+            return Ok(Some(self.queued.remove(0)));
+        }
+        if !self.connected {
+            return Err(BusError::Disconnected("broker disconnected".into()));
+        }
+        let has_complete = super::connection::frame_size(&self.receive_bytes)?
+            .is_some_and(|size| self.receive_bytes.len() >= size);
+        if !has_complete && self.reader.buffer().is_empty() {
+            let readable =
+                super::connection::is_readable(&self.stream).map_err(BusError::from_io)?;
+            if !readable {
+                return Ok(None);
+            }
+        }
+        match self.read_frame(self.deadline(self.timeout)) {
+            Ok(Inbound::Notification(n)) => Ok(Some(n)),
+            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => Err(BusError::Protocol(
+                "unexpected message while awaiting a notification".into(),
+            )),
+            Err(err) => {
+                if !err.is_work_budget_exhausted() {
+                    self.failed();
+                }
+                Err(err)
             }
         }
     }
 
-    fn call<F>(&mut self, f: F) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn call<F>(&mut self, f: F) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         self.call_for(f, self.timeout)
     }
 
-    fn call_for<F>(&mut self, f: F, timeout: Duration) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn call_for<F>(&mut self, f: F, timeout: Duration) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         self.call_for_inner(f, timeout, true, ExchangePurpose::Ordinary)
     }
 
-    fn call_for_inner<F>(&mut self, f: F, timeout: Duration, flush: bool, purpose: ExchangePurpose) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn call_for_inner<F>(
+        &mut self,
+        f: F,
+        timeout: Duration,
+        flush: bool,
+        purpose: ExchangePurpose,
+    ) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         let deadline = self.deadline(timeout);
         self.work_remaining(deadline)?;
         self.ensure_connected(deadline)?;
-        if flush { self.flush_pending(deadline)?; }
+        if flush {
+            self.flush_pending(deadline)?;
+        }
         let result = self.exchange(f, deadline, purpose);
-        if result.as_ref().is_err_and(|e| e != WORK_BUDGET_EXHAUSTED) && self.in_flight { self.failed(); }
+        if result
+            .as_ref()
+            .is_err_and(|e| !e.is_work_budget_exhausted())
+            && self.in_flight
+        {
+            self.failed();
+        }
         result
     }
 
     /// Owned idempotent mutations retain their latest desired value after a
     /// skipped/uncertain exchange. Definite broker rejection is not cached.
-    fn owned_call<F>(&mut self, ops: &[Op], f: F) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn owned_call<F>(&mut self, ops: &[Op], f: F) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         self.completed.retain(|done| match &done.purpose {
-            ExchangePurpose::Owned(old, _) => !ops.iter().any(|a| old.iter().any(|b| a != b && ops_overlap(a, b))),
+            ExchangePurpose::Owned(old, _) => !ops
+                .iter()
+                .any(|a| old.iter().any(|b| a != b && ops_overlap(a, b))),
             _ => true,
         });
         self.completed_owned_at = None;
-        let at = self.pending_exchange.as_ref().and_then(|pending| match &pending.purpose {
-            ExchangePurpose::Owned(old, at) if old == ops && !self.pending_owned.iter().any(|(new, new_at)| new_at != at && old.iter().any(|op| ops_overlap(op, new))) => Some(*at),
-            _ => None,
-        }).unwrap_or_else(Instant::now);
-        let result = self.call_for_inner(f, self.timeout, false, ExchangePurpose::Owned(ops.to_vec(), at));
+        let at = self
+            .pending_exchange
+            .as_ref()
+            .and_then(|pending| match &pending.purpose {
+                ExchangePurpose::Owned(old, at)
+                    if old == ops
+                        && !self.pending_owned.iter().any(|(new, new_at)| {
+                            new_at != at && old.iter().any(|op| ops_overlap(op, new))
+                        }) =>
+                {
+                    Some(*at)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(Instant::now);
+        let result = self.call_for_inner(
+            f,
+            self.timeout,
+            false,
+            ExchangePurpose::Owned(ops.to_vec(), at),
+        );
         let at = self.completed_owned_at.take().unwrap_or(at);
         match result {
-            Ok(response) if !response.ok => Err(response.error),
+            Ok(response) if !response.ok => Err(BusError::Broker(response.error)),
             Ok(response) => {
                 self.remember_ops(ops, at);
                 self.clear_pending(ops);
@@ -528,10 +876,14 @@ impl Client {
                 self.clear_pending(ops);
                 for op in ops {
                     match op {
-                        Op::Push(key, _) if *key == StateKey::Settings => {},
-                        Op::Push(..) | Op::SetAdd(..) | Op::SetRemove(..) |
-                        Op::FaultRaise{..} | Op::FaultClear{..} | Op::Expire(..) => self.pending_owned.push((op.clone(), at)),
-                        Op::TopicPublish(..) => {},
+                        Op::Push(key, _) if *key == StateKey::Settings => {}
+                        Op::Push(..)
+                        | Op::SetAdd(..)
+                        | Op::SetRemove(..)
+                        | Op::FaultRaise { .. }
+                        | Op::FaultClear { .. }
+                        | Op::Expire(..) => self.pending_owned.push((op.clone(), at)),
+                        Op::TopicPublish(..) => {}
                     }
                 }
                 Err(error)
@@ -539,27 +891,48 @@ impl Client {
         }
     }
 
-    /// Remove superseded fields/actions. A newer successful write must never
+    /// Remove overridden fields/actions. A newer successful write must never
     /// be overwritten later by a deferred earlier write.
     fn clear_pending(&mut self, acknowledged: &[Op]) {
         for ack in acknowledged {
-            self.pending_owned.retain_mut(|(pending, _)| {
-                match (&mut *pending, ack) {
-                    (Op::Push(pk,pf), Op::Push(ak,af)) if pk == ak => {
-                        pf.retain(|(name,_)| !af.iter().any(|(other,_)| other==name));
+            self.pending_owned
+                .retain_mut(|(pending, _)| match (&mut *pending, ack) {
+                    (Op::Push(pk, pf), Op::Push(ak, af)) if pk == ak => {
+                        pf.retain(|(name, _)| !af.iter().any(|(other, _)| other == name));
                         !pf.is_empty()
                     }
-                    (Op::SetAdd(ps,pm) | Op::SetRemove(ps,pm), Op::SetAdd(as_,am) | Op::SetRemove(as_,am)) => ps!=as_ || pm!=am,
-                    (Op::FaultRaise{group:pg,code:pc} | Op::FaultClear{group:pg,code:pc}, Op::FaultRaise{group:ag,code:ac} | Op::FaultClear{group:ag,code:ac}) => pg!=ag || pc!=ac,
-                    (Op::Expire(pk,_), Op::Expire(ak,_)) => pk!=ak,
+                    (
+                        Op::SetAdd(ps, pm) | Op::SetRemove(ps, pm),
+                        Op::SetAdd(as_, am) | Op::SetRemove(as_, am),
+                    ) => ps != as_ || pm != am,
+                    (
+                        Op::FaultRaise {
+                            group: pg,
+                            code: pc,
+                        }
+                        | Op::FaultClear {
+                            group: pg,
+                            code: pc,
+                        },
+                        Op::FaultRaise {
+                            group: ag,
+                            code: ac,
+                        }
+                        | Op::FaultClear {
+                            group: ag,
+                            code: ac,
+                        },
+                    ) => pg != ag || pc != ac,
+                    (Op::Expire(pk, _), Op::Expire(ak, _)) => pk != ak,
                     _ => true,
-                }
-            });
+                });
         }
     }
 
-    fn flush_pending(&mut self, deadline: Instant) -> Result<(), String> {
-        if self.pending_owned.is_empty() { return Ok(()); }
+    fn flush_pending(&mut self, deadline: Instant) -> Result<(), BusError> {
+        if self.pending_owned.is_empty() {
+            return Ok(());
+        }
         let now = Instant::now();
         let acknowledged = self.pending_owned.clone();
         let mut ops: Vec<Op> = acknowledged.iter().map(|(op, _)| op.clone()).collect();
@@ -571,42 +944,72 @@ impl Client {
                 }
             }
         }
-        if ops.is_empty() { self.pending_owned.clear(); return Ok(()); }
-        let result = self.exchange(|r| fill_transaction(r.reborrow().init_transaction(), &ops), deadline, ExchangePurpose::Flush(acknowledged));
+        if ops.is_empty() {
+            self.pending_owned.clear();
+            return Ok(());
+        }
+        let result = self.exchange(
+            |r| fill_transaction(r.reborrow().init_transaction(), &ops),
+            deadline,
+            ExchangePurpose::Flush(acknowledged),
+        );
         match result {
             Ok(response) => {
                 // An acknowledged transaction (including definite rejection)
                 // is complete and cannot corrupt framing on this connection.
                 self.pending_owned.clear();
-                if response.ok { Ok(()) } else { Err(response.error) }
+                if response.ok {
+                    Ok(())
+                } else {
+                    Err(BusError::Broker(response.error))
+                }
             }
             Err(error) => {
-                if self.in_flight && error != WORK_BUDGET_EXHAUSTED { self.failed(); }
+                if self.in_flight && !error.is_work_budget_exhausted() {
+                    self.failed();
+                }
                 Err(error)
             }
         }
     }
 
-    fn exchange<F>(&mut self, f: F, deadline: Instant, purpose: ExchangePurpose) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn exchange<F>(
+        &mut self,
+        f: F,
+        deadline: Instant,
+        purpose: ExchangePurpose,
+    ) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         self.settle_pending(deadline)?;
         self.work_remaining(deadline)?;
         let mut builder = capnp::message::Builder::new_default();
         {
             let mut request = builder.init_root::<cap::envelope::Builder>().init_request();
-            request.set_id(0); f(&mut request);
+            request.set_id(0);
+            f(&mut request);
         }
         let mut fingerprint = Vec::new();
-        capnp::serialize::write_message(&mut fingerprint, &builder).map_err(|e| e.to_string())?;
+        capnp::serialize::write_message(&mut fingerprint, &builder)
+            .map_err(|e| BusError::Protocol(e.to_string()))?;
         self.completed.retain(|done| done.expires > Instant::now());
-        if let Some(index) = self.completed.iter().position(|done| done.fingerprint == fingerprint) {
+        if let Some(index) = self
+            .completed
+            .iter()
+            .position(|done| done.fingerprint == fingerprint)
+        {
             let done = self.completed.remove(index).unwrap();
-            if let ExchangePurpose::Owned(_, at) = done.purpose { self.completed_owned_at = Some(at); }
+            if let ExchangePurpose::Owned(_, at) = done.purpose {
+                self.completed_owned_at = Some(at);
+            }
             return Ok(done.response);
         }
         if let ExchangePurpose::Owned(ops, _) = &purpose {
             self.completed.retain(|done| match &done.purpose {
-                ExchangePurpose::Owned(old, _) => !ops.iter().any(|a| old.iter().any(|b| ops_overlap(a, b))),
+                ExchangePurpose::Owned(old, _) => {
+                    !ops.iter().any(|a| old.iter().any(|b| ops_overlap(a, b)))
+                }
                 _ => true,
             });
         }
@@ -614,15 +1017,35 @@ impl Client {
         self.next_id += 1;
         // Keep the normalized operation separately; only its wire copy gets
         // the unique transaction ID. No side effect is resent on a later pass.
-        let root = builder.get_root::<cap::envelope::Builder>().map_err(|e| e.to_string())?;
-        let cap::envelope::Which::Request(request) = root.which().map_err(|e| e.to_string())? else { unreachable!() };
-        request.map_err(|e| e.to_string())?.set_id(id);
+        let root = builder
+            .get_root::<cap::envelope::Builder>()
+            .map_err(|e| BusError::Protocol(e.to_string()))?;
+        let cap::envelope::Which::Request(request) = root
+            .which()
+            .map_err(|e| BusError::Protocol(e.to_string()))?
+        else {
+            unreachable!()
+        };
+        request
+            .map_err(|e| BusError::Protocol(e.to_string()))?
+            .set_id(id);
         let mut bytes = Vec::new();
-        capnp::serialize::write_message(&mut bytes, &builder).map_err(|e| e.to_string())?;
-        self.pending_exchange = Some(PendingExchange { id, bytes, sent: 0, deadline, purpose, fingerprint });
+        capnp::serialize::write_message(&mut bytes, &builder)
+            .map_err(|e| BusError::Protocol(e.to_string()))?;
+        self.pending_exchange = Some(PendingExchange {
+            id,
+            bytes,
+            sent: 0,
+            deadline,
+            purpose,
+            fingerprint,
+        });
         let result = self.drive_pending(deadline);
-        if result.as_ref().is_err_and(|e| e == WORK_BUDGET_EXHAUSTED)
-            && self.pending_exchange.as_ref().is_some_and(|p| p.sent == 0) {
+        if result
+            .as_ref()
+            .is_err_and(BusError::is_work_budget_exhausted)
+            && self.pending_exchange.as_ref().is_some_and(|p| p.sent == 0)
+        {
             // Nothing was transmitted; do not send this operation later.
             self.pending_exchange = None;
             self.in_flight = false;
@@ -630,7 +1053,7 @@ impl Client {
         result
     }
 
-    fn drive_pending(&mut self, caller_deadline: Instant) -> Result<Response, String> {
+    fn drive_pending(&mut self, caller_deadline: Instant) -> Result<Response, BusError> {
         let (id, deadline) = {
             let pending = self.pending_exchange.as_ref().expect("pending exchange");
             (pending.id, pending.deadline.min(caller_deadline))
@@ -638,18 +1061,29 @@ impl Client {
         remaining(deadline)?;
         loop {
             let pending = self.pending_exchange.as_ref().unwrap();
-            if pending.sent == pending.bytes.len() { break; }
+            if pending.sent == pending.bytes.len() {
+                break;
+            }
             let left = self.work_remaining(deadline)?;
-            self.stream.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
+            self.stream
+                .set_write_timeout(Some(left))
+                .map_err(BusError::from_io)?;
             let pending = self.pending_exchange.as_mut().unwrap();
             self.in_flight = true;
             match self.stream.write(&pending.bytes[pending.sent..]) {
-                Ok(0) => return Err("broker write returned zero".into()),
+                Ok(0) => return Err(BusError::Disconnected("broker write returned zero".into())),
                 Ok(n) => pending.sent += n,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     self.work_remaining(deadline)?;
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(BusError::from_io(e)),
             }
         }
         loop {
@@ -659,14 +1093,18 @@ impl Client {
                     self.in_flight = false;
                     return Ok(r);
                 }
-                Inbound::Response(_) => return Err("broker response id mismatch".into()),
+                Inbound::Response(_) => {
+                    return Err(BusError::Protocol("broker response id mismatch".into()));
+                }
                 Inbound::Notification(n) => {
-                    if self.queued.len() >= 1024 { return Err("notification backlog exceeded".into()); }
+                    if self.queued.len() >= 1024 {
+                        return Err(BusError::Protocol("notification backlog exceeded".into()));
+                    }
                     self.queued.push(n);
                 }
                 Inbound::Invoke(invoke) => {
                     if self.queued_invokes.len() >= 128 {
-                        return Err("RPC invocation backlog exceeded".into());
+                        return Err(BusError::Protocol("RPC invocation backlog exceeded".into()));
                     }
                     self.queued_invokes.push_back(invoke);
                 }
@@ -674,25 +1112,41 @@ impl Client {
         }
     }
 
-    fn settle_pending(&mut self, deadline: Instant) -> Result<(), String> {
-        let Some(pending) = self.pending_exchange.as_ref() else { return Ok(()); };
+    fn settle_pending(&mut self, deadline: Instant) -> Result<(), BusError> {
+        let Some(pending) = self.pending_exchange.as_ref() else {
+            return Ok(());
+        };
         let purpose = pending.purpose.clone();
         let fingerprint = pending.fingerprint.clone();
         let hard_deadline = pending.deadline;
         let result = self.drive_pending(deadline);
         self.fail_exchange_if_needed(&result);
         let response = result?;
-        let superseded = match &purpose {
-            ExchangePurpose::Owned(old, at) => old.iter().any(|a| self.pending_owned.iter().any(|(b, new_at)| (a != b || at != new_at) && ops_overlap(a, b))),
+        let overridden = match &purpose {
+            ExchangePurpose::Owned(old, at) => old.iter().any(|a| {
+                self.pending_owned
+                    .iter()
+                    .any(|(b, new_at)| (a != b || at != new_at) && ops_overlap(a, b))
+            }),
             _ => false,
         };
-        if let Some(expires) = completion_expiry(&purpose, &fingerprint, hard_deadline).filter(|_| !superseded) {
+        if let Some(expires) =
+            completion_expiry(&purpose, &fingerprint, hard_deadline).filter(|_| !overridden)
+        {
             let size = fingerprint.len() + self.last_frame_size;
             if size <= 8 * 1024 * 1024 {
-                while self.completed.len() >= 32 || self.completed.iter().map(|c| c.size).sum::<usize>() + size > 8 * 1024 * 1024 {
+                while self.completed.len() >= 32
+                    || self.completed.iter().map(|c| c.size).sum::<usize>() + size > 8 * 1024 * 1024
+                {
                     self.completed.pop_front();
                 }
-                self.completed.push_back(CompletedExchange { fingerprint, purpose: purpose.clone(), response: response.clone(), expires, size });
+                self.completed.push_back(CompletedExchange {
+                    fingerprint,
+                    purpose: purpose.clone(),
+                    response: response.clone(),
+                    expires,
+                    size,
+                });
             }
         }
         match purpose {
@@ -705,21 +1159,31 @@ impl Client {
                 // A newer equal-valued intent is still newer work. Protect it
                 // before discarding the old tentative ownership on rejection.
                 let current = self.without_newer_intents(&ops, at);
-                self.clear_pending_exact(&ops.iter().cloned().map(|op| (op, at)).collect::<Vec<_>>());
-                if !response.ok { self.forget_rejected(&current, at); }
+                self.clear_pending_exact(
+                    &ops.iter().cloned().map(|op| (op, at)).collect::<Vec<_>>(),
+                );
+                if !response.ok {
+                    self.forget_rejected(&current, at);
+                }
             }
             ExchangePurpose::RestoreOwned(ops) => {
-                if !response.ok { return Err(response.error); }
+                if !response.ok {
+                    return Err(BusError::Broker(response.error));
+                }
                 self.clear_pending_exact(&ops);
                 self.restore_owned = false;
             }
             ExchangePurpose::RestoreSubscription(index) => {
-                if !response.ok { return Err(response.error); }
+                if !response.ok {
+                    return Err(BusError::Broker(response.error));
+                }
                 self.restore_index = self.restore_index.max(index + 1);
             }
             ExchangePurpose::Flush(ops) => {
                 self.clear_pending_exact(&ops);
-                if !response.ok { return Err(response.error); }
+                if !response.ok {
+                    return Err(BusError::Broker(response.error));
+                }
             }
             _ => {}
         }
@@ -750,70 +1214,92 @@ impl Client {
                 Op::Push(key, fields) => {
                     if let Some((_, cached)) = self.publications.get_mut(&(*key as u16)) {
                         for (name, value) in fields {
-                            if cached.get(name) == Some(value) { cached.remove(name); }
+                            if cached.get(name) == Some(value) {
+                                cached.remove(name);
+                            }
                         }
                     }
                 }
                 Op::SetAdd(set, member) | Op::SetRemove(set, member) => {
                     let key = (set.clone(), member.clone());
-                    if self.sets.get(&key) == Some(&matches!(op, Op::SetAdd(..))) { self.sets.remove(&key); }
+                    if self.sets.get(&key) == Some(&matches!(op, Op::SetAdd(..))) {
+                        self.sets.remove(&key);
+                    }
                 }
                 Op::FaultRaise { group, code } | Op::FaultClear { group, code } => {
                     let key = (group.clone(), code.clone());
                     let raise = matches!(op, Op::FaultRaise { .. });
-                    if self.faults.get(&key) == Some(&raise) { self.faults.remove(&key); }
+                    if self.faults.get(&key) == Some(&raise) {
+                        self.faults.remove(&key);
+                    }
                 }
                 Op::Expire(key, ttl) => {
                     let key = *key as u16;
-                    if self.expiries.get(&key) == Some(&(at + Duration::from_millis(*ttl))) { self.expiries.remove(&key); }
+                    if self.expiries.get(&key) == Some(&(at + Duration::from_millis(*ttl))) {
+                        self.expiries.remove(&key);
+                    }
                 }
                 _ => {}
             }
         }
-        self.publications.retain(|_, (_, fields)| !fields.is_empty());
+        self.publications
+            .retain(|_, (_, fields)| !fields.is_empty());
     }
 
     fn clear_pending_exact(&mut self, acknowledged: &[(Op, Instant)]) {
         self.pending_owned.retain_mut(|(pending, pending_at)| {
             if let Op::Push(key, fields) = pending {
                 for (ack, ack_at) in acknowledged {
-                    if pending_at != ack_at { continue; }
+                    if pending_at != ack_at {
+                        continue;
+                    }
                     if let Op::Push(ack_key, ack_fields) = ack {
-                        if key == ack_key { fields.retain(|field| !ack_fields.contains(field)); }
+                        if key == ack_key {
+                            fields.retain(|field| !ack_fields.contains(field));
+                        }
                     }
                 }
                 !fields.is_empty()
             } else {
-                !acknowledged.iter().any(|(ack, at)| ack == pending && at == pending_at)
+                !acknowledged
+                    .iter()
+                    .any(|(ack, at)| ack == pending && at == pending_at)
             }
         });
     }
 
-    fn call_ok<F>(&mut self, f: F) -> Result<Response, String>
-    where F: FnOnce(&mut cap::request::Builder<'_>), {
+    fn call_ok<F>(&mut self, f: F) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
         let response = self.call(f)?;
-        if response.ok { Ok(response) } else { Err(response.error) }
+        if response.ok {
+            Ok(response)
+        } else {
+            Err(BusError::Broker(response.error))
+        }
     }
 
-    pub fn status(&mut self) -> Result<(bool, u32), String> {
+    pub fn status(&mut self) -> Result<(bool, u32), BusError> {
         let resp = self.call_ok(|r| r.set_status(()))?;
         match resp.body {
             Body::Status {
                 settings_ready,
                 seeded_fields,
             } => Ok((settings_ready, seeded_fields)),
-            other => Err(format!("unexpected status body: {other:?}")),
+            other => Err(BusError::Protocol(format!(
+                "unexpected status body: {other:?}"
+            ))),
         }
     }
 
-    pub fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        let resp = self
-            .call_ok(|r| {
-                r.reborrow().init_state_get().set_key(key);
-            })?;
+    pub fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        let resp = self.call_ok(|r| {
+            r.reborrow().init_state_get().set_key(key);
+        })?;
         match resp.body {
             Body::Hash(h) => Ok(h),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
     }
 
@@ -826,21 +1312,25 @@ impl Client {
     pub fn state_get_gen(
         &mut self,
         key: StateKey,
-    ) -> Result<(Hash, std::collections::BTreeMap<String, u64>), String> {
+    ) -> Result<(Hash, std::collections::BTreeMap<String, u64>), BusError> {
         let resp = self.call_ok(|r| r.reborrow().init_state_get().set_key(key))?;
         match resp.body {
             Body::Hash(h) => Ok((h, resp.generations)),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
     }
 
-    pub fn state_push(&mut self, key: StateKey, fields: &[(String, Val)]) -> Result<Vec<String>, String> {
+    pub fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
         self.owned_call(&[Op::Push(key, fields.to_vec())], |r| {
             fill_push(r.reborrow().init_state_push(), key, fields);
         })
         .and_then(|resp| match resp.body {
             Body::Changed(c) => Ok(c),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         })
     }
 
@@ -848,17 +1338,17 @@ impl Client {
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<(String, Val)>, String> {
+    ) -> Result<Vec<(String, Val)>, BusError> {
         self.call_ok(|r| {
             fill_push(r.reborrow().init_state_seed_if_absent(), key, fields);
         })
         .and_then(|resp| match resp.body {
             Body::Seeded(s) => Ok(s),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         })
     }
 
-    pub fn state_subscribe(&mut self, key: StateKey, field: &str) -> Result<(), String> {
+    pub fn state_subscribe(&mut self, key: StateKey, field: &str) -> Result<(), BusError> {
         self.remember_subscription(Subscription::State(key, field.into()));
         self.call_ok(|r| {
             let mut k = r.reborrow().init_state_subscribe();
@@ -868,7 +1358,7 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), String> {
+    pub fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
         self.owned_call(&[Op::Expire(key, ttl_ms)], |r| {
             let mut x = r.reborrow().init_state_expire();
             x.set_key(key);
@@ -877,7 +1367,7 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), String> {
+    pub fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
         self.call_ok(|r| {
             let mut q = r.reborrow().init_queue_send();
             q.set_queue(queue);
@@ -886,21 +1376,37 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
+    pub fn queue_receive(
+        &mut self,
+        queue: &str,
+        deadline_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BusError> {
         let budget = Duration::from_millis(deadline_ms.min(60_000)) + self.timeout;
         let deadline = self.deadline(budget);
         self.work_remaining(deadline)?;
         self.ensure_connected(deadline)?;
-        if let Some(index) = self.received_queue.iter().position(|(name, _)| name == queue) {
+        if let Some(index) = self
+            .received_queue
+            .iter()
+            .position(|(name, _)| name == queue)
+        {
             return Ok(Some(self.received_queue.remove(index).unwrap().1));
         }
-        if self.received_queue.len() >= 128 { return Err("unconsumed queue replies backlog exceeded".into()); }
+        if self.received_queue.len() >= 128 {
+            return Err(BusError::Protocol(
+                "unconsumed queue replies backlog exceeded".into(),
+            ));
+        }
         self.flush_pending(deadline)?;
-        let result = self.exchange(|r| {
-            let mut q = r.reborrow().init_queue_receive();
-            q.set_queue(queue);
-            q.set_deadline_millis(deadline_ms);
-        }, deadline, ExchangePurpose::QueueReceive(queue.to_string()));
+        let result = self.exchange(
+            |r| {
+                let mut q = r.reborrow().init_queue_receive();
+                q.set_queue(queue);
+                q.set_deadline_millis(deadline_ms);
+            },
+            deadline,
+            ExchangePurpose::QueueReceive(queue.to_string()),
+        );
         self.fail_exchange_if_needed(&result);
         let resp = result?;
         match resp {
@@ -910,7 +1416,9 @@ impl Client {
                 ..
             } => Ok(Some(p)),
             Response { ok: false, .. } => Ok(None),
-            other => Err(format!("unexpected response: {other:?}")),
+            other => Err(BusError::Protocol(format!(
+                "unexpected response: {other:?}"
+            ))),
         }
     }
 
@@ -920,7 +1428,12 @@ impl Client {
     /// origin prepends `[tag][scopes: u16 LE]` to the verb. A remote role with
     /// no on-wire tag, or an empty verb (which no receiver could decode back),
     /// is rejected rather than emitted.
-    pub fn queue_send_tagged(&mut self, queue: &str, origin: Origin, payload: &[u8]) -> Result<(), String> {
+    pub fn queue_send_tagged(
+        &mut self,
+        queue: &str,
+        origin: Origin,
+        payload: &[u8],
+    ) -> Result<(), BusError> {
         match tag_encode(origin, payload)? {
             Some(tagged) => self.queue_send(queue, &tagged),
             None => self.queue_send(queue, payload),
@@ -934,25 +1447,29 @@ impl Client {
         &mut self,
         queue: &str,
         deadline_ms: u64,
-    ) -> Result<Option<(Origin, Vec<u8>)>, String> {
+    ) -> Result<Option<(Origin, Vec<u8>)>, BusError> {
         Ok(self.queue_receive(queue, deadline_ms)?.map(tag_decode))
     }
 
-    pub fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
-        let resp = self
-            .call_ok(|r| {
-                let mut t = r.reborrow().init_topic_publish();
-                t.set_topic(topic);
-                t.set_payload(payload);
-                t.set_max_len(max_len);
-            })?;
+    pub fn topic_publish(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        max_len: u32,
+    ) -> Result<u64, BusError> {
+        let resp = self.call_ok(|r| {
+            let mut t = r.reborrow().init_topic_publish();
+            t.set_topic(topic);
+            t.set_payload(payload);
+            t.set_max_len(max_len);
+        })?;
         match resp.body {
             Body::Seq(s) => Ok(s),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
     }
 
-    pub fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), String> {
+    pub fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
         self.remember_subscription(Subscription::Topic(topic.into()));
         self.call_ok(|r| {
             let mut t = r.reborrow().init_topic_subscribe();
@@ -962,54 +1479,55 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
+    pub fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
         self.set_op(true, set, member)
     }
 
-    pub fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
+    pub fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
         self.set_op(false, set, member)
     }
 
-    fn set_op(&mut self, add: bool, set: &str, member: &str) -> Result<bool, String> {
-        let op = if add { Op::SetAdd(set.into(), member.into()) } else { Op::SetRemove(set.into(), member.into()) };
-        let resp = self
-            .owned_call(&[op], |r| {
-                let mut s = if add {
-                    r.reborrow().init_set_add()
-                } else {
-                    r.reborrow().init_set_remove()
-                };
-                s.set_set(set);
-                s.set_member(member);
-            })?;
+    fn set_op(&mut self, add: bool, set: &str, member: &str) -> Result<bool, BusError> {
+        let op = if add {
+            Op::SetAdd(set.into(), member.into())
+        } else {
+            Op::SetRemove(set.into(), member.into())
+        };
+        let resp = self.owned_call(&[op], |r| {
+            let mut s = if add {
+                r.reborrow().init_set_add()
+            } else {
+                r.reborrow().init_set_remove()
+            };
+            s.set_set(set);
+            s.set_member(member);
+        })?;
         Ok(matches!(resp.body, Body::Changed(c) if !c.is_empty()))
     }
 
-    pub fn set_has(&mut self, set: &str, member: &str) -> Result<bool, String> {
-        let resp = self
-            .call_ok(|r| {
-                let mut s = r.reborrow().init_set_has();
-                s.set_set(set);
-                s.set_member(member);
-            })?;
+    pub fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+        let resp = self.call_ok(|r| {
+            let mut s = r.reborrow().init_set_has();
+            s.set_set(set);
+            s.set_member(member);
+        })?;
         match resp.body {
             Body::Has(h) => Ok(h),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
     }
 
-    pub fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
-        let resp = self
-            .call_ok(|r| {
-                r.reborrow().init_set_all().set_set(set);
-            })?;
+    pub fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+        let resp = self.call_ok(|r| {
+            r.reborrow().init_set_all().set_set(set);
+        })?;
         match resp.body {
             Body::Members(m) => Ok(m),
-            other => Err(format!("unexpected body: {other:?}")),
+            other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
     }
 
-    pub fn set_subscribe(&mut self, set: &str) -> Result<(), String> {
+    pub fn set_subscribe(&mut self, set: &str) -> Result<(), BusError> {
         self.remember_subscription(Subscription::Set(set.into()));
         self.call_ok(|r| {
             r.reborrow().init_set_subscribe().set_set(set);
@@ -1017,51 +1535,69 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        self.fault(true, group, code, desc)
+    pub fn fault_raise(&mut self, group: &str, code: &str, _desc: &str) -> Result<bool, BusError> {
+        self.fault(true, group, code)
     }
 
-    pub fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-        self.fault(false, group, code, "")
+    pub fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
+        self.fault(false, group, code)
     }
 
-    fn fault(&mut self, raise: bool, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-        let op = if raise { Op::FaultRaise {group:group.into(), code:code.into()} }
-                 else { Op::FaultClear {group:group.into(), code:code.into()} };
-        let resp = self
-            .owned_call(&[op], |r| {
-                let mut f = if raise {
-                    r.reborrow().init_fault_raise()
-                } else {
-                    r.reborrow().init_fault_clear()
-                };
-                f.set_code(code);
-                f.set_group(group);
-                f.set_desc(desc);
-            })?;
+    fn fault(&mut self, raise: bool, group: &str, code: &str) -> Result<bool, BusError> {
+        let op = if raise {
+            Op::FaultRaise {
+                group: group.into(),
+                code: code.into(),
+            }
+        } else {
+            Op::FaultClear {
+                group: group.into(),
+                code: code.into(),
+            }
+        };
+        let resp = self.owned_call(&[op], |r| {
+            let mut f = if raise {
+                r.reborrow().init_fault_raise()
+            } else {
+                r.reborrow().init_fault_clear()
+            };
+            f.set_code(code);
+            f.set_group(group);
+        })?;
         Ok(matches!(resp.body, Body::Changed(c) if !c.is_empty()))
     }
 
-    pub fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
-        self.owned_call(ops, |r| fill_transaction(r.reborrow().init_transaction(), ops))
-            .map(|_| ())
+    pub fn transaction(&mut self, ops: &[Op]) -> Result<(), BusError> {
+        self.owned_call(ops, |r| {
+            fill_transaction(r.reborrow().init_transaction(), ops)
+        })
+        .map(|_| ())
     }
 
-    pub fn rpc_register(&mut self, method: &str) -> Result<(), String> {
+    pub fn rpc_register(&mut self, method: &str) -> Result<(), BusError> {
         self.remember_subscription(Subscription::Rpc(method.into()));
         self.call_ok(|r| r.set_rpc_register(method)).map(|_| ())
     }
 
-    pub fn rpc_call(&mut self, method: &str, payload: &[u8], deadline_ms: u64) -> Result<Vec<u8>, String> {
+    pub fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        deadline_ms: u64,
+    ) -> Result<Vec<u8>, BusError> {
         let budget = Duration::from_millis(deadline_ms.min(60_000)) + self.timeout;
-        let resp = self
-            .call_for(|r| {
+        let resp = self.call_for(
+            |r| {
                 let mut c = r.reborrow().init_rpc_call();
                 c.set_method(method);
                 c.set_payload(payload);
                 c.set_deadline_millis(deadline_ms);
-            }, budget)?;
-        if !resp.ok { return Err(resp.error); }
+            },
+            budget,
+        )?;
+        if !resp.ok {
+            return Err(BusError::Broker(resp.error));
+        }
         match resp.body {
             Body::Payload(p) => Ok(p),
             _ => Ok(Vec::new()),
@@ -1069,7 +1605,7 @@ impl Client {
     }
 
     /// Answer an `rpcInvoke` the broker routed to this connection.
-    pub fn rpc_reply(&mut self, call_id: u64, payload: &[u8], error: &str) -> Result<(), String> {
+    pub fn rpc_reply(&mut self, call_id: u64, payload: &[u8], error: &str) -> Result<(), BusError> {
         self.call_ok(|r| {
             let mut rep = r.reborrow().init_rpc_reply();
             rep.set_call_id(call_id);
@@ -1096,7 +1632,10 @@ fn fill_push(mut b: cap::push::Builder<'_>, key: StateKey, fields: &[(String, Va
     fill_fields(b.init_fields(fields.len() as u32), fields);
 }
 
-fn fill_fields(mut l: capnp::struct_list::Builder<'_, cap::field::Owned>, fields: &[(String, Val)]) {
+fn fill_fields(
+    mut l: capnp::struct_list::Builder<'_, cap::field::Owned>,
+    fields: &[(String, Val)],
+) {
     for (i, (name, v)) in fields.iter().enumerate() {
         let mut f = l.reborrow().get(i as u32);
         f.set_name(name.as_str());
@@ -1155,22 +1694,31 @@ pub(crate) fn decode_response(r: cap::response::Reader<'_>) -> Response {
     };
     out.body = match r.which() {
         Ok(cap::response::Which::Empty(())) => Body::Empty,
-        Ok(cap::response::Which::Hash(h)) => Body::Hash(h.map(|h| decode_hash_gens(h, &mut out.generations)).unwrap_or_default()),
+        Ok(cap::response::Which::Hash(h)) => Body::Hash(
+            h.map(|h| decode_hash_gens(h, &mut out.generations))
+                .unwrap_or_default(),
+        ),
         Ok(cap::response::Which::Changed(c)) => Body::Changed(
             c.map(|l| {
                 l.iter()
-                    .map(|t| t.map(|t| t.to_str().unwrap_or_default().to_string()).unwrap_or_default())
+                    .map(|t| {
+                        t.map(|t| t.to_str().unwrap_or_default().to_string())
+                            .unwrap_or_default()
+                    })
                     .collect()
             })
-                .unwrap_or_default(),
+            .unwrap_or_default(),
         ),
         Ok(cap::response::Which::Members(m)) => Body::Members(
             m.map(|l| {
                 l.iter()
-                    .map(|t| t.map(|t| t.to_str().unwrap_or_default().to_string()).unwrap_or_default())
+                    .map(|t| {
+                        t.map(|t| t.to_str().unwrap_or_default().to_string())
+                            .unwrap_or_default()
+                    })
                     .collect()
             })
-                .unwrap_or_default(),
+            .unwrap_or_default(),
         ),
         Ok(cap::response::Which::Has(b)) => Body::Has(b),
         Ok(cap::response::Which::Payload(p)) => Body::Payload(p.unwrap_or_default().to_vec()),
@@ -1185,23 +1733,25 @@ pub(crate) fn decode_response(r: cap::response::Reader<'_>) -> Response {
         Ok(cap::response::Which::Seeded(s)) => {
             Body::Seeded(s.map(|l| decode_fields(l)).unwrap_or_default())
         }
-        Ok(cap::response::Which::Update(_)) => Body::Empty, // retired wire ordinal
         Err(_) => Body::Empty,
     };
     out
 }
 
-pub(crate) fn decode_notify(n: cap::notify::Reader<'_>) -> Result<Notification, String> {
+pub(crate) fn decode_notify(n: cap::notify::Reader<'_>) -> Result<Notification, BusError> {
     match n.which() {
         Ok(cap::notify::Which::StateDelta(d)) => {
-            let d = d.map_err(|e| e.to_string())?;
+            let d = d.map_err(|e| BusError::Protocol(e.to_string()))?;
             Ok(Notification::StateDelta {
-                key: d.get_key().map_err(|e| e.to_string())?,
-                changed: decode_fields(d.get_changed().map_err(|e| e.to_string())?),
+                key: d.get_key().map_err(|e| BusError::Protocol(e.to_string()))?,
+                changed: decode_fields(
+                    d.get_changed()
+                        .map_err(|e| BusError::Protocol(e.to_string()))?,
+                ),
             })
         }
         Ok(cap::notify::Which::TopicEntry(t)) => {
-            let t = t.map_err(|e| e.to_string())?;
+            let t = t.map_err(|e| BusError::Protocol(e.to_string()))?;
             Ok(Notification::TopicEntry {
                 topic: text(t.get_topic()),
                 seq: t.get_seq(),
@@ -1209,16 +1759,18 @@ pub(crate) fn decode_notify(n: cap::notify::Reader<'_>) -> Result<Notification, 
             })
         }
         Ok(cap::notify::Which::SetChange(s)) => {
-            let s = s.map_err(|e| e.to_string())?;
+            let s = s.map_err(|e| BusError::Protocol(e.to_string()))?;
             Ok(Notification::SetChange {
                 set: text(s.get_set()),
                 member: text(s.get_member()),
                 added: s.get_added(),
             })
         }
-        // `QueueItem` is reserved/unused on the wire; broker never emits it.
-        Ok(cap::notify::Which::QueueItem(_)) => Err("unexpected reserved queueItem notify".into()),
-        Err(e) => Err(format!("unknown notify variant: {e}")),
+        // `@1` is reserved/unused on the wire (former `queueItem`); broker never emits it.
+        Ok(cap::notify::Which::Reserved1(())) => Err(BusError::Protocol(
+            "unexpected reserved notify variant".into(),
+        )),
+        Err(e) => Err(BusError::Protocol(format!("unknown notify variant: {e}"))),
     }
 }
 
@@ -1257,9 +1809,10 @@ fn decode_fields(l: capnp::struct_list::Reader<'_, cap::field::Owned>) -> Vec<(S
 fn decode_val(v: cap::value::Reader<'_>) -> Val {
     match v.which() {
         Ok(cap::value::Which::Absent(())) => Val::Absent,
-        Ok(cap::value::Which::Text(t)) => {
-            Val::Text(t.map(|r| r.to_str().unwrap_or_default().to_string()).unwrap_or_default())
-        }
+        Ok(cap::value::Which::Text(t)) => Val::Text(
+            t.map(|r| r.to_str().unwrap_or_default().to_string())
+                .unwrap_or_default(),
+        ),
         Ok(cap::value::Which::Integer(i)) => Val::Int(i),
         Ok(cap::value::Which::Boolean(b)) => Val::Bool(b),
         Ok(cap::value::Which::Floating(f)) => Val::Float(f),
@@ -1272,41 +1825,79 @@ fn text(t: capnp::Result<capnp::text::Reader<'_>>) -> String {
         .unwrap_or_default()
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, String> {
-    deadline.checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero()).ok_or_else(|| EXCHANGE_TIMED_OUT.into())
+fn remaining(deadline: Instant) -> Result<Duration, BusError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(BusError::Timeout)
 }
-
 
 fn ops_overlap(a: &Op, b: &Op) -> bool {
     match (a, b) {
-        (Op::Push(ka, fa), Op::Push(kb, fb)) => ka == kb && fa.iter().any(|(name, _)| fb.iter().any(|(other, _)| name == other)),
-        (Op::Expire(ka, _), Op::Push(kb, _) | Op::Expire(kb, _)) |
-        (Op::Push(ka, _), Op::Expire(kb, _)) => ka == kb,
-        (Op::SetAdd(sa, ma) | Op::SetRemove(sa, ma), Op::SetAdd(sb, mb) | Op::SetRemove(sb, mb)) => sa == sb && ma == mb,
-        (Op::FaultRaise { group: ga, code: ca } | Op::FaultClear { group: ga, code: ca },
-         Op::FaultRaise { group: gb, code: cb } | Op::FaultClear { group: gb, code: cb }) => ga == gb && ca == cb,
+        (Op::Push(ka, fa), Op::Push(kb, fb)) => {
+            ka == kb
+                && fa
+                    .iter()
+                    .any(|(name, _)| fb.iter().any(|(other, _)| name == other))
+        }
+        (Op::Expire(ka, _), Op::Push(kb, _) | Op::Expire(kb, _))
+        | (Op::Push(ka, _), Op::Expire(kb, _)) => ka == kb,
+        (
+            Op::SetAdd(sa, ma) | Op::SetRemove(sa, ma),
+            Op::SetAdd(sb, mb) | Op::SetRemove(sb, mb),
+        ) => sa == sb && ma == mb,
+        (
+            Op::FaultRaise {
+                group: ga,
+                code: ca,
+            }
+            | Op::FaultClear {
+                group: ga,
+                code: ca,
+            },
+            Op::FaultRaise {
+                group: gb,
+                code: cb,
+            }
+            | Op::FaultClear {
+                group: gb,
+                code: cb,
+            },
+        ) => ga == gb && ca == cb,
         _ => false,
     }
 }
 
-fn completion_expiry(purpose: &ExchangePurpose, fingerprint: &[u8], deadline: Instant) -> Option<Instant> {
+fn completion_expiry(
+    purpose: &ExchangePurpose,
+    fingerprint: &[u8],
+    deadline: Instant,
+) -> Option<Instant> {
     if let ExchangePurpose::Owned(ops, _) = purpose {
         // A mixed transaction may publish a topic: never treat a later
         // identical side-effect request as the previous call.
-        if ops.iter().any(|op| matches!(op, Op::TopicPublish(..))) { return None; }
+        if ops.iter().any(|op| matches!(op, Op::TopicPublish(..))) {
+            return None;
+        }
         return Some(deadline);
     }
-    if !matches!(purpose, ExchangePurpose::Ordinary) { return None; }
+    if !matches!(purpose, ExchangePurpose::Ordinary) {
+        return None;
+    }
     let message = wire::read(fingerprint).ok()??;
     let envelope = message.get_root::<cap::envelope::Reader>().ok()?;
-    let cap::envelope::Which::Request(request) = envelope.which().ok()? else { return None; };
+    let cap::envelope::Which::Request(request) = envelope.which().ok()? else {
+        return None;
+    };
     match request.ok()?.which().ok()? {
         cap::request::Which::StateGet(_) => Some(deadline),
-        cap::request::Which::Status(_) | cap::request::Which::SetHas(_) |
-        cap::request::Which::SetAll(_) => Some(deadline),
-        cap::request::Which::StateSubscribe(_) | cap::request::Which::TopicSubscribe(_) |
-        cap::request::Which::SetSubscribe(_) | cap::request::Which::RpcRegister(_) => Some(deadline),
+        cap::request::Which::Status(_)
+        | cap::request::Which::SetHas(_)
+        | cap::request::Which::SetAll(_) => Some(deadline),
+        cap::request::Which::StateSubscribe(_)
+        | cap::request::Which::TopicSubscribe(_)
+        | cap::request::Which::SetSubscribe(_)
+        | cap::request::Which::RpcRegister(_) => Some(deadline),
         _ => None,
     }
 }

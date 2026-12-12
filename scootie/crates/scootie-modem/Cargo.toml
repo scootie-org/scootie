@@ -20,3 +20,6 @@ scootie-log = { workspace = true }
 libc.workspace = true
 serde_json.workspace = true
 dbus = "0.9"
+
+[lints]
+workspace = true

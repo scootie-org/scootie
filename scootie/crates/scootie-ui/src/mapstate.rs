@@ -6,7 +6,7 @@
 
 use scootie_map::{style, Camera};
 
-/// The dashboard's camera constants, mirrored from `MapService.h`.
+/// Minimum dashboard map camera zoom level.
 pub const ZOOM_MIN: f64 = 16.0;
 pub use scootie_map::{ZOOM_DEFAULT, ZOOM_MAX};
 /// Render at the circular dial's native size; the Slint viewport crops the
@@ -42,7 +42,11 @@ pub fn dash_camera(lat: f64, lon: f64, zoom: f64, bearing: f64, view2d: bool) ->
         lat,
         lon,
         zoom,
-        pitch: if view2d { 0.0 } else { scootie_map::tilt_for_zoom(zoom) },
+        pitch: if view2d {
+            0.0
+        } else {
+            scootie_map::tilt_for_zoom(zoom)
+        },
         bearing: if view2d { 0.0 } else { bearing },
         offset_y: if view2d { 0.0 } else { VEHICLE_OFFSET_PX },
     }
@@ -58,10 +62,10 @@ fn rotate_pt(x: f64, y: f64, deg: f64) -> (f64, f64) {
     (12.0 + dx * c - dy * s, 12.0 + dx * s + dy * c)
 }
 
-/// The vehicle chevron (`VehicleMarker.qml`), a notched dart rotated by the
-/// vehicle course relative to the displayed map bearing. The points in the
-/// 24x24 arrow canvas are `(12,2) (20,20) (12,15) (4,20)`; `deg` is the
-/// screen rotation. The view applies camera pitch separately.
+/// The map vehicle chevron: a notched dart rotated by the vehicle course
+/// relative to the displayed map bearing. The points in the 24x24 arrow canvas
+/// are `(12,2) (20,20) (12,15) (4,20)`; `deg` is the screen rotation. The view
+/// applies camera pitch separately.
 pub fn chevron_path(deg: f32) -> String {
     let p = |x: f64, y: f64| rotate_pt(x, y, deg as f64);
     let (a, b, c, d) = (p(12.0, 2.0), p(20.0, 20.0), p(12.0, 15.0), p(4.0, 20.0));
@@ -89,8 +93,8 @@ pub fn nav_zoom(distance_to_maneuver_m: f64) -> f64 {
     (ZOOM_MAX - (ZOOM_MAX - ZOOM_MIN) * ratio).clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
-/// `MapCameraPolicy::maneuverFocusDistance`: widen the frame to the second
-/// maneuver when it is inside `look_ahead` (a close second turn must fit too).
+/// Widen the camera focus distance to include the second maneuver when it lies
+/// inside `look_ahead`, keeping a close consecutive turn in frame.
 pub fn maneuver_focus_distance(first: f64, second: f64, look_ahead: f64) -> f64 {
     if second > 0.0 && second < look_ahead {
         first.max(second)
@@ -99,9 +103,8 @@ pub fn maneuver_focus_distance(first: f64, second: f64, look_ahead: f64) -> f64 
     }
 }
 
-/// The route's first `[lon,lat]` pair — where the vehicle sits when a route is
-/// loaded (`SimulatorService::loadTestRoute` parks it on the first waypoint).
-/// `None` when the GeoJSON carries no usable geometry.
+/// The route's first `[lon,lat]` pair — where the vehicle sits when a test route
+/// is loaded. `None` when the GeoJSON carries no usable geometry.
 pub fn route_start(geojson: &str) -> Option<(f64, f64)> {
     let bytes = geojson.as_bytes();
     let mut i = 0usize;
@@ -127,8 +130,7 @@ pub fn route_start(geojson: &str) -> Option<(f64, f64)> {
 }
 
 /// The route overview camera: top-down, north-up, framed to the route bounds
-/// (`MapCameraPolicy::routeOverviewCenter` / `routeOverviewZoom`, clamped
-/// [9, 15]).
+/// with zoom clamped to `[9, 15]`.
 pub fn overview_camera(bbox: (f64, f64, f64, f64)) -> Camera {
     let (min_lat, min_lon, max_lat, max_lon) = bbox;
     let center_lat = (min_lat + max_lat) * 0.5;
@@ -137,8 +139,8 @@ pub fn overview_camera(bbox: (f64, f64, f64, f64)) -> Camera {
     const EARTH_RADIUS: f64 = 6_371_000.0;
     let clat = center_lat * std::f64::consts::PI / 180.0;
     let height = (max_lat - min_lat) * std::f64::consts::PI / 180.0 * EARTH_RADIUS;
-    let width = (max_lon - min_lon) * std::f64::consts::PI / 180.0 * EARTH_RADIUS
-        * clat.cos().max(0.01);
+    let width =
+        (max_lon - min_lon) * std::f64::consts::PI / 180.0 * EARTH_RADIUS * clat.cos().max(0.01);
     // A rectangle's diagonal must fit inside the circle, including routes
     // whose opposite corners would be cropped by a width/height-only fit.
     let extent = width.hypot(height) * 1.1;
@@ -146,7 +148,9 @@ pub fn overview_camera(bbox: (f64, f64, f64, f64)) -> Camera {
         15.0
     } else {
         const GROUND_RES_Z0: f64 = 156_543.033_92;
-        (GROUND_RES_Z0 * clat.cos().max(0.01) * VIEWPORT_PX.0 as f64 / extent).log2().clamp(9.0, 15.0)
+        (GROUND_RES_Z0 * clat.cos().max(0.01) * VIEWPORT_PX.0 as f64 / extent)
+            .log2()
+            .clamp(9.0, 15.0)
     };
 
     Camera {
@@ -162,12 +166,13 @@ pub fn overview_camera(bbox: (f64, f64, f64, f64)) -> Camera {
 /// Bounding box of a GeoJSON LineString/`FeatureCollection` (the route shape).
 /// Returns `None` when there is no usable geometry.
 pub fn geojson_bbox(geojson: &str) -> Option<(f64, f64, f64, f64)> {
-    // Deliberately minimal: the port only needs min/max of the coordinate
-    // arrays, so scan the numbers rather than pull a JSON parser into the UI
-    // crate. `[lon,lat]` pairs only.
+    // Deliberately minimal: only min/max of the coordinate arrays are needed,
+    // so scan the numbers directly rather than parsing full GeoJSON objects.
+    // `[lon,lat]` pairs only.
     let bytes = geojson.as_bytes();
     let mut i = 0usize;
-    let (mut min_lat, mut min_lon, mut max_lat, mut max_lon) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let (mut min_lat, mut min_lon, mut max_lat, mut max_lon) =
+        (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut seen = false;
     // Find each '[' then parse two numbers separated by ',' then ']'.
     while i < bytes.len() {
@@ -220,9 +225,18 @@ fn parse_number(b: &[u8], i: &mut usize) -> Option<f64> {
 
 /// Compose the offline style for the screen and write it to a temp file,
 /// returning its `file://` URL. 3-D picks the extruded style, 2-D the flat one.
-pub fn style_url(dark: bool, view2d: bool, mbtiles: &str, route: Option<&str>) -> (std::path::PathBuf, String) {
+pub fn style_url(
+    dark: bool,
+    view2d: bool,
+    mbtiles: &str,
+    route: Option<&str>,
+) -> (std::path::PathBuf, String) {
     let json = style::compose(dark, view2d, mbtiles, route);
-    let tag = format!("{}-{}", if dark { "dark" } else { "light" }, if view2d { "2d" } else { "3d" });
+    let tag = format!(
+        "{}-{}",
+        if dark { "dark" } else { "light" },
+        if view2d { "2d" } else { "3d" }
+    );
     style::write_temp_style(&json, &tag).expect("write map style")
 }
 

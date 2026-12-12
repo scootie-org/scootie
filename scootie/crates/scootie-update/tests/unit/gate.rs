@@ -1,10 +1,9 @@
 use super::*;
 use crate::commitgate::Store;
 use crate::config::ServiceConfig;
-use crate::device::{
-    DeviceError, ReleaseIndex, UpdateObservation, UpdatePhase, UpdateState,
-};
+use crate::device::{DeviceError, ReleaseIndex, UpdateObservation, UpdatePhase, UpdateState};
 use crate::swupdate::SourceKind;
+use scootie_bus::client::Client;
 use std::cell::Cell;
 use std::rc::Rc;
 

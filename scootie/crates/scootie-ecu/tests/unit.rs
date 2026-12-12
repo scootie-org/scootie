@@ -1,7 +1,5 @@
-//! `scootie-ecu` unit tests: the frame decode, the fault map and its debounce, the
-//! KERS policy, the regen model, the CAN link watcher and the odometer cache.
-//! Ported from the Go `bosch_test.go` / `diag_test.go` / `kers_test.go` /
-//! `canlink_test.go` / `odometer_cache_test.go` expectations.
+//! `scootie-ecu` unit tests: frame decode, fault mapping and debounce,
+//! KERS policy, regen model, CAN link watcher, watchdog, and odometer cache.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -12,9 +10,7 @@ use std::time::Duration;
 use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_ecu::backend::reconnect::{
-    CanTransport, ReconnectingCanDevice, UNAVAILABLE_CAUSE,
-};
+use scootie_ecu::backend::reconnect::{CanTransport, ReconnectingCanDevice, UNAVAILABLE_CAUSE};
 use scootie_ecu::can::{
     BerrCounter, CanDevice, DeviceStats, Frame, LinkCounters, LinkLevel, LinkSample, LinkState,
     LinkWatcher, TX_STATUS_REQUEST,
@@ -120,7 +116,11 @@ fn status1_data(voltage: u16, current: i16, rpm: u16, raw_speed: u8, flags: u8) 
 #[test]
 fn status1_decodes_voltage_current_rpm_speed_flags() {
     let mut ecu = Ecu::new(Vec::new());
-    decode(&mut ecu, ID_STATUS1, &status1_data(4800, 500, 3000, 45, 0x03));
+    decode(
+        &mut ecu,
+        ID_STATUS1,
+        &status1_data(4800, 500, 3000, 45, 0x03),
+    );
     assert_eq!(ecu.voltage(), 48_000);
     assert_eq!(ecu.current(), 5_000);
     assert_eq!(ecu.rpm(), 3000);
@@ -234,7 +234,10 @@ fn gear_and_ratios() {
     decode(&mut ecu, ID_GEAR, &[1, 100, 75, 50, 90, 65, 40]);
     assert_eq!(ecu.gear(), 1);
     let r = ecu.gear_ratios();
-    assert_eq!((r.high_current, r.mid_current, r.low_current), (100, 75, 50));
+    assert_eq!(
+        (r.high_current, r.mid_current, r.low_current),
+        (100, 75, 50)
+    );
     assert_eq!((r.high_torque, r.mid_torque, r.low_torque), (90, 65, 40));
 
     let mut ecu = Ecu::new(Vec::new());
@@ -316,7 +319,11 @@ fn power_unknown_before_first_read_allows_fresh_frame_tx() {
     assert!(dev.tx.is_empty());
 
     // A fresh well-formed frame is that evidence, and authorises the transmit.
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 0, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        0,
+        &mut dev,
+    );
     assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
 }
 
@@ -324,12 +331,16 @@ fn power_unknown_before_first_read_allows_fresh_frame_tx() {
 fn power_unknown_uses_two_second_frame_window() {
     let mut ecu = Ecu::new(Vec::new());
     let mut dev = FakeCan::default();
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 0, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        0,
+        &mut dev,
+    );
     dev.tx.clear();
     ecu.set_boost_enabled(true, 1_999, &mut dev);
     assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
     dev.tx.clear();
-    // 2000 ms of silence is no longer evidence (`ecuSilenceLogAfter`).
+    // 2000 ms of silence is no longer evidence of liveness.
     ecu.set_boost_enabled(true, 2_000, &mut dev);
     assert!(dev.tx.is_empty());
 }
@@ -355,7 +366,11 @@ fn power_observed_off_blocks_fresh_frame() {
     ecu.set_powered(PowerState::On, 0);
     ecu.set_powered(PowerState::Off, 10);
     // A commanded-off rail outranks a frame that was already on the wire.
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 10, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        10,
+        &mut dev,
+    );
     assert!(dev.tx.is_empty());
     ecu.set_boost_enabled(true, 10, &mut dev);
     assert!(dev.tx.is_empty());
@@ -367,7 +382,7 @@ fn commanded_state_reasserted_until_ack() {
     let mut dev = FakeCan::default();
     ecu.set_powered(PowerState::On, 0);
 
-    // Nothing before the boot hold elapses (`ecuAssertHoldAfterPowerOn`).
+    // Nothing before the boot hold elapses.
     ecu.apply_commanded_state(false, 1_499, &mut dev);
     assert!(dev.tx.is_empty());
     ecu.apply_commanded_state(false, 1_500, &mut dev);
@@ -396,7 +411,7 @@ fn blind_assert_window_ends_at_grace() {
     ecu.apply_commanded_state(false, 8_000, &mut dev);
     assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
     dev.tx.clear();
-    // Past `commLostPowerOnGrace` the silence is the watchdog's to report.
+    // Past the power-on grace the silence is the watchdog's to report.
     ecu.apply_commanded_state(false, 8_001, &mut dev);
     assert!(dev.tx.is_empty());
 }
@@ -406,18 +421,30 @@ fn gears_resent_after_power_cycle() {
     let mut ecu = Ecu::new(vec![100, 150, 200]);
     let mut dev = FakeCan::default();
     ecu.set_powered(PowerState::On, 0);
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 0, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        0,
+        &mut dev,
+    );
     assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4E1).count(), 3);
 
     // The rail drops: the controller comes back with none of it.
     ecu.set_powered(PowerState::Off, 10);
     ecu.set_powered(PowerState::On, 20);
     dev.tx.clear();
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 20, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        20,
+        &mut dev,
+    );
     assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4E1).count(), 3);
     // ...and only once for the new power-up.
     dev.tx.clear();
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 21, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        21,
+        &mut dev,
+    );
     assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4E1).count(), 0);
 }
 
@@ -425,12 +452,20 @@ fn gears_resent_after_power_cycle() {
 fn gear_ratios_are_sent_once_on_the_first_status1() {
     let mut ecu = Ecu::new(vec![100, 150, 200]);
     let mut dev = FakeCan::default();
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 0, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        0,
+        &mut dev,
+    );
     let gear: Vec<_> = dev.tx.iter().filter(|f| f.id == 0x4E1).collect();
     assert_eq!(gear.len(), 3);
     assert_eq!(gear[0].bytes(), &[100]);
     // A second Status1 must not resend.
-    ecu.handle_frame(&Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)), 1, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS1, &status1_data(4800, 0, 0, 0, 0)),
+        1,
+        &mut dev,
+    );
     assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4E1).count(), 3);
 }
 
@@ -476,7 +511,10 @@ fn diagnostics_commit_after_the_stability_window() {
     let mut d = Diagnostics::new();
     d.update(0x0B, 0);
     assert!(d.tick(499).is_none());
-    assert_eq!(d.tick(500), Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE)));
+    assert_eq!(
+        d.tick(500),
+        Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE))
+    );
     assert_eq!(d.current(), FAULT_OVER_TEMPERATURE);
 }
 
@@ -486,7 +524,10 @@ fn diagnostics_repeated_pending_does_not_starve_the_timer() {
     d.update(0x0B, 0);
     d.update(0x0B, 100);
     d.update(0x0B, 200);
-    assert_eq!(d.tick(500), Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE)));
+    assert_eq!(
+        d.tick(500),
+        Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE))
+    );
 }
 
 #[test]
@@ -502,7 +543,10 @@ fn diagnostics_transition_restarts_the_window() {
 fn diagnostics_clear_needs_five_seconds_and_repeats_do_not_starve() {
     let mut d = Diagnostics::new();
     d.update(0x0B, 0);
-    assert_eq!(d.tick(500), Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE)));
+    assert_eq!(
+        d.tick(500),
+        Some(DiagEvent::Committed(FAULT_OVER_TEMPERATURE))
+    );
 
     d.update(0, 600);
     d.update(0, 700);
@@ -558,7 +602,10 @@ fn temp_state_and_reason_mapping() {
 #[test]
 fn kers_enables_only_after_the_ready_delay() {
     let mut k = KersController::new();
-    assert_eq!(k.set_temp_state(TempState::Ideal).reason, Some(KersReason::None));
+    assert_eq!(
+        k.set_temp_state(TempState::Ideal).reason,
+        Some(KersReason::None)
+    );
     k.set_ready_to_drive(true, 1_000);
     assert!(k.tick(2_499).enable.is_none());
     let a = k.tick(2_500);
@@ -688,7 +735,11 @@ fn link_watcher_bus_off_warns_once_with_prior_state_and_counters() {
     w.observe(sample(LinkState::BusOff, Some(counters())));
     w.observe(sample(LinkState::BusOff, Some(counters())));
 
-    let warns: Vec<_> = w.events().iter().filter(|e| e.level == LinkLevel::Warn).collect();
+    let warns: Vec<_> = w
+        .events()
+        .iter()
+        .filter(|e| e.level == LinkLevel::Warn)
+        .collect();
     assert_eq!(warns.len(), 1);
     assert_eq!(warns[0].from, Some(LinkState::ErrorActive));
     assert_eq!(warns[0].to, LinkState::BusOff);
@@ -704,7 +755,11 @@ fn link_watcher_recovery_logs_info_once() {
     w.observe(sample(LinkState::ErrorActive, None));
     w.observe(sample(LinkState::ErrorActive, None));
 
-    let warns = w.events().iter().filter(|e| e.level == LinkLevel::Warn).count();
+    let warns = w
+        .events()
+        .iter()
+        .filter(|e| e.level == LinkLevel::Warn)
+        .count();
     let recoveries = w
         .events()
         .iter()
@@ -739,7 +794,11 @@ fn link_watcher_read_error_keeps_the_baseline() {
     for t in 1..=4 {
         w.poll(&mut dev, t * 1_000);
     }
-    let warns: Vec<_> = w.events().iter().filter(|e| e.level == LinkLevel::Warn).collect();
+    let warns: Vec<_> = w
+        .events()
+        .iter()
+        .filter(|e| e.level == LinkLevel::Warn)
+        .collect();
     assert_eq!(warns.len(), 1);
     assert_eq!(warns[0].from, Some(LinkState::ErrorActive));
 }
@@ -747,7 +806,10 @@ fn link_watcher_read_error_keeps_the_baseline() {
 #[test]
 fn link_watcher_samples_once_per_second() {
     let mut dev = FakeCan {
-        link: vec![Some(sample(LinkState::ErrorActive, None)), Some(sample(LinkState::BusOff, None))],
+        link: vec![
+            Some(sample(LinkState::ErrorActive, None)),
+            Some(sample(LinkState::BusOff, None)),
+        ],
         ..FakeCan::default()
     };
     let mut w = LinkWatcher::new();
@@ -795,7 +857,8 @@ fn accept_status3_odometer_retries_unacknowledged_publication() {
     let path = temp_path("retry");
     let mut svc = Service::new(ServiceConfig::default(), Box::new(FileStore::new(&path)));
     let mut dev = FakeCan::default();
-    svc.ecu_mut().handle_frame(&Frame::new(ID_STATUS3, &be32(0)), 0, &mut dev);
+    svc.ecu_mut()
+        .handle_frame(&Frame::new(ID_STATUS3, &be32(0)), 0, &mut dev);
     // The first valid zero requests publication...
     assert!(svc.accept_status3_odometer());
     // ...and until it is acknowledged, an identical Status3 must request it again.
@@ -821,10 +884,16 @@ impl Rig {
             .expect("scootie-broker not built\nrepro: cargo build -p scootie-bus");
         let dir = unique_run_dir(&default_base_dir());
         let mut broker = BrokerProc::start(&bin, &dir, "").expect("start broker");
-        let client = broker.connect(Duration::from_secs(10)).expect("connect broker");
+        let client = broker
+            .connect(Duration::from_secs(10))
+            .expect("connect broker");
         let store = FileStore::new(dir.join("odometer.json"));
         let svc = Service::new(ServiceConfig::default(), Box::new(store));
-        Rig { broker: Some(broker), client, svc }
+        Rig {
+            broker: Some(broker),
+            client,
+            svc,
+        }
     }
 
     fn start(&mut self, dev: &mut dyn CanDevice, now: u64) {
@@ -839,14 +908,16 @@ impl Rig {
         self.svc.pump(&mut self.client, dev, now);
     }
 
-    /// The `vehicle` hash as vehicle-service would publish it: only the fields
+    /// The `vehicle` hash as `scootie-vehicle` publishes it: only the fields
     /// named here, merged into whatever an earlier push left behind.
     fn push_vehicle(&mut self, fields: &[(&str, &str)]) {
         let fields: Vec<(String, Val)> = fields
             .iter()
             .map(|(k, v)| ((*k).to_string(), Val::Text((*v).to_string())))
             .collect();
-        self.client.state_push(StateKey::Vehicle, &fields).expect("push vehicle");
+        self.client
+            .state_push(StateKey::Vehicle, &fields)
+            .expect("push vehicle");
     }
 
     fn power(&mut self) -> PowerState {
@@ -882,7 +953,9 @@ impl ReconnectTransport {
     }
 
     fn fail_read(&self, kind: io::ErrorKind) {
-        self.reads.borrow_mut().push_back(Err(io::Error::from(kind)));
+        self.reads
+            .borrow_mut()
+            .push_back(Err(io::Error::from(kind)));
     }
 
     fn fail_opens(&self) {
@@ -914,8 +987,11 @@ impl CanTransport for ReconnectTransport {
 }
 
 /// A reconnect device on a hand-advanced clock, over the scripted transport.
-fn reconnect_harness(
-) -> (Rc<Cell<u64>>, ReconnectTransport, ReconnectingCanDevice<ReconnectTransport>) {
+fn reconnect_harness() -> (
+    Rc<Cell<u64>>,
+    ReconnectTransport,
+    ReconnectingCanDevice<ReconnectTransport>,
+) {
     let now = Rc::new(Cell::new(0u64));
     let transport = ReconnectTransport::default();
     let clock = {
@@ -928,7 +1004,11 @@ fn reconnect_harness(
 
 fn powered_rig() -> Rig {
     let mut rig = Rig::new();
-    rig.push_vehicle(&[("state", "parked"), ("engine-power", "on"), ("main-power", "on")]);
+    rig.push_vehicle(&[
+        ("state", "parked"),
+        ("engine-power", "on"),
+        ("main-power", "on"),
+    ]);
     rig
 }
 
@@ -944,7 +1024,10 @@ fn tx_blocked_until_both_rails_on() {
 
     dev.rx.push(fresh_status1());
     rig.pump(&mut dev, 0);
-    assert!(dev.tx.is_empty(), "a fresh frame opened a gate the rails had closed");
+    assert!(
+        dev.tx.is_empty(),
+        "a fresh frame opened a gate the rails had closed"
+    );
 
     // The second rail completes the conjunction.
     rig.push_vehicle(&[("main-power", "on")]);
@@ -990,7 +1073,11 @@ fn power_one_rail_without_partner_is_off() {
 fn power_gate_refreshed_only_on_advance_grid() {
     let mut rig = Rig::new();
     let mut dev = FakeCan::default();
-    rig.push_vehicle(&[("state", "parked"), ("engine-power", "on"), ("main-power", "on")]);
+    rig.push_vehicle(&[
+        ("state", "parked"),
+        ("engine-power", "on"),
+        ("main-power", "on"),
+    ]);
     rig.start(&mut dev, 0);
     rig.advance(&mut dev, 0);
     assert_eq!(rig.power(), PowerState::On);
@@ -1001,7 +1088,11 @@ fn power_gate_refreshed_only_on_advance_grid() {
     rig.pump(&mut dev, 100);
     assert_eq!(rig.power(), PowerState::On, "pump moved the gate");
     rig.advance(&mut dev, 499);
-    assert_eq!(rig.power(), PowerState::On, "the gate moved inside the tick");
+    assert_eq!(
+        rig.power(),
+        PowerState::On,
+        "the gate moved inside the tick"
+    );
     rig.advance(&mut dev, 500);
     assert_eq!(rig.power(), PowerState::Off);
 }
@@ -1017,12 +1108,16 @@ fn failed_power_read_keeps_the_state() {
 
     rig.kill_broker();
     rig.advance(&mut dev, 500);
-    assert_eq!(rig.power(), PowerState::On, "a failed read is not an observation");
+    assert_eq!(
+        rig.power(),
+        PowerState::On,
+        "a failed read is not an observation"
+    );
 }
 
 // ------------------------------------------------------ comm-lost watchdog
 
-/// `newTestCommLostWatcher` with `pastGrace`: a frame at `base` and a power-on
+/// Construct a watcher past the boot grace: a frame at `base` and a power-on
 /// edge far enough back that the boot grace has already expired.
 fn watcher_past_grace(base: u64, speed: u16) -> CommLostWatcher {
     let mut w = CommLostWatcher::new();
@@ -1044,7 +1139,10 @@ fn raised_watcher(base: u64) -> CommLostWatcher {
     let mut w = stale_watcher(base, 15);
     assert!(!w.evaluate_at(base, true));
     assert!(w.take_probe_request());
-    assert!(!w.evaluate_at(base + 3_000, true), "raised before the second probe window");
+    assert!(
+        !w.evaluate_at(base + 3_000, true),
+        "raised before the second probe window"
+    );
     assert!(w.take_probe_request());
     assert!(w.evaluate_at(base + 4_500, true), "outage not raised");
     w
@@ -1082,13 +1180,20 @@ fn watchdog_two_probes_then_e20_including_failed_sends() {
     let mut probes = 0;
     for tick in 0..=10u64 {
         let now = base + tick * 500;
-        assert!(!w.evaluate_at(now, true), "raised early at {} ms", tick * 500);
+        assert!(
+            !w.evaluate_at(now, true),
+            "raised early at {} ms",
+            tick * 500
+        );
         if w.take_probe_request() {
             probes += 1;
             assert!(matches!(tick * 500, 1_000 | 4_000), "probe at wrong time");
         }
     }
-    assert!(w.evaluate_at(base + 5_500, true), "no E20 after the second probe window");
+    assert!(
+        w.evaluate_at(base + 5_500, true),
+        "no E20 after the second probe window"
+    );
     assert!(w.active());
     assert_eq!(probes, 2, "probe count");
     assert_eq!(w.probe_attempts(), 2);
@@ -1108,7 +1213,10 @@ fn watchdog_probe_reply_prevents_e20() {
     assert!(!w.evaluate_at(base, true));
     assert!(w.take_probe_request());
     w.observe(Some(base + 1), Some(base - 14_000), 15);
-    assert!(!w.evaluate_at(base + 1_500, true), "a valid reply did not prevent E20");
+    assert!(
+        !w.evaluate_at(base + 1_500, true),
+        "a valid reply did not prevent E20"
+    );
     assert_eq!(w.probe_attempts(), 0, "a reply must reset the attempts");
 
     // On the retry: a frame between the probes resets them too.
@@ -1118,7 +1226,10 @@ fn watchdog_probe_reply_prevents_e20() {
     assert!(!w.evaluate_at(base + 3_000, true));
     assert!(w.take_probe_request());
     w.observe(Some(base + 3_001), Some(base - 14_000), 15);
-    assert!(!w.evaluate_at(base + 4_500, true), "reply after the retry did not prevent E20");
+    assert!(
+        !w.evaluate_at(base + 4_500, true),
+        "reply after the retry did not prevent E20"
+    );
     assert_eq!(w.probe_attempts(), 0);
 }
 
@@ -1147,14 +1258,20 @@ fn watchdog_recovery_single_frame() {
     w.observe(Some(first), Some(base - 14_000), 15);
     assert!(w.evaluate_at(first, true), "a single frame cleared E20");
     // ...and one probe interval after the outage probe the watcher asks for
-    // confirmation (`watchdog_probe_test.go` "single").
+    // confirmation.
     let probe = first + 500;
     assert!(w.evaluate_at(probe, true));
     assert!(w.take_probe_request(), "no recovery probe");
-    assert!(w.evaluate_at(probe + 500, true), "isolated frame cleared E20");
+    assert!(
+        w.evaluate_at(probe + 500, true),
+        "isolated frame cleared E20"
+    );
     // A reply after that probe is the missing evidence.
     w.observe(Some(probe + 1), Some(base - 14_000), 15);
-    assert!(!w.evaluate_at(probe + 1, true), "reply to the recovery probe did not clear");
+    assert!(
+        !w.evaluate_at(probe + 1, true),
+        "reply to the recovery probe did not clear"
+    );
     assert!(!w.active());
 }
 
@@ -1168,7 +1285,10 @@ fn watchdog_recovery_sustained() {
     w.observe(Some(since + 500), Some(base - 14_000), 15);
     assert!(w.evaluate_at(since + 500, true), "cleared too early");
     w.observe(Some(since + 1_000), Some(base - 14_000), 15);
-    assert!(!w.evaluate_at(since + 1_000, true), "sustained traffic not accepted");
+    assert!(
+        !w.evaluate_at(since + 1_000, true),
+        "sustained traffic not accepted"
+    );
 }
 
 #[test]
@@ -1183,7 +1303,10 @@ fn watchdog_recovery_probe() {
     assert!(w.evaluate_at(probe_at, true));
     assert!(w.take_probe_request(), "no recovery probe");
     w.observe(Some(probe_at + 1), Some(base - 14_000), 15);
-    assert!(!w.evaluate_at(probe_at + 1, true), "confirmed recovery not accepted");
+    assert!(
+        !w.evaluate_at(probe_at + 1, true),
+        "confirmed recovery not accepted"
+    );
 }
 
 #[test]
@@ -1198,12 +1321,18 @@ fn watchdog_transport_cause_raises_and_power_off_clears() {
     assert!(!w.evaluate_at(base + 1_000, false));
     assert!(!w.active());
     let events = w.drain_events();
-    assert!(events.contains(&WatchdogEvent::ClearedPowerOff), "{events:?}");
+    assert!(
+        events.contains(&WatchdogEvent::ClearedPowerOff),
+        "{events:?}"
+    );
     // Power back on restarts the grace window; the cause is gone.
     w.set_transport_cause(None);
     w.observe(Some(base), Some(base + 2_000), 15);
     assert!(!w.evaluate_at(base + 2_000, true), "power-on grace missing");
-    assert!(!w.evaluate_at(base + 2_000 + 8_000, true), "raised without probing");
+    assert!(
+        !w.evaluate_at(base + 2_000 + 8_000, true),
+        "raised without probing"
+    );
 }
 
 #[test]
@@ -1211,15 +1340,24 @@ fn watchdog_frame_age_clamped_to_power_on_edge() {
     // The controller's last frame predates this power cycle by minutes.
     let mut w = CommLostWatcher::new();
     w.observe(Some(0), Some(100_000), 12);
-    assert!(!w.evaluate_at(107_999, true), "raised inside the boot grace");
+    assert!(
+        !w.evaluate_at(107_999, true),
+        "raised inside the boot grace"
+    );
     assert!(!w.take_probe_request());
     // Grace expires: age is measured from the edge, so the carried timestamp
     // cannot trip E20 instantly.
-    assert!(!w.evaluate_at(108_000, true), "carried timestamp raised E20 at grace expiry");
+    assert!(
+        !w.evaluate_at(108_000, true),
+        "carried timestamp raised E20 at grace expiry"
+    );
     assert!(w.take_probe_request(), "no probe after grace");
     assert!(!w.evaluate_at(111_000, true));
     assert!(w.take_probe_request());
-    assert!(w.evaluate_at(112_500, true), "silence after grace did not raise");
+    assert!(
+        w.evaluate_at(112_500, true),
+        "silence after grace did not raise"
+    );
 }
 
 #[test]
@@ -1232,12 +1370,18 @@ fn watchdog_silent_at_rest_logged_not_gated() {
     assert!(w.take_probe_request());
     assert!(!w.evaluate_at(first + 3_000, true));
     assert!(w.take_probe_request());
-    assert!(w.evaluate_at(first + 4_500, true), "speed 0 must not gate E20");
+    assert!(
+        w.evaluate_at(first + 4_500, true),
+        "speed 0 must not gate E20"
+    );
     // The log line edges once, not every tick.
     assert!(w.evaluate_at(first + 5_000, true));
     let events = w.drain_events();
     assert_eq!(
-        events.iter().filter(|e| matches!(e, WatchdogEvent::SilentAtRest { .. })).count(),
+        events
+            .iter()
+            .filter(|e| matches!(e, WatchdogEvent::SilentAtRest { .. }))
+            .count(),
         1,
         "{events:?}"
     );
@@ -1262,7 +1406,11 @@ fn ecu_liveness_accessors_and_invalidation() {
 
     ecu.set_powered(PowerState::On, 7);
     assert_eq!(ecu.power_on_ms(), Some(7));
-    ecu.handle_frame(&Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]), 5, &mut dev);
+    ecu.handle_frame(
+        &Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]),
+        5,
+        &mut dev,
+    );
     assert!(ecu.saw_frame());
     assert_eq!(ecu.last_frame_ms(), Some(5));
     assert_eq!(ecu.fault_code(), 11);
@@ -1270,8 +1418,8 @@ fn ecu_liveness_accessors_and_invalidation() {
     assert_eq!(ecu.fault_code(), 0);
 }
 
-/// Implements only the three required methods: the L2 defaults must let every
-/// pre-existing `CanDevice` compile unchanged.
+/// Implements only the three required methods: default methods on `CanDevice`
+/// must let minimal implementations compile unchanged.
 struct MinimalCan;
 
 impl CanDevice for MinimalCan {
@@ -1300,8 +1448,10 @@ fn link_watcher_failure_attribution_expires() {
         (LinkState::ErrorActive, false),
     ] {
         let mut w = LinkWatcher::new();
-        let mut dev = FakeCan::default();
-        dev.link = vec![Some(sample(state, None))];
+        let mut dev = FakeCan {
+            link: vec![Some(sample(state, None))],
+            ..FakeCan::default()
+        };
         w.poll(&mut dev, 1_000);
         match w.failure(1_000) {
             Some(cause) => {
@@ -1311,7 +1461,11 @@ fn link_watcher_failure_attribution_expires() {
             None => assert!(!want_cause, "{state:?} must be a cause"),
         }
         // A sample older than three ticks cannot latch E20 forever.
-        assert_eq!(w.failure(4_001), None, "{state:?} cause outlived its sample");
+        assert_eq!(
+            w.failure(4_001),
+            None,
+            "{state:?} cause outlived its sample"
+        );
     }
 }
 
@@ -1334,18 +1488,23 @@ fn hash_text(h: &scootie_bus::broker::Hash, key: &str) -> Option<String> {
 /// Power both rails, report a real ECU fault, and let the controller fall
 /// silent past the boot grace and both probe windows.
 fn silent_after_fault(rig: &mut Rig, dev: &mut FakeCan) -> Vec<u64> {
-    rig.push_vehicle(&[("state", "parked"), ("engine-power", "on"), ("main-power", "on")]);
+    rig.push_vehicle(&[
+        ("state", "parked"),
+        ("engine-power", "on"),
+        ("main-power", "on"),
+    ]);
     rig.start(dev, 0);
     rig.advance(dev, 0);
     assert_eq!(rig.power(), PowerState::On);
     // Status2 temperature 20, fault code 11 (over-temperature).
-    dev.rx.push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]));
+    dev.rx
+        .push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]));
     rig.pump(dev, 0);
     assert_eq!(rig.svc.ecu_mut().fault_code(), 11);
-    (500..=12_500).step_by(500).map(|t| {
-        rig.advance(dev, t);
-        t
-    }).collect()
+    (500..=12_500)
+        .step_by(500)
+        .inspect(|&t| rig.advance(dev, t))
+        .collect()
 }
 
 #[test]
@@ -1354,27 +1513,48 @@ fn comm_lost_overrides_status_and_invalidates_cached_fault() {
     let mut dev = FakeCan::default();
     let ticks = silent_after_fault(&mut rig, &mut dev);
 
-    assert!(rig.svc.comm_lost_active(), "E20 not raised after the last tick");
-    assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4EF).count(), 2, "probe count");
+    assert!(
+        rig.svc.comm_lost_active(),
+        "E20 not raised after the last tick"
+    );
+    assert_eq!(
+        dev.tx.iter().filter(|f| f.id == 0x4EF).count(),
+        2,
+        "probe count"
+    );
     // The cached ECU fault is invalidated, so recovery cannot republish it
     // without a fresh Status2.
     assert_eq!(rig.svc.ecu_mut().fault_code(), 0);
     // The status hash carries E20 even though no frame arrived to publish it.
     let hash = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(hash_int(&hash, "fault:code"), Some(20));
-    assert_eq!(hash_text(&hash, "fault:description").as_deref(), Some("ECU communication lost"));
+    assert_eq!(
+        hash_text(&hash, "fault:description").as_deref(),
+        Some("ECU communication lost")
+    );
     // One bus fault raise per episode: the previous ECU code is retired.
     assert!(rig.client.set_has("engine-ecu:fault", "20").unwrap());
     assert!(!rig.client.set_has("engine-ecu:fault", "11").unwrap());
     // A frame during the episode reports its own status; the override keeps the
     // published fault at E20 instead of overwriting it with the raw code.
-    dev.rx.push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 0, 0, 0]));
+    dev.rx
+        .push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 0, 0, 0]));
     rig.pump(&mut dev, 12_500);
     let hash = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(hash_int(&hash, "fault:code"), Some(20));
-    assert_eq!(hash_text(&hash, "fault:description").as_deref(), Some("ECU communication lost"));
+    assert_eq!(
+        hash_text(&hash, "fault:description").as_deref(),
+        Some("ECU communication lost")
+    );
     assert!(ticks.last() == Some(&12_500));
-    assert_eq!(rig.svc.drain_watchdog_events().iter().filter(|e| matches!(e, WatchdogEvent::Raised { .. })).count(), 1);
+    assert_eq!(
+        rig.svc
+            .drain_watchdog_events()
+            .iter()
+            .filter(|e| matches!(e, WatchdogEvent::Raised { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1385,24 +1565,38 @@ fn comm_lost_clear_republishes_ecu_fault() {
     assert!(rig.svc.comm_lost_active());
 
     // The controller answers: a fresh Status2 still reporting code 11.
-    dev.rx.push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]));
+    dev.rx
+        .push(Frame::new(ID_STATUS2, &[20, 0, 0, 0, 0, 11, 0, 0]));
     rig.pump(&mut dev, 12_500);
     rig.advance(&mut dev, 13_000);
     rig.advance(&mut dev, 13_500);
-    assert!(rig.svc.comm_lost_active(), "one frame cleared E20 before confirmation");
+    assert!(
+        rig.svc.comm_lost_active(),
+        "one frame cleared E20 before confirmation"
+    );
     // One probe interval after the outage probe, confirm the resumed traffic.
     rig.advance(&mut dev, 14_000);
-    assert_eq!(dev.tx.iter().filter(|f| f.id == 0x4EF).count(), 3, "no recovery probe");
+    assert_eq!(
+        dev.tx.iter().filter(|f| f.id == 0x4EF).count(),
+        3,
+        "no recovery probe"
+    );
     // A reply after that probe clears the episode.
     dev.rx.push(fresh_status1());
     rig.pump(&mut dev, 15_000);
     rig.advance(&mut dev, 15_000);
-    assert!(!rig.svc.comm_lost_active(), "confirmed recovery did not clear E20");
+    assert!(
+        !rig.svc.comm_lost_active(),
+        "confirmed recovery did not clear E20"
+    );
 
     // The last ECU-reported code is republished, not E20.
     let hash = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(hash_int(&hash, "fault:code"), Some(11));
-    assert_eq!(hash_text(&hash, "fault:description").as_deref(), Some("Over-temperature"));
+    assert_eq!(
+        hash_text(&hash, "fault:description").as_deref(),
+        Some("Over-temperature")
+    );
     assert!(!rig.client.set_has("engine-ecu:fault", "20").unwrap());
     // Diagnostics resumes with the code and commits through the normal debounce.
     rig.advance(&mut dev, 15_500);
@@ -1417,7 +1611,11 @@ fn unavailable_cleared_by_valid_status1_only() {
     let (now, transport, mut dev) = reconnect_harness();
     rig.start(&mut dev, 0);
     rig.advance(&mut dev, 0);
-    assert_eq!(dev.unavailable(), None, "a fresh socket is not a failed transport");
+    assert_eq!(
+        dev.unavailable(),
+        None,
+        "a fresh socket is not a failed transport"
+    );
 
     // A first real failure latches; a successful reopen does not clear it.
     transport.fail_read(io::ErrorKind::BrokenPipe);
@@ -1425,16 +1623,23 @@ fn unavailable_cleared_by_valid_status1_only() {
     assert_eq!(dev.unavailable(), Some(UNAVAILABLE_CAUSE));
     now.set(500);
     rig.pump(&mut dev, 500);
-    assert_eq!(dev.unavailable(), Some(UNAVAILABLE_CAUSE), "open is not acceptance");
+    assert_eq!(
+        dev.unavailable(),
+        Some(UNAVAILABLE_CAUSE),
+        "open is not acceptance"
+    );
 
     transport.written.borrow_mut().clear();
     transport.push_frame(fresh_status1());
     rig.pump(&mut dev, 500);
-    assert_eq!(dev.unavailable(), None, "a well-formed Status1 clears the latch");
+    assert_eq!(
+        dev.unavailable(),
+        None,
+        "a well-formed Status1 clears the latch"
+    );
     let ids: Vec<u32> = transport.written.borrow().iter().map(|f| f.id).collect();
     assert!(
-        ids.contains(&scootie_ecu::can::TX_CONTROL)
-            && ids.contains(&scootie_ecu::can::TX_EBS_SET),
+        ids.contains(&scootie_ecu::can::TX_CONTROL) && ids.contains(&scootie_ecu::can::TX_EBS_SET),
         "first valid Status1 after reconnect must transmit control frames, got {ids:#x?}"
     );
 }
@@ -1527,9 +1732,17 @@ fn reconnect_preserves_liveness() {
 
     now.set(700);
     rig.advance(&mut dev, 700);
-    assert_eq!(rig.svc.ecu_mut().last_frame_ms(), Some(100), "reopen changed liveness");
+    assert_eq!(
+        rig.svc.ecu_mut().last_frame_ms(),
+        Some(100),
+        "reopen changed liveness"
+    );
     assert!(rig.svc.ecu_mut().saw_frame());
-    assert_eq!(dev.unavailable(), Some(UNAVAILABLE_CAUSE), "open is not acceptance");
+    assert_eq!(
+        dev.unavailable(),
+        Some(UNAVAILABLE_CAUSE),
+        "open is not acceptance"
+    );
 }
 
 #[test]
@@ -1552,9 +1765,9 @@ fn socket_outage_raises_e20_with_transport_cause() {
 
     let events = rig.svc.drain_watchdog_events();
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, WatchdogEvent::Unavailable { cause } if cause == UNAVAILABLE_CAUSE)),
+        events.iter().any(
+            |e| matches!(e, WatchdogEvent::Unavailable { cause } if cause == UNAVAILABLE_CAUSE)
+        ),
         "transport cause reported: {events:?}"
     );
     assert!(
@@ -1597,9 +1810,9 @@ fn first_open_failure_reports_transport_cause_after_grace() {
 
     let events = rig.svc.drain_watchdog_events();
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, WatchdogEvent::Unavailable { cause } if cause == UNAVAILABLE_CAUSE)),
+        events.iter().any(
+            |e| matches!(e, WatchdogEvent::Unavailable { cause } if cause == UNAVAILABLE_CAUSE)
+        ),
         "transport cause reported: {events:?}"
     );
     assert!(
@@ -1655,7 +1868,10 @@ fn link_counters_text_without_xstats_starts_at_rx_err() {
 #[test]
 fn link_counters_text_without_berr_ends_at_tx_drop() {
     let c = LinkCounters {
-        stats: Some(DeviceStats { bus_error: 40, ..Default::default() }),
+        stats: Some(DeviceStats {
+            bus_error: 40,
+            ..Default::default()
+        }),
         rx_errors: 1,
         tx_errors: 120,
         rx_dropped: 0,
@@ -1689,7 +1905,10 @@ fn frame_summary_counts_every_raw_frame_sorted_and_resets() {
     rig.pump(&mut dev, 0);
 
     rig.advance(&mut dev, 59_999);
-    assert!(rig.svc.drain_frame_summaries().is_empty(), "summary before the period");
+    assert!(
+        rig.svc.drain_frame_summaries().is_empty(),
+        "summary before the period"
+    );
 
     rig.advance(&mut dev, 60_000);
     assert_eq!(
@@ -1717,9 +1936,9 @@ fn frame_summary_silent_when_no_frames_arrived() {
     assert!(rig.svc.drain_frame_summaries().is_empty());
 }
 
-/// SIGTERM (`main.go:70` → `app.Run` cleanup): the CAN socket is closed through
-/// the device seam and the 60 s frame-summary deadline is disarmed, so a late
-/// tick cannot publish a summary after the stop.
+/// Graceful stop on SIGTERM: the CAN socket is closed through the device seam
+/// and the 60 s frame-summary deadline is disarmed, so a late tick cannot
+/// publish a summary after the stop.
 #[test]
 fn stop_closes_the_can_socket_and_disarms_the_frame_summary() {
     let mut rig = Rig::new();
@@ -1758,11 +1977,16 @@ fn motion_proof_requires_a_fresh_status1_and_invalidates_after_a_stall() {
     rig.pump(&mut dev, 1000); // queued frame could predate the stall
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(false)));
-    assert!(h.get("motion:sample-boottime-ms").is_none());
-    dev.rx.push(Frame::new(ID_STATUS1, &status1_data(4800, 0, 1, 0, 0)));
+    assert!(!h.contains_key("motion:sample-boottime-ms"));
+    dev.rx
+        .push(Frame::new(ID_STATUS1, &status1_data(4800, 0, 1, 0, 0)));
     rig.pump(&mut dev, 1020);
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();
-    assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(false)), "nonzero RPM vetoes zero integer speed");
+    assert_eq!(
+        h.get("motion:stopped"),
+        Some(&Val::Bool(false)),
+        "nonzero RPM vetoes zero integer speed"
+    );
     assert_eq!(hash_int(&h, "motion:sample-boottime-ms"), Some(1000));
 }
 
@@ -1772,14 +1996,20 @@ fn saturated_can_drain_is_bounded_and_cannot_prove_stationary() {
     let mut dev = FakeCan::default();
     rig.start(&mut dev, 0);
     rig.pump(&mut dev, 0);
-    for _ in 0..300 { dev.rx.push(fresh_status1()); }
+    for _ in 0..300 {
+        dev.rx.push(fresh_status1());
+    }
     rig.pump(&mut dev, 20);
     assert_eq!(dev.rx.len() - dev.rx_cursor, 44);
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();
     assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(false)));
     rig.pump(&mut dev, 40);
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();
-    assert_eq!(h.get("motion:stopped"), Some(&Val::Bool(false)), "residual backlog remains unproven");
+    assert_eq!(
+        h.get("motion:stopped"),
+        Some(&Val::Bool(false)),
+        "residual backlog remains unproven"
+    );
     dev.rx.push(fresh_status1());
     rig.pump(&mut dev, 60);
     let h = rig.client.state_get(StateKey::EngineEcu).unwrap();

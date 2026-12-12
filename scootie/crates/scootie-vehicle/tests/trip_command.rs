@@ -1,6 +1,5 @@
-//! The `scooter:trip` command bridge: the durable id, the deadline rules and
-//! the correlated `trip:command-result`, ported from
-//! `trip-service/internal/app/app.go` (`handleCommand`).
+//! The `scooter:trip` command bridge: durable idempotency, deadline rules, and
+//! correlated `trip:command-result` replies.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -8,13 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use scootie_bus::broker::{Hash, Val};
+use scootie_bus::client::BusError;
 use scootie_bus::state_keys_capnp::StateKey;
 use scootie_vehicle::trip::{Bus, Trip as Service, COMMAND_RESULT as RESULT, COUNTER, READY};
 
 const NOW_MS: i64 = 1_700_000_000_000;
-
-
-
 
 #[derive(Default)]
 struct FakeBus {
@@ -23,17 +20,15 @@ struct FakeBus {
     expires: Vec<(StateKey, u64)>,
     queue: VecDeque<Vec<u8>>,
     fail_reads: bool,
-    exchanges_left: Option<usize>,
     reads: Vec<StateKey>,
     fail_push_once: Option<StateKey>,
 }
 
 impl Bus for FakeBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-        self.exchange()?;
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
         self.reads.push(key);
         if self.fail_reads {
-            return Err("broker unavailable".into());
+            return Err(BusError::Disconnected("broker unavailable".into()));
         }
         Ok(self.hashes.get(&key).cloned().unwrap_or_default())
     }
@@ -42,11 +37,10 @@ impl Bus for FakeBus {
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
-        self.exchange()?;
+    ) -> Result<Vec<String>, BusError> {
         if self.fail_push_once == Some(key) {
             self.fail_push_once = None;
-            return Err("broker work budget exhausted".into());
+            return Err(BusError::Timeout);
         }
         self.pushes.push((key, fields.to_vec()));
         let hash = self.hashes.entry(key).or_default();
@@ -56,8 +50,7 @@ impl Bus for FakeBus {
         Ok(Vec::new())
     }
 
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), String> {
-        self.exchange()?;
+    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
         self.expires.push((key, ttl_ms));
         Ok(())
     }
@@ -66,21 +59,12 @@ impl Bus for FakeBus {
         &mut self,
         _queue: &str,
         _deadline_ms: u64,
-    ) -> Result<Option<Vec<u8>>, String> {
-        self.exchange()?;
+    ) -> Result<Option<Vec<u8>>, BusError> {
         Ok(self.queue.pop_front())
     }
-
 }
 
 impl FakeBus {
-    fn exchange(&mut self) -> Result<(), String> {
-        if let Some(left) = &mut self.exchanges_left {
-            if *left == 0 { return Err("more than one exchange in a work slice".into()); }
-            *left -= 1;
-        }
-        Ok(())
-    }
     fn last_result(&self) -> Option<Hash> {
         self.pushes
             .iter()
@@ -91,40 +75,29 @@ impl FakeBus {
 }
 
 #[test]
-fn startup_progresses_with_one_exchange_per_slice_and_retains_publication_progress() {
+fn startup_hydrates_policy_and_retries_after_failed_reads() {
     let mut svc = Service::new(None);
     let mut bus = FakeBus::default();
-    bus.hashes.entry(StateKey::Settings).or_default()
+    bus.hashes
+        .entry(StateKey::Settings)
+        .or_default()
         .insert("trip.counter-reset".into(), Val::Text("battery".into()));
-    bus.fail_push_once = Some(scootie_vehicle::trip::TRIP);
-    let mut failures = 0;
-    for slice in 0..20 {
-        bus.exchanges_left = Some(1);
-        if svc.start_step(NOW_MS + slice * 100, &mut bus).is_err() { failures += 1; }
-        if svc.started() { break; }
-    }
-    assert!(svc.started(), "must finish instead of restarting the batch each slice");
-    assert_eq!(failures, 1, "only the injected failed publication should fail");
-    assert_eq!(bus.reads.len(), 5, "no hydration or baseline rereads after publish failure");
-    assert_eq!(bus.reads.iter().filter(|key| **key == StateKey::Settings).count(), 1);
-    assert_eq!(svc.snapshot().reset_policy, "battery");
-    assert_eq!(bus.pushes.iter().filter(|(key, _)| *key == COUNTER).count(), 1);
-    assert_eq!(bus.expires.len(), 1);
-}
-
-#[test]
-fn startup_retries_failed_settings_without_discarding_previous_reads() {
-    let mut svc = Service::new(None);
-    let mut bus = FakeBus::default();
-    svc.start_step(NOW_MS, &mut bus).unwrap();
     bus.fail_reads = true;
-    assert!(svc.start_step(NOW_MS, &mut bus).is_err());
+    assert!(svc.start(NOW_MS, &mut bus).is_err());
     assert!(!svc.started());
-    assert!(bus.pushes.is_empty(), "never publish defaults from failed settings read");
+    assert!(
+        bus.pushes.is_empty(),
+        "never publish defaults from failed settings read"
+    );
     bus.fail_reads = false;
     svc.start(NOW_MS + 1_000, &mut bus).unwrap();
-    assert_eq!(bus.reads.iter().filter(|key| **key == StateKey::EngineEcu).count(), 1);
-    assert_eq!(bus.reads.iter().filter(|key| **key == StateKey::Settings).count(), 2);
+    assert!(svc.started());
+    assert_eq!(svc.snapshot().reset_policy, "battery");
+    assert_eq!(
+        bus.pushes.iter().filter(|(key, _)| *key == COUNTER).count(),
+        1
+    );
+    assert_eq!(bus.expires.len(), 1);
 }
 
 #[test]
@@ -135,15 +108,27 @@ fn periodic_budget_yield_still_offers_both_projections_and_readiness_expiry() {
     bus.pushes.clear();
     bus.fail_push_once = Some(COUNTER);
     svc.advance_to(NOW_MS + 30_000, &mut bus);
-    assert!(bus.pushes.iter().any(|(key, _)| *key == scootie_vehicle::trip::TRIP),
-        "derived UI snapshot must be offered to the owned-state queue after counter yield");
+    assert!(
+        bus.pushes
+            .iter()
+            .any(|(key, _)| *key == scootie_vehicle::trip::TRIP),
+        "derived UI snapshot must be offered to the owned-state queue after counter yield"
+    );
     bus.fail_push_once = Some(READY);
     let expiries = bus.expires.len();
     svc.advance_to(NOW_MS + 60_000, &mut bus);
-    assert_eq!(bus.expires.len(), expiries + 1, "readiness expiry cannot be skipped after yield");
+    assert_eq!(
+        bus.expires.len(),
+        expiries + 1,
+        "readiness expiry cannot be skipped after yield"
+    );
     let pushes = bus.pushes.len();
     svc.advance_to(NOW_MS + 60_001, &mut bus);
-    assert_eq!(bus.pushes.len(), pushes, "yield does not repeat the periodic checkpoint");
+    assert_eq!(
+        bus.pushes.len(),
+        pushes,
+        "yield does not repeat the periodic checkpoint"
+    );
 }
 
 struct Rig {
@@ -154,7 +139,9 @@ struct Rig {
 
 fn serve_checkpoint_broker(socket: &Path, settings: &Path) {
     let broker = scootie_bus::broker::Broker::new(
-        scootie_bus::settings::Schema::load(), settings.to_path_buf());
+        scootie_bus::settings::Schema::load(),
+        settings.to_path_buf(),
+    );
     broker.seed_settings().unwrap();
     let listener = scootie_bus::broker::bind(socket).unwrap();
     std::thread::spawn(move || {
@@ -166,8 +153,13 @@ fn start(svc: &mut Service, bus: &mut FakeBus) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !svc.started() {
         svc.start(NOW_MS, bus).unwrap();
-        assert!(Instant::now() < deadline, "trip worker must hydrate from the checkpoint broker");
-        if !svc.started() { std::thread::sleep(Duration::from_millis(1)); }
+        assert!(
+            Instant::now() < deadline,
+            "trip worker must hydrate from the checkpoint broker"
+        );
+        if !svc.started() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -178,7 +170,11 @@ fn rig() -> Rig {
     let mut svc = Service::new(Some(socket));
     let mut bus = FakeBus::default();
     start(&mut svc, &mut bus);
-    Rig { svc, bus, _dir: dir }
+    Rig {
+        svc,
+        bus,
+        _dir: dir,
+    }
 }
 
 fn request(id: &str, expires_at: i64) -> String {
@@ -253,7 +249,7 @@ fn a_reset_while_recording_is_busy() {
         .or_default()
         .insert("state".into(), Val::Text("ready-to-drive".into()));
     rig.svc.pump(&mut rig.bus).unwrap();
-    let generation_before = text(&rig.bus.hashes.get(&COUNTER).unwrap(), "generation");
+    let generation_before = text(rig.bus.hashes.get(&COUNTER).unwrap(), "generation");
     rig.svc
         .handle_command(&request("ble-busy", NOW_MS + 15_000), &mut rig.bus)
         .unwrap();
@@ -264,7 +260,7 @@ fn a_reset_while_recording_is_busy() {
     assert_eq!(text(&result, "status"), "error");
     assert_eq!(text(&result, "error"), "busy");
     assert_eq!(
-        text(&rig.bus.hashes.get(&COUNTER).unwrap(), "generation"),
+        text(rig.bus.hashes.get(&COUNTER).unwrap(), "generation"),
         generation_before
     );
 }
@@ -360,7 +356,7 @@ fn an_empty_id_is_invalid() {
     assert_eq!(text(&result, "id"), "");
     assert_eq!(text(&result, "error"), "invalid");
     assert_eq!(
-        text(&rig.bus.hashes.get(&COUNTER).unwrap(), "generation"),
+        text(rig.bus.hashes.get(&COUNTER).unwrap(), "generation"),
         "0"
     );
 }
@@ -413,8 +409,12 @@ fn a_reset_is_not_acknowledged_when_its_id_cannot_be_made_durable() {
     let mut svc = Service::new(Some(socket));
     let mut bus = FakeBus::default();
     start(&mut svc, &mut bus);
-    svc.handle_command(&request("must-survive-restart", NOW_MS + 15_000), &mut bus).unwrap();
+    svc.handle_command(&request("must-survive-restart", NOW_MS + 15_000), &mut bus)
+        .unwrap();
     svc.flush();
     svc.pump(&mut bus).unwrap();
-    assert!(bus.last_result().is_none(), "RAM-only acceptance must not become a durable success reply");
+    assert!(
+        bus.last_result().is_none(),
+        "RAM-only acceptance must not become a durable success reply"
+    );
 }

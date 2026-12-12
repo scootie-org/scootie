@@ -21,10 +21,10 @@ use scootie_update::boot;
 use scootie_update::bus::{inhibit_member, SET_POWER_INHIBITS};
 use scootie_update::commitgate::{Marker, Store as GateStore};
 use scootie_update::config::{Component, ServiceConfig};
-use scootie_update::service;
 use scootie_update::device::{
     DeviceError, ReleaseIndex, UpdateObservation, UpdatePhase, UpdateState, UpdateTransport,
 };
+use scootie_update::service;
 use scootie_update::swupdate::SourceKind;
 use scootie_update::Service;
 
@@ -119,10 +119,7 @@ impl UpdateTransport for Scripted {
         if model.state_error || model.observation_error {
             return Err(DeviceError::Missing("scripted install state".into()));
         }
-        Ok(UpdateState::from_observation(
-            &model.observation(),
-            "1.2.3",
-        ))
+        Ok(UpdateState::from_observation(&model.observation(), "1.2.3"))
     }
     fn observe_install(&mut self) -> Result<UpdateObservation, DeviceError> {
         let model = self.model.borrow();
@@ -186,7 +183,12 @@ impl Rig {
         let mut client = broker
             .connect(Duration::from_secs(10))
             .expect("connect broker");
-        client.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("parked".into()))]).expect("parked vehicle");
+        client
+            .state_push(
+                StateKey::Vehicle,
+                &[("state".into(), Val::Text("parked".into()))],
+            )
+            .expect("parked vehicle");
         Rig {
             _broker: broker,
             client,
@@ -218,8 +220,7 @@ impl Rig {
     fn closed_bus(&self) -> scootie_bus::client::Client {
         let path = self.dir.join("dead");
         let _ = std::fs::remove_file(&path);
-        let listener =
-            std::os::unix::net::UnixListener::bind(&path).expect("bind closed bus");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind closed bus");
         let client = scootie_bus::client::Client::connect(&path).expect("connect closed bus");
         drop(listener.accept().expect("accept closed bus"));
         client
@@ -249,7 +250,10 @@ impl Rig {
     fn ack_boot_block(&mut self, _now_ms: u64) {
         let member = inhibit_member(Component::Mdb, "boot");
         self.client
-            .state_push(StateKey::PowerManager, &[("state".to_string(), Val::Text("running".into()))])
+            .state_push(
+                StateKey::PowerManager,
+                &[("state".to_string(), Val::Text("running".into()))],
+            )
             .expect("power-manager state");
         self.client
             .state_push(
@@ -302,7 +306,11 @@ fn boot_refuses_when_rootfs_unsettled() {
         svc.maybe_boot_update(&mut rig.client, &mut dev)
             .expect_err("an unsettled rootfs must refuse the boot update");
 
-        assert_eq!(model.borrow().writes, 0, "{phase:?}: the region was written");
+        assert_eq!(
+            model.borrow().writes,
+            0,
+            "{phase:?}: the region was written"
+        );
         assert_eq!(
             rig.ota("error").as_deref(),
             Some("install-failed"),
@@ -339,7 +347,10 @@ fn boot_requires_pm_block_ack_before_write() {
         &mut rig.client,
         &mut Scripted::new(&model),
     );
-    assert!(!rig.hold(), "the block was left held after the guard failed");
+    assert!(
+        !rig.hold(),
+        "the block was left held after the guard failed"
+    );
     assert_eq!(denied.boot_store.load().expect("attempt store"), None);
     // The MDB names its own requirement: pm must report the boot block as
     // processed. It never waits for the DBC, a different computer.
@@ -359,7 +370,11 @@ fn boot_requires_pm_block_ack_before_write() {
         let mut dev = Scripted::new(&model);
         allowed.advance_to(2_000, &mut rig.client, &mut dev);
     }
-    assert_eq!(model.borrow().writes, 0, "the write did not wait an advance");
+    assert_eq!(
+        model.borrow().writes,
+        0,
+        "the write did not wait an advance"
+    );
     assert!(rig.hold(), "the block was not held across the write");
     {
         let mut dev = Scripted::new(&model);
@@ -453,13 +468,20 @@ fn boot_update_after_gate_rollback_does_not_rearm() {
     let mut dev = Scripted::new(&model);
     svc.maybe_boot_update(&mut rig.client, &mut dev)
         .expect("a discarded attempt is not an error");
-    assert_eq!(model.borrow().writes, 0, "the discarded attempt was re-armed");
+    assert_eq!(
+        model.borrow().writes,
+        0,
+        "the discarded attempt was re-armed"
+    );
     let attempt = svc
         .boot_store
         .load()
         .expect("attempt store")
         .expect("attempt kept");
-    assert!(attempt.discarded, "the discard was not recorded: {attempt:?}");
+    assert!(
+        attempt.discarded,
+        "the discard was not recorded: {attempt:?}"
+    );
 
     // A restart in the same boot still refuses.
     let mut restarted = rig.service();
@@ -484,10 +506,17 @@ fn boot_fails_closed_on_an_unreadable_asset_or_region() {
         rig.ack_boot_block(1_000);
         start_and_advance(&mut rig, &mut svc, &model, 1_000);
 
-        assert_eq!(model.borrow().writes, 0, "{expected}: the region was written");
+        assert_eq!(
+            model.borrow().writes,
+            0,
+            "{expected}: the region was written"
+        );
         assert_eq!(rig.ota("error").as_deref(), Some("install-failed"));
         let message = rig.ota("error-message").unwrap_or_default();
-        assert!(message.contains(expected), "{expected}: message {message:?}");
+        assert!(
+            message.contains(expected),
+            "{expected}: message {message:?}"
+        );
         assert!(!rig.hold(), "{expected}: the block was left held");
         assert_eq!(svc.boot_store.load().expect("attempt store"), None);
     }
@@ -535,7 +564,11 @@ fn boot_refuses_transport_failures() {
             2 => "boot ID is empty",
             _ => "read boot ID",
         };
-        assert_eq!(model.borrow().writes, 0, "case {case}: the region was written");
+        assert_eq!(
+            model.borrow().writes,
+            0,
+            "case {case}: the region was written"
+        );
         assert!(!rig.hold(), "case {case}: the block was left held");
         assert_eq!(
             rig.ota("error").as_deref(),
@@ -544,7 +577,11 @@ fn boot_refuses_transport_failures() {
         );
         let message = rig.ota("error-message").unwrap_or_default();
         assert!(message.contains(expected), "case {case}: {message:?}");
-        assert_eq!(svc.boot_store.load().expect("attempt store"), None, "case {case}");
+        assert_eq!(
+            svc.boot_store.load().expect("attempt store"),
+            None,
+            "case {case}"
+        );
     }
 }
 
@@ -667,13 +704,20 @@ fn boot_discards_a_quarantined_artifact() {
     let mut dev = Scripted::new(&model);
     svc.maybe_boot_update(&mut rig.client, &mut dev)
         .expect("a quarantined attempt is not an error");
-    assert_eq!(model.borrow().writes, 0, "a quarantined attempt was re-armed");
+    assert_eq!(
+        model.borrow().writes,
+        0,
+        "a quarantined attempt was re-armed"
+    );
     let attempt = svc
         .boot_store
         .load()
         .expect("attempt store")
         .expect("attempt kept");
-    assert!(attempt.discarded, "the discard was not recorded: {attempt:?}");
+    assert!(
+        attempt.discarded,
+        "the discard was not recorded: {attempt:?}"
+    );
 }
 
 /// A gate rollback names the artifact even when the boot ID differs (the
@@ -724,7 +768,10 @@ fn boot_refuses_while_the_dbc_lifecycle_is_active() {
     let model = Rc::new(RefCell::new(Model::settled()));
     let mut svc = rig.service_for(Component::Dbc);
     rig.client
-        .state_push(StateKey::Vehicle, &[("dbc-updating".to_string(), Val::Text("true".into()))])
+        .state_push(
+            StateKey::Vehicle,
+            &[("dbc-updating".to_string(), Val::Text("true".into()))],
+        )
         .expect("vehicle state");
     rig.ack_boot_block(1_000);
     {
@@ -785,7 +832,10 @@ fn boot_ignores_an_unreadable_gate_marker() {
         .load()
         .expect("attempt store")
         .expect("attempt kept");
-    assert!(!attempt.discarded, "a corrupt gate marker discarded the attempt");
+    assert!(
+        !attempt.discarded,
+        "a corrupt gate marker discarded the attempt"
+    );
 }
 
 /// An attempt with no artifact identity cannot match the quarantine list; the
@@ -843,15 +893,30 @@ fn boot_defers_until_parked_and_aborts_if_drive_starts_after_arming() {
     let model = Rc::new(RefCell::new(Model::settled()));
     let mut svc = rig.service();
     let mut dev = Scripted::new(&model);
-    rig.client.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("driving".into()))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text("driving".into()))],
+        )
+        .unwrap();
     svc.start(&mut rig.client, &mut dev);
     svc.advance_to(100, &mut rig.client, &mut dev);
     assert!(!rig.hold());
-    rig.client.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("parked".into()))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text("parked".into()))],
+        )
+        .unwrap();
     svc.advance_to(200, &mut rig.client, &mut dev);
     assert!(rig.hold());
     rig.ack_boot_block(200);
-    rig.client.state_push(StateKey::Vehicle, &[("state".into(), Val::Text("driving".into()))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text("driving".into()))],
+        )
+        .unwrap();
     svc.advance_to(300, &mut rig.client, &mut dev);
     assert_eq!(model.borrow().writes, 0);
     assert!(!rig.hold());
@@ -868,19 +933,38 @@ fn boot_rechecks_power_and_rootfs_before_write() {
         rig.ack_boot_block(100);
         svc.advance_to(100, &mut rig.client, &mut dev);
         if remove_hold {
-            rig.client.set_remove(SET_POWER_INHIBITS, &inhibit_member(Component::Mdb, "boot")).unwrap();
+            rig.client
+                .set_remove(SET_POWER_INHIBITS, &inhibit_member(Component::Mdb, "boot"))
+                .unwrap();
         } else {
             model.borrow_mut().phase = UpdatePhase::NeedsCommit;
         }
-        svc.advance_to(if remove_hold { 11_000 } else { 200 }, &mut rig.client, &mut dev);
+        svc.advance_to(
+            if remove_hold { 11_000 } else { 200 },
+            &mut rig.client,
+            &mut dev,
+        );
         assert_eq!(model.borrow().writes, 0);
         assert!(!rig.hold());
     }
 }
 
 fn ack_dbc_boot(rig: &mut Rig) {
-    rig.client.state_push(StateKey::PowerManager, &[("state".into(), Val::Text("running".into()))]).unwrap();
-    rig.client.state_push(StateKey::PowerManagerBusy, &[(inhibit_member(Component::Dbc, "boot"), Val::Text("block".into()))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::PowerManager,
+            &[("state".into(), Val::Text("running".into()))],
+        )
+        .unwrap();
+    rig.client
+        .state_push(
+            StateKey::PowerManagerBusy,
+            &[(
+                inhibit_member(Component::Dbc, "boot"),
+                Val::Text("block".into()),
+            )],
+        )
+        .unwrap();
 }
 
 #[test]
@@ -893,13 +977,24 @@ fn dbc_boot_waits_for_lifecycle_ack_and_completes_it_after_write() {
     svc.advance_to(100, &mut rig.client, &mut dev);
     ack_dbc_boot(&mut rig);
     svc.advance_to(200, &mut rig.client, &mut dev);
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"start-dbc".to_vec()));
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"start-dbc".to_vec())
+    );
     svc.advance_to(300, &mut rig.client, &mut dev);
     assert_eq!(model.borrow().writes, 0);
-    rig.client.state_push(StateKey::Vehicle, &[("dbc-updating".into(), Val::Bool(true))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("dbc-updating".into(), Val::Bool(true))],
+        )
+        .unwrap();
     svc.advance_to(400, &mut rig.client, &mut dev);
     assert_eq!(model.borrow().writes, 1);
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"complete-dbc".to_vec()));
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"complete-dbc".to_vec())
+    );
 }
 
 #[test]
@@ -918,9 +1013,18 @@ fn dbc_boot_timeout_cleans_up_without_writing() {
         &mut dev,
     );
     assert_eq!(model.borrow().writes, 0);
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"start-dbc".to_vec()));
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"complete-dbc".to_vec()));
-    assert!(!rig.client.set_has(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "boot")).unwrap());
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"start-dbc".to_vec())
+    );
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"complete-dbc".to_vec())
+    );
+    assert!(!rig
+        .client
+        .set_has(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "boot"))
+        .unwrap());
 }
 
 #[test]
@@ -936,7 +1040,10 @@ fn dbc_poweroff_cancels_an_armed_boot_update() {
     svc.advance_to(200, &mut rig.client, &mut dev);
     assert!(svc.dbc_poweroff_seen());
     assert_eq!(model.borrow().writes, 0);
-    assert!(!rig.client.set_has(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "boot")).unwrap());
+    assert!(!rig
+        .client
+        .set_has(SET_POWER_INHIBITS, &inhibit_member(Component::Dbc, "boot"))
+        .unwrap());
 }
 
 #[test]
@@ -949,12 +1056,28 @@ fn dbc_boot_loses_power_protection_before_write() {
     svc.advance_to(100, &mut rig.client, &mut dev);
     ack_dbc_boot(&mut rig);
     svc.advance_to(200, &mut rig.client, &mut dev);
-    rig.client.state_push(StateKey::Vehicle, &[("dbc-updating".into(), Val::Bool(true))]).unwrap();
-    rig.client.state_push(StateKey::PowerManager, &[("state".into(), Val::Text("hibernating".into()))]).unwrap();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("dbc-updating".into(), Val::Bool(true))],
+        )
+        .unwrap();
+    rig.client
+        .state_push(
+            StateKey::PowerManager,
+            &[("state".into(), Val::Text("hibernating".into()))],
+        )
+        .unwrap();
     svc.advance_to(300, &mut rig.client, &mut dev);
     assert_eq!(model.borrow().writes, 0);
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"start-dbc".to_vec()));
-    assert_eq!(rig.client.queue_receive("scooter:update", 1).unwrap(), Some(b"complete-dbc".to_vec()));
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"start-dbc".to_vec())
+    );
+    assert_eq!(
+        rig.client.queue_receive("scooter:update", 1).unwrap(),
+        Some(b"complete-dbc".to_vec())
+    );
 }
 
 #[test]
@@ -965,7 +1088,12 @@ fn boot_guard_wait_owns_update_operation() {
     let mut dev = Scripted::new(&model);
     svc.start(&mut rig.client, &mut dev);
     svc.advance_to(100, &mut rig.client, &mut dev);
-    rig.client.queue_send("scooter:update:mdb", b"update-from-url:https://example.com/rootfs.swu").unwrap();
+    rig.client
+        .queue_send(
+            "scooter:update:mdb",
+            b"update-from-url:https://example.com/rootfs.swu",
+        )
+        .unwrap();
     svc.advance_to(200, &mut rig.client, &mut dev);
     // Scripted::download_open panics if another install acquires ownership.
     assert_eq!(svc.phase, scootie_update::service::Phase::BootInstalling);

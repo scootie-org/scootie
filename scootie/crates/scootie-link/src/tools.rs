@@ -40,9 +40,11 @@ impl Tools {
     pub fn call(&self, name: &str, args: &[String]) -> bool {
         match self.command(name, args).status() {
             Ok(s) => {
-                if !s.success() { log::debug!("tool {name} exited {s}"); }
+                if !s.success() {
+                    log::debug!("tool {name} exited {s}");
+                }
                 s.success()
-            },
+            }
             Err(e) => {
                 log::warn!("scootie-link: {name} {}: {e}", args.join(" "));
                 false

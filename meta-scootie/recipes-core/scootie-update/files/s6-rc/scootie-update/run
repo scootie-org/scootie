@@ -1,5 +1,5 @@
 #!/usr/bin/execlineb -P
-# The OTA update service (OTA-01…OTA-23). One longrun that serves the board it
+# The OTA update service. One longrun that serves the board it
 # runs on: it resolves its component (mdb/dbc) from /etc/scootie/netcfg — the same
 # per-board role the network step reads — so the DBC announces its own lifecycle
 # and the MDB orchestrates. Restart policy is s6-supervise's default (restart

@@ -17,11 +17,11 @@ path = "src/bin/scootie-vehicle.rs"
 scootie-bus = { workspace = true }
 scootie-access = { workspace = true }
 log = { workspace = true }
+parking_lot = { workspace = true }
 scootie-log = { workspace = true }
 # GPIO uAPI v1 ioctls, EVIOCGKEY and the PWM LED ioctls.
 libc.workspace = true
-# The folded trip counter's internal broker checkpoint and command wire format
-# and its local-day reset policy, moved from the deleted scootie-trip crate.
+# Trip counter checkpoint serialization, command wire format, and local-day reset policy.
 serde.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -32,3 +32,6 @@ tempfile = "3"
 
 [features]
 test-support = []
+
+[lints]
+workspace = true

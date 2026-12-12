@@ -22,8 +22,8 @@ pub const MAP_VIEW_MODE: &str = "dashboard.map.view-mode";
 /// Road row display mode: street+limit, limit only, only when overspeed, or hidden.
 pub const ROAD_DISPLAY: &str = "dashboard.road-display";
 
-/// Panel backlight mode (`auto`/`low`/`medium`/`high`), consumed by the folded
-/// [`crate::backlight`] controller.
+/// Panel backlight mode (`auto`/`low`/`medium`/`high`), consumed by the
+/// in-process [`crate::backlight`] controller.
 pub const BACKLIGHT_MODE: &str = crate::backlight::bus::S_BACKLIGHT_MODE;
 
 /// Anti-theft alarm master switch (`alarm.enabled`, userVisible in settings.capnp).
@@ -48,24 +48,36 @@ pub const CONSUMED: &[&str] = &[
 /// Settings keys intentionally omitted from the UI, with rationale.
 pub const REMOVED: &[(&str, &str)] = &[
     // --- single default cluster view ---
-    ("dashboard.mode", "default-screen choice; the dashboard is the dashboard"),
+    (
+        "dashboard.mode",
+        "default-screen choice; the dashboard is the dashboard",
+    ),
     // --- offline map: single vector style over map.mbtiles, 2-D/3-D via view-mode ---
-    ("dashboard.maps-available", "no on-demand map assets: tiles ship in the image"),
-    ("dashboard.valhalla-url", "valhalla endpoint is a build constant, not an option"),
+    (
+        "dashboard.maps-available",
+        "no on-demand map assets: tiles ship in the image",
+    ),
+    (
+        "dashboard.valhalla-url",
+        "valhalla endpoint is a build constant, not an option",
+    ),
     // --- screens without UI controls ---
     ("dashboard.service-mode-active", "service mode not reached"),
-    ("dashboard.language", "i18n not reached in this subset (Slint @tr is the path)"),
+    (
+        "dashboard.language",
+        "i18n not reached in this subset (Slint @tr is the path)",
+    ),
 ];
 
-/// The dotted-array key families the old UI wrote for saved/recent destinations
-/// (`dashboard.saved-locations.N.*` etc.). They go with the map screens: the UI
-/// keeps no destination list.
+/// Dotted-array key families for saved/recent destinations
+/// (`dashboard.saved-locations.N.*`, etc.), intentionally not used by the UI
+/// because the dashboard keeps no destination list.
 pub const REMOVED_FAMILIES: &[&str] = &[
     "dashboard.recent-destinations.",
     "dashboard.saved-locations.",
 ];
 
-/// Does this port read or write `key`?
+/// Does `scootie-ui` read or write `key`?
 pub fn consumes(key: &str) -> bool {
     CONSUMED.contains(&key)
 }

@@ -88,10 +88,8 @@ TEXT = {
     # Measured ink bounds of both speed runs (tightened to exclude 75/90 ticks).
     "speed_digits": [175, 188, 285, 292],
     "kmh": [212, 294, 266, 316],
-    # S3 tightened both boxes to the measured ink + 2 px: the old energy box
-    # also excluded the 10 label's ink and 17 px of reference-black gap (which
-    # is now inside the scored region), and the old 0 % box included the 0
-    # tick's dash.
+    # Both boxes are tightened to the measured ink + 2 px so the 10 label's
+    # ink, surrounding gap, and the 0 tick's dash remain in the scored region.
     "energy_output": [160, 344, 230, 380],
     "energy_zero_pct": [231, 342, 259, 359],
 }

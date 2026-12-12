@@ -115,8 +115,8 @@ fn system_libs(cross: bool) -> &'static [&'static str] {
     } else {
         // The desktop headless backend uses the same EGL/GLES2 path as device.
         &[
-            "EGL", "GLESv2", "jpeg", "png", "z", "curl", "dl", "pthread", "uv", "webp",
-            "icuuc", "icui18n", "ssl", "crypto", "freetype", "harfbuzz",
+            "EGL", "GLESv2", "jpeg", "png", "z", "curl", "dl", "pthread", "uv", "webp", "icuuc",
+            "icui18n", "ssl", "crypto", "freetype", "harfbuzz",
         ]
     }
 }
@@ -143,8 +143,8 @@ fn main() {
     //   interface (`SCOOTIE_MAP_MLN_SYSROOT`, one `lib/` + one `include/`). A
     //   cross build never has the host tree, so this is the only path, and an
     //   incomplete one is a **hard error** (see [`link_device_backend`]).
-    let cross = std::env::var("TARGET").unwrap_or_default()
-        != std::env::var("HOST").unwrap_or_default();
+    let cross =
+        std::env::var("TARGET").unwrap_or_default() != std::env::var("HOST").unwrap_or_default();
     if cross {
         link_device_backend();
     } else {
@@ -192,9 +192,13 @@ fn link_host_backend() {
     let system_libs = system_libs(false);
     let cpr_so = cpr.join("cpr/libcpr.so");
 
-    let known = libs.iter().all(|p| p.exists()) && cpr_so.exists() && build.join("_deps/slint-build/libslint_cpp.so").exists();
+    let known = libs.iter().all(|p| p.exists())
+        && cpr_so.exists()
+        && build.join("_deps/slint-build/libslint_cpp.so").exists();
     if !known {
-        if std::env::var_os("SCOOTIE_MAP_MLN_ROOT").is_some() || std::env::var_os("SCOOTIE_MAP_MLN_BUILD").is_some() {
+        if std::env::var_os("SCOOTIE_MAP_MLN_ROOT").is_some()
+            || std::env::var_os("SCOOTIE_MAP_MLN_BUILD").is_some()
+        {
             panic!("scootie-map: requested native backend is incomplete at {}; run scripts/build-map-backend.sh first", build.display());
         }
         // Degrade: no map in this build. The Rust side sees `scootie_map_unavailable`
@@ -250,7 +254,10 @@ fn link_host_backend() {
     merge_archives(&out_dir, &libs);
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-search=native={}", cpr.join("cpr").display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        cpr.join("cpr").display()
+    );
     println!(
         "cargo:rustc-link-search=native={}",
         build.join("_deps/slint-build").display()
@@ -389,7 +396,8 @@ fn compile_shim(
     defines: &[&str],
 ) {
     let obj = out_dir.join("scootie_map.o");
-    let source = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("cpp/scootie_map.cpp");
+    let source =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("cpp/scootie_map.cpp");
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
     let mut cmd = Command::new(&cxx);
     cmd.arg("-std=gnu++20")
@@ -412,7 +420,10 @@ fn compile_shim(
     let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("scootie-map: cannot run the C++ compiler: {e}"));
-    assert!(status.success(), "scootie-map: compiling cpp/scootie_map.cpp failed");
+    assert!(
+        status.success(),
+        "scootie-map: compiling cpp/scootie_map.cpp failed"
+    );
 }
 
 /// Merge the shim object and every backend archive into ONE `libscootie_map.a`.
@@ -442,5 +453,8 @@ fn merge_archives(out_dir: &Path, archives: &[PathBuf]) {
         .stdin(std::fs::File::open(&mri_path).expect("open ar script"))
         .status()
         .expect("scootie-map: cannot run ar");
-    assert!(status.success(), "scootie-map: merging the backend archives failed");
+    assert!(
+        status.success(),
+        "scootie-map: merging the backend archives failed"
+    );
 }

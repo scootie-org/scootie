@@ -113,25 +113,41 @@ pub struct Principal {
 impl Principal {
     /// The owner path: the bonded owner's own tunnel path.
     pub fn owner_path() -> Self {
-        Principal { path: Path::Owner, role: Role::Owner, scopes: SCOPE_ALL }
+        Principal {
+            path: Path::Owner,
+            role: Role::Owner,
+            scopes: SCOPE_ALL,
+        }
     }
 
     /// The share path. `role` and `scopes` are the session's HELLO/redeem
     /// verdict; the caller cannot widen them here without holding MANAGE.
     pub fn share_path(role: Role, scopes: u16) -> Self {
-        Principal { path: Path::Share, role, scopes }
+        Principal {
+            path: Path::Share,
+            role,
+            scopes,
+        }
     }
 
     /// An unauthenticated share-path session: zero scopes (only unscoped handshake/redeem
     /// methods are allowed), and also the demotion target when a grant is revoked or expires.
     pub fn anonymous() -> Self {
-        Principal { path: Path::Share, role: Role::Anonymous, scopes: 0 }
+        Principal {
+            path: Path::Share,
+            role: Role::Anonymous,
+            scopes: 0,
+        }
     }
 
     /// A local bus client. The token is the proof; the local path resolves to
     /// every scope by construction.
     pub fn local(_token: scootie_bus::LocalToken) -> Self {
-        Principal { path: Path::Local, role: Role::Owner, scopes: SCOPE_ALL }
+        Principal {
+            path: Path::Local,
+            role: Role::Owner,
+            scopes: SCOPE_ALL,
+        }
     }
 
     pub fn is_local(&self) -> bool {
@@ -182,9 +198,9 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0302, "settings.schema", SCOPE_VIEW),
     (0x0400, "navigation.destination_set", SCOPE_RIDE),
     (0x0401, "navigation.destination_clear", SCOPE_RIDE),
-    (0x0402, "navigation.saved_list", SCOPE_VIEW),
-    (0x0403, "navigation.saved_save", SCOPE_RIDE),
-    (0x0404, "navigation.saved_delete", SCOPE_RIDE),
+    (0x0402, "navigation.saved_list", SCOPE_MANAGE),
+    (0x0403, "navigation.saved_save", SCOPE_MANAGE),
+    (0x0404, "navigation.saved_delete", SCOPE_MANAGE),
     (0x0500, "keycard.list", SCOPE_MANAGE),
     (0x0501, "keycard.add", SCOPE_MANAGE),
     (0x0502, "keycard.remove", SCOPE_MANAGE),
@@ -214,27 +230,51 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0809, "system.root_password_set", SCOPE_MANAGE),
 ];
 
-/// Keys that carry credentials, OTA trust roots, or service-owned internal
-/// state: writing them over BLE requires `SCOPE_MANAGE` even though
-/// `settings.set` itself is a `CONTROL` method.
-pub fn settings_write_requires_manage(key: &str) -> bool {
-    key.starts_with("keycard.")
-        || key.starts_with("updates.")
-        || key.starts_with("cellular.")
-        || key.starts_with("internal.")
-        || key == "dashboard.hop-on-combo"
-        || key == "scooter.onboarding-completed"
+/// Minimum BLE scope required to read a settings key via `settings.get`.
+///
+/// Fail-closed allowlist: only explicitly listed rider-facing preferences and
+/// status keys are readable with `SCOPE_VIEW`. Everything else — including
+/// `dashboard.saved-locations.*`, `dashboard.hop-on-combo`, `keycard.*`,
+/// `cellular.*`, `updates.*`, `pm.*`, `engine-ecu.*`, battery/USB safety keys,
+/// `internal.*`, and any unknown/future key — requires `SCOPE_MANAGE`.
+pub fn settings_read_scope(key: &str) -> u16 {
+    match key {
+        "dashboard.theme"
+        | "dashboard.backlight-mode"
+        | "dashboard.road-display"
+        | "dashboard.map.view-mode"
+        | "dashboard.shortcut-menu.items"
+        | "dashboard.service-mode-active"
+        | "trip.counter-reset"
+        | "alarm.enabled"
+        | "scooter.onboarding-completed"
+        | "scooter.enable-horn"
+        | "scooter.horn-when-seatbox-open"
+        | "scooter.dbc-blinker-led"
+        | "scooter.open-seatbox-on-unlock"
+        | "scooter.auto-standby-seconds"
+        | "scooter.lock-on-bluetooth-disconnect-seconds"
+        | "scooter.brake-hibernation" => SCOPE_VIEW,
+        _ => SCOPE_MANAGE,
+    }
 }
 
-/// Credential keys that must not be readable by a `VIEW`-only guest via
-/// `settings.get` (consistent with `keycard.list` / `keycard.phone_list`
-/// requiring `SCOPE_MANAGE`).
-pub fn settings_read_requires_manage(key: &str) -> bool {
-    key.starts_with("keycard.")
-        || matches!(
-            key,
-            "cellular.password" | "cellular.sim-pin" | "dashboard.hop-on-combo"
-        )
+/// Minimum BLE scope required to write a settings key via `settings.set`.
+///
+/// Fail-closed allowlist: only explicitly listed UI/trip preferences are
+/// writable with `SCOPE_CONTROL`. Everything else — including alarm, vehicle
+/// safety, power, ECU, battery, USB, saved locations, credentials, OTA, and
+/// any unknown/future key — requires `SCOPE_MANAGE`.
+pub fn settings_write_scope(key: &str) -> u16 {
+    match key {
+        "dashboard.theme"
+        | "dashboard.backlight-mode"
+        | "dashboard.road-display"
+        | "dashboard.map.view-mode"
+        | "dashboard.shortcut-menu.items"
+        | "trip.counter-reset" => SCOPE_CONTROL,
+        _ => SCOPE_MANAGE,
+    }
 }
 
 /// Round-trip for the CDDL table's scope column.
@@ -362,10 +402,15 @@ mod tests {
     fn method_table_matches_cddl() {
         let cddl = cddl_table();
         assert!(cddl.len() > 50, "parsed {} method rows", cddl.len());
-        let ours: Vec<(u16, String, u16)> =
-            METHOD_SCOPES.iter().map(|(id, n, s)| (*id, n.to_string(), *s)).collect();
+        let ours: Vec<(u16, String, u16)> = METHOD_SCOPES
+            .iter()
+            .map(|(id, n, s)| (*id, n.to_string(), *s))
+            .collect();
         assert_eq!(ours, cddl, "METHOD_SCOPES drifted from schema/ble-mux.cddl");
-        assert!(METHOD_SCOPES.windows(2).all(|w| w[0].0 < w[1].0), "table is not in id order");
+        assert!(
+            METHOD_SCOPES.windows(2).all(|w| w[0].0 < w[1].0),
+            "table is not in id order"
+        );
     }
 
     #[test]
@@ -377,10 +422,16 @@ mod tests {
             (0x0802, "system.time_set"),
             (0x0807, "system.dbc_power"),
         ] {
-            let row = METHOD_SCOPES.iter().find(|(m, _, _)| *m == id).expect("listed");
+            let row = METHOD_SCOPES
+                .iter()
+                .find(|(m, _, _)| *m == id)
+                .expect("listed");
             assert_eq!(row.1, name);
             assert_eq!(row.2, SCOPE_CONTROL);
-            assert_eq!(authorize(&Principal::anonymous(), MethodId(id)), Err(E_DENIED));
+            assert_eq!(
+                authorize(&Principal::anonymous(), MethodId(id)),
+                Err(E_DENIED)
+            );
         }
     }
 
@@ -397,12 +448,19 @@ mod tests {
         for p in principals {
             assert_eq!(authorize(&p, MethodId(0x7FFF)), Err(E_UNKNOWN_METHOD));
             assert_eq!(authorize(&p, MethodId(0x0000)), Err(E_UNKNOWN_METHOD));
-            assert_eq!(authorize(&p, MethodId(0x0205 + 0x0100)), Err(E_UNKNOWN_METHOD));
+            assert_eq!(
+                authorize(&p, MethodId(0x0205 + 0x0100)),
+                Err(E_UNKNOWN_METHOD)
+            );
         }
         // The pair that distinguishes the two codes: same principal, known
         // MANAGE row => e=3, absent id => e=2.
         let anon = Principal::anonymous();
-        let manage = METHOD_SCOPES.iter().find(|(_, _, s)| *s == SCOPE_MANAGE).unwrap().0;
+        let manage = METHOD_SCOPES
+            .iter()
+            .find(|(_, _, s)| *s == SCOPE_MANAGE)
+            .unwrap()
+            .0;
         assert_eq!(authorize(&anon, MethodId(manage)), Err(E_DENIED));
         assert_eq!(authorize(&anon, MethodId(0x7FFF)), Err(E_UNKNOWN_METHOD));
     }
@@ -411,9 +469,15 @@ mod tests {
     fn scope_ladder() {
         let rows = |scope: u16| METHOD_SCOPES.iter().filter(move |(_, _, s)| *s == scope);
         // Unauthenticated anonymous share-path peers hold zero scopes: even VIEW rows
-        // (telemetry, settings.get, navigation.saved_list) are denied until redeemed.
+        // (telemetry, settings.get, system.version) are denied until redeemed.
         let anon = Principal::anonymous();
-        for scoped in [SCOPE_VIEW, SCOPE_RIDE, SCOPE_CONTROL, SCOPE_MANAGE, SCOPE_DIAG] {
+        for scoped in [
+            SCOPE_VIEW,
+            SCOPE_RIDE,
+            SCOPE_CONTROL,
+            SCOPE_MANAGE,
+            SCOPE_DIAG,
+        ] {
             for (id, name, _) in rows(scoped) {
                 assert_eq!(
                     authorize(&anon, MethodId(*id)),
@@ -440,14 +504,29 @@ mod tests {
         }
         // RIDE does not imply CONTROL, and CONTROL does not imply RIDE.
         let control_only = Principal::share_path(Role::Guest, SCOPE_CONTROL);
-        let ride_row = METHOD_SCOPES.iter().find(|(_, _, s)| *s == SCOPE_RIDE).unwrap().0;
-        let control_row = METHOD_SCOPES.iter().find(|(_, _, s)| *s == SCOPE_CONTROL).unwrap().0;
+        let ride_row = METHOD_SCOPES
+            .iter()
+            .find(|(_, _, s)| *s == SCOPE_RIDE)
+            .unwrap()
+            .0;
+        let control_row = METHOD_SCOPES
+            .iter()
+            .find(|(_, _, s)| *s == SCOPE_CONTROL)
+            .unwrap()
+            .0;
         assert_eq!(authorize(&control_only, MethodId(ride_row)), Err(E_DENIED));
         assert_eq!(authorize(&control_only, MethodId(control_row)), Ok(()));
         let dis_principal = Principal::share_path(Role::Guest, SCOPE_DIAG);
-        let diag_row = METHOD_SCOPES.iter().find(|(_, _, s)| *s == SCOPE_DIAG).unwrap().0;
+        let diag_row = METHOD_SCOPES
+            .iter()
+            .find(|(_, _, s)| *s == SCOPE_DIAG)
+            .unwrap()
+            .0;
         assert_eq!(authorize(&dis_principal, MethodId(diag_row)), Ok(()));
-        assert_eq!(authorize(&dis_principal, MethodId(control_row)), Err(E_DENIED));
+        assert_eq!(
+            authorize(&dis_principal, MethodId(control_row)),
+            Err(E_DENIED)
+        );
 
         // The owner path holds every scope.
         for (id, _, _) in METHOD_SCOPES {
@@ -473,10 +552,22 @@ mod tests {
         // remote shape — including one claiming owner role and all scopes —
         // stays non-local and non-owner-path.
         for role in [Role::Owner, Role::Guest, Role::Anonymous] {
-            for scopes in [0, SCOPE_VIEW, SCOPE_RIDE, SCOPE_VIEW | SCOPE_RIDE, SCOPE_ALL] {
+            for scopes in [
+                0,
+                SCOPE_VIEW,
+                SCOPE_RIDE,
+                SCOPE_VIEW | SCOPE_RIDE,
+                SCOPE_ALL,
+            ] {
                 let remote = Principal::share_path(role, scopes);
-                assert!(!remote.is_local(), "{role:?} {scopes:#06x} must not be local");
-                assert!(!remote.is_owner_path(), "{role:?} {scopes:#06x} must not be owner path");
+                assert!(
+                    !remote.is_local(),
+                    "{role:?} {scopes:#06x} must not be local"
+                );
+                assert!(
+                    !remote.is_owner_path(),
+                    "{role:?} {scopes:#06x} must not be owner path"
+                );
                 assert_eq!(authorize_owner_path(&remote), Err(E_DENIED));
             }
         }
@@ -494,9 +585,28 @@ mod tests {
     fn grant_expiry_and_revocation() {
         let now = 1_000;
         assert_eq!(check_grant(GrantState::None, now), Ok(()));
-        assert_eq!(check_grant(GrantState::Active { expires_at: now }, now), Ok(()));
-        assert_eq!(check_grant(GrantState::Active { expires_at: now + 1 }, now), Ok(()));
-        assert_eq!(check_grant(GrantState::Active { expires_at: now - 1 }, now), Err(E_EXPIRED));
+        assert_eq!(
+            check_grant(GrantState::Active { expires_at: now }, now),
+            Ok(())
+        );
+        assert_eq!(
+            check_grant(
+                GrantState::Active {
+                    expires_at: now + 1
+                },
+                now
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_grant(
+                GrantState::Active {
+                    expires_at: now - 1
+                },
+                now
+            ),
+            Err(E_EXPIRED)
+        );
         assert_eq!(check_grant(GrantState::Revoked, now), Err(E_DENIED));
     }
 
@@ -537,6 +647,219 @@ mod tests {
             ] {
                 assert_eq!(authorize(&p, MethodId(*id)), Ok(()));
             }
+        }
+    }
+
+    #[test]
+    fn navigation_saved_methods_require_manage() {
+        let guest = Principal::share_path(Role::Guest, SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL);
+        for (id, name) in [
+            (0x0402u16, "navigation.saved_list"),
+            (0x0403, "navigation.saved_save"),
+            (0x0404, "navigation.saved_delete"),
+        ] {
+            let row = METHOD_SCOPES
+                .iter()
+                .find(|(m, _, _)| *m == id)
+                .expect("listed");
+            assert_eq!(row.1, name);
+            assert_eq!(row.2, SCOPE_MANAGE);
+            assert_eq!(authorize(&guest, MethodId(id)), Err(E_DENIED));
+            assert_eq!(authorize(&Principal::owner_path(), MethodId(id)), Ok(()));
+        }
+    }
+
+    /// Every static key in `settings.capnp` MUST be explicitly classified here.
+    /// Adding a new key to `settings.capnp` fails this test until an explicit
+    /// RBAC decision is recorded, while `settings_read_scope`/`settings_write_scope`
+    /// fail closed to `SCOPE_MANAGE` for any unclassified or dynamic key.
+    #[test]
+    fn settings_schema_completeness_and_fail_closed_allowlists() {
+        use std::collections::BTreeMap;
+
+        const CLASSIFIED: &[(&str, u16, u16)] = &[
+            // Alarm
+            ("alarm.duration", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.enabled", SCOPE_VIEW, SCOPE_MANAGE),
+            ("alarm.hairtrigger", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.hairtrigger-duration", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.honk", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.l1-cooldown", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.seatbox-trigger", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.trigger.handlebar", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("alarm.trigger.motion", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Cellular
+            ("cellular.apn", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cellular.auth", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cellular.password", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cellular.sim-pin", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cellular.username", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Dashboard
+            ("dashboard.backlight-mode", SCOPE_VIEW, SCOPE_CONTROL),
+            ("dashboard.hop-on-combo", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("dashboard.map.view-mode", SCOPE_VIEW, SCOPE_CONTROL),
+            ("dashboard.road-display", SCOPE_VIEW, SCOPE_CONTROL),
+            (
+                "dashboard.saved-locations.0.created-at",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "dashboard.saved-locations.0.label",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "dashboard.saved-locations.0.last-used-at",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "dashboard.saved-locations.0.latitude",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "dashboard.saved-locations.0.longitude",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "dashboard.saved-locations.0.uuid",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            ("dashboard.service-mode-active", SCOPE_VIEW, SCOPE_MANAGE),
+            ("dashboard.shortcut-menu.items", SCOPE_VIEW, SCOPE_CONTROL),
+            ("dashboard.theme", SCOPE_VIEW, SCOPE_CONTROL),
+            // Engine ECU
+            ("engine-ecu.boost", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("engine-ecu.kers", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("engine-ecu.kers-power", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("engine-ecu.kers-power-dual", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Internal
+            ("internal.trip-counter", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Keycard
+            ("keycard.authorized", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("keycard.masters", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("keycard.phone-keys", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Power manager
+            ("pm.default-state", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("pm.hibernation-timer", SCOPE_MANAGE, SCOPE_MANAGE),
+            (
+                "pm.last-ditch-hibernate-enabled",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            ("pm.scheduled-hibernate-cron", SCOPE_MANAGE, SCOPE_MANAGE),
+            (
+                "pm.scheduled-hibernate-duration",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            ("pm.scheduled-hibernate-enabled", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("pm.suspend-when-online", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("pm.wake-timer-ack-timeout", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("pm.wake-timer-max-seconds", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Scooter
+            ("scooter.auto-standby-seconds", SCOPE_VIEW, SCOPE_MANAGE),
+            (
+                "scooter.battery-aux-low-keep-active-enter-mv",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "scooter.battery-aux-low-keep-active-exit-mv",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            (
+                "scooter.battery-keep-active-on-seatbox-open",
+                SCOPE_MANAGE,
+                SCOPE_MANAGE,
+            ),
+            ("scooter.brake-hibernation", SCOPE_VIEW, SCOPE_MANAGE),
+            ("scooter.dbc-blinker-led", SCOPE_VIEW, SCOPE_MANAGE),
+            ("scooter.dual-battery", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("scooter.enable-horn", SCOPE_VIEW, SCOPE_MANAGE),
+            ("scooter.handlebar-unlocked", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("scooter.horn-when-seatbox-open", SCOPE_VIEW, SCOPE_MANAGE),
+            (
+                "scooter.lock-on-bluetooth-disconnect-seconds",
+                SCOPE_VIEW,
+                SCOPE_MANAGE,
+            ),
+            ("scooter.max-voltage-delta", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("scooter.onboarding-completed", SCOPE_VIEW, SCOPE_MANAGE),
+            ("scooter.open-seatbox-on-unlock", SCOPE_VIEW, SCOPE_MANAGE),
+            ("scooter.usb0-policy", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Trip
+            ("trip.counter-reset", SCOPE_VIEW, SCOPE_CONTROL),
+            // Updates
+            ("updates.dbc.channel", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.dbc.check-interval", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.dbc.dry-run", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.dbc.last-check-time", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.dbc.releases-url", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.mdb.channel", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.mdb.check-interval", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.mdb.dry-run", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.mdb.last-check-time", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("updates.mdb.releases-url", SCOPE_MANAGE, SCOPE_MANAGE),
+        ];
+
+        let mut classified = BTreeMap::new();
+        for &(key, read_scope, write_scope) in CLASSIFIED {
+            assert!(
+                classified.insert(key, (read_scope, write_scope)).is_none(),
+                "duplicate key in CLASSIFIED table: {key}"
+            );
+        }
+
+        let schema = scootie_bus::settings::Schema::load();
+        for key in schema.defs().keys() {
+            assert!(
+                classified.contains_key(key.as_str()),
+                "settings.capnp key {key:?} is missing from RBAC CLASSIFIED table"
+            );
+        }
+        for key in classified.keys() {
+            assert!(
+                schema.defs().contains_key(*key),
+                "stale key {key:?} in RBAC CLASSIFIED table is absent from settings.capnp"
+            );
+        }
+
+        for (&key, &(want_read, want_write)) in &classified {
+            assert_eq!(
+                settings_read_scope(key),
+                want_read,
+                "settings_read_scope mismatch for {key}"
+            );
+            assert_eq!(
+                settings_write_scope(key),
+                want_write,
+                "settings_write_scope mismatch for {key}"
+            );
+        }
+
+        // Dynamic indexed keys and unknown keys always fail closed to SCOPE_MANAGE.
+        for dynamic_or_unknown in [
+            "dashboard.saved-locations.1.label",
+            "dashboard.saved-locations.29.latitude",
+            "future.unclassified-key",
+            "",
+        ] {
+            assert_eq!(
+                settings_read_scope(dynamic_or_unknown),
+                SCOPE_MANAGE,
+                "read must fail closed for {dynamic_or_unknown:?}"
+            );
+            assert_eq!(
+                settings_write_scope(dynamic_or_unknown),
+                SCOPE_MANAGE,
+                "write must fail closed for {dynamic_or_unknown:?}"
+            );
         }
     }
 }

@@ -13,7 +13,7 @@ impl Store for SlowStore {
     fn save(&mut self, state: &CounterState) -> Result<(), String> {
         self.entered.send(()).unwrap();
         self.release.recv().unwrap();
-        self.saved.lock().unwrap().push(state.distance_m);
+        self.saved.lock().push(state.distance_m);
         Ok(())
     }
 }
@@ -41,15 +41,7 @@ fn stalled_checkpoint_does_not_block_updates_and_pending_work_is_coalesced() {
     }
     assert!(start.elapsed() < Duration::from_millis(100));
     assert_eq!(
-        store
-            .shared
-            .0
-            .lock()
-            .unwrap()
-            .state
-            .as_ref()
-            .unwrap()
-            .distance_m,
+        store.shared.0.lock().state.as_ref().unwrap().distance_m,
         1000
     );
     assert!(!store.flush(Duration::from_millis(5)));
@@ -57,7 +49,7 @@ fn stalled_checkpoint_does_not_block_updates_and_pending_work_is_coalesced() {
     entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     release_tx.send(()).unwrap();
     assert!(store.flush(Duration::from_secs(1)));
-    assert_eq!(*saved.lock().unwrap(), [0, 1000]);
+    assert_eq!(*saved.lock(), [0, 1000]);
 }
 
 struct SlowLoad {

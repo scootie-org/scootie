@@ -303,10 +303,7 @@ fn rejected_config_update_never_journals_secret_values() {
         }
         fn close(&mut self) {}
     }
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-unit-cfg-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("scootie-uplink-unit-cfg-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let socket = dir.join("bus.sock");
     let broker = scootie_bus::broker::Broker::new(

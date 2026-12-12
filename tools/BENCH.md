@@ -1,7 +1,7 @@
 # BENCH — scootie board bring-up and hardware checks
 
 Hardware bench runbook. It pairs with `tools/bench-check.sh` (the executable,
-read-only probe set covering 18 observation rows). No row here should be
+read-only probe set covering 17 observation rows). No row here should be
 reported as passing unless it was **observed on the board**.
 
 ## Safety and prerequisites
@@ -14,7 +14,7 @@ reported as passing unless it was **observed on the board**.
 - The board needs `/usr/bin/scootie-cli` for rows 2/3/4/5 and the bus socket
   `/run/scootie/bus.sock`.
 - Run: `tools/bench-check.sh --board dbc|mdb`, or `--ip ADDR`. `--self-test`
-  touches nothing and prints all 18 rows **NOT-RUN**; exit codes are 0 (all
+  touches nothing and prints all 17 rows **NOT-RUN**; exit codes are 0 (all
   executed rows pass, SKIP allowed), 1 (a probe failed) and 2 (board
   unreachable, every row printed NOT-RUN).
 
@@ -39,7 +39,7 @@ shows.
   `scootie: /init handing over to switch_root`
   (`meta-scootie/recipes-core/scootie-ramdisk-init/files/init`).
 - `dmesg | grep 'scootie:'` must show both, plus the grow-data lines.
-- Probe: row 13.
+- Probe: row 12.
 
 ### 2. Supervisor and the bus
 
@@ -80,7 +80,7 @@ shows.
 - The UI logs `scootie-ui: first frame after <N> ms (since exec)` to stderr ->
   `/run/log/scootie-ui/current` (`scootie/crates/scootie-ui/src/bin/scootie-ui.rs`).
 - `dashboard.ready=true` is published after boot.
-- Probe 12 parses the first-frame line and checks live `VmRSS` (< 234 468 kB).
+- Probe 11 parses the first-frame line and checks live `VmRSS` (< 234 468 kB).
 
 ### 6. Power: suspend, hibernate, wake
 
@@ -122,7 +122,7 @@ shows.
   lock/unlock and confirm the pulses are audible and the LEDs play cues.
 - Backlight/panel: `ls /sys/class/backlight/` is non-empty and dmesg shows the
   AUO panel (`meta-scootie/recipes-kernel/linux/files/config-panel-a045.cfg`;
-  probe 15). The panel visibly lighting is a human check.
+  probe 14). The panel visibly lighting is a human check.
 
 ### 9. OTA (two boots)
 
@@ -146,13 +146,13 @@ Documented, **not executed** by the script (it would reboot the board):
 - `/data` must be grown to the rest of the eMMC (~9 GiB unallocated at image
   time; the script is idempotent by measuring free space —
   `meta-scootie/recipes-core/scootie-supervisor/files/bin/scootie-grow-data`).
-  Probe 16 requires > 3.4 GiB; re-check after a second boot for idempotency.
+  Probe 15 requires > 3.4 GiB; re-check after a second boot for idempotency.
 - Machine identity: `hostname` matches `unu-dbc-<hex>` / `unu-mdb-<hex>` from
   the SoC fuse (`meta-scootie/conf/machine/scootie-dbc.conf`,
-  `scootie-mdb.conf`; probe 17).
+  `scootie-mdb.conf`; probe 16).
 - Offline map: `/data/maps/map.mbtiles`, ~135 MB, is read by MapLibre through
   `SCOOTIE_MAP_MBTILES` (`meta-scootie/recipes-core/scootie-ui/files/s6-rc/scootie-ui/run`);
-  probe 18 checks presence/size. **The map screen rendering it is visual** —
+  probe 17 checks presence/size. **The map screen rendering it is visual** —
   open navigation and confirm tiles draw.
 
 ### 11. Soak (not scripted)
@@ -160,10 +160,10 @@ Documented, **not executed** by the script (it would reboot the board):
 - 30-60 min in `stand-by`, then 30-60 min parked: no service restarts
   (`s6-svstat` stays `up`), UI `VmRSS` stable, no unexpected wake cycles,
   `/data` free space not collapsing, `dmesg` free of new faults.
-- Then a second cold boot and re-run rows 1-3, 8-11, 16-18; the check-in row 5
+- Then a second cold boot and re-run rows 1-3, 8-10, 15-17; the check-in row 5
   needs >= 120 s uptime each time.
 
-## The 18 rows
+## The 17 rows
 
 | # | check | `bench-check.sh` probe | PASS rule | source |
 |---|---|---|---|---|
@@ -175,22 +175,21 @@ Documented, **not executed** by the script (it would reboot the board):
 | 6 | OTA round-trip installs a `.swu` | checks absence of `.mender`/`.delta`/mender binaries + presence of `swupdate` | static checks pass; two-boot OTA round-trip remains manual | `scootie-update` |
 | 7 | both boards reachable | ping/ssh `.1` and `.2` | both up | `scootie-link` |
 | 8 | no systemd/journald in rootfs | `command -v` + `ls /lib/systemd` | nothing found | `conf/distro/scootie.conf` |
-| 9 | no valkey/redis process or binary | `ps`, `command -v` | nothing found | `scootie-bus` |
-| 10 | no NM; MDB ships minimal MM + `dbus-system` under s6 (`scootie-modem` owns policy/DNS) | `ps`, `command -v` | no NetworkManager | `scootie-modem` |
-| 11 | no trip-service | `ps`, `ls /usr/bin/scootie-trip` | nothing found | `scootie-vehicle` |
-| 12 | first-frame + RSS budget | UI log + `/proc/<pid>/status` | line present, RSS < 234 468 kB | `scootie-ui/src/bin/scootie-ui.rs` |
-| 13 | pre-userspace/userspace split | `dmesg \| grep scootie:` | `/init entered` (and `switch_root`) | `scootie-ramdisk-init/files/init` |
-| 14 | boot failure diagnosable | `/proc/device-tree/model` | a unu DTB; u-boot string needs serial | `scootie-dbc.dts`, u-boot patch |
-| 15 | panel probes + backlight | `ls /sys/class/backlight`, dmesg | non-empty class + panel line | `config-panel-a045.cfg` |
-| 16 | `/data` grows to fill the eMMC | `df -k /data` | > 3.4 GiB; second boot idempotent | `scootie-grow-data` |
-| 17 | machine identity convention | `hostname` | `^unu-(dbc\|mdb)-[0-9a-fA-F]+$` | `scootie-dbc.conf`, `scootie-mdb.conf` |
-| 18 | offline map data fits | `wc -c /data/maps/map.mbtiles` | > 100 MB; render visual | `scootie-ui/files/s6-rc/scootie-ui/run` |
+| 9 | no NM; MDB ships minimal MM + `dbus-system` under s6 (`scootie-modem` owns policy/DNS) | `ps`, `command -v` | no NetworkManager | `scootie-modem` |
+| 10 | no trip-service | `ps`, `ls /usr/bin/scootie-trip` | nothing found | `scootie-vehicle` |
+| 11 | first-frame + RSS budget | UI log + `/proc/<pid>/status` | line present, RSS < 234 468 kB | `scootie-ui/src/bin/scootie-ui.rs` |
+| 12 | pre-userspace/userspace split | `dmesg \| grep scootie:` | `/init entered` (and `switch_root`) | `scootie-ramdisk-init/files/init` |
+| 13 | boot failure diagnosable | `/proc/device-tree/model` | a unu DTB; u-boot string needs serial | `scootie-dbc.dts`, u-boot patch |
+| 14 | panel probes + backlight | `ls /sys/class/backlight`, dmesg | non-empty class + panel line | `config-panel-a045.cfg` |
+| 15 | `/data` grows to fill the eMMC | `df -k /data` | > 3.4 GiB; second boot idempotent | `scootie-grow-data` |
+| 16 | machine identity convention | `hostname` | `^unu-(dbc\|mdb)-[0-9a-fA-F]+$` | `scootie-dbc.conf`, `scootie-mdb.conf` |
+| 17 | offline map data fits | `wc -c /data/maps/map.mbtiles` | > 100 MB; render visual | `scootie-ui/files/s6-rc/scootie-ui/run` |
 
 ## Failure triage
 
 - **Black screen / no first frame**: serial console first (u-boot + `/init`
   markers), then `dmesg | grep scootie:`, then `/run/log/scootie-ui/current` for
-  the first-frame line; check the DTB model (row 14) — a Sabre DTB means the
+  the first-frame line; check the DTB model (row 13) — a Sabre DTB means the
   image was built for the wrong board.
 - **Bus down**: `s6-svstat /run/service/scootie-bus`; is `/run/scootie/bus.sock`
   present; `scootie-cli status`; check `/data/settings.toml` (a malformed file

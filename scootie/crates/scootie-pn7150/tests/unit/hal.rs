@@ -1,6 +1,6 @@
 use super::*;
 
-// -- the I/O half of pn7150_test.go ------------------------------------
+// -- HAL / I/O unit tests ----------------------------------------------
 
 #[test]
 fn await_readable_poll_results() {
@@ -79,15 +79,11 @@ fn poll_until_deadline_retries_interrupted_wait() {
 #[test]
 fn poll_until_deadline_does_not_extend_timeout() {
     let mut calls = 0;
-    let n = poll_until_deadline(
-        &mut [],
-        Duration::from_millis(1),
-        |_fds, _timeout_ms| {
-            calls += 1;
-            std::thread::sleep(Duration::from_millis(5));
-            Err(std::io::Error::from_raw_os_error(libc::EINTR))
-        },
-    )
+    let n = poll_until_deadline(&mut [], Duration::from_millis(1), |_fds, _timeout_ms| {
+        calls += 1;
+        std::thread::sleep(Duration::from_millis(5));
+        Err(std::io::Error::from_raw_os_error(libc::EINTR))
+    })
     .unwrap();
     assert_eq!(n, 0);
     assert_eq!(calls, 1);

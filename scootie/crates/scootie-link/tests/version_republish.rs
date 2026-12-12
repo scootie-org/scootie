@@ -67,7 +67,11 @@ impl Relay {
         let accepted = Arc::new(AtomicUsize::new(0));
         let listener = UnixListener::bind(path).expect("bind relay socket");
         listener.set_nonblocking(true).expect("nonblocking relay");
-        let (t, r, a) = (Arc::clone(&target), Arc::clone(&restart), Arc::clone(&accepted));
+        let (t, r, a) = (
+            Arc::clone(&target),
+            Arc::clone(&restart),
+            Arc::clone(&accepted),
+        );
         std::thread::spawn(move || {
             // This thread owns the accepted client ends, so dropping the live
             // connections on a restart needs no shared lock.
@@ -93,7 +97,11 @@ impl Relay {
                 }
             }
         });
-        Relay { target, restart, accepted }
+        Relay {
+            target,
+            restart,
+            accepted,
+        }
     }
 
     fn aim(&self, index: usize) {
@@ -113,7 +121,9 @@ impl Relay {
 
 /// Copy bytes both ways between one relayed client and one broker.
 fn relay(client: UnixStream, down: UnixStream, target: PathBuf) {
-    let Ok(broker) = UnixStream::connect(&target) else { return };
+    let Ok(broker) = UnixStream::connect(&target) else {
+        return;
+    };
     let (mut br, mut bw) = (broker.try_clone().expect("clone broker"), broker);
     let (mut cr, mut cw) = (client, down);
     let up = std::thread::spawn(move || {
@@ -214,7 +224,10 @@ fn manage_publishes_an_absent_key_and_repairs_an_empty_broker() {
 
     // 1. An absent `version:mdb` is published at session start.
     assert!(
-        wait_until(|| version_id(&bus1).as_deref() == Some("2026.10"), Duration::from_secs(10)),
+        wait_until(
+            || version_id(&bus1).as_deref() == Some("2026.10"),
+            Duration::from_secs(10)
+        ),
         "version:mdb was never published on session start: {:?}",
         version_id(&bus1)
     );
@@ -276,8 +289,14 @@ fn manage_publishes_an_absent_key_and_repairs_an_empty_broker() {
         .state_push(
             StateKey::VersionMdb,
             &[
-                ("kernel_release".to_string(), scootie_bus::broker::Val::Text(String::new())),
-                ("kernel_check".to_string(), scootie_bus::broker::Val::Text(String::new())),
+                (
+                    "kernel_release".to_string(),
+                    scootie_bus::broker::Val::Text(String::new()),
+                ),
+                (
+                    "kernel_check".to_string(),
+                    scootie_bus::broker::Val::Text(String::new()),
+                ),
             ],
         )
         .expect("blank the kernel fields");

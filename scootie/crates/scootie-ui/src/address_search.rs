@@ -34,11 +34,7 @@ pub enum Phase {
 pub enum AddressAction {
     None,
     Close,
-    StartNavigation {
-        lat: f64,
-        lon: f64,
-        label: String,
-    },
+    StartNavigation { lat: f64, lon: f64, label: String },
 }
 
 /// One row displayed in list phases (`CityList`, `StreetList`, `HouseList`).
@@ -299,7 +295,11 @@ impl AddressSearch {
                 if self.street_prefix.is_empty() {
                     self.back_to_city();
                 } else {
-                    let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+                    let place_idx = self
+                        .selected_city
+                        .as_ref()
+                        .map(|c| c.place_idx)
+                        .unwrap_or(0);
                     let prev = pop_to_branch_street(
                         self.geocoder.as_deref(),
                         place_idx,
@@ -313,7 +313,11 @@ impl AddressSearch {
                 if self.street_prefix.is_empty() {
                     self.back_to_city();
                 } else {
-                    let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+                    let place_idx = self
+                        .selected_city
+                        .as_ref()
+                        .map(|c| c.place_idx)
+                        .unwrap_or(0);
                     let prev = pop_to_branch_street(
                         self.geocoder.as_deref(),
                         place_idx,
@@ -420,7 +424,11 @@ impl AddressSearch {
         let Some(ref gc) = self.geocoder else {
             return;
         };
-        let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+        let place_idx = self
+            .selected_city
+            .as_ref()
+            .map(|c| c.place_idx)
+            .unwrap_or(0);
         let count = gc.street_match_count(place_idx, &prefix, MAX_LIST_ITEMS + 1);
         self.street_prefix = prefix;
         if count <= MAX_LIST_ITEMS {
@@ -434,7 +442,11 @@ impl AddressSearch {
         self.phase = Phase::StreetLetters;
         self.street_prefix = prefix;
         self.char_index = 0;
-        let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+        let place_idx = self
+            .selected_city
+            .as_ref()
+            .map(|c| c.place_idx)
+            .unwrap_or(0);
         self.valid_chars = self
             .geocoder
             .as_deref()
@@ -450,7 +462,11 @@ impl AddressSearch {
     fn enter_street_list(&mut self, auto_select_single: bool) {
         self.phase = Phase::StreetList;
         self.list_index = 0;
-        let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+        let place_idx = self
+            .selected_city
+            .as_ref()
+            .map(|c| c.place_idx)
+            .unwrap_or(0);
         self.street_items = self
             .geocoder
             .as_deref()
@@ -492,7 +508,11 @@ impl AddressSearch {
             .cloned()
             .collect();
         if self.filtered_houses.len() <= HOUSE_LIST_THRESHOLD {
-            self.list_index = if self.filtered_houses.is_empty() { 0 } else { 1 };
+            self.list_index = if self.filtered_houses.is_empty() {
+                0
+            } else {
+                1
+            };
             self.phase = Phase::HouseList;
         } else {
             self.enter_house_digits(self.house_prefix.clone(), false);
@@ -565,12 +585,13 @@ impl AddressSearch {
         if self.street_items.len() > 1 {
             self.phase = Phase::StreetList;
         } else {
-            let place_idx = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
-            let prev = pop_to_branch_street(
-                self.geocoder.as_deref(),
-                place_idx,
-                &self.street_prefix,
-            );
+            let place_idx = self
+                .selected_city
+                .as_ref()
+                .map(|c| c.place_idx)
+                .unwrap_or(0);
+            let prev =
+                pop_to_branch_street(self.geocoder.as_deref(), place_idx, &self.street_prefix);
             self.enter_street_letters(prev, false);
         }
     }
@@ -626,7 +647,11 @@ impl AddressSearch {
                     .as_ref()
                     .map(|c| c.display.as_str())
                     .unwrap_or("");
-                let pid = self.selected_city.as_ref().map(|c| c.place_idx).unwrap_or(0);
+                let pid = self
+                    .selected_city
+                    .as_ref()
+                    .map(|c| c.place_idx)
+                    .unwrap_or(0);
                 let count = self
                     .geocoder
                     .as_deref()
@@ -694,7 +719,13 @@ impl AddressSearch {
                     chars: self
                         .valid_chars
                         .iter()
-                        .map(|c| if *c == '•' { "CTR".into() } else { c.to_string() })
+                        .map(|c| {
+                            if *c == '•' {
+                                "CTR".into()
+                            } else {
+                                c.to_string()
+                            }
+                        })
                         .collect(),
                     char_index: self.char_index,
                     ..AddressView::default()

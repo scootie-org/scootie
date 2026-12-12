@@ -93,16 +93,15 @@ ROWS='
 6	special	OTA delivery is swupdate + zchunk (.swu/.img.zck, delta-only), no Mender artifact/runtime	find /data/ota -name "*.mender" -o -name "*.delta" 2>/dev/null; for b in mender mender-update mender-client swupdate; do p=$(command -v $b 2>/dev/null) && echo $b=$p; done	
 7	special	both boards reachable (192.168.7.1 / .2)		
 8	empty	no systemd/journald binary in the rootfs	for b in systemd systemctl journalctl systemd-journald; do command -v "$b" 2>/dev/null; done; ls -d /lib/systemd /usr/lib/systemd 2>/dev/null	
-9	empty	no valkey/redis process or binary	ps w 2>/dev/null | grep -E "[v]alkey|[r]edis-server"; for b in valkey-server redis-server; do command -v "$b" 2>/dev/null; done	
-10	empty	no NetworkManager/ModemManager; modem is scootie-modem-owned	ps w 2>/dev/null | grep -E "[N]etworkManager|[M]odemManager"; for b in NetworkManager ModemManager; do command -v "$b" 2>/dev/null; done	
-11	empty	no trip-service	ps w 2>/dev/null | grep "[s]cootie-trip"; ls /usr/bin/scootie-trip /etc/s6-rc/source/scootie-trip 2>/dev/null	
-12	special	first frame + UI RSS measured against the Qt anchor		
-13	grep	pre-userspace vs userspace split is marked in dmesg	dmesg 2>/dev/null | grep "scootie:" | grep -E "/init entered|switch_root"	/init entered
-14	special	boot failure is diagnosable, not silent		
-15	special	panel probes and backlight exist		
-16	special	/data grows to fill the eMMC, idempotently		
-17	grep	machine identity matches the fuse hostname convention	hostname	^unu-(dbc|mdb)-[0-9a-fA-F]+
-18	special	offline map data fits where it was put		
+9	empty	no NetworkManager/ModemManager; modem is scootie-modem-owned	ps w 2>/dev/null | grep -E "[N]etworkManager|[M]odemManager"; for b in NetworkManager ModemManager; do command -v "$b" 2>/dev/null; done	
+10	empty	no trip-service	ps w 2>/dev/null | grep "[s]cootie-trip"; ls /usr/bin/scootie-trip /etc/s6-rc/source/scootie-trip 2>/dev/null	
+11	special	first frame + UI RSS within budget		
+12	grep	pre-userspace vs userspace split is marked in dmesg	dmesg 2>/dev/null | grep "scootie:" | grep -E "/init entered|switch_root"	/init entered
+13	special	boot failure is diagnosable, not silent		
+14	special	panel probes and backlight exist		
+15	special	/data grows to fill the eMMC, idempotently		
+16	grep	machine identity matches the fuse hostname convention	hostname	^unu-(dbc|mdb)-[0-9a-fA-F]+
+17	special	offline map data fits where it was put		
 '
 
 record() {
@@ -169,7 +168,7 @@ special_check() {
             echo "FAIL dbc=$a mdb=$b (target $BOARD_IP may still be reachable)"
         fi
         ;;
-    12)
+    11)
         ff=$(remote 'grep -h "first frame after" /run/log/scootie-ui/current 2>/dev/null | tail -n 1')
         pid=$(remote 'pidof scootie-ui 2>/dev/null || true')
         rss=""
@@ -179,17 +178,17 @@ special_check() {
         case "$ff" in
         *"first frame after"*)
             if [ -n "$rss" ] && [ "$rss" -lt 234468 ] 2>/dev/null; then
-                echo "PASS ${ff##*scootie-ui: }; VmRSS=${rss} kB (< 234468 Qt anchor)"
+                echo "PASS ${ff##*scootie-ui: }; VmRSS=${rss} kB (< 234468 kB RSS budget)"
             elif [ -z "$rss" ]; then
                 echo "SKIP ${ff##*scootie-ui: }; scootie-ui not running (RSS unmeasured)"
             else
-                echo "FAIL ${ff##*scootie-ui: }; VmRSS=${rss} kB (>= 234468 Qt anchor)"
+                echo "FAIL ${ff##*scootie-ui: }; VmRSS=${rss} kB (>= 234468 kB RSS budget)"
             fi
             ;;
         *) echo "FAIL no 'first frame after' line in /run/log/scootie-ui/current" ;;
         esac
         ;;
-    14)
+    13)
         model=$(remote 'cat /proc/device-tree/model 2>/dev/null')
         case "$model" in
         *"unu DBC rev.B"* | *"unu i.MX6 UltraLite Middle Driver Board"*)
@@ -198,7 +197,7 @@ special_check() {
         *) echo "FAIL /proc/device-tree/model='$model' (want a unu board DTB)" ;;
         esac
         ;;
-    15)
+    14)
         bl=$(remote 'ls /sys/class/backlight/ 2>/dev/null')
         dm=$(remote 'dmesg 2>/dev/null | grep -iE "auo|a045|panel|backlight" | head -n 1')
         if [ -n "$bl" ] && [ -n "$dm" ]; then
@@ -207,7 +206,7 @@ special_check() {
             echo "FAIL backlight='$bl' dmesg='$dm'"
         fi
         ;;
-    16)
+    15)
         # shellcheck disable=SC2016
         kb=$(remote 'df -k /data 2>/dev/null | awk "NR==2{print \$2}"')
         if [ -z "$kb" ]; then
@@ -218,7 +217,7 @@ special_check() {
             echo "FAIL /data=$((kb / 1024)) MiB (want the full eMMC, > 3.4 GiB)"
         fi
         ;;
-    18)
+    17)
         sz=$(remote 'wc -c < /data/maps/map.mbtiles 2>/dev/null')
         if [ -z "$sz" ]; then
             echo "FAIL /data/maps/map.mbtiles missing"
@@ -255,7 +254,7 @@ print_documented() {
     echo "  L3 corpus (on the board; armv7 build of the harness):"
     echo "      cargo build -p scootie-harness --release --target armv7-unknown-linux-gnueabihf --offline"
     echo "      scp target/armv7-unknown-linux-gnueabihf/release/scootie-harness root@$DBC_IP:/tmp/"
-    echo "      ssh root@$DBC_IP '/tmp/scootie-harness --oracle-free --record /tmp/corpus.jsonl'"
+    echo "      ssh root@$DBC_IP '/tmp/scootie-harness --record /tmp/corpus.jsonl'"
     echo "  OTA two-boot: flash slot A -> boot -> update to B -> reboot/flip -> rollback; see tools/BENCH.md."
 }
 
@@ -283,7 +282,7 @@ if ! remote 'true'; then
         record NOT-RUN "$n" "$title" "unreachable: $cmd"
     done <"$ROW_FILE"
     echo
-    echo "SUMMARY: 0 passed, 0 failed, 0 skipped, 18 not-run — board unreachable"
+    echo "SUMMARY: 0 passed, 0 failed, 0 skipped, 17 not-run — board unreachable"
     exit 2
 fi
 

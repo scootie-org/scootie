@@ -14,7 +14,7 @@
 //! payload itself is `+/- code group`, so consumers see the transition, not the
 //! text.
 
-use scootie_bus::client::Client;
+use crate::bus::Bus;
 
 /// Fault group; the broker derives the set name `internet:fault`.
 pub const GROUP: &str = "internet";
@@ -49,7 +49,7 @@ pub fn dns_unavailable(reason: &str) -> String {
 /// Raise `code` (one of the `CODE_*` constants) with its trigger text.
 /// Returns the broker's changed flag: `false` when the fault was already
 /// present or the broker call failed.
-pub fn raise(bus: &mut Client, code: &str, desc: &str) -> bool {
+pub fn raise(bus: &mut dyn Bus, code: &str, desc: &str) -> bool {
     match bus.fault_raise(GROUP, code, desc) {
         Ok(changed) => changed,
         Err(e) => {
@@ -61,7 +61,7 @@ pub fn raise(bus: &mut Client, code: &str, desc: &str) -> bool {
 
 /// Clear `code`. Returns the broker's changed flag: `false` when the fault was
 /// not present or the broker call failed.
-pub fn clear(bus: &mut Client, code: &str) -> bool {
+pub fn clear(bus: &mut dyn Bus, code: &str) -> bool {
     match bus.fault_clear(GROUP, code) {
         Ok(changed) => changed,
         Err(e) => {

@@ -85,14 +85,8 @@ fn queue_send_enqueues_the_exact_bytes() {
     assert_eq!(rig.applet(&["queue", "send", "scooter:state", "unlock"]), 0);
     assert_eq!(rig.recv("scooter:state"), (Origin::Local, "unlock".into()));
 
-    assert_eq!(
-        rig.applet(&["queue", "send", "scooter:seatbox", "open"]),
-        0
-    );
-    assert_eq!(
-        rig.recv("scooter:seatbox"),
-        (Origin::Local, "open".into())
-    );
+    assert_eq!(rig.applet(&["queue", "send", "scooter:seatbox", "open"]), 0);
+    assert_eq!(rig.recv("scooter:seatbox"), (Origin::Local, "open".into()));
 }
 
 /// A missing socket is a clean non-zero exit: nothing is queued and the caller's

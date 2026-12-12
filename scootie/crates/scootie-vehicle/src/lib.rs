@@ -17,7 +17,7 @@
 //! ## State keys
 //!
 //! Callers pass the shipped `scootie-bus` client directly: `vehicle` (the
-//! service's own hash), `system` (`usb0-gate`, LNK-02 `dashboard-power`,
+//! service's own hash), `system` (`usb0-gate`, `dashboard-power`,
 //! keycard pairing counts), `settings`, `dashboard` (`ready`, `menu-open`),
 //! `keycard` (`authentication`), `power-manager` (`hibernate-request-id`), and
 //! `ble` (`status`).
@@ -26,10 +26,11 @@
 //! let mut svc = Service::new(ServiceConfig::default());
 //! svc.start(&mut bus, &mut dev)?;
 //! svc.input("kickstand", true, &mut bus, &mut dev);
-//! svc.work_step(&mut bus, &mut dev);
+//! svc.pump(&mut bus, &mut dev);
 //! svc.advance_realtime(&mut bus, &mut dev);
 //! ```
 
+pub mod bus;
 pub mod consts;
 pub mod device;
 pub mod fsm;
@@ -38,6 +39,7 @@ pub mod led_curves;
 pub mod service;
 pub mod trip;
 
+pub use bus::{Bus, LiveBus};
 pub use consts::VehicleState;
 pub use device::{HwError, VehicleHardware};
 pub use service::{Service, ServiceConfig, Usb0Gate};
@@ -54,7 +56,6 @@ use crate::hw::BoardHardware;
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 /// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
 /// notices at its next iteration and `Service::stop` runs in normal context.
@@ -70,22 +71,6 @@ fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
     next_deadline
         .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
         .unwrap_or(IDLE_CAP_MS)
-}
-
-/// Async-signal-safe: one `SeqCst` atomic store, nothing else.
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGTERM/SIGINT handlers. `false` if the kernel refused, so the
-/// caller can log it (`s6-svc -d` sends SIGTERM).
-fn install_signal_handlers() -> bool {
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe.
-    unsafe {
-        let handler = on_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
 }
 
 /// s6 supplies fd 3 only when the service is launched with --notify-ready.
@@ -147,19 +132,19 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     // The folded trip counter is durable on target; the config default is the
     // in-memory store for host tests and scenarios.
-    let mut cfg = ServiceConfig::default();
-    cfg.trip_counter_socket = Some(std::path::PathBuf::from(&socket));
+    let cfg = ServiceConfig {
+        trip_counter_socket: Some(std::path::PathBuf::from(&socket)),
+        ..ServiceConfig::default()
+    };
     let mut service = Service::new(cfg);
     service.load_led_curves();
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    let mut bus = match LiveBus::connect(std::path::Path::new(&socket)) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
             std::process::exit(1);
         }
     };
-    // The per-pass work deadline below bounds hardware-loop latency. Keep
-    // the normal exchange timeout so a yielded reply can finish next pass.
     let mut dev = BoardHardware::open();
     service.use_realtime_clock();
 
@@ -168,7 +153,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         std::process::exit(1);
     }
     log::info!("connected to {socket}; running");
-    if !install_signal_handlers() {
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::warn!("could not install SIGTERM/SIGINT handlers; stopping only on a fatal error");
     }
     if readiness_requested {
@@ -181,43 +166,30 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("shutting down vehicle service");
-            bus.set_work_deadline(None);
             service.stop(&mut bus, &mut dev);
             break;
         }
-        // Run slow device recovery and physical input edge delivery BEFORE
-        // starting the 10 ms bus-polling budget so a recovery pass or empty-
-        // queue polling never drops physical button edges (`TOPIC_BUTTONS`).
-        bus.set_work_deadline(None);
+        bus.drain_wake();
         service.refresh_clock();
         let now = service.now();
         dev.recover(now, service.hardware_setup_allowed());
         service.refresh_clock();
         let now = service.now();
-        // Input readiness interrupts poll; timestamped edges retain ordering
-        // even if a bounded bus exchange delayed this pass.
+        // Deliver physical input edges before bus work so button events
+        // (`TOPIC_BUTTONS`) are never delayed by command queue drains.
         for (line, value) in dev.poll_inputs(now) {
             service.input(line, value, &mut bus, &mut dev);
         }
-        let work_deadline = Instant::now() + Duration::from_millis(10);
-        bus.set_work_deadline(Some(work_deadline));
         service.advance_realtime(&mut bus, &mut dev);
-        let mut cycle_complete = false;
-        while Instant::now() < work_deadline && !cycle_complete {
-            cycle_complete = service.work_step(&mut bus, &mut dev);
-        }
+        service.pump(&mut bus, &mut dev);
         // Coils/timers are checked again after bus work, before sleeping.
         service.advance_realtime(&mut bus, &mut dev);
         let next = [service.next_deadline(), dev.next_deadline()]
             .into_iter()
             .flatten()
             .min();
-        let sleep = if cycle_complete {
-            sleep_budget(next, crate::service::monotonic_ms())
-        } else {
-            0
-        };
-        dev.wait(sleep);
+        let sleep = sleep_budget(next, crate::service::monotonic_ms());
+        dev.wait_with_wake(sleep, bus.wake_fd());
     }
     0
 }

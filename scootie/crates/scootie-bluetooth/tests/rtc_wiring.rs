@@ -34,10 +34,8 @@ impl TempDir {
     fn new(tag: &str) -> TempDir {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!(
-            "scootie-bt-rtc-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("scootie-bt-rtc-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         TempDir(base)
     }
@@ -66,7 +64,11 @@ impl Wire {
             decoder.push(raw, &mut frames);
             for f in frames {
                 if let Ok(entries) = cbor::decode(&f.payload) {
-                    out.extend(entries.into_iter().map(|e| (e.msg_type, e.subtype, e.value)));
+                    out.extend(
+                        entries
+                            .into_iter()
+                            .map(|e| (e.msg_type, e.subtype, e.value)),
+                    );
                 }
             }
         }
@@ -158,8 +160,7 @@ impl Rig {
     }
 
     fn advance(&mut self, now_ms: u64) {
-        self.svc
-            .advance_to(now_ms, &mut self.bus, &mut self.link);
+        self.svc.advance_to(now_ms, &mut self.bus, &mut self.link);
     }
 
     /// Write the modem-service `clock` hash the monitor samples.
@@ -422,9 +423,8 @@ fn monitor_ignores_a_non_gps_clock_source() {
 
 #[test]
 fn ntp_tracking_parser_matches_chrony_rules() {
-    let (ref_id, leap) = parse_ntp_tracking(
-        "Reference ID    : C0A80101 (ntp.example)\nLeap status     : Normal\n",
-    );
+    let (ref_id, leap) =
+        parse_ntp_tracking("Reference ID    : C0A80101 (ntp.example)\nLeap status     : Normal\n");
     assert_eq!(ref_id, "C0A80101");
     assert_eq!(leap, "Normal");
     assert!(!pseudo_ntp_reference(&ref_id));
@@ -495,12 +495,10 @@ fn ble_time_and_nrf_rtc_restore_publish_clock_and_persist_hwclock_stamp() {
         clock.get("source").map(|v| v.to_string()).as_deref(),
         Some("ble")
     );
-    assert!(
-        clock
-            .get("synced-at")
-            .map(|v| !v.to_string().is_empty())
-            .unwrap_or(false)
-    );
+    assert!(clock
+        .get("synced-at")
+        .map(|v| !v.to_string().is_empty())
+        .unwrap_or(false));
     assert_eq!(
         std::fs::read_to_string(&stamp_path).unwrap().trim(),
         ble_epoch.to_string()

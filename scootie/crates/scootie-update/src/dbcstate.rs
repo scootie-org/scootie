@@ -105,9 +105,14 @@ pub fn load(path: &Path) -> Result<Option<ActivationAttempt>, Error> {
         Err(e) => return Err(Error::Io(e)),
     };
     let value: serde_json::Value = serde_json::from_slice(&data).map_err(Error::Decode)?;
-    if !value.is_object() { return Err(Error::Incomplete); }
-    let attempt: ActivationAttempt = serde_json::from_value(value).map_err(|_| Error::Incomplete)?;
-    if !attempt.is_complete() { return Err(Error::Incomplete); }
+    if !value.is_object() {
+        return Err(Error::Incomplete);
+    }
+    let attempt: ActivationAttempt =
+        serde_json::from_value(value).map_err(|_| Error::Incomplete)?;
+    if !attempt.is_complete() {
+        return Err(Error::Incomplete);
+    }
     Ok(Some(attempt))
 }
 

@@ -18,8 +18,8 @@ line, and a build of that config picks it up automatically.
 `*.yml.lock` files are not generated yet, though `kas/scootie.yml` already pins
 8 of 9 external repos directly by `commit:` (only `meta-mender` and the
 `rpi4.yml` repos remain on branches). Lockfiles will be written once a channel
-is cut. §3.3's `kas/lock/<channel>-<target>.yml` naming and `kas dump --lock`
-are the pre-5.5 mechanism (kas 5.5 grew the dedicated `lock` subcommand).
+is cut. The pre-5.5 `kas/lock/<channel>-<target>.yml` naming and `kas dump --lock`
+workflow are no longer needed now that kas 5.5 provides the dedicated `lock` subcommand.
 
 `meta-scootie` itself has no `url:`, so kas cannot pin it to a commit; a release
 pins the layer by publishing the whole repository at a tag.

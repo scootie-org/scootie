@@ -11,11 +11,11 @@
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
-/// `ShortcutMenuOverlay.qml`: `FrostedGlass { blurAmount: 0.5 }`.
-/// Sigma 2.75 was fitted against the reference panel's clean interior strip.
+/// Blur sigma for the shortcut overlay backdrop, fitted against the panel's
+/// clean interior strip.
 pub const SHORTCUT_SIGMA: f32 = 2.75;
 
-/// Snapshot the window and return it blurred: the port's `FrostedGlass`.
+/// Snapshot the window and return it blurred for the frosted-glass backdrop.
 ///
 /// Call this *before* raising the overlay, while the item tree still shows the
 /// scene behind it — `take_snapshot` re-renders the current scene, so what it
@@ -66,9 +66,9 @@ fn dump(snapshot: &SharedPixelBuffer<Rgba8Pixel>, blurred: &SharedPixelBuffer<Rg
 /// A three-box cascade is the standard O(1)-per-pixel Gaussian approximation:
 /// a box pass of width `W` contributes `(W²-1)/12` to the variance, so the
 /// widths are chosen (Ivan Kutskir's derivation) to make the cascade's sigma
-/// the one asked for. Edge pixels are extended, as `ShaderEffectSource` does at
-/// its bounds. A flat field comes back byte-identical; the rounding is
-/// round-half-up so it does not drift the level.
+/// the one asked for. Edge pixels are clamped at the image bounds. A flat field
+/// comes back byte-identical; the rounding is round-half-up so it does not
+/// drift the level.
 pub fn blur(src: &SharedPixelBuffer<Rgba8Pixel>, sigma: f32) -> SharedPixelBuffer<Rgba8Pixel> {
     let (w, h) = (src.width() as usize, src.height() as usize);
     let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(src.width(), src.height());
@@ -128,15 +128,14 @@ fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, width: usize, horizo
     for outer in 0..(if horizontal { h } else { w }) {
         let base = (if horizontal { outer * w * 4 } else { outer * 4 }) as isize;
         // Clamp a sample index to the line and return its byte offset.
-        let at = |i: isize| -> isize {
-            base + stride * i.clamp(0, line - 1)
-        };
+        let at = |i: isize| -> isize { base + stride * i.clamp(0, line - 1) };
         for c in 0..4isize {
             let mut sum: u32 = (0..width as isize)
                 .map(|i| src[(at(i - r) + c) as usize] as u32)
                 .sum();
             for x in 0..n as isize {
-                dst[(base + stride * x + c) as usize] = ((sum + width as u32 / 2) / width as u32) as u8;
+                dst[(base + stride * x + c) as usize] =
+                    ((sum + width as u32 / 2) / width as u32) as u8;
                 sum = sum + src[(at(x + 1 + r) + c) as usize] as u32
                     - src[(at(x - r) + c) as usize] as u32;
             }

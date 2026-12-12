@@ -1560,7 +1560,7 @@ GATE_TABLE = [
         "method": "8-ray red-plane 50 % crossings about the ring centroid: mean outer radius and mean ring width, vs the same-view reference",
         "threshold": "|dr_out|,|dw| <= 1.0 px",
         "tol": 1.0,
-        "clause": "px, ring 3.2 px (the plan's Ø≈44 is superseded by the measurement)",
+        "clause": "px, ring 3.2 px (measured directly from the reference asset)",
         "control": "sign_ring_thin",
         "views": ("driving-street",),
     },

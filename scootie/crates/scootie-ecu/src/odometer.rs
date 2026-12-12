@@ -59,7 +59,7 @@ impl Store for FileStore {
             return Err(format!("write {}: {e}", tmp.display()));
         }
         // fsync the file, then the directory, so a crash cannot leave the rename
-        // visible before the bytes it names (`odometer_cache.go:420-455`).
+        // visible before the bytes it names.
         if let Err(e) = sync_file(&tmp) {
             cleanup(&tmp);
             return Err(e);
@@ -75,7 +75,8 @@ impl Store for FileStore {
 
 fn sync_file(path: &Path) -> Result<(), String> {
     let f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    f.sync_all().map_err(|e| format!("sync {}: {e}", path.display()))
+    f.sync_all()
+        .map_err(|e| format!("sync {}: {e}", path.display()))
 }
 
 fn sync_dir(dir: &Path) -> Result<(), String> {
@@ -101,8 +102,8 @@ fn parse_odometer(text: &str) -> Option<u32> {
         match key {
             "version" => version = Some(value.parse().ok()?),
             "odometer" => odometer = Some(value.parse().ok()?),
-            // An unknown field is a shape we do not understand (Go's
-            // DisallowUnknownFields): treat the whole cache as invalid.
+            // An unknown field is a shape we do not understand: treat the whole
+            // cache as invalid.
             _ => return None,
         }
     }

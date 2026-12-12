@@ -1,6 +1,5 @@
-//! The counter core: distance/duration/average, every reset policy, and the
-//! durable state across a restart. Ported from
-//! `trip-service/internal/counter/counter_test.go`.
+//! The counter core: distance/duration/average, every reset policy, and
+//! durable state across a restart.
 
 use std::path::Path;
 
@@ -22,7 +21,10 @@ impl TestBroker {
     }
 
     fn serve(socket: &Path, settings: &Path) {
-        let broker = scootie_bus::broker::Broker::new(scootie_bus::settings::Schema::load(), settings.to_path_buf());
+        let broker = scootie_bus::broker::Broker::new(
+            scootie_bus::settings::Schema::load(),
+            settings.to_path_buf(),
+        );
         broker.seed_settings().unwrap();
         let listener = scootie_bus::broker::bind(socket).unwrap();
         std::thread::spawn(move || {
@@ -30,7 +32,9 @@ impl TestBroker {
         });
     }
 
-    fn path(&self) -> &Path { &self.socket }
+    fn path(&self) -> &Path {
+        &self.socket
+    }
 }
 
 fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
@@ -318,6 +322,13 @@ fn checkpoint_survives_new_broker_and_reset_retry_does_not_reset_twice() {
     let mut counter = reopen(&restarted_socket, now + 100, 1250);
     let (snapshot, retried) = counter.manual_reset("retry-after-reboot").unwrap();
     assert_eq!(retried, first);
-    assert_eq!((snapshot.distance_m, snapshot.duration_s, snapshot.generation), (250, 60, 1));
+    assert_eq!(
+        (
+            snapshot.distance_m,
+            snapshot.duration_s,
+            snapshot.generation
+        ),
+        (250, 60, 1)
+    );
     assert!(!broker.dir.path().join("trip-counter.json").exists());
 }

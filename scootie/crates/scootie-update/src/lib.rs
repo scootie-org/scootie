@@ -59,11 +59,11 @@ pub use service::Service;
 // `vehicle.dbc-updating` is active.
 
 use crate::config::{Channel, Component, ServiceConfig};
+#[cfg(test)]
+use crate::device::UpdatePhase;
 use crate::device::{
     DeviceError, ProbeResult, ReleaseIndex, UpdateObservation, UpdateState, UpdateTransport,
 };
-#[cfg(test)]
-use crate::device::UpdatePhase;
 use crate::gate::{
     PROBE_BUS, PROBE_OTA_STATUS, PROBE_POWER_MANAGER, PROBE_SERVICES, PROBE_SUPERVISOR,
     PROBE_UPTIME, PROBE_VEHICLE,
@@ -75,6 +75,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The boot slot's release identity.
@@ -85,21 +86,6 @@ const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
 /// notices at its next pass and `Service::stop` flushes in normal context.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-/// Async-signal-safe: one relaxed atomic store, nothing else.
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGTERM/SIGINT handlers; `false` if the kernel refused.
-fn install_signal_handlers() -> bool {
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe.
-    unsafe {
-        let handler = on_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
-}
 
 /// The on-target transport.
 ///
@@ -138,7 +124,12 @@ impl UpdateTransport for TargetTransport {
     fn local_file_size(&mut self, path: &str) -> Result<Option<u64>, DeviceError> {
         Ok(std::fs::metadata(path).ok().map(|m| m.len()))
     }
-    fn download_open(&mut self, url: &str, dest: &str, resume_from: u64) -> Result<u64, DeviceError> {
+    fn download_open(
+        &mut self,
+        url: &str,
+        dest: &str,
+        resume_from: u64,
+    ) -> Result<u64, DeviceError> {
         self.http.download_open(url, dest, resume_from)
     }
     fn download_step(&mut self, url: &str, max_bytes: u64) -> Result<(u64, bool), DeviceError> {
@@ -178,8 +169,9 @@ impl UpdateTransport for TargetTransport {
         let text = std::fs::read_to_string(OS_RELEASE_PATH).map_err(|e| {
             DeviceError::Missing(format!("os-release: read {OS_RELEASE_PATH}: {e}"))
         })?;
-        version_id(&text)
-            .ok_or_else(|| DeviceError::Missing(format!("os-release: {OS_RELEASE_PATH} has no VERSION_ID")))
+        version_id(&text).ok_or_else(|| {
+            DeviceError::Missing(format!("os-release: {OS_RELEASE_PATH} has no VERSION_ID"))
+        })
     }
     fn commit(&mut self, version: &str) -> Result<(), DeviceError> {
         let mut env = boot::FwEnv;
@@ -194,7 +186,12 @@ impl UpdateTransport for TargetTransport {
         let mut env = boot::FwEnv;
         let running = self.running_version().ok();
         let cmdline = std::fs::read_to_string("/proc/cmdline").ok();
-        initiate_rollback(&mut env, &self.install, cmdline.as_deref(), running.as_deref())
+        initiate_rollback(
+            &mut env,
+            &self.install,
+            cmdline.as_deref(),
+            running.as_deref(),
+        )
     }
     /// Finalize rollback after reboot (or on hold without reboot): ensure U-Boot
     /// points to the good committed slot with `upgrade_available=0` (never
@@ -204,7 +201,12 @@ impl UpdateTransport for TargetTransport {
         let mut env = boot::FwEnv;
         let running = self.running_version().ok();
         let cmdline = std::fs::read_to_string("/proc/cmdline").ok();
-        finalize_rollback_with(&mut env, &self.install, cmdline.as_deref(), running.as_deref())
+        finalize_rollback_with(
+            &mut env,
+            &self.install,
+            cmdline.as_deref(),
+            running.as_deref(),
+        )
     }
     fn boot_upgrade_armed(&mut self) -> Option<bool> {
         let booted = boot::booted_collection_from_cmdline()?;
@@ -320,8 +322,14 @@ impl UpdateTransport for TargetTransport {
             Component::Dbc => scootie_bus::state_keys_capnp::StateKey::VersionDbc,
         };
         let version = read(&mut client, version_key);
-        let settings = read(&mut client, scootie_bus::state_keys_capnp::StateKey::Settings);
-        let vehicle = read(&mut client, scootie_bus::state_keys_capnp::StateKey::Vehicle);
+        let settings = read(
+            &mut client,
+            scootie_bus::state_keys_capnp::StateKey::Settings,
+        );
+        let vehicle = read(
+            &mut client,
+            scootie_bus::state_keys_capnp::StateKey::Vehicle,
+        );
         let power = read(
             &mut client,
             scootie_bus::state_keys_capnp::StateKey::PowerManager,
@@ -409,8 +417,9 @@ fn read_uptime_ms(path: &str) -> Result<u64, String> {
 /// and is never a boot target. The device path decides the region kind, so a
 /// target cannot drift from the kind it was classified as.
 fn boot_target() -> Result<(boot::TargetKind, String), DeviceError> {
-    let mounts = std::fs::read_to_string("/proc/mounts")
-        .map_err(|e| DeviceError::BootWrite(format!("locate the eMMC device: open /proc/mounts: {e}")))?;
+    let mounts = std::fs::read_to_string("/proc/mounts").map_err(|e| {
+        DeviceError::BootWrite(format!("locate the eMMC device: open /proc/mounts: {e}"))
+    })?;
     boot_target_in(&mounts)
 }
 
@@ -513,7 +522,9 @@ fn boot_write_at(
                 Ok(()) => String::new(),
                 Err(w) => format!("{w}; "),
             };
-            return Err(DeviceError::BootWrite(format!("{write}re-lock {path}: {e}")));
+            return Err(DeviceError::BootWrite(format!(
+                "{write}re-lock {path}: {e}"
+            )));
         }
     }
     outcome
@@ -767,15 +778,11 @@ fn initiate_rollback(
         None => boot::active_collection(env)
             .map_err(|e| DeviceError::InstallFailed(format!("read the boot slot: {e}")))?,
     };
-    let on_committed = install
-        .load()
-        .ok()
-        .flatten()
-        .is_some_and(|rec| {
-            !rec.committed_version.is_empty()
-                && running_version
-                    .is_some_and(|rv| crate::device::same_version(rv, &rec.committed_version))
-        });
+    let on_committed = install.load().ok().flatten().is_some_and(|rec| {
+        !rec.committed_version.is_empty()
+            && running_version
+                .is_some_and(|rv| crate::device::same_version(rv, &rec.committed_version))
+    });
     let target = if on_committed { booted } else { booted.other() };
     boot::revert_to(env, target)
         .map_err(|e| DeviceError::InstallFailed(format!("revert the boot slot: {e}")))
@@ -983,7 +990,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // fed by the byte-source precedence over the same broker socket.
     let mut service = Service::new(cfg)
         .with_range_backend(crate::service::RangeBackend::on_target(socket.clone()));
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    let mirror_stop = Arc::new(AtomicBool::new(false));
+    let mut bus = match crate::bus::LiveBus::connect(&socket, Arc::clone(&mirror_stop)) {
         Ok(c) => c,
         Err(e) => {
             log::error!("scootie-update: connect {socket}: {e}");
@@ -993,7 +1001,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     service.start(&mut bus, &mut dev);
     log::info!("scootie-update: running");
-    if !install_signal_handlers() {
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::error!("scootie-update: could not install SIGTERM/SIGINT handlers");
     }
     let start = Instant::now();
@@ -1001,11 +1009,17 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("scootie-update: shutting down");
             service.stop(&mut bus, &mut dev);
+            mirror_stop.store(true, Ordering::SeqCst);
             break;
         }
+        let mirror_gen = bus.mirror().generation();
         let now_ms = start.elapsed().as_millis() as u64;
         service.advance_to(now_ms, &mut bus, &mut dev);
-        std::thread::sleep(Duration::from_millis(500));
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            continue;
+        }
+        bus.mirror()
+            .wait_change(mirror_gen, Duration::from_millis(500));
     }
     0
 }

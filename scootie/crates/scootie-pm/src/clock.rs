@@ -78,65 +78,19 @@ pub fn time_sync_evidence(now_ms: i64, floor_ms: Option<i64>, gps: bool, ntp: bo
 
 /// The `Reference ID` and `Leap status` fields of `chronyc tracking`.
 pub fn parse_chrony_tracking(out: &str) -> (String, String) {
-    let mut refid = String::new();
-    let mut leap = String::new();
-    for line in out.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        match key.trim() {
-            "Reference ID" => {
-                refid = value.split_whitespace().next().unwrap_or("").to_string();
-            }
-            "Leap status" => leap = value.trim().to_string(),
-            _ => {}
-        }
-    }
-    (refid, leap)
+    scootie_bus::sys::chrony::parse_tracking(out)
 }
 
 /// Whether a chrony reference ID is a local pseudo-source (loopback,
 /// unspecified, or empty) rather than a real external reference. A bare
 /// hostname is treated as real.
 pub fn is_pseudo_ref_id(refid: &str) -> bool {
-    let refid = refid.trim();
-    if refid.is_empty() {
-        return true;
-    }
-    let ip: Option<[u8; 4]> = if refid.contains('.') {
-        parse_ipv4(refid)
-    } else if refid.len() <= 8 {
-        u32::from_str_radix(refid, 16).ok().map(|v| v.to_be_bytes())
-    } else {
-        None
-    };
-    match ip {
-        // chrony prints IPv4 reference IDs as hex; an unknown token (hostname)
-        // is a real source.
-        None => false,
-        Some([127, _, _, _]) => true,
-        Some([0, 0, 0, 0]) => true,
-        Some(_) => false,
-    }
-}
-
-fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut parts = 0;
-    for part in s.split('.') {
-        if parts == 4 || part.is_empty() || part.len() > 3 {
-            return None;
-        }
-        out[parts] = part.parse::<u8>().ok()?;
-        parts += 1;
-    }
-    (parts == 4).then_some(out)
+    scootie_bus::sys::chrony::is_pseudo_ref_id(refid)
 }
 
 /// `ntpSynced`: chronyd converged on a real external source.
 pub fn ntp_synced(tracking: &str) -> bool {
-    let (refid, leap) = parse_chrony_tracking(tracking);
-    leap == "Normal" && !is_pseudo_ref_id(&refid)
+    scootie_bus::sys::chrony::ntp_synced(tracking)
 }
 
 /// Anchors a validated wall-clock reading together with `CLOCK_BOOTTIME`.
@@ -217,53 +171,13 @@ impl ClockSources {
 
 /// `CLOCK_BOOTTIME` in milliseconds (suspend-inclusive).
 pub fn boot_elapsed_ms() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes one `timespec` through a valid pointer.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
-        return None;
-    }
-    // `tv_sec` is nonnegative for this clock; a 32-bit `time_t` only bounds
-    // the value at 68 years of uptime, far beyond any boot.
-    let secs = u64::try_from(ts.tv_sec).ok()?;
-    Some(secs.saturating_mul(1_000) + ts.tv_nsec as u64 / 1_000_000)
+    scootie_bus::sys::try_boottime_ms()
 }
 
 /// Run `<bin> tracking` with the 2 s deadline. A missing binary or a non-zero
 /// exit is evidence `false`, never a panic.
 fn run_tracking_cmd(bin: &str) -> Option<String> {
-    let mut child = std::process::Command::new(bin)
-        .arg("tracking")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + CHRONYC_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    scootie_bus::sys::chrony::run_tracking(bin, CHRONYC_TIMEOUT).ok()
 }
 
 #[cfg(test)]

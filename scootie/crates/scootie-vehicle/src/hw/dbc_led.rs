@@ -1,11 +1,11 @@
-//! The DBC's LP5562 blinker LED, ported from `vehicle-service/internal/hardware/
-//! dbc_led.go`.
+//! The DBC's LP5562 blinker LED driver.
 //!
-//! The chip shares `/dev/i2c-2` address `0x30` with keycard-service, so the fd
-//! is claimed with `I2C_SLAVE_FORCE` (the kernel driver does not own it). Each
-//! write is one 10-byte frame starting at register 0: `[reg, ctrl, cfg, ch0,
-//! ch1, ch2, t0, t1, t2, mode]`. The off frame parks all channels; the on frame
-//! scales the colour's wiring-specific triple by the requested brightness.
+//! The chip shares `/dev/i2c-2` address `0x30` with `scootie-keycard`, so the
+//! fd is claimed with `I2C_SLAVE_FORCE` (the kernel driver does not own it).
+//! Each write is one 10-byte frame starting at register 0: `[reg, ctrl, cfg,
+//! ch0, ch1, ch2, t0, t1, t2, mode]`. The off frame parks all channels; the on
+//! frame scales the colour's wiring-specific triple by the requested
+//! brightness.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -22,8 +22,8 @@ const I2C_SLAVE_FORCE: u64 = 0x0706;
 pub const OFF_FRAME: [u8; 10] = [0x00, 0x40, 0x3f, 0x00, 0x00, 0x00, 0x32, 0x32, 0x32, 0x01];
 
 /// Colour name → the three channel PWM bytes at full brightness. The mapping is
-/// the chip wiring, not RGB order (`dbcLedColors`). The blinker variants carry
-/// a ~10 % amber tint so the indicator leans toward the amber lamp.
+/// the chip wiring, not RGB order. The blinker variants carry a ~10 % amber
+/// tint so the indicator leans toward the amber lamp.
 pub fn color_triple(color: &str) -> Option<[u8; 3]> {
     match color {
         "green" => Some([0x00, 0xff, 0x00]),

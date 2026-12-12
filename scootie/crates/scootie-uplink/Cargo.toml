@@ -26,5 +26,9 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 webpki-roots = "0.26"
 url = "2"
-# SIGTERM/SIGINT handler in the shipped binary.
+
+[dev-dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

@@ -37,19 +37,30 @@ impl BoardHardware {
         let mut outputs = GpioOutputs::init(Box::new(gpio::LinuxLineWriter::new()));
         // Claim momentary outputs low immediately, before any slower setup.
         // Rail levels remain lazy so restoration never glitches healthy power.
-        for line in ["seatbox_lock", "horn", "handlebar_lock_close", "handlebar_lock_open"] {
+        for line in [
+            "seatbox_lock",
+            "horn",
+            "handlebar_lock_close",
+            "handlebar_lock_open",
+        ] {
             let _ = outputs.write(line, false);
         }
         let _ = outputs.write("engine_brake", true);
         let pwm = match Pwm::open() {
-            Ok(pwm) => { log::info!("PWM lighting initialized"); Some(pwm) },
+            Ok(pwm) => {
+                log::info!("PWM lighting initialized");
+                Some(pwm)
+            }
             Err(e) => {
                 log::warn!("PWM LED unavailable: {e:?}");
                 None
             }
         };
         let inputs = match InputReader::open(input::GPIOKEYS_DEVICE) {
-            Ok(reader) => { log::info!("vehicle input device initialized"); Some(reader) },
+            Ok(reader) => {
+                log::info!("vehicle input device initialized");
+                Some(reader)
+            }
             Err(e) => {
                 log::warn!("input device unavailable: {e:?}");
                 None
@@ -79,15 +90,23 @@ impl BoardHardware {
     /// Retry missing devices at most once a second. The caller suppresses
     /// potentially slow PWM setup while riding or an actuator pulse is live.
     pub fn recover(&mut self, now_ms: u64, allow_setup: bool) {
-        if now_ms < self.retry_at_ms { return; }
+        if now_ms < self.retry_at_ms {
+            return;
+        }
         self.retry_at_ms = now_ms.saturating_add(1000);
         self.outputs.recover();
-        if self.inputs.as_ref().is_some_and(|r| !r.healthy()) { self.inputs = None; }
+        if self.inputs.as_ref().is_some_and(|r| !r.healthy()) {
+            self.inputs = None;
+        }
         if self.inputs.is_none() {
             if let Ok(mut reader) = InputReader::open(input::GPIOKEYS_DEVICE) {
                 // Seed physical levels after recovery, not just future edges.
                 for (_, name, delivered) in input::KEY_MAP {
-                    if delivered { if let Ok(value) = reader.read(name) { self.pending.push((name, value)); } }
+                    if delivered {
+                        if let Ok(value) = reader.read(name) {
+                            self.pending.push((name, value));
+                        }
+                    }
                 }
                 log::info!("vehicle input device recovered");
                 self.inputs = Some(reader);
@@ -95,22 +114,57 @@ impl BoardHardware {
         }
         if allow_setup && self.pwm.is_none() && pwm::devices_ready() {
             self.pwm = Pwm::open().ok();
-            if self.pwm.is_some() { log::info!("PWM lighting recovered"); }
+            if self.pwm.is_some() {
+                log::info!("PWM lighting recovered");
+            }
         }
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        [Some(self.retry_at_ms), self.inputs.as_ref().and_then(InputReader::next_deadline)]
-            .into_iter().flatten().min()
+        [
+            Some(self.retry_at_ms),
+            self.inputs.as_ref().and_then(InputReader::next_deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Kernel input readiness wakes immediately; pending debounce deadlines
     /// participate in the caller's timeout. EINTR returns to the signal check.
     pub fn wait(&mut self, timeout_ms: u64) {
-        let fd = self.inputs.as_ref().and_then(InputReader::raw_fd).unwrap_or(-1);
-        let mut pollfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        unsafe { libc::poll(&mut pollfd, 1, timeout_ms.min(i32::MAX as u64) as i32); }
-        if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        self.wait_with_wake(timeout_ms, None);
+    }
+
+    /// Like [`BoardHardware::wait`], also waking immediately when `wake_fd`
+    /// becomes readable (e.g., on push-based `StateMirror` notifications).
+    pub fn wait_with_wake(&mut self, timeout_ms: u64, wake_fd: Option<libc::c_int>) {
+        let input_fd = self
+            .inputs
+            .as_ref()
+            .and_then(InputReader::raw_fd)
+            .unwrap_or(-1);
+        let wake_fd = wake_fd.unwrap_or(-1);
+        let mut pollfds = [
+            libc::pollfd {
+                fd: input_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms.min(i32::MAX as u64) as i32,
+            );
+        }
+        if pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             self.inputs = None;
         }
     }

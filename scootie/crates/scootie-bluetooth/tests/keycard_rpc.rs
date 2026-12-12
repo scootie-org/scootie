@@ -11,7 +11,11 @@ use scootie_bluetooth::consts::*;
 use scootie_bus::broker::Val;
 use scootie_bus::state_keys_capnp::StateKey;
 
-fn owner_session(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn owner_session(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &connected(247));
     link_event(svc, bus, link, &sec_changed(1, 3, 1));
     link_event(svc, bus, link, &tx_ready(PATH_OWNER, 247));
@@ -101,7 +105,10 @@ fn one_keycard_command_is_outstanding_and_replies_on_the_state_change() {
         20,
         ble_cbor::map([("uid", Value::Text("04a2b3c4".into()))]),
     );
-    assert!(response_for(&link, 20).is_none(), "the reply waits for the driver");
+    assert!(
+        response_for(&link, 20).is_none(),
+        "the reply waits for the driver"
+    );
     assert_eq!(
         bus.client.queue_receive(Q_KEYCARD, 500).unwrap().unwrap(),
         b"add:04a2b3c4"
@@ -166,7 +173,11 @@ fn a_keycard_command_times_out_after_five_seconds() {
     let now = svc.now_ms();
     svc.advance_to(now + KEYCARD_RESULT_TIMEOUT_MS, &mut bus.client, &mut link);
     let timed_out = response_for(&link, 30).expect("a timeout reply");
-    assert_eq!(timed_out.u64_field("e"), Some(E_TIMEOUT as u64), "{timed_out:?}");
+    assert_eq!(
+        timed_out.u64_field("e"),
+        Some(E_TIMEOUT as u64),
+        "{timed_out:?}"
+    );
 }
 
 #[test]
@@ -174,7 +185,10 @@ fn phone_remove_queues_the_drivers_only_name_and_acks_a_real_removal() {
     let (mut bus, mut svc, mut link) = start_service("keycard-phone-remove");
     bus.seed_settings();
     owner_session(&mut svc, &mut bus.client, &mut link);
-    phone_keys(&mut bus.client, &format!("{FP},11223344556677889900AABBCCDDEEFF"));
+    phone_keys(
+        &mut bus.client,
+        &format!("{FP},11223344556677889900AABBCCDDEEFF"),
+    );
 
     // The phone sends lower-case; the driver matches upper-case hex.
     send_request(
@@ -185,7 +199,10 @@ fn phone_remove_queues_the_drivers_only_name_and_acks_a_real_removal() {
         50,
         ble_cbor::map([("fingerprint", Value::Text(FP.to_lowercase()))]),
     );
-    assert!(response_for(&link, 50).is_none(), "the reply waits for the driver");
+    assert!(
+        response_for(&link, 50).is_none(),
+        "the reply waits for the driver"
+    );
     assert_eq!(
         bus.client.queue_receive(Q_KEYCARD, 500).unwrap().unwrap(),
         format!("phone:remove:{FP}").as_bytes(),
@@ -220,7 +237,11 @@ fn phone_remove_fails_with_the_drivers_error_code() {
     svc.advance_to(now + 1, &mut bus.client, &mut link);
     let failed = response_for(&link, 51).expect("the driver's answer");
     assert_eq!(failed.bool_field("o"), Some(false), "{failed:?}");
-    assert_eq!(failed.u64_field("e"), Some(E_NOT_FOUND as u64), "{failed:?}");
+    assert_eq!(
+        failed.u64_field("e"),
+        Some(E_NOT_FOUND as u64),
+        "{failed:?}"
+    );
 }
 
 #[test]
@@ -243,7 +264,11 @@ fn phone_remove_does_not_trust_ok_for_a_key_that_is_still_authorized() {
     svc.advance_to(now + 1, &mut bus.client, &mut link);
     let refused = response_for(&link, 52).expect("the answer");
     assert_eq!(refused.bool_field("o"), Some(false), "{refused:?}");
-    assert_eq!(refused.u64_field("e"), Some(E_INTERNAL as u64), "{refused:?}");
+    assert_eq!(
+        refused.u64_field("e"),
+        Some(E_INTERNAL as u64),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -253,9 +278,7 @@ fn phone_remove_cannot_confirm_when_the_settings_read_fails() {
     // refused: the driver's `ok` has no evidence behind it.
     owner_session(&mut svc, &mut bus.client, &mut link);
     assert!(
-        bus.client
-            .state_get(StateKey::Settings)
-            .is_err(),
+        bus.client.state_get(StateKey::Settings).is_err(),
         "the fixture needs a failed settings read"
     );
     send_request(
@@ -321,7 +344,11 @@ fn alias_commands_are_neither_advertised_nor_queued() {
                 ("name", Value::Text("Mine".into())),
             ]),
         );
-        assert_eq!(refused.bool_field("o"), Some(false), "{method:#x}: {refused:?}");
+        assert_eq!(
+            refused.bool_field("o"),
+            Some(false),
+            "{method:#x}: {refused:?}"
+        );
         assert_eq!(
             refused.u64_field("e"),
             Some(E_UNKNOWN_METHOD as u64),
@@ -367,7 +394,10 @@ fn keycard_list_pages_every_credential_at_32() {
     assert_eq!(count("cards"), 32);
     assert_eq!(count("cards") + count("phones") + count("master"), 32);
     assert_eq!(p.u64_field("next"), Some(32));
-    assert!(p.get("aliases").is_none(), "aliases are not a driver feature");
+    assert!(
+        p.get("aliases").is_none(),
+        "aliases are not a driver feature"
+    );
 
     let second = rpc(
         &mut svc,

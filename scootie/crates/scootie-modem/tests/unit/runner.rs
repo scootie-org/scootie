@@ -224,23 +224,33 @@ fn cancellable_clock_and_wait_ready_abort_immediately_on_cancel() {
 
 #[test]
 fn disable_command_preempts_blocking_tick_and_releases_inhibitor() {
-    use scootie_bus::broker::{self, Broker};
-    use scootie_bus::settings::Schema;
     use crate::bus::SET_POWER_INHIBITS;
     use crate::device::{DataSession, ProbeOutcome};
+    use scootie_bus::broker::{self, Broker};
+    use scootie_bus::settings::Schema;
 
     #[derive(Default)]
     struct NoopLink;
     impl LinkDevice for NoopLink {
-        fn is_up(&mut self, _: &str) -> bool { false }
-        fn bring_up_session(&mut self, _: &str, _: &DataSession) -> Result<(), ModemError> { Ok(()) }
-        fn teardown(&mut self, _: &str) -> Result<(), ModemError> { Ok(()) }
-        fn set_dns(&mut self, _: &str, _: &[String]) -> Result<(), ModemError> { Ok(()) }
+        fn is_up(&mut self, _: &str) -> bool {
+            false
+        }
+        fn bring_up_session(&mut self, _: &str, _: &DataSession) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn teardown(&mut self, _: &str) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn set_dns(&mut self, _: &str, _: &[String]) -> Result<(), ModemError> {
+            Ok(())
+        }
     }
     #[derive(Default)]
     struct NoopProbe;
     impl NetProbe for NoopProbe {
-        fn probe(&mut self, _: &[String]) -> ProbeOutcome { ProbeOutcome::ok() }
+        fn probe(&mut self, _: &[String]) -> ProbeOutcome {
+            ProbeOutcome::ok()
+        }
     }
 
     struct BlockingModem {
@@ -256,27 +266,57 @@ fn disable_command_preempts_blocking_tick_and_releases_inhibitor() {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(Snapshot { present: true, power: "on".into(), ..Snapshot::default() })
+            Ok(Snapshot {
+                present: true,
+                power: "on".into(),
+                ..Snapshot::default()
+            })
         }
-        fn probe_ready(&mut self) -> Result<(), ModemError> { Ok(()) }
+        fn probe_ready(&mut self) -> Result<(), ModemError> {
+            Ok(())
+        }
         fn power(&mut self, on: bool) -> Result<(), ModemError> {
             if !on {
                 self.powered_off = true;
             }
             Ok(())
         }
-        fn reset(&mut self) -> Result<(), ModemError> { Ok(()) }
-        fn set_bearer_profile(&mut self, _: &BearerProfile) -> Result<(), ModemError> { Ok(()) }
-        fn get_bearer_profile(&mut self) -> Result<BearerProfile, ModemError> { Ok(BearerProfile::default()) }
-        fn reattach(&mut self) -> Result<(), ModemError> { Ok(()) }
-        fn bearer_usage(&mut self) -> Result<Option<BearerUsage>, ModemError> { Ok(None) }
-        fn send_pin(&mut self, _: &str) -> Result<(), ModemError> { Ok(()) }
-        fn enable_pin_lock(&mut self, _: &str) -> Result<(), ModemError> { Ok(()) }
-        fn list_sms(&mut self) -> Result<Vec<String>, ModemError> { Ok(Vec::new()) }
-        fn sms_props(&mut self, _: &str) -> Result<SmsProps, ModemError> { Err(ModemError::NotSupported) }
-        fn delete_sms(&mut self, _: &str) -> Result<(), ModemError> { Ok(()) }
-        fn create_sms(&mut self, _: &str, _: &str) -> Result<String, ModemError> { Err(ModemError::NotSupported) }
-        fn send_sms(&mut self, _: &str) -> Result<(), ModemError> { Err(ModemError::NotSupported) }
+        fn reset(&mut self) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn set_bearer_profile(&mut self, _: &BearerProfile) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn get_bearer_profile(&mut self) -> Result<BearerProfile, ModemError> {
+            Ok(BearerProfile::default())
+        }
+        fn reattach(&mut self) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn bearer_usage(&mut self) -> Result<Option<BearerUsage>, ModemError> {
+            Ok(None)
+        }
+        fn send_pin(&mut self, _: &str) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn enable_pin_lock(&mut self, _: &str) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn list_sms(&mut self) -> Result<Vec<String>, ModemError> {
+            Ok(Vec::new())
+        }
+        fn sms_props(&mut self, _: &str) -> Result<SmsProps, ModemError> {
+            Err(ModemError::NotSupported)
+        }
+        fn delete_sms(&mut self, _: &str) -> Result<(), ModemError> {
+            Ok(())
+        }
+        fn create_sms(&mut self, _: &str, _: &str) -> Result<String, ModemError> {
+            Err(ModemError::NotSupported)
+        }
+        fn send_sms(&mut self, _: &str) -> Result<(), ModemError> {
+            Err(ModemError::NotSupported)
+        }
     }
 
     let dir = std::env::temp_dir().join(format!(
@@ -292,16 +332,20 @@ fn disable_command_preempts_blocking_tick_and_releases_inhibitor() {
     let broker = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
     broker.seed_settings().unwrap();
     let listener = broker::bind(&sock).unwrap();
-    std::thread::spawn(move || { let _ = broker::serve(broker, listener); });
+    std::thread::spawn(move || {
+        let _ = broker::serve(broker, listener);
+    });
 
     let mut bus = Client::connect(&sock).unwrap();
     let mut obs = Client::connect(&sock).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
 
-    let mut cfg = ServiceConfig::default();
-    cfg.monitor_ms = 0;
-    cfg.usage_path = PathBuf::new();
+    let cfg = ServiceConfig {
+        monitor_ms: 0,
+        usage_path: PathBuf::new(),
+        ..ServiceConfig::default()
+    };
     let mut service = Service::new(cfg);
     service.set_cancel(Some(Arc::clone(&cancel)));
     service.set_external_modem_commands(true);
@@ -313,7 +357,9 @@ fn disable_command_preempts_blocking_tick_and_releases_inhibitor() {
     let mut link = NoopLink;
     let mut probe = NoopProbe;
     service.start(&mut bus, &mut dev).unwrap();
-    assert!(obs.set_has(SET_POWER_INHIBITS, crate::bus::INHIBIT_MODEM).unwrap());
+    assert!(obs
+        .set_has(SET_POWER_INHIBITS, crate::bus::INHIBIT_MODEM)
+        .unwrap());
 
     let (tx, rx) = mpsc::channel::<String>();
     let cancel_bg = Arc::clone(&cancel);
@@ -325,7 +371,10 @@ fn disable_command_preempts_blocking_tick_and_releases_inhibitor() {
         // Wait for inhibitor release then stop loop.
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if !obs.set_has(SET_POWER_INHIBITS, crate::bus::INHIBIT_MODEM).unwrap() {
+            if !obs
+                .set_has(SET_POWER_INHIBITS, crate::bus::INHIBIT_MODEM)
+                .unwrap()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));

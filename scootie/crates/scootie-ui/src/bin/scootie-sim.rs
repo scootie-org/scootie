@@ -26,9 +26,6 @@ use slint::ComponentHandle;
 include!(concat!(env!("OUT_DIR"), "/simulator.rs"));
 
 static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
 
 /// All owned state is private to this launch; never unlink a developer's socket.
 struct Session {
@@ -58,10 +55,10 @@ impl Session {
             blinker_worker: None,
         };
         let socket = session.directory.join("bus.sock");
-        let bus = Arc::new(Broker::new(
-            Schema::load(),
-            session.directory.join("settings.toml"),
-        ));
+        let settings_file = session.directory.join("settings.toml");
+        std::fs::write(&settings_file, "[scooter]\nonboarding-completed = true\n")
+            .map_err(|e| e.to_string())?;
+        let bus = Arc::new(Broker::new(Schema::load(), settings_file));
         bus.seed_settings()?;
         let listener = broker::bind(&socket).map_err(|e| e.to_string())?;
         std::thread::spawn(move || {
@@ -110,15 +107,12 @@ impl Session {
         command.env("TMPDIR", &self.directory);
         #[cfg(not(feature = "map"))]
         command.arg("--navigation-preview");
-        self.dashboard = Some(
-            command.spawn()
-                .map_err(|e| {
-                    format!(
-                        "launch {}: {e}; use scripts/run-sim.sh to build both binaries",
-                        exe.display()
-                    )
-                })?,
-        );
+        self.dashboard = Some(command.spawn().map_err(|e| {
+            format!(
+                "launch {}: {e}; use scripts/run-sim.sh to build both binaries",
+                exe.display()
+            )
+        })?);
         Ok(())
     }
 }
@@ -216,7 +210,7 @@ impl Controls {
                 println!("{name}: {:#?}", self.bus.state_get(key)?);
             }
             Command::Ops(sim) => {
-                // Stop and join before reset/manual speed writes: an old tick
+                // Stop and join before reset/manual speed writes: a stale tick
                 // must never overwrite the new preset after it was applied.
                 let command = line.split_whitespace().next().unwrap_or_default();
                 if matches!(command, "preset" | "speed" | "power" | "battery" | "state") {
@@ -310,13 +304,18 @@ fn gui(controls: Controls, session: &mut Option<Session>) -> Result<(), String> 
             }
             let Some(panel) = weak.upgrade() else { return };
             let mut c = controls.borrow_mut();
-            panel.set_driving(c.drive.as_ref().is_some_and(|worker| worker.running.load(Ordering::Relaxed)));
+            panel.set_driving(
+                c.drive
+                    .as_ref()
+                    .is_some_and(|worker| worker.running.load(Ordering::Relaxed)),
+            );
             panel.set_drive_started(c.drive.is_some());
             panel.set_route_index(if c.route { 1 } else { 0 });
             let update = (|| -> Result<(), String> {
                 panel.set_arrived(
                     c.route
-                        && field_bool(&c.bus.state_get(StateKey::Navigation)?, "route-arrived") == Some(true),
+                        && field_bool(&c.bus.state_get(StateKey::Navigation)?, "route-arrived")
+                            == Some(true),
                 );
                 let engine = c.bus.state_get(StateKey::EngineEcu)?;
                 let a = c.bus.state_get(StateKey::Battery0)?;
@@ -413,10 +412,7 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-    }
+    scootie_bus::sys::install_shutdown_handlers(&STOP);
     let (mut session, socket) = match socket {
         Some(socket) => (None, socket),
         None => {

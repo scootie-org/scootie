@@ -86,8 +86,7 @@ impl Devices {
 
     /// The first recorded action on `line`, if any.
     pub fn last(&self, line: &str) -> Option<DeviceAction> {
-        self.recorded()
-            .into_iter().rfind(|a| a.line == line)
+        self.recorded().into_iter().rfind(|a| a.line == line)
     }
 
     /// Check every expectation against the recorded actions: each expected pair
@@ -106,7 +105,9 @@ impl Devices {
                 .position(|a| &a.line == line && &a.value == value);
             match found {
                 Some(off) => cursor += off + 1,
-                None => unmet.push(format!("expected hardware action {line}={value} was not performed")),
+                None => unmet.push(format!(
+                    "expected hardware action {line}={value} was not performed"
+                )),
             }
         }
         if unmet.is_empty() {

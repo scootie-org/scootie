@@ -36,9 +36,15 @@ fn logging_options_preserve_service_arguments_and_numeric_levels() {
 fn init_cli_from_strips_log_flags_and_preserves_argv_zero() {
     assert_eq!(
         init_cli_from(
-            ["scootie-alarm", "--log-level", "debug", "--socket", "/run/x"]
-                .map(str::to_string)
-                .to_vec()
+            [
+                "scootie-alarm",
+                "--log-level",
+                "debug",
+                "--socket",
+                "/run/x"
+            ]
+            .map(str::to_string)
+            .to_vec()
         ),
         ["scootie-alarm", "--socket", "/run/x"]
     );

@@ -1,6 +1,6 @@
 # Navigation preview fixture
 
-`navigation-preview.png` is an offline map render captured with QMapLibre. The
+`navigation-preview.png` is a static offline map preview rendered with MapLibre. The
 native styles and this fixture share the cluster’s neutral palette, blue route,
 and 0.15 building opacity. It is embedded only in the desktop preview/capture
 binaries; production navigation uses `scootie-map`.

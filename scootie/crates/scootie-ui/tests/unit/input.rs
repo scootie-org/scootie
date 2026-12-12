@@ -47,7 +47,7 @@ fn a_held_button_fires_long_tap_then_hold_and_no_tap() {
         w,
         vec!["brake:left:press", "brake:left:long-tap", "brake:left:hold"]
     );
-    // The release after a hold is not a tap (the Go `!longTapFired && !holdFired`).
+    // Releasing after a long-tap or hold does not emit a tap.
     let rel = d.on_change("brake:left", false, 3100);
     let rw: Vec<_> = rel.iter().map(|e| e.wire()).collect();
     assert_eq!(rw, vec!["brake:left:release"]);

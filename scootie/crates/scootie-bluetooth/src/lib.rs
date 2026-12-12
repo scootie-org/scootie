@@ -41,8 +41,8 @@ pub use service::{Config, Service};
 //
 // `scootie-bluetooth` — the shipped service entry point.
 //
-// Connects to the scootie broker **first** (BLE-02: with no datastore the service
-// would exit FATAL before ever opening the UART, and the board would power-cycle
+// Connects to the scootie broker **first** (with no bus connection the service
+// exits FATAL before ever opening the UART, allowing the board to power-cycle
 // on the nRF's 2-minute timer), then opens the nRF52 USOCK port, runs the init
 // sequence — which carries the check-in — and pumps the link.
 //
@@ -54,6 +54,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::firmware_update::DFU_BAUD;
@@ -62,8 +63,8 @@ use crate::link::{LinkError, NrfLink};
 /// Set from the handler; the run loop performs the shutdown.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Idle cap: the service polls forwarded bus fields every pass (the old loop
-/// woke every 20 ms). Link keepalive/negotiation deadlines pull it lower.
+/// Idle cap: the service polls forwarded bus fields every pass. Link
+/// keepalive/negotiation deadlines pull it lower.
 const IDLE_CAP_MS: u64 = 500;
 
 /// Sleep before the next pass: to the earliest armed deadline, capped.
@@ -71,10 +72,6 @@ fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
     next_deadline
         .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
         .unwrap_or(IDLE_CAP_MS)
-}
-
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
 /// The on-target UART backend: `/dev/ttymxc1`, 8N1 raw, no flow control.
@@ -204,9 +201,8 @@ impl io::Read for DeadlineReader {
             if usock::poll_link_failure(pfd.revents) {
                 return Ok(0);
             }
-            let n = unsafe {
-                libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-            };
+            let n =
+                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::WouldBlock {
@@ -267,8 +263,7 @@ impl NrfLink for Ttymxc1 {
         let fd = self
             .fd
             .ok_or_else(|| LinkError("USOCK port not open".into()))?;
-        usock::write_all_bounded(&mut FdWriter(fd), bytes)
-            .map_err(|e| LinkError(e.to_string()))
+        usock::write_all_bounded(&mut FdWriter(fd), bytes).map_err(|e| LinkError(e.to_string()))
     }
     fn read(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         let fd = self
@@ -421,6 +416,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         serial_device: device.clone(),
         data_dir: data_dir.into(),
         grants_file: grants_file.map(Into::into),
+        root_password: crate::root_password::RootPasswordPaths::default(),
     };
     let mut service = Service::new(cfg);
     let mut link = Ttymxc1 {
@@ -429,8 +425,9 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         fd: None,
     };
 
-    // The bus, before anything else (BLE-02). An unreachable bus exits 1.
-    let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+    // Connect to the bus before anything else. An unreachable bus exits 1.
+    let socket_path = std::path::Path::new(&socket);
+    let mut bus = match scootie_bus::client::Client::connect(socket_path) {
         Ok(c) => c,
         Err(e) => {
             log::error!("FATAL: cannot reach the bus at {socket}: {e}");
@@ -438,18 +435,30 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
     };
 
+    // Push-based state mirror: serves watched state keys and sets in memory so
+    // the timer loop makes zero polling `state_get`/`set_all` broker RPCs.
+    let mirror_stop = Arc::new(AtomicBool::new(false));
+    let mirror = scootie_bus::StateMirror::start(
+        socket_path,
+        crate::service::mirror_spec(),
+        Arc::clone(&mirror_stop),
+    );
+    let _ = mirror.wait_change(0, Duration::from_millis(200));
+    service.attach_mirror(mirror);
+
     // SIGINT and SIGTERM run the shutdown sequence; s6's `s6-svc -d` sends
     // SIGTERM. The handler only records the signal so the UART teardown stays
     // in normal (non-async-signal) context. Installed before `start` so a stop
     // request during initialisation is not lost.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+        log::warn!("failed to install SIGTERM/SIGINT shutdown handlers");
     }
 
     let start = Instant::now();
     if let Err(e) = service.start(0, &mut bus, &mut link) {
         log::error!("FATAL: {e}");
+        mirror_stop.store(true, Ordering::SeqCst);
+        service.detach_mirror();
         std::process::exit(1);
     }
     log::info!("USOCK open on {device}; running");
@@ -460,14 +469,14 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             service.shutdown(&mut bus, &mut link);
             break;
         }
+        let mirror_gen = service.mirror_generation();
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus, &mut link);
-        let sleep = sleep_budget(
-            service.next_deadline(),
-            start.elapsed().as_millis() as u64,
-        );
-        std::thread::sleep(Duration::from_millis(sleep));
+        let sleep = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
+        service.wait_for_mirror_change(mirror_gen, Duration::from_millis(sleep));
     }
+    mirror_stop.store(true, Ordering::SeqCst);
+    service.detach_mirror();
     0
 }
 

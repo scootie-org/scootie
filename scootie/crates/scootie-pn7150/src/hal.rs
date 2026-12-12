@@ -65,7 +65,12 @@ impl Pn7150 {
     /// call [`Pn7150::initialize`].
     pub fn open(path: &str) -> Result<Pn7150, Error> {
         let c = CString::new(path).map_err(|_| Error::Hal)?;
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
         if fd < 0 {
             return Err(Error::Hal);
         }
@@ -455,8 +460,7 @@ impl Pn7150 {
     pub fn read_binary(&mut self, address: u16) -> Result<Vec<u8>, Error> {
         // If discovery is running, stop it so a caller's reinit starts clean.
         if self.state == State::Discovering {
-            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)
-            {
+            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT) {
                 if let Ok(parsed) = codec::parse_response(&resp) {
                     if codec::is_success(&parsed) || parsed.status == codec::STATUS_SEMANTIC_ERROR {
                         self.state = State::Idle;
@@ -504,8 +508,7 @@ impl Pn7150 {
     /// `WriteBinary` for a Type 2 Tag.
     pub fn write_binary(&mut self, address: u16, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Discovering {
-            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT)
-            {
+            if let Ok(resp) = self.transfer(Some(&codec::build_rf_deactivate_cmd()), READ_TIMEOUT) {
                 if let Ok(parsed) = codec::parse_response(&resp) {
                     if codec::is_success(&parsed) || parsed.status == codec::STATUS_SEMANTIC_ERROR {
                         self.state = State::Idle;
@@ -664,7 +667,8 @@ impl Pn7150 {
             let mut header_read = 0isize;
             let mut header_err: Option<Error> = None;
             for retry in 0..=I2C_MAX_RETRIES {
-                let n = unsafe { libc::read(self.fd, self.rx.as_mut_ptr() as *mut libc::c_void, 3) };
+                let n =
+                    unsafe { libc::read(self.fd, self.rx.as_mut_ptr() as *mut libc::c_void, 3) };
                 if n > 0 {
                     header_read = n;
                     break;
@@ -845,7 +849,8 @@ impl Pn7150 {
                 Ok(n) if n > 0 => {}
                 _ => return,
             }
-            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n =
+                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
@@ -940,7 +945,10 @@ fn poll_until_deadline(
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout_ms = remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let timeout_ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
         match poll(fds, timeout_ms) {
             Ok(n) => return Ok(n),
             Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}

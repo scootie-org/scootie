@@ -1,8 +1,8 @@
 //! Dev-only offscreen capture for visual regression checks.
 //!
 //! Renders one `Dashboard` screen with the Slint **software renderer** into an
-//! RGB8 buffer and writes a binary PPM. This is how the parity harness gets a
-//! pixel-exact port-side frame without a windowing system, a GPU or a DRM node:
+//! RGB8 buffer and writes a binary PPM. This is how the capture harness gets a
+//! pixel-exact frame without a windowing system, a GPU or a DRM node:
 //! the renderer draws the same scene the DBC build draws, into memory.
 //!
 //! Not part of the device binary — the DBC build selects `linuxkms`, and this
@@ -23,23 +23,21 @@
 //! ```
 //!
 //! `--screen` uses the same index `main.slint` documents: 1 cluster,
-//! 2 menu, 3 lock, 4 shutdown, 5 about, 6 system-info, 7 debug, 8 map, and the
+//! 2 menu, 3 lock, 4 shutdown, 5 about, 6 system-info, 8 map, and the
 //! state-driven surfaces 9 maintenance, 10 version, 11 hibernation,
-//! 12 auto-lock (the harness reaches an overlay by id because the app shows it
-//! from vehicle state, not navigation).
+//! 12 auto-lock, 13 faults, 15 address-selection, 18 keycard-enroll,
+//! 19 hop-on-info, 20 hop-on-learn, 24 bluetooth-pin, 28 onboarding,
+//! plus 27 for `--design-state` capture.
 //!
-//! On `--screen 1` the cluster singleton is seeded with the state the reference
-//! side renders: the simulator's boot default, which is its `parked` preset
-//! (`SimulatorService::loadPreset("parked")` plus `applyDefaults()`). Without
-//! that seed the port would render an empty dashboard and the pair would not be
-//! comparable.
+//! On `--screen 1` the cluster singleton is seeded with the simulator's default
+//! `parked` preset so offscreen captures render a populated dashboard.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use scootie_ui::notification::Severity;
 use scootie_ui::design_arc::blink_level;
+use scootie_ui::notification::Severity;
 
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType, TargetPixel,
@@ -51,7 +49,7 @@ slint::include_modules!();
 mod navigation_preview;
 
 // Reference-state seeding for the read-only screens (About / System Info /
-// Debug / the shortcut menu). Kept out of this file so it stays small; see its
+// the shortcut menu). Kept out of this file so it stays small; see its
 // module docs for where the values come from.
 #[path = "../capture_seed.rs"]
 mod seed;
@@ -122,8 +120,7 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-/// Local `HH:MM`, the same thing `ClockDisplay.qml` shows (it reads the host
-/// clock). `libc` is already a dependency of this crate.
+/// Local `HH:MM` from the host clock. `libc` is already a dependency of this crate.
 fn local_hhmm() -> String {
     // SAFETY: `time`/`localtime_r` are reentrant and the `tm` out-param is a
     // valid, fully-owned local.
@@ -145,8 +142,8 @@ fn seed_parked_cluster(c: &Cluster) {
     c.set_cb_pct(95);
     c.set_clock_text(local_hhmm().into());
     c.set_temp_visible(true);
-    // `scooter.temperature` 18.5 → Math.round → 19 (`SimulatorService` parked
-    // default); the " °" suffix is composed by the Slint Text.
+    // `scooter.temperature` 18.5 rounded to 19 °C (parked preset default);
+    // the " °" suffix is composed by the Slint Text.
     c.set_temp_text("19".into());
     c.set_modem_visible(true);
     // signalQuality 75 -> floor(75/20) = 3 bars -> connected-3 -> state 5.
@@ -195,8 +192,8 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
     let cluster = ui.global::<Cluster>();
     seed_parked_cluster(&cluster);
 
-    let mbtiles = std::env::var("SCOOTIE_MAP_MBTILES")
-        .unwrap_or_else(|_| "/data/maps/map.mbtiles".into());
+    let mbtiles =
+        std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| "/data/maps/map.mbtiles".into());
 
     // The route fixture, when a route is active (`--route N`).
     let route_geojson = if s.route_index > 0 {
@@ -213,10 +210,9 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
     let navigating = s.nav && route_geojson.is_some();
     let route_overview = !s.nav && route_geojson.is_some();
 
-    // Navigating follows the vehicle — parked on the route's first waypoint
-    // (`SimulatorService::loadTestRoute`). The heading is held north-up while the
-    // rider is stationary (`MapService::updateBearing` returns below
-    // `HeadingFreezeSpeed`), and the zoom rides the distance to the next turn.
+    // Navigating follows the vehicle — parked on the route's first waypoint.
+    // The heading is held north-up while stationary, and the zoom tracks the
+    // distance to the next turn.
     let (v_lat, v_lon) = if navigating {
         scootie_ui::mapstate::route_start(route_geojson.as_deref().unwrap()).unwrap_or(s.lat_lon())
     } else {
@@ -238,8 +234,12 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
         scootie_ui::mapstate::dash_camera(s.lat, s.lon, s.zoom, s.bearing, s.view2d)
     };
 
-    let (_style_path, url) =
-        scootie_ui::mapstate::style_url(dark, s.view2d || route_overview, &mbtiles, route_geojson.as_deref());
+    let (_style_path, url) = scootie_ui::mapstate::style_url(
+        dark,
+        s.view2d || route_overview,
+        &mbtiles,
+        route_geojson.as_deref(),
+    );
 
     let (mw, mh) = scootie_ui::mapstate::VIEWPORT_PX;
     let frame = match scootie_map::render(&url, camera, mw, mh, 6000) {
@@ -270,10 +270,10 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
     map.set_eph_circle(30.0);
 
     if navigating {
-        // The maneuver card's reference state: the attention dock's `nav` entry
-        // for route1 at its start (`TurnByTurnWidget.qml`). The trip metrics are
-        // the padded remaining figures the `NavigationService` publishes.
-        ui.global::<DesignState>().set_road_name("Schillerstraße".into());
+        // Seed the maneuver card for route1 at its start with the remaining
+        // trip distance, duration, and ETA.
+        ui.global::<DesignState>()
+            .set_road_name("Schillerstraße".into());
         map.set_speed_limit("".into());
         map.set_nav_dest_distance("6.3 km".into());
         map.set_nav_dest_time("17 min".into());
@@ -284,7 +284,8 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
     } else if route_overview {
         // Route overview: the chevron is hidden, the row shows the street name
         // only, and the card collapses to the destination summary.
-        ui.global::<DesignState>().set_road_name("Schillerstraße".into());
+        ui.global::<DesignState>()
+            .set_road_name("Schillerstraße".into());
         map.set_speed_limit("".into());
         map.set_nav_dest_distance("6.3 km".into());
         map.set_nav_dest_time("17 min".into());
@@ -294,8 +295,7 @@ fn seed_map(ui: &Dashboard, dark: bool, s: MapSeed) {
     }
 }
 
-/// `HH:MM` `minutes` ahead of the host clock — the banner's ETA
-/// (`ClockDisplay`/`NavigationStatusBar` show wall-clock time).
+/// `HH:MM` `minutes` ahead of the host clock — the navigation banner's wall-clock ETA.
 #[cfg(feature = "map")]
 fn eta_after(minutes: u32) -> String {
     unsafe {
@@ -311,7 +311,6 @@ fn seed_map() {
     eprintln!("scootie-ui-capture: the map feature is off");
     std::process::exit(5);
 }
-
 
 /// Seed the live dashboard from the same parked/driving data as the shared
 /// status widgets. Designer reference states below remain explicitly opt-in.
@@ -353,7 +352,13 @@ fn seed_live_design(ui: &Dashboard, driving: bool) {
     d.set_road_layout("street".into());
     d.set_road_name("Alexanderplatz".into());
     d.set_speed_limit("30".into());
-    d.set_range_text(format!("{:.0} KM", 45.0 * (c.get_battery0_pct() + c.get_battery1_pct()) as f32 / 100.0).into());
+    d.set_range_text(
+        format!(
+            "{:.0} KM",
+            45.0 * (c.get_battery0_pct() + c.get_battery1_pct()) as f32 / 100.0
+        )
+        .into(),
+    );
     d.set_trip_text("0.0".into());
     d.set_total_text("0.0 KM".into());
 }
@@ -739,7 +744,14 @@ fn apply_trace(ui: &Dashboard, row: &TraceRow) {
     d.set_speed_limit(row.speed_limit.as_str().into());
     // S6 layout axis: a named street uses the pill layout, a bare limit the
     // upper one (the video carries neither, so its rows select `none`).
-    d.set_road_layout(if row.road_name.is_empty() { "none" } else { "street" }.into());
+    d.set_road_layout(
+        if row.road_name.is_empty() {
+            "none"
+        } else {
+            "street"
+        }
+        .into(),
+    );
     d.set_indicator_mode(if row.hazard { "hazard" } else { "off" }.into());
     d.set_indicator_level(1.0);
 }
@@ -785,8 +797,7 @@ fn main() {
     let mut map_bearing: f64 = 0.0;
     let mut nav = false;
     let mut odometer_m: Option<i64> = None;
-    // The blinker overlay's `vehicleStore.blinkerState` (1 left, 2 right; the
-    // overlay only paints for those, `BlinkerOverlay.qml`).
+    // Turn/hazard indicator override for `DesignState` (0 off, 1 left, 2 right, 3 hazard).
     let mut blinker_state: Option<i32> = None;
     // A run-time string for the cluster's road-name label, the way a street
     // name arrives from the bus — the vehicle's accented-glyph proof.
@@ -811,7 +822,10 @@ fn main() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
             "--screen" => screen = value().parse().unwrap_or_else(|_| usage()),
-            "--navigation-preview" => { navigation_preview = true; screen = 8; },
+            "--navigation-preview" => {
+                navigation_preview = true;
+                screen = 8;
+            }
             "--out" => out = Some(value()),
             "--dark" => dark = value() != "0",
             "--driving" => driving = value() != "0",
@@ -844,7 +858,9 @@ fn main() {
             "--map-2d" => map2d = value() != "0",
             "--map-state" => {
                 let state = value();
-                if !matches!(state.as_str(), "loading" | "missing" | "error") { usage(); }
+                if !matches!(state.as_str(), "loading" | "missing" | "error") {
+                    usage();
+                }
                 map_state = Some(state);
             }
             "--map-zoom" => map_zoom = value().parse().unwrap_or_else(|_| usage()),
@@ -853,16 +869,12 @@ fn main() {
             "--map-bearing" => map_bearing = value().parse().unwrap_or_else(|_| usage()),
             "--nav" => nav = value() != "0",
             "--odometer-m" => odometer_m = Some(value().parse().unwrap_or_else(|_| usage())),
-            "--blinker-state" => {
-                blinker_state = Some(value().parse().unwrap_or_else(|_| usage()))
-            }
+            "--blinker-state" => blinker_state = Some(value().parse().unwrap_or_else(|_| usage())),
             "--road-name" => road_name = Some(value()),
             "--design-state" => design_state = Some(value()),
             "--at-ms" => at_ms = Some(value().parse().unwrap_or_else(|_| usage())),
             "--speed-text" => speed_text = Some(value()),
-            "--energy-pct" => {
-                energy_pct = Some(value().parse().unwrap_or_else(|_| usage()))
-            }
+            "--energy-pct" => energy_pct = Some(value().parse().unwrap_or_else(|_| usage())),
             "--boot-sweep" => boot_sweep = value() != "0",
             "--trace" => trace = Some(value()),
             "--outdir" => outdir = Some(value()),
@@ -923,7 +935,7 @@ fn main() {
     // `ui.set_shortcut_visible` is deferred to after the backdrop sample below:
     // the overlay must not be in the item tree when its own backdrop is taken.
     // Screens that show the cluster, alone or behind an overlay/menu, plus the
-    // batch-4 content screens whose top status bar is the `TopBar` over the
+    // secondary content screens whose top status bar is `TopBar` over the
     // `Cluster` global. Screen 8 (map) seeds itself; screen 0 draws only the
     // backdrop (no boot surface exists).
     if screen != 0 {
@@ -936,7 +948,8 @@ fn main() {
         // A pinned frame may override the seeded speed text (the per-frame
         // replay of the trace rows).
         if let Some(text) = &speed_text {
-            ui.global::<DesignState>().set_speed_text(text.as_str().into());
+            ui.global::<DesignState>()
+                .set_speed_text(text.as_str().into());
         }
         // Energy-output arc input: `--boot-sweep` replays the self-test sweep
         // from the simulated clock; otherwise `--energy-pct` pins the endpoint.
@@ -956,11 +969,14 @@ fn main() {
         let map = ui.global::<Map>();
         map.set_map_ready(false);
         map.set_loading_phase((at_ms.unwrap_or(400) % 1600) as f32 / 1600.0);
-        map.set_load_error(match state.as_str() {
-            "missing" => "Map not installed",
-            "error" => "Map could not load",
-            _ => "",
-        }.into());
+        map.set_load_error(
+            match state.as_str() {
+                "missing" => "Map not installed",
+                "error" => "Map could not load",
+                _ => "",
+            }
+            .into(),
+        );
     } else if navigation_preview {
         navigation_preview::seed(&ui);
     } else if screen == 8 {
@@ -980,7 +996,15 @@ fn main() {
         );
         #[cfg(not(feature = "map"))]
         {
-            let _ = (route_index, map2d, map_zoom, map_lat, map_lon, map_bearing, nav);
+            let _ = (
+                route_index,
+                map2d,
+                map_zoom,
+                map_lat,
+                map_lon,
+                map_bearing,
+                nav,
+            );
             seed_map();
         }
     }
@@ -989,12 +1013,11 @@ fn main() {
         2 => seed::seed_menu(&ui),
         5 => seed::seed_about(&ui),
         6 => seed::seed_system_info(&ui, sysinfo_page),
-        7 => seed::seed_debug(&ui),
         9 => seed::seed_maintenance(&ui),
         10 => seed::seed_version(&ui),
         11 => seed::seed_hibernation(&ui),
         12 => seed::seed_autolock(&ui),
-        13..=26 => seed::seed_s4(&ui),
+        13 | 15 | 18 | 19 | 20 | 24 => seed::seed_s4(&ui),
         _ => {}
     }
     if shortcut_visible {
@@ -1005,22 +1028,34 @@ fn main() {
     // non-zero value exercises `viewmodel::total_text` rather than the seeded "0.0".
     if let Some(m) = odometer_m {
         let total = scootie_ui::viewmodel::total_text(m);
-        ui.global::<DesignState>().set_total_text(format!("{total} KM").into());
+        ui.global::<DesignState>()
+            .set_total_text(format!("{total} KM").into());
     }
 
     // Applied last so it overrides the seeded name on any screen that shows it.
     if let Some(name) = road_name {
-        ui.global::<DesignState>().set_road_layout(if name.is_empty() { "none" } else { "street" }.into());
+        ui.global::<DesignState>()
+            .set_road_layout(if name.is_empty() { "none" } else { "street" }.into());
         ui.global::<DesignState>().set_road_name(name.into());
     }
 
-    // `--blinker-state`: the turn state the overlay paints for; without it the
-    // overlay stays off.
+    // `--blinker-state`: turn/hazard indicator mode on `DesignState`.
     if let Some(state) = blinker_state {
-        ui.global::<S4>().set_blinker_state(state);
         let d = ui.global::<DesignState>();
-        d.set_indicator_mode(match state { 1 => "left", 2 => "right", 3 => "hazard", _ => "off" }.into());
-        d.set_indicator_level(if state == 0 { 0.0 } else { blink_level(at_ms.unwrap_or(500)) });
+        d.set_indicator_mode(
+            match state {
+                1 => "left",
+                2 => "right",
+                3 => "hazard",
+                _ => "off",
+            }
+            .into(),
+        );
+        d.set_indicator_level(if state == 0 {
+            0.0
+        } else {
+            blink_level(at_ms.unwrap_or(500))
+        });
         d.set_ambient_halo(false);
     }
 

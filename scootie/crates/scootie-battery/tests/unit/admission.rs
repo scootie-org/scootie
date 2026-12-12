@@ -12,7 +12,7 @@ fn data(state: BmsState, voltage: u64, current: i64) -> BmsData {
 fn dual() -> SharedAdmission {
     let shared = Admission::new();
     {
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         a.configure(0, true);
         a.configure(1, true);
         a.vehicle(VehicleState::Parked, 0);
@@ -46,7 +46,7 @@ fn settled(a: &mut Admission, v0: u64, v1: u64) {
 #[test]
 fn power_proof_distinguishes_unknown_absent_stale_and_reserved() {
     let shared = Admission::new();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     a.configure(0, true);
     a.vehicle(VehicleState::Parked, 0);
     assert!(
@@ -76,7 +76,7 @@ fn power_proof_distinguishes_unknown_absent_stale_and_reserved() {
 #[test]
 fn stable_pair_admits_second_pack_and_preserves_first() {
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     settled(&mut a, 51_000, 50_500);
     assert!(a.request_on(1, 9_050, 1_000).is_ok());
     a.vehicle(VehicleState::ReadyToDrive, 9_060);
@@ -89,7 +89,7 @@ fn stable_pair_admits_second_pack_and_preserves_first() {
 #[test]
 fn stale_unchanged_frames_never_become_evidence() {
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     for t in [0, 3_000, 6_000, 9_000, 12_000, 15_000] {
         pair(
             &mut a,
@@ -105,7 +105,7 @@ fn stale_unchanged_frames_never_become_evidence() {
 fn high_load_and_unequal_voltage_are_refused_even_when_guard_setting_zero() {
     for limit in [0, 1_000, 50_000] {
         let shared = dual();
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         settled(&mut a, 53_000, 50_000);
         assert!(a.request_on(1, 9_050, limit).is_err());
         assert!(
@@ -114,7 +114,7 @@ fn high_load_and_unequal_voltage_are_refused_even_when_guard_setting_zero() {
         );
     }
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     settled(&mut a, 51_000, 50_500);
     pair(
         &mut a,
@@ -132,7 +132,7 @@ fn changed_vehicle_state_or_missing_evidence_cancels_admission_not_supply() {
         VehicleState::Other,
     ] {
         let shared = dual();
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         settled(&mut a, 51_000, 50_500);
         a.vehicle(state, 9_050);
         assert!(a.request_on(1, 9_060, 1_000).is_err());
@@ -142,7 +142,7 @@ fn changed_vehicle_state_or_missing_evidence_cancels_admission_not_supply() {
 #[test]
 fn failed_on_departure_and_uid_change_cannot_release_reservation() {
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     settled(&mut a, 51_000, 50_500);
     assert!(a.request_on(1, 9_050, 1_000).is_ok()); // The I2C write subsequently fails.
     a.invalidate(1);
@@ -176,7 +176,7 @@ fn failed_on_departure_and_uid_change_cannot_release_reservation() {
 #[test]
 fn retry_gate_rechecks_vehicle_and_retains_uncertain_supply() {
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     settled(&mut a, 51_000, 50_500);
     assert!(a.request_on(1, 9_050, 1_000).is_ok());
     a.vehicle(VehicleState::ReadyToDrive, 9_060);
@@ -187,7 +187,7 @@ fn retry_gate_rechecks_vehicle_and_retains_uncertain_supply() {
 #[test]
 fn changing_role_does_not_forget_a_possible_live_supply() {
     let shared = dual();
-    let mut a = shared.lock().unwrap();
+    let mut a = shared.lock();
     settled(&mut a, 51_000, 50_500);
     assert!(a.request_on(1, 9_050, 1_000).is_ok());
     a.configure(1, false);
@@ -199,7 +199,7 @@ fn changing_role_does_not_forget_a_possible_live_supply() {
 fn slow_or_skewed_acquisition_invalidates_the_entire_pair_window() {
     for (end, complete, peer_start) in [(10, 2_001, 10), (1_001, 1_010, 10), (10, 30, 1_100)] {
         let shared = dual();
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         settled(&mut a, 51_000, 50_500);
         let at = 12_000;
         let id = a.claim(0, at).unwrap();
@@ -232,7 +232,7 @@ fn higher_voltage_pack_wins_first_activation_and_ties_favor_slot_zero() {
         (51_000, 51_000, 0),
     ] {
         let shared = dual();
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         pair(
             &mut a,
             0,

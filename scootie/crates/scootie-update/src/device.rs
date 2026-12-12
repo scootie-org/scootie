@@ -122,12 +122,16 @@ impl UpdateState {
     }
 
     pub fn needs_reboot(&self) -> bool {
-        self.observation.phase == UpdatePhase::NeedsCommit && !self.needs_commit()
+        self.observation.phase == UpdatePhase::NeedsCommit
+            && !self.needs_commit()
             && same_version(&self.running_version, &self.observation.committed_version)
     }
 
     pub fn from_observation(observation: &UpdateObservation, running_version: &str) -> Self {
-        Self { observation: observation.clone(), running_version: running_version.into() }
+        Self {
+            observation: observation.clone(),
+            running_version: running_version.into(),
+        }
     }
 }
 
@@ -190,7 +194,12 @@ pub trait UpdateTransport {
     fn local_file_size(&mut self, path: &str) -> Result<Option<u64>, DeviceError>;
 
     /// Open a download (`GET` + resume); returns the total size in bytes.
-    fn download_open(&mut self, url: &str, dest: &str, resume_from: u64) -> Result<u64, DeviceError>;
+    fn download_open(
+        &mut self,
+        url: &str,
+        dest: &str,
+        resume_from: u64,
+    ) -> Result<u64, DeviceError>;
 
     /// One bounded download step: `(bytes done so far, complete)`.
     fn download_step(&mut self, url: &str, max_bytes: u64) -> Result<(u64, bool), DeviceError>;
@@ -297,7 +306,10 @@ pub trait UpdateTransport {
     }
 
     /// Run the commit gate's probes (on-target only; scripted in the harness).
-    fn probe_gate(&mut self, cfg: &crate::config::ServiceConfig) -> Result<Vec<ProbeResult>, DeviceError> {
+    fn probe_gate(
+        &mut self,
+        cfg: &crate::config::ServiceConfig,
+    ) -> Result<Vec<ProbeResult>, DeviceError> {
         let _ = cfg;
         Err(not_implemented("probe_gate"))
     }

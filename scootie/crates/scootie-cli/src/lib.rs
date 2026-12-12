@@ -13,7 +13,7 @@ use std::process::exit;
 use scootie_bus::broker::Val;
 use scootie_bus::client::{Client, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{socket_arg, state_key_from_wire, state_key_wire, DEFAULT_SOCKET};
+use scootie_bus::{socket_arg, state_key_from_wire, state_key_wire, BusError, DEFAULT_SOCKET};
 
 fn help(group: &str) -> &'static str {
     match group {
@@ -90,8 +90,8 @@ fn run(args: Vec<String>) -> Result<String, String> {
     if args == ["keys"] {
         return Ok(registry());
     }
-    let mut c = Client::connect(&socket)
-        .map_err(|e| format!("connect {}: {e}", socket.display()))?;
+    let mut c =
+        Client::connect(&socket).map_err(|e| format!("connect {}: {e}", socket.display()))?;
     let cmd = args[0].as_str();
     let rest = &args[1..];
     let out = match cmd {
@@ -114,28 +114,35 @@ fn run(args: Vec<String>) -> Result<String, String> {
         "faults" => operational::faults(&mut c, rest),
         "broker" if rest.is_empty() || rest == ["status"] => c
             .status()
-            .map(|(ready, n)| format!("settings-ready={ready} seeded-fields={n}")),
-        "get" => with_key(rest, |k| c.state_get(k).map(|h| fmt_hash(&h))),
+            .map(|(ready, n)| format!("settings-ready={ready} seeded-fields={n}"))
+            .map_err(String::from),
+        "get" => with_key(rest, |k| {
+            c.state_get(k).map(|h| fmt_hash(&h)).map_err(String::from)
+        }),
         "push" => with_key(rest, |k| {
-            c.state_push(k, &parse_fields(&rest[1..])?).map(|ch| {
-                if ch.is_empty() {
-                    "no change".to_string()
-                } else {
-                    ch.join(" ")
-                }
-            })
+            c.state_push(k, &parse_fields(&rest[1..])?)
+                .map(|ch| {
+                    if ch.is_empty() {
+                        "no change".to_string()
+                    } else {
+                        ch.join(" ")
+                    }
+                })
+                .map_err(String::from)
         }),
         "seed" => with_key(rest, |k| {
-            c.seed_if_absent(k, &parse_fields(&rest[1..])?).map(|s| {
-                if s.is_empty() {
-                    "nothing seeded".to_string()
-                } else {
-                    s.iter()
-                        .map(|(n, v)| format!("{n}={}", fmt_val(v)))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                }
-            })
+            c.seed_if_absent(k, &parse_fields(&rest[1..])?)
+                .map(|s| {
+                    if s.is_empty() {
+                        "nothing seeded".to_string()
+                    } else {
+                        s.iter()
+                            .map(|(n, v)| format!("{n}={}", fmt_val(v)))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                })
+                .map_err(String::from)
         }),
         "watch" => with_key(rest, |k| {
             let field = rest.get(1).cloned().unwrap_or_default();
@@ -153,8 +160,8 @@ fn run(args: Vec<String>) -> Result<String, String> {
                         );
                     }
                     Ok(_) => {}
-                    Err(e) if e == "broker idle" => continue,
-                    Err(e) => return Err(e),
+                    Err(BusError::Idle) => continue,
+                    Err(e) => return Err(e.to_string()),
                 }
             }
         }),
@@ -167,7 +174,9 @@ fn run(args: Vec<String>) -> Result<String, String> {
                 } else {
                     c.fault_clear(group, code)
                 };
-                changed.map(|ch| if ch { "changed" } else { "unchanged" }.to_string())
+                changed
+                    .map(|ch| if ch { "changed" } else { "unchanged" }.to_string())
+                    .map_err(String::from)
             }
             _ => usage(),
         },
@@ -182,10 +191,12 @@ fn run(args: Vec<String>) -> Result<String, String> {
         "rpc" => match rest {
             [call, method] if call == "call" => c
                 .rpc_call(method, b"", 5_000)
-                .map(|p| String::from_utf8_lossy(&p).to_string()),
+                .map(|p| String::from_utf8_lossy(&p).to_string())
+                .map_err(String::from),
             [call, method, payload] if call == "call" => c
                 .rpc_call(method, payload.as_bytes(), 5_000)
-                .map(|p| String::from_utf8_lossy(&p).to_string()),
+                .map(|p| String::from_utf8_lossy(&p).to_string())
+                .map_err(String::from),
             _ => usage(),
         },
         // Command queues: e.g. `queue send scooter:state unlock` sends a manual
@@ -193,13 +204,16 @@ fn run(args: Vec<String>) -> Result<String, String> {
         "queue" => match rest {
             [verb, queue, payload, ..] if verb == "send" && rest.len() >= 3 => c
                 .queue_send(queue, payload.as_bytes())
-                .map(|_| "queued".to_string()),
+                .map(|_| "queued".to_string())
+                .map_err(String::from),
             [verb, queue, ..] if verb == "recv" && rest.len() >= 2 => {
                 let deadline = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
-                c.queue_receive(queue, deadline).map(|p| match p {
-                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
-                    None => "empty".to_string(),
-                })
+                c.queue_receive(queue, deadline)
+                    .map(|p| match p {
+                        Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                        None => "empty".to_string(),
+                    })
+                    .map_err(String::from)
             }
             _ => usage(),
         },
@@ -357,4 +371,3 @@ fn registry() -> String {
 #[cfg(test)]
 #[path = "../tests/unit/bin/scootie-cli.rs"]
 mod bin_tests;
-

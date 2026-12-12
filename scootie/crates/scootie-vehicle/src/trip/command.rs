@@ -1,16 +1,17 @@
-//! The `scooter:trip` request, ported from `app.handleCommand`'s
-//! `counterCommand`. The deadline rules are the durable-command contract: a
-//! stale attempt is dropped silently so a retry may reuse its id with a fresh
-//! deadline, and anything outside the one-minute window is a timeout.
+//! The `scooter:trip` reset command parser and deadline checks.
+//!
+//! A stale attempt is dropped silently so a retry may reuse its id with a fresh
+//! deadline, and anything outside the one-minute window is treated as a timeout.
 
 use serde::Deserialize;
 
 /// The only command the queue accepts.
 pub const OP_COUNTER_RESET: &str = "counter.reset";
-/// `app.validCommandDeadline`: at most one minute in the future. The Bluetooth
-/// bridge asks for 15 s; the margin allows clock skew between the two clocks.
+/// Maximum allowed command deadline in the future: at most one minute ahead.
+/// The Bluetooth bridge asks for 15 s; the margin allows clock skew between
+/// clocks.
 pub const COMMAND_WINDOW_MS: i64 = 60_000;
-/// `publishers.publishCommandResult` truncates the message.
+/// Maximum character length for published command error messages.
 pub const RESULT_ERROR_MAX_CHARS: usize = 256;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]

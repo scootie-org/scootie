@@ -36,7 +36,7 @@ fn suspend_only_holds_suspend_not_hibernate() {
     assert!(has_blocking(&inh, "suspend"));
     assert!(!has_blocking(&inh, "hibernate"));
     assert!(!has_blocking(&inh, "hibernate-manual"));
-    assert!(has_blocking(&inh, "reboot") == false);
+    assert!(!has_blocking(&inh, "reboot"));
 }
 
 #[test]

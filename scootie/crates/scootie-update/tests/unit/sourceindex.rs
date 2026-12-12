@@ -53,8 +53,14 @@ fn swu(tag: &str, members: &[(&str, &[u8])]) -> PathBuf {
 fn returns_the_slot_ext4_member_and_skips_the_description() {
     let description = b"software = { };";
     let header = b"\0ZHR1not really a header";
-    let path = swu("delta", &[("sw-description", description), ("slot.ext4", header)]);
-    assert_eq!(header_from_swu(&path).unwrap().as_deref(), Some(&header[..]));
+    let path = swu(
+        "delta",
+        &[("sw-description", description), ("slot.ext4", header)],
+    );
+    assert_eq!(
+        header_from_swu(&path).unwrap().as_deref(),
+        Some(&header[..])
+    );
     fs::remove_file(path).unwrap();
 }
 
@@ -64,7 +70,10 @@ fn a_full_swu_has_a_compressed_image_not_a_header_member_name() {
     // report absence rather than hand back the compressed image.
     let path = swu(
         "full",
-        &[("sw-description", b"software = { };"), ("slot.ext4.zst", b"zstd")],
+        &[
+            ("sw-description", b"software = { };"),
+            ("slot.ext4.zst", b"zstd"),
+        ],
     );
     assert_eq!(header_from_swu(&path).unwrap(), None);
     fs::remove_file(path).unwrap();
@@ -93,7 +102,11 @@ fn zck_binary() -> Option<PathBuf> {
     if candidate.is_file() {
         return Some(candidate);
     }
-    Command::new("zck").arg("--version").output().ok().map(|_| PathBuf::from("zck"))
+    Command::new("zck")
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|_| PathBuf::from("zck"))
 }
 
 #[test]
@@ -103,8 +116,14 @@ fn indexes_a_slot_into_a_detached_header() {
     };
     // The indexer must use the same tool as the publisher; this test points it
     // at the one that was found (including its sibling `lib/` dir for libzck).
-    std::env::set_var("PATH", format!("{}:{}", zck.parent().unwrap().display(),
-                                      std::env::var("PATH").unwrap_or_default()));
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            zck.parent().unwrap().display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
     if let Some(lib) = zck.parent().and_then(|p| p.parent()).map(|p| p.join("lib")) {
         if lib.is_dir() {
             let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
@@ -163,8 +182,16 @@ fn indexes_a_slot_into_a_detached_header() {
     let expected = &reference_bytes[..reference_len as usize];
 
     let header = fs::read(&index).unwrap();
-    assert_eq!(&header[..5], b"\0ZHR1", "a detached-header lead is required");
-    assert_eq!(&header[5..], &expected[5..], "not the zck header of this slot");
+    assert_eq!(
+        &header[..5],
+        b"\0ZHR1",
+        "a detached-header lead is required"
+    );
+    assert_eq!(
+        &header[5..],
+        &expected[5..],
+        "not the zck header of this slot"
+    );
     assert!(expected.len() > 1024, "expected a real header");
     assert!(!scratch.exists(), "the scratch .zck must be removed");
     // Second call is a no-op and keeps the file.
@@ -187,7 +214,7 @@ fn a_missing_index_tool_is_not_an_error() {
     let idle = std::sync::atomic::AtomicBool::new(false);
     // An absolute path that cannot exist: no PATH games (tests share the env).
     let result = ensure_at("/nonexistent/zck", &index, &scratch, &slot, &idle);
-    assert_eq!(result.unwrap(), false);
+    assert!(!result.unwrap());
     assert!(!index.exists());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -213,10 +240,13 @@ fn an_install_makes_the_indexer_stand_down() {
     let busy = std::sync::atomic::AtomicBool::new(true);
     let started = std::time::Instant::now();
     let result = ensure_at(tool.to_str().unwrap(), &index, &scratch, &slot, &busy).unwrap();
-    assert_eq!(result, false);
+    assert!(!result);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     assert!(!index.exists());
-    assert!(!scratch.exists(), "the abandoned scratch file must be removed");
+    assert!(
+        !scratch.exists(),
+        "the abandoned scratch file must be removed"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

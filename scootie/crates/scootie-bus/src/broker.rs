@@ -6,7 +6,7 @@
 //! and change-detection happens here so an unchanged value emits nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -284,9 +284,9 @@ impl Broker {
         // marker survives a missing/truncated settings file; quarantine stays
         // unhealthy until explicitly repaired, even if later writes save defaults.
         let provisioned = self.settings_file.with_extension("toml.provisioned");
-        let stored_credentials = over.iter().any(|(k, v)| {
-            is_credential_setting(k) && !v.trim().is_empty()
-        });
+        let stored_credentials = over
+            .iter()
+            .any(|(k, v)| is_credential_setting(k) && !v.trim().is_empty());
         let recovery = inner.data_store_fault
             || self.settings_file.with_extension("toml.bad").exists()
             // A degraded boot may already have saved defaults to a nonempty
@@ -348,10 +348,9 @@ impl Broker {
         // Persist repaired records (or newly provisioned credentials) so
         // assigned identities survive reboot. A store failure raises the
         // data-store fault while the broker still boots and serves from memory.
-        let has_credentials = settings.iter().any(|(k, v)| {
-            is_credential_setting(k)
-                && !v.to_string().trim().is_empty()
-        });
+        let has_credentials = settings
+            .iter()
+            .any(|(k, v)| is_credential_setting(k) && !v.to_string().trim().is_empty());
         if repaired || (has_credentials && !provisioned.exists()) {
             let _ = self.persist_settings_with_fault(&mut inner);
         }
@@ -640,10 +639,6 @@ impl Broker {
             Ok(cap::request::Which::RpcReply(Err(_))) => {
                 self.reply_err(conn, id, "bad rpc reply");
             }
-            // Reserved wire ordinal: never repurpose an old mutation opcode.
-            Ok(cap::request::Which::UpdateCheckAndMark(_)) => {
-                self.reply_err(conn, id, "updateCheckAndMark has been retired");
-            }
             Ok(cap::request::Which::Status(())) => {
                 let inner = self.inner.lock();
                 let (ready, seeded) = (inner.settings_ready, inner.seeded_fields);
@@ -705,7 +700,9 @@ impl Broker {
         // Credentials/checkpoints must be durable before becoming visible or
         // acknowledged. Ordinary preferences retain their degraded-mode policy.
         let durable = key == StateKey::Settings
-            && fields.iter().any(|(name, _)| requires_durable_setting(name));
+            && fields
+                .iter()
+                .any(|(name, _)| requires_durable_setting(name));
         if durable {
             let mut candidate = inner.state.get(&key).cloned().unwrap_or_default();
             stage_settings(&mut candidate, &fields, seed);
@@ -887,18 +884,30 @@ impl Broker {
     /// repeated failures silent, so a full disk does not flood the log or the
     /// fault stream.
     fn persist_settings_with_fault(&self, inner: &mut MutexGuard<'_, Inner>) -> Result<(), String> {
-        let hash = inner.state.get(&StateKey::Settings).cloned().unwrap_or_default();
+        let hash = inner
+            .state
+            .get(&StateKey::Settings)
+            .cloned()
+            .unwrap_or_default();
         self.persist_candidate_settings(inner, hash)
     }
 
-    fn persist_candidate_settings(&self, inner: &mut MutexGuard<'_, Inner>, mut candidate: Hash) -> Result<(), String> {
+    fn persist_candidate_settings(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        mut candidate: Hash,
+    ) -> Result<(), String> {
         // Service mode is a temporary overlay; a periodic trip checkpoint must
         // not turn its forced values into permanent user preferences.
         if let Some(overlay) = &inner.overlay {
             for (name, base) in &overlay.values {
                 match base {
-                    Some(value) => { candidate.insert(name.clone(), Val::Text(value.clone())); }
-                    None => { candidate.remove(name); }
+                    Some(value) => {
+                        candidate.insert(name.clone(), Val::Text(value.clone()));
+                    }
+                    None => {
+                        candidate.remove(name);
+                    }
                 }
             }
         }
@@ -965,15 +974,20 @@ impl Broker {
             Err(_) => return self.reply_err(conn, id, "bad transaction"),
         };
         let writes_settings = ops.iter().any(|op| match op.which() {
-            Ok(cap::op::Which::Push(p)) | Ok(cap::op::Which::SeedIfAbsent(p)) =>
-                p.ok().is_some_and(|p| p.get_key().ok() == Some(StateKey::Settings)),
+            Ok(cap::op::Which::Push(p)) | Ok(cap::op::Which::SeedIfAbsent(p)) => p
+                .ok()
+                .is_some_and(|p| p.get_key().ok() == Some(StateKey::Settings)),
             _ => false,
         });
         let _writer = writes_settings.then(|| self.settings_writer.lock());
         let mut inner = self.inner.lock();
         // Validate every op before mutating any state: an invalid key, bad
         // payload, or rejected settings write aborts the whole batch cleanly.
-        let mut candidate = inner.state.get(&StateKey::Settings).cloned().unwrap_or_default();
+        let mut candidate = inner
+            .state
+            .get(&StateKey::Settings)
+            .cloned()
+            .unwrap_or_default();
         let mut durable = false;
         for op in ops.iter() {
             match op.which() {
@@ -988,7 +1002,12 @@ impl Broker {
                         Err(_) => return self.reply_err_locked(&inner, conn, id, "bad key"),
                     };
                     if key == StateKey::Settings {
-                        return self.reply_err_locked(&inner, conn, id, "persistent settings cannot expire");
+                        return self.reply_err_locked(
+                            &inner,
+                            conn,
+                            id,
+                            "persistent settings cannot expire",
+                        );
                     }
                 }
                 Ok(cap::op::Which::Push(p)) | Ok(cap::op::Which::SeedIfAbsent(p)) => {
@@ -1013,7 +1032,9 @@ impl Broker {
                                 return self.reply_err_locked(&inner, conn, id, &e);
                             }
                         }
-                        durable |= fields.iter().any(|(name, _)| requires_durable_setting(name));
+                        durable |= fields
+                            .iter()
+                            .any(|(name, _)| requires_durable_setting(name));
                         let seed = matches!(op.which(), Ok(cap::op::Which::SeedIfAbsent(_)));
                         stage_settings(&mut candidate, &fields, seed);
                     }
@@ -1021,7 +1042,9 @@ impl Broker {
                 Ok(cap::op::Which::TopicPublish(tp)) => {
                     let tp = match tp {
                         Ok(tp) => tp,
-                        Err(_) => return self.reply_err_locked(&inner, conn, id, "bad topic publish"),
+                        Err(_) => {
+                            return self.reply_err_locked(&inner, conn, id, "bad topic publish")
+                        }
                     };
                     if tp.get_payload().unwrap_or_default().len() > MAX_PAYLOAD_BYTES {
                         return self.reply_err_locked(&inner, conn, id, "topic payload too large");
@@ -1306,7 +1329,9 @@ impl Broker {
         inner.overlay = Some(OverlayBase { values: base });
         let delta = apply_push(inner, StateKey::Settings, writes, false);
         inner.emit_state_delta(StateKey::Settings, &delta);
-        if let Err(e) = MutexGuard::unlocked(inner, || save_overlay_active(&self.overlay_state_path(), true)) {
+        if let Err(e) = MutexGuard::unlocked(inner, || {
+            save_overlay_active(&self.overlay_state_path(), true)
+        }) {
             log::warn!("scootie-broker: persist service overlay flag: {e}");
         }
         Ok(())
@@ -1339,7 +1364,9 @@ impl Broker {
         let delta = apply_push(inner, StateKey::Settings, writes, false);
         inner.emit_state_delta(StateKey::Settings, &delta);
         let _ = self.persist_settings_with_fault(inner);
-        if let Err(e) = MutexGuard::unlocked(inner, || save_overlay_active(&self.overlay_state_path(), false)) {
+        if let Err(e) = MutexGuard::unlocked(inner, || {
+            save_overlay_active(&self.overlay_state_path(), false)
+        }) {
             log::warn!("scootie-broker: persist service overlay flag: {e}");
         }
         Ok(())
@@ -1637,8 +1664,11 @@ impl Inner {
             }
         };
         if changed {
-            if raise { log::warn!("fault raised: {group}/{code}"); }
-            else { log::info!("fault cleared: {group}/{code}"); }
+            if raise {
+                log::warn!("fault raised: {group}/{code}");
+            } else {
+                log::info!("fault cleared: {group}/{code}");
+            }
             self.emit_set(&set_name, code, raise);
             let payload = format!("{}\t{}\t{}", if raise { "+" } else { "-" }, code, group);
             let (seq, notify) = self.append_topic("events:faults", payload.as_bytes(), Some(200));
@@ -1774,7 +1804,10 @@ fn data_mounted_writable() -> bool {
 }
 
 fn is_credential_setting(name: &str) -> bool {
-    matches!(name, "keycard.masters" | "keycard.authorized" | "keycard.phone-keys")
+    matches!(
+        name,
+        "keycard.masters" | "keycard.authorized" | "keycard.phone-keys"
+    )
 }
 
 fn requires_durable_setting(name: &str) -> bool {
@@ -1804,7 +1837,9 @@ fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), Stri
         .collect();
     // Establish this before saving credentials so any interrupted creation
     // fails closed rather than looking like a new scooter on the next boot.
-    if map.iter().any(|(k, v)| is_credential_setting(k) && !v.trim().is_empty())
+    if map
+        .iter()
+        .any(|(k, v)| is_credential_setting(k) && !v.trim().is_empty())
     {
         let marker = path.with_extension("toml.provisioned");
         if !marker.exists() {
@@ -1829,44 +1864,209 @@ fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), Stri
 
 // ------------------------------------------------------------------- server --
 
-/// Whether an `accept()` error is transient (the listener socket itself is
-/// still healthy and serving should continue) rather than fatal (`EBADF`,
-/// `EINVAL`, etc.).
-pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+/// Initial sleep after a persistent-spin-risk `accept()` error.
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+/// Upper bound on exponential backoff between consecutive `accept()` errors.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// Minimum interval between repeated accept-error log lines.
+const ACCEPT_LOG_RATE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Classification of an `accept()` error for server accept loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorKind {
+    /// Per-connection handshake hiccup (`EINTR`, `ECONNABORTED`, `ECONNRESET`,
+    /// `EPROTO`): the listener is healthy, retry immediately.
+    Transient,
+    /// Persistent-spin-risk error (`EPERM`, `EAGAIN`/`WouldBlock`, `EMFILE`,
+    /// `ENFILE`, `ENOBUFS`, `ENOMEM`): the listener may remain usable, but
+    /// retrying without backoff risks a 100% CPU spin and `/run/log` flood.
+    Backoff,
+    /// Unrecoverable listener failure (`EBADF`, `EINVAL`, `ENOTSOCK`, etc.).
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(err: &io::Error) -> AcceptErrorKind {
     use std::io::ErrorKind;
+    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory)
+        || matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EPERM
+                    | libc::EAGAIN
+                    | libc::EMFILE
+                    | libc::ENFILE
+                    | libc::ENOBUFS
+                    | libc::ENOMEM
+            )
+        )
+    {
+        return AcceptErrorKind::Backoff;
+    }
     if matches!(
         err.kind(),
-        ErrorKind::Interrupted
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::WouldBlock
-    ) {
-        return true;
-    }
-    matches!(
+        ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    ) || matches!(
         err.raw_os_error(),
-        Some(
-            libc::EINTR
-                | libc::ECONNABORTED
-                | libc::ECONNRESET
-                | libc::EAGAIN
-                | libc::EPROTO
-                | libc::EPERM
-                | libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOBUFS
-                | libc::ENOMEM
-        )
+        Some(libc::EINTR | libc::ECONNABORTED | libc::ECONNRESET | libc::EPROTO)
+    ) {
+        return AcceptErrorKind::Transient;
+    }
+    AcceptErrorKind::Fatal
+}
+
+#[derive(Debug, Default)]
+struct LogRateLimit {
+    last_log: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LogRateLimit {
+    /// Returns `Some(suppressed)` when a log line should be emitted at `now`,
+    /// or `None` if this event falls inside the suppression window.
+    fn check(&mut self, now: Instant, interval: Duration) -> Option<u64> {
+        let should_log = match self.last_log {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= interval,
+        };
+        if should_log {
+            self.last_log = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_log = None;
+        self.suppressed = 0;
+    }
+}
+
+/// Exponential backoff and log rate-limiting state shared across `accept()`
+/// loops (`broker::serve`, `broker::serve_tcp`, `bridge::serve_bridge`).
+#[derive(Debug)]
+pub(crate) struct AcceptBackoff {
+    next_delay: Duration,
+    backoff_log: LogRateLimit,
+    transient_log: LogRateLimit,
+}
+
+impl Default for AcceptBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AcceptBackoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_delay: ACCEPT_BACKOFF_INITIAL,
+            backoff_log: LogRateLimit::default(),
+            transient_log: LogRateLimit::default(),
+        }
+    }
+
+    /// Reset backoff delay and consecutive persistent-error log state.
+    pub(crate) fn reset(&mut self) {
+        self.next_delay = ACCEPT_BACKOFF_INITIAL;
+        self.backoff_log.reset();
+    }
+
+    /// Return the delay for this occurrence and double the next delay up to
+    /// [`ACCEPT_BACKOFF_MAX`].
+    fn next_backoff_delay(&mut self) -> Duration {
+        let delay = self.next_delay;
+        self.next_delay = delay.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
+        delay
+    }
+}
+
+/// Handle one `listener.incoming()` result:
+/// - `Ok(stream)` resets backoff state and returns `Ok(Some(stream))`.
+/// - Transient handshake errors (`EINTR`, `ECONNABORTED`, `ECONNRESET`,
+///   `EPROTO`) reset backoff, rate-limit debug logging, and return `Ok(None)`
+///   for an immediate retry.
+/// - Persistent-spin-risk errors (`EPERM`, `EAGAIN`/`WouldBlock`, `EMFILE`,
+///   `ENFILE`, `ENOBUFS`, `ENOMEM`) apply exponential backoff (`50ms` doubling
+///   up to `2s`), rate-limit `log::warn!` (first consecutive occurrence and at
+///   most once per `5s` thereafter with suppressed count), and return `Ok(None)`.
+/// - All other errors (e.g., `EBADF`, `EINVAL`) are fatal and return `Err(e)`.
+pub(crate) fn accept_or_backoff<T>(
+    res: io::Result<T>,
+    label: &str,
+    backoff: &mut AcceptBackoff,
+) -> io::Result<Option<T>> {
+    accept_or_backoff_impl(
+        res,
+        label,
+        backoff,
+        Instant::now(),
+        std::thread::sleep,
+        |level, args| log::log!(level, "{args}"),
     )
 }
 
-/// Resource-exhaustion `accept()` errors need a short pause so the loop does
-/// not spin at 100% CPU while the FD table or kernel buffers recover.
-pub(crate) fn is_accept_resource_exhaustion(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-    )
+fn accept_or_backoff_impl<T, S, L>(
+    res: io::Result<T>,
+    label: &str,
+    backoff: &mut AcceptBackoff,
+    now: Instant,
+    sleep: S,
+    emit_log: L,
+) -> io::Result<Option<T>>
+where
+    S: FnOnce(Duration),
+    L: FnOnce(log::Level, std::fmt::Arguments<'_>),
+{
+    match res {
+        Ok(stream) => {
+            backoff.reset();
+            Ok(Some(stream))
+        }
+        Err(e) => match classify_accept_error(&e) {
+            AcceptErrorKind::Transient => {
+                backoff.reset();
+                if let Some(suppressed) = backoff.transient_log.check(now, ACCEPT_LOG_RATE_LIMIT) {
+                    if suppressed == 0 {
+                        emit_log(
+                            log::Level::Debug,
+                            format_args!("{label} transient accept error: {e}"),
+                        );
+                    } else {
+                        emit_log(
+                            log::Level::Debug,
+                            format_args!(
+                                "{label} transient accept error ({suppressed} suppressed): {e}"
+                            ),
+                        );
+                    }
+                }
+                Ok(None)
+            }
+            AcceptErrorKind::Backoff => {
+                let delay = backoff.next_backoff_delay();
+                if let Some(suppressed) = backoff.backoff_log.check(now, ACCEPT_LOG_RATE_LIMIT) {
+                    if suppressed == 0 {
+                        emit_log(
+                            log::Level::Warn,
+                            format_args!("{label} accept error (backing off {delay:?}): {e}"),
+                        );
+                    } else {
+                        emit_log(
+                            log::Level::Warn,
+                            format_args!(
+                                "{label} accept error (backing off {delay:?}, {suppressed} suppressed): {e}"
+                            ),
+                        );
+                    }
+                }
+                sleep(delay);
+                Ok(None)
+            }
+            AcceptErrorKind::Fatal => Err(e),
+        },
+    }
 }
 
 /// Serve connections until the listener encounters a fatal error.
@@ -1874,18 +2074,11 @@ pub(crate) fn is_accept_resource_exhaustion(err: &std::io::Error) -> bool {
 /// The caller seeds the settings capability *before* this is called and binds
 /// the socket after that, so a client that can connect can never observe an
 /// unseeded settings state (the settings state-ready barrier).
-pub fn serve(broker: Arc<Broker>, listener: UnixListener) -> std::io::Result<()> {
+pub fn serve(broker: Arc<Broker>, listener: UnixListener) -> io::Result<()> {
+    let mut backoff = AcceptBackoff::new();
     for stream in listener.incoming() {
-        let s = match stream {
-            Ok(s) => s,
-            Err(e) if is_transient_accept_error(&e) => {
-                log::warn!("scootie-broker: transient Unix accept error: {e}");
-                if is_accept_resource_exhaustion(&e) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some(s) = accept_or_backoff(stream, "scootie-broker: Unix", &mut backoff)? else {
+            continue;
         };
         let b = broker.clone();
         std::thread::spawn(move || serve_conn(b, s));
@@ -1898,18 +2091,11 @@ pub fn serve(broker: Arc<Broker>, listener: UnixListener) -> std::io::Result<()>
 /// *same* Cap'n Proto envelope the Unix path carries. The peer's bridge
 /// (`bridge::serve_bridge`) tunnels its local UDS clients here; local callers
 /// continue using the Unix socket unchanged.
-pub fn serve_tcp(broker: Arc<Broker>, listener: TcpListener) -> std::io::Result<()> {
+pub fn serve_tcp(broker: Arc<Broker>, listener: TcpListener) -> io::Result<()> {
+    let mut backoff = AcceptBackoff::new();
     for stream in listener.incoming() {
-        let s = match stream {
-            Ok(s) => s,
-            Err(e) if is_transient_accept_error(&e) => {
-                log::warn!("scootie-broker: transient TCP accept error: {e}");
-                if is_accept_resource_exhaustion(&e) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some(s) = accept_or_backoff(stream, "scootie-broker: TCP", &mut backoff)? else {
+            continue;
         };
         let b = broker.clone();
         std::thread::spawn(move || serve_conn(b, s));
@@ -1941,7 +2127,8 @@ fn poll_peer_closed(fd: std::os::fd::RawFd) -> bool {
         revents: 0,
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP | libc::POLLNVAL)) != 0
+    rc > 0
+        && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP | libc::POLLNVAL)) != 0
 }
 
 impl Transport for UnixStream {

@@ -27,7 +27,6 @@ use scootie_bus::state_keys_capnp::StateKey;
 use crate::sim::{AutoDrive, Sim, SimRoute};
 use crate::viewmodel::field_int;
 
-
 /// Advance the 5 km/h/s speed ramp and route position four times per second.
 pub const TICK_MS: u64 = 250;
 
@@ -74,11 +73,17 @@ pub fn apply(bus: &mut Client, ops: &[crate::sim::Op]) -> Result<(), String> {
             }
             Op::Queue(q, payload) => {
                 bus.queue_send(q, payload)?;
-                eprintln!("scootie-sim: queue {q} {}", String::from_utf8_lossy(payload));
+                eprintln!(
+                    "scootie-sim: queue {q} {}",
+                    String::from_utf8_lossy(payload)
+                );
             }
             Op::Topic(t, payload) => {
                 bus.topic_publish(t, payload, 32)?;
-                eprintln!("scootie-sim: topic {t} {}", String::from_utf8_lossy(payload));
+                eprintln!(
+                    "scootie-sim: topic {t} {}",
+                    String::from_utf8_lossy(payload)
+                );
             }
         }
     }
@@ -210,7 +215,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "seatbox" => Command::Ops(sim.seatbox(&choice(0, "open|closed", &["open", "closed"])?)),
         "press" => Command::Ops(sim.button(arg(0, "an input")?, true)),
         "release" => Command::Ops(sim.button(arg(0, "an input")?, false)),
-        // A whole tap / double-tap as the vehicle port emits it: the hash level
+        // A whole tap / double-tap as `scootie-vehicle` emits it: the hash level
         // *and* the `buttons` edge, back to back (sub-second by construction).
         "tap" => {
             let n = arg(0, "an input")?;
@@ -291,7 +296,9 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let s = arg(0, "a screen")?;
             match s {
                 "shutdown" => Command::Ops(sim.vehicle_state("shutting-down")),
-                "map" | "cluster" => Command::Ops(sim.topic("simulator:view", s.as_bytes().to_vec())),
+                "map" | "cluster" => {
+                    Command::Ops(sim.topic("simulator:view", s.as_bytes().to_vec()))
+                }
                 _ => return Err("screen: expected map, cluster, or shutdown".into()),
             }
         }

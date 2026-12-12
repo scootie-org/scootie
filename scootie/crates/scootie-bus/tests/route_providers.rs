@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use scootie_bus::client::Client;
+use scootie_bus::client::{BusError, Client};
 use scootie_bus::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
 use scootie_bus::state_keys_capnp::StateKey;
 
@@ -110,21 +110,51 @@ fn single_destination_is_atomic_and_boot_local() {
     let broker = start_broker(&dir);
     let mut c = connect(&broker.socket);
     assert_eq!(field(&mut c, StateKey::Navigation, "destination"), "");
-    call(&mut c, NAV_CHANNEL, "destination.set", r#"{"lat":52.5,"lon":13.4,"label":"Home"}"#);
-    assert_eq!(field(&mut c, StateKey::Navigation, "destination"), "52.500000,13.400000");
+    call(
+        &mut c,
+        NAV_CHANNEL,
+        "destination.set",
+        r#"{"lat":52.5,"lon":13.4,"label":"Home"}"#,
+    );
+    assert_eq!(
+        field(&mut c, StateKey::Navigation, "destination"),
+        "52.500000,13.400000"
+    );
     assert_eq!(field(&mut c, StateKey::Navigation, "address"), "Home");
     assert!(!field(&mut c, StateKey::Navigation, "timestamp").is_empty());
-    for invalid in [r#"{"lat":91,"lon":13}"#, r#"{"lat":52}"#, r#"{"lon":13}"#, r#"{"lat":null,"lon":13}"#] {
+    for invalid in [
+        r#"{"lat":91,"lon":13}"#,
+        r#"{"lat":52}"#,
+        r#"{"lon":13}"#,
+        r#"{"lat":null,"lon":13}"#,
+    ] {
         assert!(rpc(&mut c, NAV_CHANNEL, "destination.set", invalid).is_err());
-        assert_eq!(field(&mut c, StateKey::Navigation, "destination"), "52.500000,13.400000");
+        assert_eq!(
+            field(&mut c, StateKey::Navigation, "destination"),
+            "52.500000,13.400000"
+        );
     }
-    assert!(!c.state_get(StateKey::Navigation).unwrap().contains_key("plan"));
+    assert!(!c
+        .state_get(StateKey::Navigation)
+        .unwrap()
+        .contains_key("plan"));
     assert!(rpc(&mut c, "settings:route-plan", "plan.append", "{}").is_err());
     call(&mut c, NAV_CHANNEL, "destination.clear", "{}");
-    for key in ["destination", "latitude", "longitude", "address", "timestamp"] {
+    for key in [
+        "destination",
+        "latitude",
+        "longitude",
+        "address",
+        "timestamp",
+    ] {
         assert_eq!(field(&mut c, StateKey::Navigation, key), "");
     }
-    call(&mut c, NAV_CHANNEL, "destination.set", r#"{"lat":52,"lon":13}"#);
+    call(
+        &mut c,
+        NAV_CHANNEL,
+        "destination.set",
+        r#"{"lat":52,"lon":13}"#,
+    );
     drop(c);
     drop(broker);
     let restarted = start_broker(&dir);
@@ -192,7 +222,9 @@ fn every_destination_method_round_trips_over_the_socket() {
         StateKey::Settings,
         &[(
             "dashboard.shortcut-menu.items".to_string(),
-            scootie_bus::broker::Val::Text(format!(r#"["view","destination:{uuid}:home","theme"]"#)),
+            scootie_bus::broker::Val::Text(format!(
+                r#"["view","destination:{uuid}:home","theme"]"#
+            )),
         )],
     )
     .unwrap();
@@ -290,11 +322,19 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
     );
     assert!(nav::valid_uuid(&healed_missing), "{healed_missing}");
     assert_eq!(
-        field(&mut c, StateKey::Settings, "dashboard.saved-locations.0.created-at"),
+        field(
+            &mut c,
+            StateKey::Settings,
+            "dashboard.saved-locations.0.created-at"
+        ),
         "2020-01-01T00:00:00Z"
     );
     assert_eq!(
-        field(&mut c, StateKey::Settings, "dashboard.saved-locations.0.label"),
+        field(
+            &mut c,
+            StateKey::Settings,
+            "dashboard.saved-locations.0.label"
+        ),
         "Missing"
     );
     let healed_malformed = field(
@@ -306,17 +346,24 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
     assert_ne!(healed_malformed, malformed);
     // A valid UUID and a coordinate-less leftover are left alone.
     assert_eq!(
-        field(&mut c, StateKey::Settings, "dashboard.saved-locations.2.uuid"),
+        field(
+            &mut c,
+            StateKey::Settings,
+            "dashboard.saved-locations.2.uuid"
+        ),
         valid
     );
     assert_eq!(
-        field(&mut c, StateKey::Settings, "dashboard.saved-locations.3.uuid"),
+        field(
+            &mut c,
+            StateKey::Settings,
+            "dashboard.saved-locations.3.uuid"
+        ),
         coordinate_less
     );
     // Startup is heal-only: not even the orphaned token is pruned.
-    let all_items = format!(
-        r#"["view","destination:{valid}:home","destination:{stale}:work","theme"]"#
-    );
+    let all_items =
+        format!(r#"["view","destination:{valid}:home","destination:{stale}:work","theme"]"#);
     assert_eq!(
         field(&mut c, StateKey::Settings, "dashboard.shortcut-menu.items"),
         all_items
@@ -341,7 +388,11 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
     let restarted = start_broker(&dir);
     let mut c = connect(&restarted.socket);
     assert_eq!(
-        field(&mut c, StateKey::Settings, "dashboard.saved-locations.1.uuid"),
+        field(
+            &mut c,
+            StateKey::Settings,
+            "dashboard.saved-locations.1.uuid"
+        ),
         healed_malformed
     );
     assert_eq!(
@@ -404,5 +455,5 @@ fn unknown_channel_methods_still_reach_the_routed_path() {
     let mut c = connect(&broker.socket);
     // No connection registered this name: the broker's normal routing error.
     let err = c.rpc_call("plan.get", b"{}", 1_000).unwrap_err();
-    assert_eq!(err, "no handler for plan.get");
+    assert_eq!(err, BusError::Broker("no handler for plan.get".into()));
 }

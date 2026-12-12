@@ -56,7 +56,9 @@ impl Token {
 /// Parse the pipe-delimited combo field. Empty parts and unknown tokens are
 /// dropped.
 pub fn parse_combo(text: &str) -> Vec<Token> {
-    text.split(COMBO_SEPARATOR).filter_map(Token::parse).collect()
+    text.split(COMBO_SEPARATOR)
+        .filter_map(Token::parse)
+        .collect()
 }
 
 /// Join tokens into the stored pipe-delimited form.
@@ -120,7 +122,7 @@ pub enum HopOnMode {
     Locked,
 }
 
-/// `HopOnStore::Result` — the last completed action, for the UI's toast.
+/// The last completed hop-on action, surfaced for UI status feedback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HopOnResult {
     None,
@@ -340,7 +342,12 @@ impl HopOn {
     }
 
     /// Restore `Locked` when the vehicle service still holds hop-on.
-    fn try_restore_locked(&mut self, now_ms: u64, hop_on_active: bool, parked: bool) -> Vec<Action> {
+    fn try_restore_locked(
+        &mut self,
+        now_ms: u64,
+        hop_on_active: bool,
+        parked: bool,
+    ) -> Vec<Action> {
         if self.mode != HopOnMode::Idle || !hop_on_active || !parked || self.combo.is_empty() {
             return Vec::new();
         }

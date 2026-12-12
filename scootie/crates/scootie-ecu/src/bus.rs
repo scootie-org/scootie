@@ -5,4 +5,3 @@
 /// The fault group the ECU reports under; the broker keys the set on it
 /// (`engine-ecu:fault`) and the topic payload names it.
 pub const FAULT_GROUP: &str = "engine-ecu";
-

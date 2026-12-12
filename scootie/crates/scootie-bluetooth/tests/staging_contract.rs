@@ -164,10 +164,7 @@ fn absent_or_malformed_sidecar_loads_none() {
 fn staged_names_are_swu_bundles() {
     assert_eq!(staged_name("stem"), "stem.swu");
     assert_eq!(staged_name("already.swu"), "already.swu");
-    assert_eq!(
-        staged_name("scootie-mdb-v1.2.3"),
-        "scootie-mdb-v1.2.3.swu"
-    );
+    assert_eq!(staged_name("scootie-mdb-v1.2.3"), "scootie-mdb-v1.2.3.swu");
 
     let dir = TempDir::new("names");
     let st = Staging::new(dir.path());
@@ -223,10 +220,7 @@ fn part_is_hidden_until_complete_and_resume_uses_the_sidecar() {
 
     let final_path = resumed.complete("mdb", "bundle-1").unwrap();
     assert_eq!(final_path, dir.path().join("mdb/bundle-1.swu"));
-    assert_eq!(
-        std::fs::read(&final_path).unwrap(),
-        b"0123456789abcdef"
-    );
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"0123456789abcdef");
     assert!(!resumed.part_path("mdb", "bundle-1").exists());
     // The sidecar outlives the rename: the install has not reached a terminal
     // state yet.
@@ -239,7 +233,8 @@ fn completed_bundle_survives_a_retried_start_and_complete_is_idempotent() {
     let st = Staging::new(dir.path());
     let sc = sidecar("bundle-1");
     st.write_sidecar("mdb", &sc).unwrap();
-    st.append("mdb", "bundle-1", 0, b"0123456789abcdef").unwrap();
+    st.append("mdb", "bundle-1", 0, b"0123456789abcdef")
+        .unwrap();
     let final_path = st.complete("mdb", "bundle-1").unwrap();
     assert!(final_path.exists());
     assert_eq!(st.load_sidecar("mdb", "bundle-1"), Some(sc.clone()));
@@ -274,7 +269,10 @@ fn complete_fsync_failure_surfaces_and_publishes_no_final() {
 
     let err = st.complete("mdb", "bundle-1").unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
-    assert!(!st.final_path("mdb", "bundle-1").exists(), "final published");
+    assert!(
+        !st.final_path("mdb", "bundle-1").exists(),
+        "final published"
+    );
     assert!(part.exists());
 }
 
@@ -317,7 +315,8 @@ fn malformed_or_partial_state_restarts_from_zero() {
 
     // A matching sidecar whose part is larger than the declared bundle.
     st.write_sidecar("mdb", &sc).unwrap();
-    st.append("mdb", "bundle-1", 0, b"0123456789abcdefXYZW").unwrap();
+    st.append("mdb", "bundle-1", 0, b"0123456789abcdefXYZW")
+        .unwrap();
     assert_eq!(st.resume_offset("mdb", "bundle-1", &identity(&sc)), 0);
 }
 

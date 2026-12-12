@@ -10,10 +10,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use scootie_modem::apn::{ApnManager, Config as ApnConfig, Input as ApnInput, Outcome as ApnOutcome};
+use scootie_modem::apn::{
+    ApnManager, Config as ApnConfig, Input as ApnInput, Outcome as ApnOutcome,
+};
 use scootie_modem::connectivity::{Classifier, ConnState, Inputs};
 use scootie_modem::datausage::{Counter, Sample, BACKSTOP_INTERVAL_MS};
-use scootie_modem::device::{BearerProfile, DataSession, LinkDevice, ModemError, NetProbe, SmsProps};
+use scootie_modem::device::{
+    BearerProfile, DataSession, LinkDevice, ModemError, NetProbe, SmsProps,
+};
 use scootie_modem::health::{
     Health, MAX_RECOVERY_ATTEMPTS, STATE_NORMAL, STATE_RECOVERING, STATE_RECOVERY_FAILED_WAIT,
 };
@@ -827,10 +831,7 @@ fn apn_unconfigured_clears_stale_credentials() {
     assert_eq!(apn.reconcile(&mut dev, &i), ApnOutcome::Applied);
     assert!(dev.profile.is_empty());
     assert_eq!(dev.calls.last().unwrap(), "set_bearer_profile ");
-    assert_eq!(
-        apn.reconcile(&mut dev, &i),
-        ApnOutcome::Unconfigured
-    );
+    assert_eq!(apn.reconcile(&mut dev, &i), ApnOutcome::Unconfigured);
 }
 
 #[test]
@@ -851,10 +852,7 @@ fn apn_applies_the_configured_profile_once() {
     let i = apn_input("iccid-1", apn_config("internet"));
     assert_eq!(apn.reconcile(&mut dev, &i), ApnOutcome::Applied);
     assert_eq!(dev.profile.apn, "internet");
-    assert_eq!(
-        apn.reconcile(&mut dev, &i),
-        ApnOutcome::Ok
-    );
+    assert_eq!(apn.reconcile(&mut dev, &i), ApnOutcome::Ok);
     assert_eq!(
         dev.calls
             .iter()
@@ -981,9 +979,9 @@ fn sms_parse_tolerates_whitespace() {
 fn sms_parse_preserves_utf8_and_decodes_unicode_escapes() {
     let request = parse_send_request(r#"{"to":"1","text":"Grüße \u00fc \ud83d\udef5"}"#).unwrap();
     assert_eq!(request.text, "Grüße ü 🛵");
-    let sent: serde_json::Value = serde_json::from_str(
-        &request.sent_payload(SmsOutcome::Ok, "", "2026-10-23T00:00:00Z"),
-    ).unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_str(&request.sent_payload(SmsOutcome::Ok, "", "2026-10-23T00:00:00Z"))
+            .unwrap();
     assert_eq!(sent["text"], request.text);
 }
 
@@ -1075,14 +1073,11 @@ fn sms_failed_delete_is_retried_without_redelivery() {
     dev.delete_fail.insert("1".into());
     let mut sms = SmsManager::new();
     assert_eq!(drain_committed(&mut sms, &mut dev).unwrap().len(), 1);
-    assert!(drain_committed(&mut sms, &mut dev).unwrap().is_empty(), "no second delivery");
-    assert_eq!(
-        dev.calls
-            .iter()
-            .filter(|c| *c == "delete_sms 1")
-            .count(),
-        2
+    assert!(
+        drain_committed(&mut sms, &mut dev).unwrap().is_empty(),
+        "no second delivery"
     );
+    assert_eq!(dev.calls.iter().filter(|c| *c == "delete_sms 1").count(), 2);
 }
 
 #[test]
@@ -1102,7 +1097,8 @@ fn sms_id_reuse_with_a_different_message_is_delivered_again() {
     let mut dev = modem_with_messages(&["1"], vec![("1", sms_props("42", "first", "received"))]);
     let mut sms = SmsManager::new();
     assert_eq!(drain_committed(&mut sms, &mut dev).unwrap().len(), 1);
-    dev.sms.insert("1".into(), sms_props("42", "second", "received"));
+    dev.sms
+        .insert("1".into(), sms_props("42", "second", "received"));
     let msgs = drain_committed(&mut sms, &mut dev).unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].text, "second");
@@ -1121,7 +1117,10 @@ fn sms_list_failure_propagates() {
     let mut dev = FakeModem::new();
     dev.list_result = Err(ModemError::Unavailable);
     let mut sms = SmsManager::new();
-    assert_eq!(drain_committed(&mut sms, &mut dev), Err(ModemError::Unavailable));
+    assert_eq!(
+        drain_committed(&mut sms, &mut dev),
+        Err(ModemError::Unavailable)
+    );
 }
 
 #[test]
@@ -1240,7 +1239,10 @@ fn probe_interval_has_a_ceiling_at_the_max() {
 
 #[test]
 fn probe_interval_saturates_instead_of_overflowing() {
-    assert_eq!(next_probe_interval(u64::MAX / 2 + 1, 30_000, 300_000), 300_000);
+    assert_eq!(
+        next_probe_interval(u64::MAX / 2 + 1, 30_000, 300_000),
+        300_000
+    );
     assert_eq!(next_probe_interval(u64::MAX, 30_000, 300_000), 300_000);
 }
 
@@ -1274,4 +1276,3 @@ fn fake_link_records_every_call_in_order() {
         ]
     );
 }
-

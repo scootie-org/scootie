@@ -153,21 +153,9 @@ fn put(out: &mut Vec<u8>, value: &Value) {
         Value::Bool(false) => out.push(0xF4),
         Value::Bool(true) => out.push(0xF5),
         Value::U64(v) => put_uint(out, 0x00, *v),
-        Value::I64(v) => {
-            if *v >= 0 {
-                put_uint(out, 0x00, *v as u64);
-            } else {
-                put_uint(out, 0x20, (-1 - *v) as u64);
-            }
-        }
-        Value::Bytes(b) => {
-            put_head(out, 0x40, b.len() as u64);
-            out.extend_from_slice(b);
-        }
-        Value::Text(t) => {
-            put_head(out, 0x60, t.len() as u64);
-            out.extend_from_slice(t.as_bytes());
-        }
+        Value::I64(v) => put_i64(out, *v),
+        Value::Bytes(b) => put_bytes(out, b),
+        Value::Text(t) => put_text(out, t),
         Value::Array(items) => {
             put_head(out, 0x80, items.len() as u64);
             for item in items {
@@ -186,11 +174,7 @@ fn put(out: &mut Vec<u8>, value: &Value) {
                     (kb, vb)
                 })
                 .collect();
-            encoded.sort_by(|a, b| {
-                a.0.len()
-                    .cmp(&b.0.len())
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            encoded.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
             put_head(out, 0xA0, encoded.len() as u64);
             for (k, v) in encoded {
                 out.extend_from_slice(&k);
@@ -201,7 +185,7 @@ fn put(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
-fn put_uint(out: &mut Vec<u8>, major: u8, n: u64) {
+pub(crate) fn put_uint(out: &mut Vec<u8>, major: u8, n: u64) {
     if n < 24 {
         out.push(major | n as u8);
     } else if n <= u8::MAX as u64 {
@@ -219,8 +203,26 @@ fn put_uint(out: &mut Vec<u8>, major: u8, n: u64) {
     }
 }
 
-fn put_head(out: &mut Vec<u8>, major: u8, n: u64) {
+pub(crate) fn put_head(out: &mut Vec<u8>, major: u8, n: u64) {
     put_uint(out, major, n);
+}
+
+pub(crate) fn put_i64(out: &mut Vec<u8>, v: i64) {
+    if v >= 0 {
+        put_uint(out, 0x00, v as u64);
+    } else {
+        put_uint(out, 0x20, (-1i64).wrapping_sub(v) as u64);
+    }
+}
+
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    put_head(out, 0x40, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+pub(crate) fn put_text(out: &mut Vec<u8>, t: &str) {
+    put_head(out, 0x60, t.len() as u64);
+    out.extend_from_slice(t.as_bytes());
 }
 
 fn put_float(out: &mut Vec<u8>, x: f64) {
@@ -348,7 +350,10 @@ impl Reader<'_> {
     }
 
     fn take(&mut self, n: usize) -> Result<&[u8], CborError> {
-        let end = self.at.checked_add(n).ok_or_else(|| CborError("length overflow".into()))?;
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or_else(|| CborError("length overflow".into()))?;
         if end > self.buf.len() {
             return err("truncated");
         }

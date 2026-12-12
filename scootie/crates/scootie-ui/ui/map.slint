@@ -30,7 +30,7 @@ export global Map {
     /// shared limit. The sign sits beside the bottom guidance strip.
     in property <string> speed-limit: "";
 
-    /// Vehicle chevron (`VehicleMarker.qml`): recent-fix colour + eph circle.
+    /// Vehicle chevron: recent-fix colour and GPS EPH accuracy circle.
     in property <bool> has-recent-fix: true;
     in property <length> eph-circle: 30px;
     /// The no-fix sonar-ring phase, 0..1 over a 2 s + 0.5 s cycle, driven
@@ -45,9 +45,8 @@ export global Map {
     in property <string> nav-dest-distance: "";
     in property <string> nav-dest-time: "";
     in property <string> nav-dest-eta: "";
-    /// The upcoming maneuver's kind (`TurnByTurnWidget.maneuverIcon()`'s switch
-    /// over `maneuverType`), e.g. "turn-right", mapped to Material Symbols
-    /// codepoints in `ManeuverGlyph` below.
+    /// The upcoming maneuver's kind (e.g. "turn-right"), mapped to Material
+    /// Symbols codepoints in `ManeuverGlyph` below.
     in property <string> nav-maneuver: "straight";
     in property <string> nav-distance: "";
     in property <string> nav-instruction: "";

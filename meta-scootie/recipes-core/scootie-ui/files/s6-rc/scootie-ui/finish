@@ -2,7 +2,7 @@
 # scootie-ui's finish — the UI's death certificate.
 #
 # WHY THIS FILE EXISTS. The DBC's panel can be a black void for two very
-# different reasons that look identical (DIAGNOSIS §1.4): the UI is alive and
+# different reasons that look identical: the UI is alive and
 # showing its own pure-black splash/dark theme, or the UI is dead. The UI's own
 # stdout/stderr already lands in /run/log/scootie-ui/current (its `run` is an
 # s6-log pipeline), so a *panic* is already on disk — but a silent exit, a
@@ -34,7 +34,7 @@
 #
 # IT DOES NOTHING WHILE THE UI IS HEALTHY. finish is only ever run on exit, so a
 # healthy UI (up, ready, drawing) never executes a line of this. A *deliberate*
-# stop — s6-svc -d, or the SIGTERM BOT-04's blackout sends — does run it, and
+# stop — s6-svc -d, or the SIGTERM sent during display blackout — does run it, and
 # that is wanted: the record then says signal=15, which names the stop rather
 # than leaving a bare last frame.
 #

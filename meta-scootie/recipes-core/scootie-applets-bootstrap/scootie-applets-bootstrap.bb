@@ -15,7 +15,7 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 
 # Base four for DBC bootstrap; MDB bootstrap also compiles `bluetooth` (pure
 # Rust, no dbus/UI deps) so `scootie-bluetooth` can satisfy the nRF52840
-# 2-minute check-in (BLE-02) while the installer flashes the full image.
+# 2-minute check-in while the installer flashes the full image.
 SCOOTIE_APPLETS = "broker cli link update"
 SCOOTIE_APPLETS:mdb = "broker cli link update bluetooth"
 

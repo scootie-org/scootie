@@ -88,3 +88,6 @@ dbc = [
     "applet-update",
     "applet-ui",
 ]
+
+[lints]
+workspace = true

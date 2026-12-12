@@ -87,9 +87,7 @@ fn fire_is_suppressed_when_clock_guard_is_invalid() {
     // A plausible clock dispatches the retained target on the next entry.
     s.set_clock_valid(true);
     assert_eq!(s.on_vehicle_state("parked", fire_at + 60_000), None);
-    assert!(s
-        .on_vehicle_state("stand-by", fire_at + 60_000)
-        .is_some());
+    assert!(s.on_vehicle_state("stand-by", fire_at + 60_000).is_some());
 }
 
 #[test]

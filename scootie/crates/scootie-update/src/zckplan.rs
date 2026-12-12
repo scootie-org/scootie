@@ -224,9 +224,7 @@ where
     let mut filled = 0usize;
     while filled < header.len() {
         match read_at(filled as u64, &mut header[filled..]) {
-            Ok(0) => {
-                return Err(PlanError::Format("file ended inside the header".into()))
-            }
+            Ok(0) => return Err(PlanError::Format("file ended inside the header".into())),
             Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(PlanError::Io(e)),
@@ -256,7 +254,9 @@ pub fn header_len_of(path: &Path) -> Result<u64, PlanError> {
         *byte = cursor.byte()?;
     }
     if lead != *LEAD {
-        return Err(PlanError::Format("not a zchunk file: the lead is not \0ZCK1".into()));
+        return Err(PlanError::Format(
+            "not a zchunk file: the lead is not \0ZCK1".into(),
+        ));
     }
     let overall = cursor.ci()?;
     let digest_len = match overall {
@@ -476,9 +476,7 @@ impl Plan {
     pub fn slot_reused(&self, source_digests: &HashSet<[u8; 32]>) -> u64 {
         self.chunks
             .iter()
-            .filter(|chunk| {
-                chunk.len > 0 && source_digests.contains(&chunk.uncompressed_digest)
-            })
+            .filter(|chunk| chunk.len > 0 && source_digests.contains(&chunk.uncompressed_digest))
             .map(|chunk| chunk.len)
             .sum()
     }
@@ -504,9 +502,9 @@ impl Plan {
             if chunk.len == 0 {
                 continue;
             }
-            if source_digests.is_some_and(|set| set.contains(&chunk.uncompressed_digest)) {
-                reused += chunk.len;
-            } else if cache.contains(chunk.start, chunk.len) {
+            if source_digests.is_some_and(|set| set.contains(&chunk.uncompressed_digest))
+                || cache.contains(chunk.start, chunk.len)
+            {
                 reused += chunk.len;
             } else {
                 fetch += chunk.len;
@@ -689,8 +687,14 @@ mod tests {
         let (_dir, path) = write(&zck(&[0, 1000, 24], 4, 1, 2));
         let plan = Plan::open(&path).expect("parse");
         assert_eq!(plan.total, 1024);
-        assert_eq!(plan.header_len, std::fs::metadata(&path).unwrap().len() - 1024);
-        assert_eq!(plan.chunks[0].len, 0, "the dictionary chunk carries no bytes");
+        assert_eq!(
+            plan.header_len,
+            std::fs::metadata(&path).unwrap().len() - 1024
+        );
+        assert_eq!(
+            plan.chunks[0].len, 0,
+            "the dictionary chunk carries no bytes"
+        );
         assert_eq!(plan.chunks[1].start, plan.header_len);
         assert_eq!(plan.chunks[2].start, plan.header_len + 1000);
         // Adjacent chunk bodies coalesce into one served range; the header is
@@ -713,23 +717,26 @@ mod tests {
         bytes.truncate(bytes.len() - 10);
         let (_dir, path) = write(&bytes);
         let error = Plan::open(&path).expect_err("truncated");
-        assert!(error.to_string().contains("chunk bodies declare"), "{error}");
+        assert!(
+            error.to_string().contains("chunk bodies declare"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_delta_source_needs_uncompressed_sha256_zstd_chunks() {
         let (_dir, path) = write(&zck(&[0, 16], 0, 1, 2));
-        assert!(Plan::open(&path).unwrap_err().to_string().contains("zck -u"));
+        assert!(Plan::open(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("zck -u"));
         let (_dir, path) = write(&zck(&[0, 16], 4, 0, 2));
         assert!(Plan::open(&path)
             .unwrap_err()
             .to_string()
             .contains("sha256"));
         let (_dir, path) = write(&zck(&[0, 16], 4, 1, 1));
-        assert!(Plan::open(&path)
-            .unwrap_err()
-            .to_string()
-            .contains("zstd"));
+        assert!(Plan::open(&path).unwrap_err().to_string().contains("zstd"));
     }
 
     /// Build a `.zck` with explicit `(compressed_len, uncompressed_digest)` per chunk.

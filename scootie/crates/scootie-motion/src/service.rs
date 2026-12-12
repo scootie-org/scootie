@@ -1,14 +1,14 @@
 //! The motion service: the reactive chip-profile derivation, the interrupt
 //! path and the sensor/heading telemetry, driven by an explicit clock.
 //!
-//! The Go goroutines (`HashWatcher` with `StartWithSync`, the ticker pollers,
-//! the evdev watcher) become explicit `pump` / `advance_to` steps: the scenario
-//! writes bus state and calls `pump`, which diffs the watched keys and
-//! dispatches the same change events; `advance_to` runs the pollers and the
-//! settle deadlines. Observably identical, deterministic on a virtual clock.
+//! State watching, periodic polling, and evdev input handling are driven
+//! through explicit `pump` / `advance_to` steps: callers update bus state and
+//! call `pump`, which diffs the watched keys and dispatches change events,
+//! while `advance_to` runs the pollers and settle deadlines deterministically
+//! on a virtual clock.
 
-use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::broker::{field_text, Val};
+use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::Bus;
 use crate::config::ServiceConfig;
@@ -141,8 +141,8 @@ impl Service {
             self.record_error(bus, &format!("rpc register: {e}"));
         }
         if let Ok(pm) = bus.state_get(StateKey::PowerManager) {
-            if let Some(seq) = field_text(&pm, "wakeup-seq")
-                .and_then(|v| v.trim().parse::<u64>().ok())
+            if let Some(seq) =
+                field_text(&pm, "wakeup-seq").and_then(|v| v.trim().parse::<u64>().ok())
             {
                 self.seen_wakeup_seq = seq;
             }
@@ -207,8 +207,7 @@ impl Service {
             self.seen_wakeup_seq = wakeup_seq;
         }
 
-        let released =
-            self.wake_profile_requested && (state.as_deref() == Some("running") || woke);
+        let released = self.wake_profile_requested && (state.as_deref() == Some("running") || woke);
         if released {
             self.wake_profile_requested = false;
         }
@@ -226,7 +225,10 @@ impl Service {
             // transitions or missing PM state cannot revoke it before sleep.
             Profile::ArmedHibernation
         } else {
-            derive(status.as_deref().unwrap_or(""), state.as_deref().unwrap_or(""))
+            derive(
+                status.as_deref().unwrap_or(""),
+                state.as_deref().unwrap_or(""),
+            )
         };
         if p != Profile::ArmedHibernation {
             self.reply_pending(bus, false);
@@ -379,8 +381,11 @@ impl Service {
 
     fn reply_pending(&mut self, bus: &mut dyn Bus, programmed: bool) {
         if !self.pending_rpcs.is_empty() {
-            if programmed { log::info!("motion wake profile confirmed after hardware settle"); }
-            else { log::warn!("motion wake profile preparation refused or failed"); }
+            if programmed {
+                log::info!("motion wake profile confirmed after hardware settle");
+            } else {
+                log::warn!("motion wake profile preparation refused or failed");
+            }
         }
         let reply = rpc::prepare_hibernation_reply(rpc::ARMED_HIBERNATION, programmed);
         for call_id in self.pending_rpcs.drain(..) {
@@ -472,7 +477,11 @@ impl Service {
                 self.aux_suspended = want_suspended;
                 log::info!(
                     "motion aux sensors (gyro+mag) {}",
-                    if want_suspended { "suspended" } else { "resumed" }
+                    if want_suspended {
+                        "suspended"
+                    } else {
+                        "resumed"
+                    }
                 );
             }
             Err(e) => {
@@ -608,7 +617,9 @@ impl Service {
     }
 
     fn record_error(&mut self, bus: &mut dyn Bus, msg: &str) {
-        if self.last_error != msg { log::warn!("motion hardware operation failed: {msg}"); }
+        if self.last_error != msg {
+            log::warn!("motion hardware operation failed: {msg}");
+        }
         self.error_count += 1;
         self.last_error = msg.to_string();
         let _ = bus.state_push(

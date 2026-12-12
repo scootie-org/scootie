@@ -192,20 +192,29 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: scootie -> target
 
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all --manifest-path scootie/Cargo.toml -- --check
+
+      - name: Run Clippy across workspace
+        run: |
+          cargo clippy --workspace --all-targets --locked --manifest-path scootie/Cargo.toml -- -D warnings
+
+      - name: Check desktop UI feature set
+        run: |
+          cargo check -p scootie-ui --features desktop,software --locked --manifest-path scootie/Cargo.toml
+
       - name: Run Rust workspace tests
         run: |
           cargo test --workspace --locked --no-fail-fast --manifest-path scootie/Cargo.toml -- --test-threads=2
-
-      - name: Run scootie-harness oracle-free scenarios
-        run: |
-          cargo build -p scootie-harness --locked --manifest-path scootie/Cargo.toml
-          ./scootie/target/debug/scootie-harness --oracle-free
 
       - name: Run meta-scootie and tooling host tests
         run: |

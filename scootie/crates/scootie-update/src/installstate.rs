@@ -71,8 +71,8 @@ impl Store {
     }
 
     pub fn save(&self, record: &Record) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(record)
-            .map_err(|e| format!("encode install record: {e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(record).map_err(|e| format!("encode install record: {e}"))?;
         crate::atomic_file::write(&self.path, &bytes)
             .map_err(|e| format!("write {}: {e}", self.path.display()))
     }
@@ -103,9 +103,9 @@ impl Store {
 
     /// The install exited 0: the pending identity is now the trial boot's.
     pub fn complete(&self) -> Result<(), String> {
-        let mut record = self.load()?.ok_or_else(|| {
-            format!("{} has no armed record to complete", self.path.display())
-        })?;
+        let mut record = self
+            .load()?
+            .ok_or_else(|| format!("{} has no armed record to complete", self.path.display()))?;
         record.armed = false;
         self.save(&record)
     }
@@ -123,11 +123,14 @@ impl Store {
     /// The commit gate accepted the trial boot: the pending identity becomes the
     /// committed one.
     pub fn commit(&self) -> Result<(), String> {
-        let mut record = self.load()?.ok_or_else(|| {
-            format!("{} has no record to commit", self.path.display())
-        })?;
+        let mut record = self
+            .load()?
+            .ok_or_else(|| format!("{} has no record to commit", self.path.display()))?;
         if record.pending_artifact.is_empty() {
-            return Err(format!("{} has no pending install to commit", self.path.display()));
+            return Err(format!(
+                "{} has no pending install to commit",
+                self.path.display()
+            ));
         }
         record.committed_artifact = std::mem::take(&mut record.pending_artifact);
         record.committed_version = std::mem::take(&mut record.pending_version);

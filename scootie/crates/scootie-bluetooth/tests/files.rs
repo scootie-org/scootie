@@ -13,7 +13,11 @@ fn sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn hello(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn hello(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &connected(247));
     link_event(svc, bus, link, &sec_changed(1, 3, 1));
     link_event(svc, bus, link, &tx_ready(PATH_OWNER, 247));
@@ -64,10 +68,22 @@ fn files_upload_publishes_through_bulk_and_resumes() {
     let first = (chunk * 2).min(data.len());
     for (index, part) in data[..first].chunks(chunk).enumerate() {
         let frame = bulk::encode_data_frame(session, (index * chunk) as u64, part);
-        send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_BULK, &frame);
+        send_message(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            CH_BULK,
+            &frame,
+        );
     }
     // Drop the part session (a disconnect) but keep the `.part` on disk.
-    link_event(&mut svc, &mut bus.client, &mut link, &[LINK_EV_DISCONNECTED]);
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
     // A new association restarts both directions' msg_id sequences.
     link.next_msg.clear();
     link.acked.clear();
@@ -98,7 +114,14 @@ fn files_upload_publishes_through_bulk_and_resumes() {
     for (index, part) in data[offset..].chunks(chunk).enumerate() {
         let at = offset + index * chunk;
         let frame = bulk::encode_data_frame(session, at as u64, part);
-        send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_BULK, &frame);
+        send_message(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            CH_BULK,
+            &frame,
+        );
     }
     let close = rpc(
         &mut svc,
@@ -139,7 +162,14 @@ fn files_close_rejects_a_sha_mismatch_and_create_refuses_an_existing_path() {
     let p = open.get("p").unwrap();
     let session = p.u32_field("session").unwrap();
     let frame = bulk::encode_data_frame(session, 0, data);
-    send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_BULK, &frame);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_BULK,
+        &frame,
+    );
     let close = rpc(
         &mut svc,
         &mut bus.client,
@@ -226,11 +256,7 @@ fn files_refuse_a_symlink_under_data() {
     let (mut bus, mut svc, mut link) = start_service("files-symlink");
     hello(&mut svc, &mut bus.client, &mut link);
     std::fs::write(bus.dir.join("ble/target"), b"secret").unwrap();
-    std::os::unix::fs::symlink(
-        bus.dir.join("ble/target"),
-        bus.dir.join("ble/link"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(bus.dir.join("ble/target"), bus.dir.join("ble/link")).unwrap();
     let open = rpc(
         &mut svc,
         &mut bus.client,

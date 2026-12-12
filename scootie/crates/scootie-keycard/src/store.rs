@@ -18,14 +18,14 @@ pub const KEY_AUTHORIZED: &str = "keycard.authorized";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
-    /// A UID that normalizes to nothing (`uid.go` `ErrEmptyUID`).
+    /// A UID that normalizes to nothing.
     Empty,
-    /// Malformed UID (`uid.go` `ErrInvalidUID`).
+    /// Malformed UID.
     InvalidUid,
     /// A removal would leave no card able to unlock. Masters do not count: a
     /// master never grants access.
     LastCredential,
-    /// A UID cannot be assigned a second role (`auth.go` `ErrAlreadyRegistered`).
+    /// A UID cannot be assigned a second role.
     AlreadyRegistered,
 }
 
@@ -64,7 +64,10 @@ impl Store {
             .into_iter()
             .filter(|u| u != MASTER_DISABLED && !masters.contains(u))
             .collect();
-        Store { masters, authorized }
+        Store {
+            masters,
+            authorized,
+        }
     }
 
     pub fn masters_raw(&self) -> String {

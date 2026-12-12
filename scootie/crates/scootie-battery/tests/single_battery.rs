@@ -142,7 +142,10 @@ fn rig_with_bus(readers: Vec<Reader>, seeded: bool) -> Rig {
 impl Rig {
     fn set_dual_battery(&mut self, value: Val) {
         self.client
-            .state_push(StateKey::Settings, &[("scooter.dual-battery".into(), value)])
+            .state_push(
+                StateKey::Settings,
+                &[("scooter.dual-battery".into(), value)],
+            )
             .unwrap();
     }
 

@@ -145,7 +145,10 @@ fn pwm_paths_are_reached_when_a_backend_exists() {
     // to LineFailed — but through the PWM path, and without tearing down
     // the PWM subsystem into a 1 s re-open reset loop.
     assert_eq!(hw.play_cue(0), Err(HwError::LineFailed));
-    assert!(hw.has_pwm(), "a single cue error must not drop the PWM backend");
+    assert!(
+        hw.has_pwm(),
+        "a single cue error must not drop the PWM backend"
+    );
     assert_eq!(hw.play_fade(0, 0), Err(HwError::LineFailed));
     state.set(46, false);
     hw.resync_inputs();

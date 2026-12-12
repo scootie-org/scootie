@@ -9,7 +9,11 @@ struct FakeEnv {
 
 impl FakeEnv {
     fn active(part: &str) -> FakeEnv {
-        FakeEnv { part: part.to_string(), writes: Vec::new(), unreadable: false }
+        FakeEnv {
+            part: part.to_string(),
+            writes: Vec::new(),
+            unreadable: false,
+        }
     }
 }
 
@@ -30,17 +34,24 @@ impl BootEnv for FakeEnv {
     }
 }
 
+type ExecCall = (Vec<String>, Vec<(String, String)>);
+
 /// The runner: records the command and answers with a scripted result.
 struct FakeExec {
     exit: i32,
     stdout: String,
     stderr: String,
-    calls: Vec<(Vec<String>, Vec<(String, String)>)>,
+    calls: Vec<ExecCall>,
 }
 
 impl FakeExec {
     fn exits(exit: i32) -> FakeExec {
-        FakeExec { exit, stdout: String::new(), stderr: String::new(), calls: Vec::new() }
+        FakeExec {
+            exit,
+            stdout: String::new(),
+            stderr: String::new(),
+            calls: Vec::new(),
+        }
     }
 }
 
@@ -99,7 +110,10 @@ fn an_install_always_targets_the_inactive_collection() {
     let mut exec = FakeExec::exits(0);
     run(&mut exec, &mut env, &swu(), Component::Mdb, SourceKind::Cdn).unwrap();
     let (argv, child_env) = &exec.calls[0];
-    assert_eq!(argv[3], "stable,copy2", "installed into the running slot: {argv:?}");
+    assert_eq!(
+        argv[3], "stable,copy2",
+        "installed into the running slot: {argv:?}"
+    );
     assert_eq!(child_env[0].0, "TMPDIR");
     // ... and the reverse.
     let mut env = FakeEnv::active("3");
@@ -115,8 +129,14 @@ fn the_exit_status_is_reported_verbatim() {
     let mut env = FakeEnv::active("2");
     for exit in [0, 1, 2, 137] {
         let mut exec = FakeExec::exits(exit);
-        let outcome =
-            run(&mut exec, &mut env, &swu(), Component::Dbc, SourceKind::Peer).unwrap();
+        let outcome = run(
+            &mut exec,
+            &mut env,
+            &swu(),
+            Component::Dbc,
+            SourceKind::Peer,
+        )
+        .unwrap();
         assert_eq!(outcome.exit, exit);
         assert_eq!(outcome.succeeded(), exit == 0);
     }
@@ -132,13 +152,19 @@ fn progress_tokens_are_parsed_and_other_lines_are_kept() {
     assert_eq!(
         outcome.phase_log,
         vec![
-            Phase { line: "Installing copy2".into() },
+            Phase {
+                line: "Installing copy2".into()
+            },
             Phase { line: "42%".into() },
-            Phase { line: "100%".into() },
+            Phase {
+                line: "100%".into()
+            },
             Phase {
                 line: "Installed from : /data/ota/mdb/x.swu".into(),
             },
-            Phase { line: "warning: range retry".into() },
+            Phase {
+                line: "warning: range retry".into()
+            },
         ]
     );
 }
@@ -156,13 +182,25 @@ fn an_unreadable_boot_environment_refuses_before_running_anything() {
 #[test]
 fn a_non_zero_exit_never_flips_the_boot_environment() {
     let mut env = FakeEnv::active("2");
-    let failed = Outcome { exit: 1, phase_log: Vec::new(), target: Some(Collection::Copy2) };
+    let failed = Outcome {
+        exit: 1,
+        phase_log: Vec::new(),
+        target: Some(Collection::Copy2),
+    };
     assert!(!flip_if_success(&failed, &mut env).unwrap());
-    assert!(env.writes.is_empty(), "a failed install flipped the env: {:?}", env.writes);
+    assert!(
+        env.writes.is_empty(),
+        "a failed install flipped the env: {:?}",
+        env.writes
+    );
     assert_eq!(env.part, "2");
 
     // Exit 0 is the one and only trigger, flipping to the exact target written.
-    let ok = Outcome { exit: 0, phase_log: Vec::new(), target: Some(Collection::Copy2) };
+    let ok = Outcome {
+        exit: 0,
+        phase_log: Vec::new(),
+        target: Some(Collection::Copy2),
+    };
     assert!(flip_if_success(&ok, &mut env).unwrap());
     assert_eq!(
         env.writes,
@@ -193,7 +231,10 @@ fn exec_to_log_streams_output_to_disk_and_bounds_in_memory_summary() {
     .expect("exec_to_log");
     assert_eq!(out.exit, 1);
     let full_size = std::fs::metadata(&log_path).expect("log file").len();
-    assert!(full_size > 150_000, "full log should be on disk: {full_size}");
+    assert!(
+        full_size > 150_000,
+        "full log should be on disk: {full_size}"
+    );
     assert!(
         out.stdout.len() <= MAX_LOG_DIAG_BYTES,
         "in-memory summary must be bounded: {}",
@@ -244,7 +285,11 @@ fn read_bounded_log_truncates_multibyte_utf8_at_char_boundary() {
     let diag = read_bounded_log(&log);
     assert!(!diag.is_empty());
     for line in diag.lines() {
-        assert!(line.len() <= 512, "truncated line exceeded 512 bytes: {}", line.len());
+        assert!(
+            line.len() <= 512,
+            "truncated line exceeded 512 bytes: {}",
+            line.len()
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -94,8 +94,8 @@ scootie_applet_links() {
                 *" $name "*) ;;
                 *) seen="$seen $name" ;;
             esac
-            # `-L`, not `-f`: a regular per-applet file means something still
-            # builds the old one-binary-per-applet layout, and a missing path
+            # `-L`, not `-f`: a regular per-applet file means something built
+            # a standalone binary per applet instead of a symlink, and a missing path
             # means the applet was not selected. The target matters too: the
             # contract is that every applet symlink resolves to the one
             # multicall binary, so a link to anything else (a leftover
@@ -150,7 +150,7 @@ scootie_s6_rc_compile() {
 
     # Every fragment's executable scripts, chmod'd over the *union*. A recipe
     # only ever sees its own fragment, and its `chmod` names `run`/`up`; the
-    # `finish` scripts added for restart pacing (P0-7) are installed by a dozen
+    # `finish` scripts for restart pacing are installed by multiple
     # packages and would otherwise arrive 0644 from `cp -a`, which is a finish
     # s6-supervise cannot exec and therefore no pacing at all. The compiled
     # database carries the mode bit, so this is the last point it can be set.
@@ -163,10 +163,8 @@ scootie_s6_rc_compile() {
     # s6-rc-compile refuses an existing destination directory, and a re-run of
     # do_rootfs over a reused rootfs must not inherit a stale database.
     rm -rf ${IMAGE_ROOTFS}${sysconfdir}/s6-rc/compiled
-    # Same gate the build used to run, now over the complete set: a malformed
-    # fragment or an unresolvable bundle fails the image build here. Stated as
-    # an explicit failure: an image-time gate that does not stop the build
-    # would be the very defect class this replaced.
+    # Compile-time gate over the complete service set: a malformed
+    # fragment or an unresolvable bundle fails the image build here.
     s6-rc-compile -v 2 ${IMAGE_ROOTFS}${sysconfdir}/s6-rc/compiled \
         ${IMAGE_ROOTFS}${sysconfdir}/s6-rc/source \
     || bbfatal "s6-rc database did not compile over ${IMAGE_ROOTFS}${sysconfdir}/s6-rc/source: a bundle entry names a service no installed package ships"

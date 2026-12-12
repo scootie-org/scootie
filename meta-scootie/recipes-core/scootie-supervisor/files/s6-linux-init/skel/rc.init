@@ -4,9 +4,8 @@
 #
 # The database is compiled at image build time from the union of every installed
 # service fragment (scootie-s6-rc.inc), so boot does no database work at all: it
-# is a pure function of the source tree the layer ships. This replaces what an
-# init system's unit graph used to do — ordering lives in s6-rc, and readiness
-# lives on the bus (§7.3).
+# is a pure function of the source tree the layer ships. Service ordering lives
+# in s6-rc, and runtime readiness lives on the Scootie bus.
 set -e
 
 rl="$1"

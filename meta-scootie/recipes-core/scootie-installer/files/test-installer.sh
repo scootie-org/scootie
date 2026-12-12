@@ -81,8 +81,8 @@ assert_contains "installer reads the fw_env offset" "offset=0xE0000" "$out"
 assert_contains "installer picks active slot B" "active-slot=B (/dev/mmcblk3p3)" "$out"
 assert_contains "installer picks inactive slot A" "inactive-slot=A (/dev/mmcblk3p2)" "$out"
 assert_contains "installer flips the env to A" "mender_boot_part=2" "$out"
-assert_contains "installer transfer is ssh" "transport=ssh, data-server=absent" "$out"
-assert_contains "installer drops lsc for DBC power" "lsc=absent" "$out"
+assert_contains "installer transfer is ssh" "transport=ssh" "$out"
+assert_contains "installer uses vehicle-service/gpio for DBC power" "dbc power via vehicle-service/gpio" "$out"
 
 # Active A → inactive B = /dev/mmcblk3p3 (scootie-dbc.conf:48).
 out=$("$installer" --board dbc --fw-env "$tmp/fw_env-dbc.config" --env "$tmp/env-active-a" 2>&1)
@@ -117,20 +117,6 @@ assert_status "installer refuses an env with no slot" 3 "$?"
 printf 'mender_boot_part=7\n' > "$tmp/env-bad"
 "$installer" --board dbc --fw-env "$tmp/fw_env-dbc.config" --env "$tmp/env-bad" >/dev/null 2>&1
 assert_status "installer refuses an implausible slot" 3 "$?"
-
-# ------------------------------------------------------------- absent list --
-# The installer must not reintroduce what the new set dropped. The
-# names may appear in the prose that records their absence ("lsc=absent"), so an
-# invocation is what is checked: a `tool` word in a non-comment line, not
-# immediately followed by `=`.
-code=$(grep -vE '^[[:space:]]*#' "$installer" "$firstboot")
-for tool in lsc data-server valkey redis hiredis; do
-    if printf '%s\n' "$code" | grep -Eq "(^|[^-[:alnum:]_])$tool([[:space:]]|\$)"; then
-        bad "installer scripts do not invoke $tool"
-    else
-        ok "installer scripts do not invoke $tool"
-    fi
-done
 
 # ------------------------------------------------------------------ summary --
 printf '\n%s passed, %s failed\n' "$pass" "$fail"

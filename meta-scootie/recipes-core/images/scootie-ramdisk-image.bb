@@ -14,8 +14,7 @@ PACKAGE_INSTALL = "base-files base-passwd busybox scootie-ramdisk-init"
 # No locale data. Nothing in this image has a userspace that reads a locale
 # (busybox and a shell script), and OE's default IMAGE_LINGUAS ("c en-us en-gb"
 # for glibc, via default-distrovars.inc) would otherwise install
-# glibc-locale-en-gb and its locale-archive — 3 074 720 B, which was most of
-# what the OS squashfs did not account for in the old 70 835 712 B ramdisk.
+# glibc-locale-en-gb and its ~3 MiB locale-archive unnecessarily.
 IMAGE_LINGUAS = ""
 
 # Uncompressed `cpio`, not `cpio.gz`: the initramfs stub is only a few MB and

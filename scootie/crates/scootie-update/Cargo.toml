@@ -32,3 +32,6 @@ libc.workspace = true
 
 [dev-dependencies]
 scootie-harness = { path = "../scootie-harness", default-features = false }
+
+[lints]
+workspace = true

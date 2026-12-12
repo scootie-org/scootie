@@ -20,10 +20,8 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 
 fn unique_dir(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-degraded-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("scootie-degraded-{tag}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -106,7 +104,7 @@ fn a_board_without_a_settings_store_still_gets_a_bus_and_a_fault() {
         .state_get(StateKey::Settings)
         .expect("settings readable");
     assert!(
-        settings.get("scooter.auto-standby-seconds").is_some(),
+        settings.contains_key("scooter.auto-standby-seconds"),
         "factory defaults are not on the bus: {:?}",
         settings.keys().collect::<Vec<_>>()
     );
@@ -182,7 +180,10 @@ fn an_unreadable_settings_path_degrades_with_the_fault_at_boot() {
 
     let mut client = connect(&socket);
     let (ready, seeded) = client.status().expect("status");
-    assert!(ready && seeded > 0, "unseeded settings after an unreadable store");
+    assert!(
+        ready && seeded > 0,
+        "unseeded settings after an unreadable store"
+    );
     assert!(
         client
             .set_has("system:fault", "data-store-unwritable")
@@ -192,5 +193,5 @@ fn an_unreadable_settings_path_degrades_with_the_fault_at_boot() {
     let settings = client
         .state_get(StateKey::Settings)
         .expect("settings readable from memory");
-    assert!(settings.get("scooter.auto-standby-seconds").is_some());
+    assert!(settings.contains_key("scooter.auto-standby-seconds"));
 }

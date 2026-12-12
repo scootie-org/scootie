@@ -229,7 +229,11 @@ impl RecoveryLadder {
 
     /// The last rung that actually ran in the most recent attempt.
     pub fn rung_taken(&self) -> Option<Rung> {
-        Rung::ALL.iter().copied().rev().find(|r| self.ran[r.index()])
+        Rung::ALL
+            .iter()
+            .copied()
+            .rev()
+            .find(|r| self.ran[r.index()])
     }
 
     /// Every rung that actually ran in the most recent attempt. Callers arm a

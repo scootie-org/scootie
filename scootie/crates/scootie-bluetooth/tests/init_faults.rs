@@ -41,7 +41,11 @@ impl TestBus {
             let _ = broker::serve(serving, listener);
         });
         let client = Client::connect(&dir.join("bus.sock")).unwrap();
-        TestBus { dir, broker, client }
+        TestBus {
+            dir,
+            broker,
+            client,
+        }
     }
 
     /// The active members of the `ble` fault set (`ble:fault`).
@@ -273,10 +277,7 @@ fn cached_state_write_failure_is_not_fatal_and_raises_ble_serial_fault() {
             "the retry must not be a full re-init: {retried:?}"
         );
     }
-    assert!(
-        bus.ble_faults().is_empty(),
-        "a recovered link clears ble/1"
-    );
+    assert!(bus.ble_faults().is_empty(), "a recovered link clears ble/1");
 }
 
 /// On the canonical 7-frame path the init sequence succeeds, so only the

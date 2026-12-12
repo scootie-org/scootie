@@ -81,6 +81,11 @@ impl Range {
         self.end - self.start + 1
     }
 
+    /// Whether the range contains no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.start > self.end
+    }
+
     /// Whether `[start, start+len)` lies inside this range.
     pub fn contains(&self, start: u64, len: u64) -> bool {
         if len == 0 {
@@ -107,10 +112,7 @@ pub struct RangeSet {
 impl RangeSet {
     /// Sort, merge overlapping and adjacent ranges.
     pub fn new(ranges: impl IntoIterator<Item = Range>) -> RangeSet {
-        let mut sorted: Vec<Range> = ranges
-            .into_iter()
-            .filter(|r| r.start <= r.end)
-            .collect();
+        let mut sorted: Vec<Range> = ranges.into_iter().filter(|r| r.start <= r.end).collect();
         sorted.sort_by_key(|r| r.start);
         let mut merged: Vec<Range> = Vec::with_capacity(sorted.len());
         for r in sorted {
@@ -160,6 +162,9 @@ impl RangeSet {
 pub trait Source: Send + Sync {
     fn kind(&self) -> SourceKind;
     fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Read into `buf` at `offset`; a short read is fine, the caller loops.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
@@ -429,13 +434,11 @@ impl RangeServer {
         // Thread names are unique per server, so an operator (and the test
         // that counts workers) can attribute them to this listener.
         let name = format!("sr{}", addr.port());
-        let accept = thread::Builder::new()
-            .name(name.clone())
-            .spawn({
-                let shared = Arc::clone(&shared);
-                let stop = Arc::clone(&stop);
-                move || accept_loop(listeners, shared, stop, active, name)
-            })?;
+        let accept = thread::Builder::new().name(name.clone()).spawn({
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            move || accept_loop(listeners, shared, stop, active, name)
+        })?;
         Ok(RangeServer {
             addr,
             link_addr,
@@ -504,12 +507,8 @@ impl Slot {
             if current >= MAX_CONNECTIONS {
                 return None;
             }
-            match active.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
+            match active.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => return Some(Slot(Arc::clone(active))),
                 Err(actual) => current = actual,
             }

@@ -6,14 +6,18 @@ mod support;
 use sha2::{Digest, Sha256};
 use support::*;
 
-use scootie_bluetooth::consts::*;
 use scootie_bluetooth::bulk;
+use scootie_bluetooth::consts::*;
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn hello_owner(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn hello_owner(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &connected(247));
     link_event(svc, bus, link, &sec_changed(1, 3, 1));
     link_event(svc, bus, link, &tx_ready(PATH_OWNER, 247));
@@ -34,11 +38,17 @@ fn hello_owner(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::clie
                 "appver",
                 scootie_bluetooth::ble_cbor::Value::Text("1".into()),
             ),
-            ("features", scootie_bluetooth::ble_cbor::Value::Array(vec![])),
+            (
+                "features",
+                scootie_bluetooth::ble_cbor::Value::Array(vec![]),
+            ),
         ]),
     );
     assert_eq!(response.bool_field("o"), Some(true), "hello: {response:?}");
-    assert_eq!(response.get("p").and_then(|p| p.text_field("role")), Some("owner"));
+    assert_eq!(
+        response.get("p").and_then(|p| p.text_field("role")),
+        Some("owner")
+    );
 }
 
 #[test]
@@ -59,7 +69,12 @@ fn owner_hello_over_the_tunnel_grants_every_scope() {
 fn share_hello_carries_a_fresh_challenge() {
     let (mut bus, mut svc, mut link) = start_service("ota-hello-share");
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_SHARE, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_SHARE, 247),
+    );
     let response = rpc(
         &mut svc,
         &mut bus.client,
@@ -98,8 +113,14 @@ fn ota_start_streams_over_the_ota_channel_and_queues_the_install() {
                 "bundle_id",
                 scootie_bluetooth::ble_cbor::Value::Text("mdb-bundle".into()),
             ),
-            ("size", scootie_bluetooth::ble_cbor::Value::U64(data.len() as u64)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(sha(&data).to_vec())),
+            (
+                "size",
+                scootie_bluetooth::ble_cbor::Value::U64(data.len() as u64),
+            ),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(sha(&data).to_vec()),
+            ),
         ]),
     );
     assert_eq!(start.bool_field("o"), Some(true), "start: {start:?}");
@@ -133,7 +154,12 @@ fn ota_start_streams_over_the_ota_channel_and_queues_the_install() {
             scootie_bluetooth::ble_cbor::Value::U64(session as u64),
         )]),
     );
-    assert_eq!(complete.bool_field("o"), Some(true), "complete: {complete:?}\nall: {:#?}", ctrl_responses(&link));
+    assert_eq!(
+        complete.bool_field("o"),
+        Some(true),
+        "complete: {complete:?}\nall: {:#?}",
+        ctrl_responses(&link)
+    );
 
     // The receiver hands the staged file to update-service.
     let queued = bus
@@ -157,10 +183,19 @@ fn ota_start_refuses_bad_components_and_oversized_images() {
         M_OTA_START,
         9,
         scootie_bluetooth::ble_cbor::map([
-            ("component", scootie_bluetooth::ble_cbor::Value::Text("cpu".into())),
-            ("bundle_id", scootie_bluetooth::ble_cbor::Value::Text("x".into())),
+            (
+                "component",
+                scootie_bluetooth::ble_cbor::Value::Text("cpu".into()),
+            ),
+            (
+                "bundle_id",
+                scootie_bluetooth::ble_cbor::Value::Text("x".into()),
+            ),
             ("size", scootie_bluetooth::ble_cbor::Value::U64(1)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0; 32])),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(vec![0; 32]),
+            ),
         ]),
     );
     assert_eq!(bad.u64_field("e"), Some(E_INVALID as u64));
@@ -173,13 +208,29 @@ fn ota_start_refuses_bad_components_and_oversized_images() {
         M_OTA_START,
         10,
         scootie_bluetooth::ble_cbor::map([
-            ("component", scootie_bluetooth::ble_cbor::Value::Text("mdb".into())),
-            ("bundle_id", scootie_bluetooth::ble_cbor::Value::Text("x".into())),
-            ("size", scootie_bluetooth::ble_cbor::Value::U64(u32::MAX as u64 + 1)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0; 32])),
+            (
+                "component",
+                scootie_bluetooth::ble_cbor::Value::Text("mdb".into()),
+            ),
+            (
+                "bundle_id",
+                scootie_bluetooth::ble_cbor::Value::Text("x".into()),
+            ),
+            (
+                "size",
+                scootie_bluetooth::ble_cbor::Value::U64(u32::MAX as u64 + 1),
+            ),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(vec![0; 32]),
+            ),
         ]),
     );
-    assert_eq!(huge.u64_field("e"), Some(E_INVALID as u64), "a >4 GiB image");
+    assert_eq!(
+        huge.u64_field("e"),
+        Some(E_INVALID as u64),
+        "a >4 GiB image"
+    );
 }
 
 #[test]
@@ -195,10 +246,22 @@ fn dbc_start_is_accepted_and_status_is_a_view_method() {
         M_OTA_START,
         4,
         scootie_bluetooth::ble_cbor::map([
-            ("component", scootie_bluetooth::ble_cbor::Value::Text("dbc".into())),
-            ("bundle_id", scootie_bluetooth::ble_cbor::Value::Text("dbc-1".into())),
-            ("size", scootie_bluetooth::ble_cbor::Value::U64(data.len() as u64)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(sha(data).to_vec())),
+            (
+                "component",
+                scootie_bluetooth::ble_cbor::Value::Text("dbc".into()),
+            ),
+            (
+                "bundle_id",
+                scootie_bluetooth::ble_cbor::Value::Text("dbc-1".into()),
+            ),
+            (
+                "size",
+                scootie_bluetooth::ble_cbor::Value::U64(data.len() as u64),
+            ),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(sha(data).to_vec()),
+            ),
         ]),
     );
     assert_eq!(start.bool_field("o"), Some(true), "dbc start: {start:?}");
@@ -213,7 +276,10 @@ fn dbc_start_is_accepted_and_status_is_a_view_method() {
     );
     assert_eq!(status.bool_field("o"), Some(true));
     let phase = status.get("p").and_then(|p| p.text_field("phase"));
-    assert!(matches!(phase, Some("transfer") | Some("idle")), "{phase:?}");
+    assert!(
+        matches!(phase, Some("transfer") | Some("idle")),
+        "{phase:?}"
+    );
 }
 
 #[test]
@@ -221,7 +287,12 @@ fn ota_methods_require_the_manage_scope() {
     let (mut bus, mut svc, mut link) = start_service("ota-scope");
     // Share session: anonymous, VIEW only.
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_SHARE, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_SHARE, 247),
+    );
     rpc(
         &mut svc,
         &mut bus.client,
@@ -260,9 +331,15 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
         M_OTA_RANGE_OPEN,
         2,
         scootie_bluetooth::ble_cbor::map([
-            ("tag", scootie_bluetooth::ble_cbor::Value::Text("v2.0.0".into())),
+            (
+                "tag",
+                scootie_bluetooth::ble_cbor::Value::Text("v2.0.0".into()),
+            ),
             ("size", scootie_bluetooth::ble_cbor::Value::U64(1 << 20)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xAB; 32])),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xAB; 32]),
+            ),
         ]),
     );
     assert_eq!(open.bool_field("o"), Some(true), "range_open: {open:?}");
@@ -271,8 +348,14 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
         .and_then(|p| p.u32_field("session"))
         .expect("range session id");
     let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
-    assert_eq!(ota_hash.get("range-session:mdb"), Some(&Val::Text("open".into())));
-    assert_eq!(ota_hash.get("range-tag:mdb"), Some(&Val::Text("v2.0.0".into())));
+    assert_eq!(
+        ota_hash.get("range-session:mdb"),
+        Some(&Val::Text("open".into()))
+    );
+    assert_eq!(
+        ota_hash.get("range-tag:mdb"),
+        Some(&Val::Text("v2.0.0".into()))
+    );
 
     // 2. Upload `.swu` and complete it; range session MUST remain open on the bus.
     let swu = b"delta-swu-manifest-bytes";
@@ -284,16 +367,35 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
         M_OTA_START,
         3,
         scootie_bluetooth::ble_cbor::map([
-            ("component", scootie_bluetooth::ble_cbor::Value::Text("mdb".into())),
-            ("bundle_id", scootie_bluetooth::ble_cbor::Value::Text("scootie-mdb-v2.0.0.swu".into())),
-            ("size", scootie_bluetooth::ble_cbor::Value::U64(swu.len() as u64)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(sha(swu).to_vec())),
+            (
+                "component",
+                scootie_bluetooth::ble_cbor::Value::Text("mdb".into()),
+            ),
+            (
+                "bundle_id",
+                scootie_bluetooth::ble_cbor::Value::Text("scootie-mdb-v2.0.0.swu".into()),
+            ),
+            (
+                "size",
+                scootie_bluetooth::ble_cbor::Value::U64(swu.len() as u64),
+            ),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(sha(swu).to_vec()),
+            ),
         ]),
     );
     assert_eq!(start.bool_field("o"), Some(true), "start: {start:?}");
     let swu_sess = start.get("p").and_then(|p| p.u32_field("session")).unwrap();
     let swu_frame = bulk::encode_data_frame(swu_sess, 0, swu);
-    send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_OTA, &swu_frame);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_OTA,
+        &swu_frame,
+    );
     let complete = rpc(
         &mut svc,
         &mut bus.client,
@@ -306,7 +408,11 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
             scootie_bluetooth::ble_cbor::Value::U64(u64::from(swu_sess)),
         )]),
     );
-    assert_eq!(complete.bool_field("o"), Some(true), "complete: {complete:?}");
+    assert_eq!(
+        complete.bool_field("o"),
+        Some(true),
+        "complete: {complete:?}"
+    );
     let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
     assert_eq!(
         ota_hash.get("range-session:mdb"),
@@ -347,7 +453,14 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
     //    and the freed slot lets the 5th request dequeue on the next tick.
     let chunk = b"0123456789abcdef";
     let data_frame = bulk::encode_data_frame(range_sess, 4096, chunk);
-    send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_OTA, &data_frame);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_OTA,
+        &data_frame,
+    );
     let delivered = bus
         .client
         .queue_receive("scooter:ota:mdb:range", 500)
@@ -363,7 +476,13 @@ fn ota_range_queue_emits_ctrl_events_routes_chunks_and_reports_real_stats() {
     }
     assert_eq!(
         range_reqs(&link),
-        vec![(4096, 16), (8192, 16), (12288, 16), (16384, 16), (20480, 16)],
+        vec![
+            (4096, 16),
+            (8192, 16),
+            (12288, 16),
+            (16384, 16),
+            (20480, 16)
+        ],
         "5th queued request forwarded once slot freed"
     );
 
@@ -411,16 +530,28 @@ fn ota_range_dbc_component_polls_dbc_req_queue_and_routes_to_dbc_range_queue() {
         M_OTA_RANGE_OPEN,
         2,
         scootie_bluetooth::ble_cbor::map([
-            ("component", scootie_bluetooth::ble_cbor::Value::Text("dbc".into())),
-            ("tag", scootie_bluetooth::ble_cbor::Value::Text("v3.0.0".into())),
+            (
+                "component",
+                scootie_bluetooth::ble_cbor::Value::Text("dbc".into()),
+            ),
+            (
+                "tag",
+                scootie_bluetooth::ble_cbor::Value::Text("v3.0.0".into()),
+            ),
             ("size", scootie_bluetooth::ble_cbor::Value::U64(65_536)),
-            ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xCD; 32])),
+            (
+                "sha256",
+                scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xCD; 32]),
+            ),
         ]),
     );
     assert_eq!(open.bool_field("o"), Some(true), "dbc range_open: {open:?}");
     let range_sess = open.get("p").and_then(|p| p.u32_field("session")).unwrap();
     let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
-    assert_eq!(ota_hash.get("range-session:dbc"), Some(&Val::Text("open".into())));
+    assert_eq!(
+        ota_hash.get("range-session:dbc"),
+        Some(&Val::Text("open".into()))
+    );
 
     bus.client
         .queue_send("scooter:ota:dbc:req", b"range-req:1024:8")
@@ -438,7 +569,14 @@ fn ota_range_dbc_component_polls_dbc_req_queue_and_routes_to_dbc_range_queue() {
     assert_eq!(p.u64_field("len"), Some(8));
 
     let data_frame = bulk::encode_data_frame(range_sess, 1024, b"dbcchunk");
-    send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_OTA, &data_frame);
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_OTA,
+        &data_frame,
+    );
     let delivered = bus
         .client
         .queue_receive("scooter:ota:dbc:range", 500)
@@ -485,12 +623,22 @@ fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_ser
             M_OTA_RANGE_OPEN,
             2,
             scootie_bluetooth::ble_cbor::map([
-                ("tag", scootie_bluetooth::ble_cbor::Value::Text("v2.0.0".into())),
+                (
+                    "tag",
+                    scootie_bluetooth::ble_cbor::Value::Text("v2.0.0".into()),
+                ),
                 ("size", scootie_bluetooth::ble_cbor::Value::U64(1 << 20)),
-                ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xAB; 32])),
+                (
+                    "sha256",
+                    scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xAB; 32]),
+                ),
             ]),
         );
-        assert_eq!(open.bool_field("o"), Some(true), "{case}: range_open: {open:?}");
+        assert_eq!(
+            open.bool_field("o"),
+            Some(true),
+            "{case}: range_open: {open:?}"
+        );
 
         let swu = b"delta-swu-manifest-bytes";
         let start = rpc(
@@ -501,19 +649,39 @@ fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_ser
             M_OTA_START,
             3,
             scootie_bluetooth::ble_cbor::map([
-                ("component", scootie_bluetooth::ble_cbor::Value::Text("mdb".into())),
+                (
+                    "component",
+                    scootie_bluetooth::ble_cbor::Value::Text("mdb".into()),
+                ),
                 (
                     "bundle_id",
                     scootie_bluetooth::ble_cbor::Value::Text("scootie-mdb-v2.0.0.swu".into()),
                 ),
-                ("size", scootie_bluetooth::ble_cbor::Value::U64(swu.len() as u64)),
-                ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(sha(swu).to_vec())),
+                (
+                    "size",
+                    scootie_bluetooth::ble_cbor::Value::U64(swu.len() as u64),
+                ),
+                (
+                    "sha256",
+                    scootie_bluetooth::ble_cbor::Value::Bytes(sha(swu).to_vec()),
+                ),
             ]),
         );
-        assert_eq!(start.bool_field("o"), Some(true), "{case}: start: {start:?}");
+        assert_eq!(
+            start.bool_field("o"),
+            Some(true),
+            "{case}: start: {start:?}"
+        );
         let swu_sess = start.get("p").and_then(|p| p.u32_field("session")).unwrap();
         let swu_frame = bulk::encode_data_frame(swu_sess, 0, swu);
-        send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_OTA, &swu_frame);
+        send_message(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            CH_OTA,
+            &swu_frame,
+        );
 
         let complete = rpc(
             &mut svc,
@@ -527,7 +695,11 @@ fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_ser
                 scootie_bluetooth::ble_cbor::Value::U64(u64::from(swu_sess)),
             )]),
         );
-        assert_eq!(complete.bool_field("o"), Some(true), "{case}: complete: {complete:?}");
+        assert_eq!(
+            complete.bool_field("o"),
+            Some(true),
+            "{case}: complete: {complete:?}"
+        );
 
         // Tick scootie-bluetooth BEFORE scootie-update has woken up to change
         // `status:mdb` away from the pre-install value.

@@ -14,7 +14,7 @@ import {
 // --------------------------------------------------------------------- maintain
 
 export global Maintenance {
-    /// `vehicleStore.stateRaw` — the phase/state label under the spinner; empty hides it.
+    /// Raw vehicle state label shown under the spinner; empty hides it.
     in property <string> state-raw: "";
 }
 
@@ -295,7 +295,7 @@ export component VersionOverlay inherits Rectangle {
 // ------------------------------------------------------------------- auto-lock
 
 export global AutoLock {
-    /// `autoStandbyStore.remainingSeconds`.
+    /// Seconds remaining until automatic standby locks the scooter.
     in property <int> remaining: 0;
 }
 

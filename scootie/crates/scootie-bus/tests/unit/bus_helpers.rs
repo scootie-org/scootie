@@ -89,18 +89,37 @@ fn argv(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn socket_arg_finds_the_first_pair_anywhere() {
-    assert_eq!(socket_arg(&argv(&["--socket", "/tmp/bus.sock"])), Some("/tmp/bus.sock"));
     assert_eq!(
-        socket_arg(&argv(&["scootie-ecu", "--socket", "/tmp/bus.sock", "--can-device", "can0"])),
+        socket_arg(&argv(&["--socket", "/tmp/bus.sock"])),
         Some("/tmp/bus.sock")
     );
     assert_eq!(
-        socket_arg(&argv(&["--can-device", "can0", "--socket", "/tmp/later.sock"])),
+        socket_arg(&argv(&[
+            "scootie-ecu",
+            "--socket",
+            "/tmp/bus.sock",
+            "--can-device",
+            "can0"
+        ])),
+        Some("/tmp/bus.sock")
+    );
+    assert_eq!(
+        socket_arg(&argv(&[
+            "--can-device",
+            "can0",
+            "--socket",
+            "/tmp/later.sock"
+        ])),
         Some("/tmp/later.sock")
     );
     // Two occurrences: the first wins, as the hand-written loops always did.
     assert_eq!(
-        socket_arg(&argv(&["--socket", "/tmp/a.sock", "--socket", "/tmp/b.sock"])),
+        socket_arg(&argv(&[
+            "--socket",
+            "/tmp/a.sock",
+            "--socket",
+            "/tmp/b.sock"
+        ])),
         Some("/tmp/a.sock")
     );
 }
@@ -112,7 +131,12 @@ fn socket_arg_needs_a_value_and_an_exact_flag() {
     assert_eq!(socket_arg(&argv(&["--socket=", "/tmp/bus.sock"])), None);
     assert_eq!(socket_arg(&argv(&["--sockets", "/tmp/bus.sock"])), None);
     assert_eq!(
-        socket_arg(&argv(&["--bridge-listen", "127.0.0.1:1", "--settings-file", DEFAULT_SETTINGS_FILE])),
+        socket_arg(&argv(&[
+            "--bridge-listen",
+            "127.0.0.1:1",
+            "--settings-file",
+            DEFAULT_SETTINGS_FILE
+        ])),
         None
     );
 }

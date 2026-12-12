@@ -28,3 +28,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "scootie-broker"
 path = "src/bin/scootie-broker.rs"
+
+[lints]
+workspace = true

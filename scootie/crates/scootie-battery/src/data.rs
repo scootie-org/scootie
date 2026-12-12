@@ -1,6 +1,5 @@
-//! Battery data model and decoding, ported one-to-one from
-//! `battery-service/battery/{types,battery_status}.go`. Pure: no bus, no
-//! device, no time except what the caller passes in.
+//! Battery data model and status decoding. Pure: no bus, no device, no time
+//! except what the caller passes in.
 
 use crate::consts::BmsState;
 
@@ -55,12 +54,6 @@ pub struct BmsData {
     pub remaining_capacity: u64,
     pub full_capacity: u64,
     pub empty_or_0_data: i32,
-}
-
-impl Default for BmsState {
-    fn default() -> Self {
-        BmsState::Unknown
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -211,11 +204,9 @@ pub fn decode_status_blocks(
         d.fw_version = format!("{}.{}", status0[4], status0[5]);
         d.remaining_capacity = u16::from_le_bytes([status0[6], status0[7]]) as u64;
         d.full_capacity = u16::from_le_bytes([status0[8], status0[9]]) as u64;
-        d.charge = if d.full_capacity == 0 {
-            0
-        } else {
-            (d.remaining_capacity * 100 + d.full_capacity / 2) / d.full_capacity
-        };
+        d.charge = (d.remaining_capacity * 100 + d.full_capacity / 2)
+            .checked_div(d.full_capacity)
+            .unwrap_or(0);
         d.fault_code = u16::from_le_bytes([status0[10], status0[11]]);
         d.temperature[0] = status0[12] as i8 as i32;
         d.temperature[1] = status0[13] as i8 as i32;

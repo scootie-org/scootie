@@ -179,15 +179,23 @@ fn init_frame_two_carries_host_session_request_byte_exact() {
         0x19, 0xA0, 0x00, // 0xA000
         0xA2, // map(2)
         0x19, 0xA0, 0x02, 0x00, // 0xA002: 0
-        0x19, 0xA0, 0x03, 0x83, 0x01, 0x01, 0x1A, 0x01, 0x02, 0x03, 0x04, // 0xA003: [1,1,nonce]
+        0x19, 0xA0, 0x03, 0x83, 0x01, 0x01, 0x1A, 0x01, 0x02, 0x03,
+        0x04, // 0xA003: [1,1,nonce]
         0xD2, 0x62, // payload CRC-16/ARC
     ];
-    assert_eq!(link.raw_frame(T_BLE_VERSION), expected.as_slice(), "host-session frame bytes");
+    assert_eq!(
+        link.raw_frame(T_BLE_VERSION),
+        expected.as_slice(),
+        "host-session frame bytes"
+    );
     assert_eq!(link.raw_frame(T_BLE_VERSION)[2], T_BLE_VERSION as u8);
 
     let entries = cbor::decode(&frames[0]).expect("decode");
     assert_eq!(entries.len(), 2, "{entries:?}");
-    assert_eq!((entries[0].msg_type, entries[0].subtype), (T_BLE_VERSION, T_BLE_VERSION + 2));
+    assert_eq!(
+        (entries[0].msg_type, entries[0].subtype),
+        (T_BLE_VERSION, T_BLE_VERSION + 2)
+    );
     assert_eq!(entries[0].value, Value::U64(0));
     assert_eq!(
         (entries[1].msg_type, entries[1].subtype),
@@ -210,16 +218,31 @@ fn host_session_ack_with_matching_nonce_sets_external_temperature_capability() {
     assert_eq!(svc.host_capabilities(), 0);
 
     // A mismatched nonce and a wrong protocol version are ignored.
-    svc.handle_frame(0, &ack(4243, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64), &mut bus, &mut link)
-        .unwrap();
+    svc.handle_frame(
+        0,
+        &ack(4243, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64),
+        &mut bus,
+        &mut link,
+    )
+    .unwrap();
     assert_eq!(svc.host_capabilities(), 0, "wrong nonce");
-    svc.handle_frame(0, &ack(4242, 2, HOST_CAP_EXTERNAL_TEMPERATURE as i64), &mut bus, &mut link)
-        .unwrap();
+    svc.handle_frame(
+        0,
+        &ack(4242, 2, HOST_CAP_EXTERNAL_TEMPERATURE as i64),
+        &mut bus,
+        &mut link,
+    )
+    .unwrap();
     assert_eq!(svc.host_capabilities(), 0, "wrong version");
 
     // Only the negotiations that match grant the capability.
-    svc.handle_frame(0, &ack(4242, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64), &mut bus, &mut link)
-        .unwrap();
+    svc.handle_frame(
+        0,
+        &ack(4242, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64),
+        &mut bus,
+        &mut link,
+    )
+    .unwrap();
     assert_eq!(svc.host_capabilities(), HOST_CAP_EXTERNAL_TEMPERATURE);
 
     // The timeout is not fatal: all seven init frames still went out.
@@ -228,12 +251,18 @@ fn host_session_ack_with_matching_nonce_sets_external_temperature_capability() {
     let mut svc = Service::new(Config::default());
     svc.set_host_session_nonce(7);
     let mut link = RawLink::new();
-    svc.start(0, &mut bus, &mut link).expect("init continues without an ACK");
+    svc.start(0, &mut bus, &mut link)
+        .expect("init continues without an ACK");
     svc.advance_to(1000, &mut bus, &mut link);
     assert!(link.written.len() >= 7, "{:?}", link.written.len());
     // An ACK after the 300 ms window no longer counts.
-    svc.handle_frame(0, &ack(7, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64), &mut bus, &mut link)
-        .unwrap();
+    svc.handle_frame(
+        0,
+        &ack(7, 1, HOST_CAP_EXTERNAL_TEMPERATURE as i64),
+        &mut bus,
+        &mut link,
+    )
+    .unwrap();
     assert_eq!(svc.host_capabilities(), 0, "late ACK is ignored");
 }
 
@@ -244,11 +273,7 @@ fn external_temperature_tenths_reach_scooter_temperature() {
     let mut svc = Service::new(Config::default());
     let mut link = RawLink::new();
 
-    let payload = cbor::encode(
-        T_VEHICLE_STATE,
-        S_VEHICLE_TEMPERATURE,
-        &Value::I64(235),
-    );
+    let payload = cbor::encode(T_VEHICLE_STATE, S_VEHICLE_TEMPERATURE, &Value::I64(235));
     svc.handle_frame(0, &payload, &mut bus, &mut link).unwrap();
 
     let scooter = bus.state_get(StateKey::Scooter).unwrap();
@@ -273,16 +298,8 @@ fn malformed_host_session_ack_is_ignored_without_failing() {
     let shapes = [
         Value::Text("ack".into()),
         Value::Array(vec![Value::I64(1), Value::I64(1)]),
-        Value::Array(vec![
-            Value::Text("1".into()),
-            Value::I64(1),
-            Value::I64(11),
-        ]),
-        Value::Array(vec![
-            Value::I64(1),
-            Value::I64(1),
-            Value::Text("11".into()),
-        ]),
+        Value::Array(vec![Value::Text("1".into()), Value::I64(1), Value::I64(11)]),
+        Value::Array(vec![Value::I64(1), Value::I64(1), Value::Text("11".into())]),
     ];
     for value in shapes {
         let payload = cbor::encode(T_BLE_VERSION, S_BLE_VERSION_HOST_SESSION, &value);
@@ -381,7 +398,8 @@ fn late_host_session_ack_is_ignored_and_non_fatal() {
     let mut svc = Service::new(Config::default());
     svc.set_host_session_nonce(7);
     let mut link = RawLink::new();
-    svc.start(0, &mut bus, &mut link).expect("start runs to completion");
+    svc.start(0, &mut bus, &mut link)
+        .expect("start runs to completion");
 
     let deadline = 50 + HOST_SESSION_ACK_TIMEOUT_MS; // request written after frame 1
     svc.advance_to(deadline + 1, &mut bus, &mut link);
@@ -423,10 +441,7 @@ fn init_does_not_wait_for_the_ack() {
 #[test]
 fn nonce_fallback_maps_the_clock_into_the_positive_range() {
     // Entropy wins when it yields a nonzero 31-bit value.
-    assert_eq!(
-        host_session_nonce_from(Some([1, 2, 3, 4]), 9),
-        0x0403_0201
-    );
+    assert_eq!(host_session_nonce_from(Some([1, 2, 3, 4]), 9), 0x0403_0201);
     // All-zero entropy falls through to the clock fallback.
     assert_eq!(host_session_nonce_from(Some([0; 4]), 9), 10);
     assert_eq!(host_session_nonce_from(None, 0), 1);
@@ -483,4 +498,3 @@ fn unrelated_or_non_integer_vehicle_values_are_ignored() {
         .and_then(|h| h.get("temperature").cloned());
     assert_eq!(temperature, None);
 }
-

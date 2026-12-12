@@ -105,7 +105,11 @@ fn apply_clamps_wireguard_mtu_to_max_without_raising_smaller_values() {
     std::fs::write(wg_dir.join("auto.conf"), "[Interface]\nPrivateKey = a\n").unwrap();
     std::fs::write(wg_dir.join("high.conf"), "[Interface]\nMTU = 1420\n").unwrap();
     std::fs::write(wg_dir.join("low.conf"), "[Interface]\nMTU = 1280\n").unwrap();
-    std::fs::write(wg_dir.join("smallsys.conf"), "[Interface]\nPrivateKey = s\n").unwrap();
+    std::fs::write(
+        wg_dir.join("smallsys.conf"),
+        "[Interface]\nPrivateKey = s\n",
+    )
+    .unwrap();
 
     std::fs::create_dir_all(sysroot.join("sys/class/net/auto")).unwrap();
     std::fs::write(sysroot.join("sys/class/net/auto/mtu"), "1420\n").unwrap();

@@ -1,19 +1,15 @@
 //! KERS (regen) policy and the derived regen-availability model.
 //!
-//! Ported from `ecu-service/kers.go` and `regen.go`. The Go controller runs on
-//! goroutines, timers and an action-generation guard; here it is a pure
-//! virtual-clock state machine that returns the actions to apply, so the service
-//! drives every side effect in one place and nothing is stale by construction
-//! (named ceiling: the generation guard exists in Go to reject callbacks computed
-//! before a newer transition — impossible when the caller steps synchronously).
+//! Implemented as a pure virtual-clock state machine that returns the actions
+//! to apply, so the service drives every side effect synchronously in one place
+//! and no callback can ever arrive stale.
 
-/// `kersEngineOnDelay` — defer the KERS write after entering ready-to-drive so
-/// the ECU has time to initialize (`kers.go:11`).
+/// Defer the KERS write after entering ready-to-drive so the ECU has time to
+/// initialize.
 pub const KERS_ENGINE_ON_DELAY_MS: u64 = 1_500;
 
 /// A battery's reported temperature state.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TempState {
     #[default]
     Unknown,
@@ -21,7 +17,6 @@ pub enum TempState {
     Hot,
     Ideal,
 }
-
 
 pub fn parse_temp_state(s: &str) -> TempState {
     match s {
@@ -43,8 +38,7 @@ pub enum KersReason {
 
 impl KersReason {
     /// The value kept in `engine-ecu.kers-reason-off`: the public enum stays
-    /// stable, so the fail-safe `Unknown` reports as `none` on the wire
-    /// (`ipc_tx.go:305-323`).
+    /// stable, so the fail-safe `Unknown` reports as `none` on the wire.
     pub fn wire(self) -> &'static str {
         match self {
             KersReason::None | KersReason::Unknown => "none",
@@ -70,7 +64,7 @@ struct BatterySlot {
 }
 
 /// The two battery slots' activity and temperature, and the conservative
-/// superset of their states (`battery.go:135-195`).
+/// superset of their states.
 #[derive(Clone, Debug, Default)]
 pub struct BatteryTracker {
     slots: [BatterySlot; 2],
@@ -162,14 +156,17 @@ impl KersController {
         self.enabled
     }
 
-    /// Recompute the state and return the work to apply (`updateKersLocked`).
+    /// Recompute the state and return the work to apply.
     fn update_locked(&mut self) -> KersActions {
         let reason = reason_for_temp(self.temperature);
         self.reason = reason;
         if !self.vehicle_stopped {
             return KersActions::default();
         }
-        let mut actions = KersActions { reason: Some(reason), enable: None };
+        let mut actions = KersActions {
+            reason: Some(reason),
+            enable: None,
+        };
         if self.engine_ready {
             let enabled = !self.settings_disabled && reason == KersReason::None;
             self.enabled = enabled;
@@ -179,7 +176,7 @@ impl KersController {
     }
 
     /// Arms the deferred engine-on timer only on the false-to-true edge and
-    /// disables KERS immediately on the true-to-false edge (`kers.go:159-182`).
+    /// disables KERS immediately on the true-to-false edge.
     pub fn set_ready_to_drive(&mut self, ready: bool, now: u64) -> KersActions {
         if ready == self.ready_to_drive {
             return KersActions::default();
@@ -228,7 +225,7 @@ impl KersController {
         }
     }
 
-    /// Reconcile after the ECU reports its own KERS state (`kers.go:227-235`).
+    /// Reconcile after the ECU reports its own KERS state.
     pub fn update_ecu_kers(&mut self, ecu_enabled: bool) -> KersActions {
         if ecu_enabled && self.reason != KersReason::None {
             self.update_locked()
@@ -266,8 +263,8 @@ impl KersController {
 
 // --------------------------------------------------------------------- regen
 
-/// `regenCeilingCounts` etc. are the ECU's internal FOC current-command counts
-/// unless noted (`regen.go:240-263`).
+/// Internal FOC current-command counts and voltage-loop parameters for the
+/// regen envelope model.
 const REGEN_CEILING_COUNTS: i64 = 5_719;
 const REGEN_COUNT_TO_MA: i64 = 10;
 const REGEN_FLOOR_COUNTS: i64 = 100;
@@ -289,10 +286,10 @@ pub struct RegenState {
 }
 
 /// Derive the regen envelope from the accepted EBS caps, the live pack voltage,
-/// wheel speed and the KERS policy state and its reason (`regen.go:277-330`).
+/// wheel speed and the KERS policy state and its reason.
 ///
-/// `wheel_rpm` is the ECU-reported speed (`Status.RPM` in `app.go:397`),
-/// `v_max_mv`/`i_max_ma` the caps the ECU echoed (0 until the first EBS Status).
+/// `wheel_rpm` is the ECU-reported speed, and `v_max_mv`/`i_max_ma` are the
+/// caps the ECU echoed (0 until the first EBS Status).
 pub fn compute_regen(
     policy_allows: bool,
     arm_reason: KersReason,
@@ -302,21 +299,51 @@ pub fn compute_regen(
     i_max_ma: i64,
 ) -> RegenState {
     match arm_reason {
-        KersReason::Cold => return RegenState { available: false, reason: "cold", expected_ma: 0 },
-        KersReason::Hot => return RegenState { available: false, reason: "hot", expected_ma: 0 },
-        KersReason::Unknown => return RegenState { available: false, reason: "off", expected_ma: 0 },
+        KersReason::Cold => {
+            return RegenState {
+                available: false,
+                reason: "cold",
+                expected_ma: 0,
+            }
+        }
+        KersReason::Hot => {
+            return RegenState {
+                available: false,
+                reason: "hot",
+                expected_ma: 0,
+            }
+        }
+        KersReason::Unknown => {
+            return RegenState {
+                available: false,
+                reason: "off",
+                expected_ma: 0,
+            }
+        }
         KersReason::None => {}
     }
     if !policy_allows {
-        return RegenState { available: false, reason: "off", expected_ma: 0 };
+        return RegenState {
+            available: false,
+            reason: "off",
+            expected_ma: 0,
+        };
     }
     if wheel_rpm < REGEN_ENGAGE_MIN_WHEEL_RPM {
-        return RegenState { available: false, reason: "standstill", expected_ma: 0 };
+        return RegenState {
+            available: false,
+            reason: "standstill",
+            expected_ma: 0,
+        };
     }
     // No accepted caps yet — assume available rather than flag a limit we cannot
     // assess.
     if v_max_mv <= 0 || i_max_ma <= 0 {
-        return RegenState { available: true, reason: "none", expected_ma: 0 };
+        return RegenState {
+            available: true,
+            reason: "none",
+            expected_ma: 0,
+        };
     }
 
     let mut authority = i_max_ma / REGEN_COUNT_TO_MA - REGEN_FLOOR_COUNTS;
@@ -331,14 +358,22 @@ pub fn compute_regen(
     };
 
     if envelope == 0 {
-        return RegenState { available: false, reason: "full", expected_ma: 0 };
+        return RegenState {
+            available: false,
+            reason: "full",
+            expected_ma: 0,
+        };
     }
-    RegenState { available: true, reason: "none", expected_ma: envelope * REGEN_COUNT_TO_MA }
+    RegenState {
+        available: true,
+        reason: "none",
+        expected_ma: envelope * REGEN_COUNT_TO_MA,
+    }
 }
 
 /// Let measured charging current override the predictive model: the ECU has
 /// internal state that is not exposed on CAN, so negative current in Status1 is
-/// the ground truth that regen is happening (`regen.go:337-343`).
+/// the ground truth that regen is happening.
 pub fn apply_observed_regen(mut predicted: RegenState, motor_current_ma: i64) -> RegenState {
     if motor_current_ma <= -REGEN_OBSERVED_CURRENT_THRESHOLD_MA {
         predicted.available = true;

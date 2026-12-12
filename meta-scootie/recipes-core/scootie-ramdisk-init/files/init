@@ -131,11 +131,11 @@ mount -t tmpfs -o mode=1777 tmpfs /newroot/tmp
 mount -t tmpfs -o mode=0755 tmpfs /newroot/var/volatile
 mark "/init: the volatile directories are up"
 
-# The small early persistence store, mounted BEFORE the first service starts
-# (§7.5): settings, keycard pairing and update state are needed that early, so
+# The small early persistence store, mounted BEFORE the first service starts:
+# settings, keycard pairing and update state are needed that early, so
 # they must not wait on anything.
 #
-# It must be **mounted**, though — §7.5 calls that a correctness requirement,
+# It must be **mounted**, though — this is a correctness requirement,
 # not an optimisation: the broker's settings capability, the keycard gate and
 # update-service must not start before this store exists. An initramfs `/init`
 # can run before the MMC bus has finished probing, so the first attempt is

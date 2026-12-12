@@ -217,9 +217,9 @@ fn compensate_x(t: &TrimData, mag: i16, rhall: u16) -> i16 {
         return BMM150_OVERFLOW_OUTPUT;
     }
     let val = (((u32::from(t.dig_xyz1)) << 14) / u32::from(rhall)) as i64 - 0x4000;
-    let mut inner = ((i64::from(t.dig_xy2) * ((val * val) >> 7) + val * (i64::from(t.dig_xy1) << 7))
-        >> 9)
-        + 0x100000;
+    let mut inner =
+        ((i64::from(t.dig_xy2) * ((val * val) >> 7) + val * (i64::from(t.dig_xy1) << 7)) >> 9)
+            + 0x100000;
     inner = (inner * (i64::from(t.dig_x2) + 0xa0)) >> 12;
     (((i64::from(mag) * inner) >> 13) + (i64::from(t.dig_x1) << 3)) as i16
 }
@@ -230,9 +230,9 @@ fn compensate_y(t: &TrimData, mag: i16, rhall: u16) -> i16 {
         return BMM150_OVERFLOW_OUTPUT;
     }
     let val = (((u32::from(t.dig_xyz1)) << 14) / u32::from(rhall)) as i64 - 0x4000;
-    let mut inner = ((i64::from(t.dig_xy2) * ((val * val) >> 7) + val * (i64::from(t.dig_xy1) << 7))
-        >> 9)
-        + 0x100000;
+    let mut inner =
+        ((i64::from(t.dig_xy2) * ((val * val) >> 7) + val * (i64::from(t.dig_xy1) << 7)) >> 9)
+            + 0x100000;
     inner = (inner * (i64::from(t.dig_y2) + 0xa0)) >> 12;
     (((i64::from(mag) * inner) >> 13) + (i64::from(t.dig_y1) << 3)) as i16
 }
@@ -339,9 +339,8 @@ impl Evdev {
         let mut found = false;
         loop {
             // SAFETY: `buf` is writable for its whole length.
-            let n = unsafe {
-                libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-            };
+            let n =
+                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n <= 0 {
                 break;
             }
@@ -417,20 +416,20 @@ impl Bmx055 {
     }
 
     fn open(path: &str, addr: u8) -> Result<I2cDevice, ImuError> {
-        I2cDevice::open(path, addr).map_err(|()| ImuError::Hal)
+        I2cDevice::open(path, addr).map_err(|_| ImuError::Hal)
     }
 
     fn write(dev: &I2cDevice, reg: u8, value: u8) -> Result<(), ImuError> {
-        dev.write_byte_data(reg, value).map_err(|()| ImuError::Hal)
+        dev.write_byte_data(reg, value).map_err(|_| ImuError::Hal)
     }
 
     fn read(dev: &I2cDevice, reg: u8) -> Result<u8, ImuError> {
-        dev.read_byte_data(reg).map_err(|()| ImuError::Hal)
+        dev.read_byte_data(reg).map_err(|_| ImuError::Hal)
     }
 
     fn block(dev: &I2cDevice, reg: u8, count: usize) -> Result<Vec<u8>, ImuError> {
         dev.read_i2c_block_data(reg, count)
-            .map_err(|()| ImuError::Hal)
+            .map_err(|_| ImuError::Hal)
     }
 
     /// `NewAccelerometer`: chip id 0xFA/0xFB, then power on.
@@ -617,8 +616,8 @@ impl Imu for Bmx055 {
                 sum[i] += f64::from(raw[i]);
             }
         }
-        for i in 0..3 {
-            self.gyro_bias_counts[i] = sum[i] / f64::from(samples);
+        for (bias, total) in self.gyro_bias_counts.iter_mut().zip(sum) {
+            *bias = total / f64::from(samples);
         }
         Ok(())
     }
@@ -681,14 +680,14 @@ impl Imu for Bmx055 {
     }
 
     fn enable_slow_no_motion(&mut self, on: bool) -> Result<(), ImuError> {
-        Self::write(
-            self.accel()?,
-            ACCEL_INT_EN_2,
-            slow_no_motion_int_en(on),
-        )
+        Self::write(self.accel()?, ACCEL_INT_EN_2, slow_no_motion_int_en(on))
     }
 
-    fn configure_interrupt_pins(&mut self, pin: InterruptPin, latched: bool) -> Result<(), ImuError> {
+    fn configure_interrupt_pins(
+        &mut self,
+        pin: InterruptPin,
+        latched: bool,
+    ) -> Result<(), ImuError> {
         let accel = self.accel()?;
         let mut out_ctrl = Self::read(accel, ACCEL_INT_OUT_CTRL)?;
         if matches!(pin, InterruptPin::Int1 | InterruptPin::Both) {
@@ -740,11 +739,7 @@ impl Imu for Bmx055 {
 
     fn clear_latched_interrupt(&mut self) -> Result<(), ImuError> {
         // Reset comes with the latch mode so future edges stay latched.
-        Self::write(
-            self.accel()?,
-            ACCEL_INT_RST_LATCH,
-            0x80 | ACCEL_INT_LATCHED,
-        )
+        Self::write(self.accel()?, ACCEL_INT_RST_LATCH, 0x80 | ACCEL_INT_LATCHED)
     }
 
     fn read_int_status_0(&mut self) -> Result<u8, ImuError> {

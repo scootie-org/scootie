@@ -21,9 +21,9 @@ impl std::error::Error for DisplayError {}
 
 /// What the UI does to the panel.
 pub trait Display {
-    /// BOT-05: the first dashboard frame is on screen (the cluster; no UI splash).
+    /// The first dashboard frame is on screen (the cluster; no UI splash).
     fn first_frame(&mut self) -> Result<(), DisplayError>;
-    /// BOT-04: `forceBlackout` — the display is turned off.
+    /// Force blackout — the display is turned off during shutdown.
     fn blackout(&mut self) -> Result<(), DisplayError>;
     /// `dashboard.backlight-enabled` — the panel backlight (hop-on lock screen).
     fn backlight(&mut self, on: bool) -> Result<(), DisplayError>;

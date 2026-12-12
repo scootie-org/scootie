@@ -2,7 +2,7 @@
 """Derive the per-frame driving trace from the motion reference video.
 
 The mp4 is the motion oracle, but it is not a state-consistent recording: its
-arc is keyframed, not a function of the digits. The port therefore replays the
+arc is keyframed, not a function of the digits. The harness therefore replays the
 video's *measured* state instead of inventing physics.
 
 Output columns (CSV, one row per decoded frame, 25 fps). The first ten are the

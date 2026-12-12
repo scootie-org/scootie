@@ -126,7 +126,7 @@ impl Dev {
 
     fn wrote(&self, dev: usize, cmd: &str) -> bool {
         let line = format!("nfc:{dev}:{cmd}");
-        self.log.iter().any(|l| *l == line)
+        self.log.contains(&line)
     }
 }
 

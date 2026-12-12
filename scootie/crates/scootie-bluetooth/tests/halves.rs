@@ -9,7 +9,11 @@ use scootie_bluetooth::ble_cbor::{self, Value};
 use scootie_bluetooth::consts::*;
 use scootie_bluetooth::mux::Fragment;
 
-fn hello(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn hello(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &sec_changed(1, 3, 1));
     let response = rpc(
         svc,
@@ -31,20 +35,38 @@ fn ctrl_lengths_since(link: &WireLink, since: usize) -> Vec<usize> {
         .filter_map(|(_, payload)| {
             let (_, fragment) = payload.split_first()?;
             let fragment = Fragment::decode(fragment).ok()?;
-            (fragment.channel == CH_CTRL).then(|| fragment.payload.len())
+            (fragment.channel == CH_CTRL).then_some(fragment.payload.len())
         })
         .collect()
 }
 
-fn capabilities(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink, req: u32) -> Value {
-    rpc(svc, bus, link, PATH_OWNER, M_SESSION_CAPABILITIES, req, ble_cbor::map([]))
+fn capabilities(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+    req: u32,
+) -> Value {
+    rpc(
+        svc,
+        bus,
+        link,
+        PATH_OWNER,
+        M_SESSION_CAPABILITIES,
+        req,
+        ble_cbor::map([]),
+    )
 }
 
 #[test]
 fn connected_247_emits_238_byte_fragments_and_23_emits_14() {
     let (mut bus, mut svc, mut link) = start_service("halves");
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_OWNER, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_OWNER, 247),
+    );
     hello(&mut svc, &mut bus.client, &mut link);
     assert_eq!(svc.session().max_fragment(), 244);
 
@@ -54,7 +76,10 @@ fn connected_247_emits_238_byte_fragments_and_23_emits_14() {
     let caps = capabilities(&mut svc, &mut bus.client, &mut link, 2);
     assert_eq!(caps.bool_field("o"), Some(true));
     let lengths = ctrl_lengths_since(&link, before);
-    assert!(lengths.len() > 1, "the response must be fragmented: {lengths:?}");
+    assert!(
+        lengths.len() > 1,
+        "the response must be fragmented: {lengths:?}"
+    );
     assert!(
         lengths[..lengths.len() - 1].iter().all(|n| *n == 238),
         "MTU 247 fragments carry 238 payload bytes: {lengths:?}"
@@ -97,7 +122,12 @@ fn tx_ready_before_the_caps_gate_writes_nothing() {
     let mut link = WireLink::default();
     svc.start(0, &mut bus.client, &mut link).unwrap();
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_OWNER, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_OWNER, 247),
+    );
     let fragment = Fragment {
         channel: CH_CTRL,
         flags: FRAG_FIRST | FRAG_LAST,
@@ -109,8 +139,5 @@ fn tx_ready_before_the_caps_gate_writes_nothing() {
     payload.extend_from_slice(&fragment.encode());
     svc.handle_frame(T_BLE_TUNNEL_IN, &payload, &mut bus.client, &mut link)
         .unwrap();
-    assert!(
-        link.tunnel_out().is_empty(),
-        "0xB7 before LINK_CAP_TUNNEL"
-    );
+    assert!(link.tunnel_out().is_empty(), "0xB7 before LINK_CAP_TUNNEL");
 }

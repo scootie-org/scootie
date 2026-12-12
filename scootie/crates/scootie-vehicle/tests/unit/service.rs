@@ -5,10 +5,12 @@
 
 use std::time::Duration;
 
+use scootie_bus::client::Client;
 use scootie_harness::broker_proc::{broker_binary, BrokerProc};
 use scootie_harness::{default_base_dir, unique_run_dir, Clock, Devices};
 
 use super::*;
+use crate::bus::LiveBus;
 use crate::device::{HwError, VehicleHardware};
 
 /// The only thing that may refuse a rider's pulse is a pm already committed to
@@ -33,7 +35,10 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
         "the refusal must be observable"
     );
     assert!(
-        r.svc.journal().iter().any(|l| l.starts_with("seatbox pulse refused: power-manager=suspending")),
+        r.svc
+            .journal()
+            .iter()
+            .any(|l| l.starts_with("seatbox pulse refused: power-manager=suspending")),
         "the refusal must be logged: {:?}",
         r.svc.journal()
     );
@@ -47,7 +52,11 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
         .unwrap();
     r.svc.open_seatbox(&mut r.bus, &mut Hw::new(&r.dev));
     assert!(r.svc.coil_maybe_high[0]);
-    assert_eq!(r.veh("seatbox:refused").as_deref(), Some(""), "the reason clears on a permitted press");
+    assert_eq!(
+        r.veh("seatbox:refused").as_deref(),
+        Some(""),
+        "the reason clears on a permitted press"
+    );
     assert!(r.members().iter().any(|m| m == "vehicle-actuator"));
     let deadline = r.svc.seatbox_pulse_off_at.unwrap();
     r.svc.advance_to(
@@ -73,11 +82,18 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
 #[test]
 fn pulse_runs_when_the_hold_cannot_be_acquired() {
     let mut r = Rig::new();
-    r.bus.set_work_deadline(Some(std::time::Instant::now()));
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("drop.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let close = std::thread::spawn(move || {
+        drop(listener.accept().unwrap().0);
+    });
+    r.bus = Client::connect(&socket).unwrap();
+    close.join().unwrap();
     r.svc.open_seatbox(&mut r.bus, &mut Hw::new(&r.dev));
     assert!(
         r.svc.seatbox_pulse_off_at.is_some(),
-        "an unbudgeted bus must not disable the seatbox"
+        "an unavailable bus must not disable the seatbox"
     );
     assert!(r.svc.coil_maybe_high[0]);
 }
@@ -124,7 +140,7 @@ impl VehicleHardware for Hw<'_> {
 }
 
 #[test]
-fn trip_budget_yield_does_not_run_from_the_physical_timer_pass() {
+fn physical_timer_pass_releases_coils_without_running_trip_work() {
     let mut r = Rig::new();
     r.svc.use_realtime_clock();
     r.svc.usb0_failsafe_at = None;
@@ -135,110 +151,87 @@ fn trip_budget_yield_does_not_run_from_the_physical_timer_pass() {
         .write_output(&mut Hw::new(&r.dev), OUT_HANDLEBAR_LOCK_OPEN, true);
     r.svc.seatbox_pulse_off_at = Some(r.svc.now.saturating_sub(1));
     r.svc.handlebar_coast_at = Some(r.svc.now.saturating_sub(1));
-    r.bus.set_work_deadline(Some(std::time::Instant::now()));
-    assert!(r.svc.trip_work_step(&mut r.bus));
-    assert!(
-        !r.svc.trip_work_failed,
-        "budget yield is not a broker failure"
-    );
-    let retry_at = r.svc.trip_work_at;
-    for _ in 0..100 {
+    for _ in 0..10 {
         r.svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
     }
     assert!(r.svc.seatbox_pulse_off_at.is_none());
     assert!(r.svc.handlebar_coast_at.is_none());
     assert!(!r.svc.coil_maybe_high.iter().any(|high| *high));
-    assert_eq!(
-        r.svc.trip_work_at, retry_at,
+    assert!(
+        !r.svc.trip.started(),
         "timer checks never attempt optional trip RPC"
     );
-    r.bus.set_work_deadline(None);
-    assert!(
-        !r.svc.trip_work_step(&mut r.bus),
-        "resume immediately on next work slice"
-    );
+    r.svc.pump(&mut r.bus, &mut Hw::new(&r.dev));
+    assert!(r.svc.trip.started(), "pump starts trip in realtime mode");
     assert!(!r.svc.trip_work_failed);
 }
 
 #[test]
-fn trip_startup_progresses_through_delayed_broker_replies_between_hardware_passes() {
-    use std::io::{Read, Write};
-    use std::net::Shutdown;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::time::Instant;
-
+fn live_bus_state_mirror_serves_watched_state_and_sets_in_memory() {
     let mut r = Rig::new();
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("slow.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let upstream_path = r._broker.socket().to_path_buf();
-    let proxy = std::thread::spawn(move || {
-        let (mut downstream, _) = listener.accept().unwrap();
-        let mut upstream = UnixStream::connect(upstream_path).unwrap();
-        let mut incoming = downstream.try_clone().unwrap();
-        let mut outgoing = upstream.try_clone().unwrap();
-        let upload = std::thread::spawn(move || {
-            let _ = std::io::copy(&mut incoming, &mut outgoing);
-            let _ = outgoing.shutdown(Shutdown::Write);
-        });
-        let mut bytes = [0; 8192];
-        while let Ok(n) = upstream.read(&mut bytes) {
-            if n == 0 {
-                break;
-            }
-            // Every response exceeds the hardware-loop work budget.
-            std::thread::sleep(Duration::from_millis(25));
-            if downstream.write_all(&bytes[..n]).is_err() {
-                break;
-            }
+    let mut live_bus = LiveBus::connect(r._broker.socket()).expect("connect LiveBus");
+    assert!(
+        live_bus.is_mirror_connected(),
+        "LiveBus must seed its StateMirror on connect"
+    );
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.use_realtime_clock();
+    svc.start(&mut live_bus, &mut Hw::new(&r.dev))
+        .expect("start with LiveBus");
+
+    // Push updates on watched keys & set via peer and verify StateMirror delivers them.
+    let gen_before = live_bus.generation();
+    r.peer
+        .state_push(StateKey::Dashboard, &[("ready".into(), Val::Bool(true))])
+        .unwrap();
+    r.peer
+        .set_add(SET_POWER_INHIBITS, "install:dbc:block")
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut cur_gen = gen_before;
+    while std::time::Instant::now() < deadline {
+        cur_gen = live_bus.wait_change(cur_gen, Duration::from_millis(50));
+        let has_dash = live_bus
+            .state_get(StateKey::Dashboard)
+            .ok()
+            .and_then(|h| field_text(&h, "ready"))
+            .as_deref()
+            == Some("true");
+        let has_inhibit = live_bus
+            .set_all(SET_POWER_INHIBITS)
+            .ok()
+            .is_some_and(|m| m.iter().any(|x| x == "install:dbc:block"));
+        if has_dash && has_inhibit {
+            break;
         }
-        let _ = downstream.shutdown(Shutdown::Both);
-        let _ = upload.join();
-    });
-    r.bus = Client::connect(&socket).unwrap();
-    r.svc.use_realtime_clock();
-    r.svc.usb0_failsafe_at = None;
-    r.svc.usb0_resolve_at = None;
-    r.svc.hardware_ready = Some(true);
-    r.svc.work_cursor = 8;
-    r.svc
-        .write_output(&mut Hw::new(&r.dev), OUT_SEATBOX_LOCK, true);
-    r.svc
-        .write_output(&mut Hw::new(&r.dev), OUT_HANDLEBAR_LOCK_OPEN, true);
-    let release_at = r.svc.now + 30;
-    r.svc.seatbox_pulse_off_at = Some(release_at);
-    r.svc.handlebar_coast_at = Some(release_at);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut yielded_trip = false;
-    while Instant::now() < deadline && !r.svc.trip.started() {
-        r.bus
-            .set_work_deadline(Some(Instant::now() + Duration::from_millis(10)));
-        r.svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
-        let cursor = r.svc.work_cursor;
-        r.svc.work_step(&mut r.bus, &mut Hw::new(&r.dev));
-        yielded_trip |= cursor == 8 && r.svc.work_cursor == 8;
-        r.svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
-        if r.svc.now >= release_at {
-            assert!(
-                !r.svc.coil_maybe_high.iter().any(|high| *high),
-                "trip startup must not postpone coil release"
-            );
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
-    let started = r.svc.trip.started();
-    let failed = r.svc.trip_work_failed;
-    r.bus = Client::connect(r._broker.socket()).unwrap();
-    proxy.join().unwrap();
+
+    // Wake fd should have been signalled by StateMirror notifications.
+    if let Some(fd) = live_bus.wake_fd() {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert!(ready > 0, "wake pipe must signal on mirror update");
+        live_bus.drain_wake();
+    }
+
+    svc.pump(&mut live_bus, &mut Hw::new(&r.dev));
     assert!(
-        yielded_trip,
-        "must exercise retained logical trip work across passes"
+        svc.dashboard_ready(),
+        "Service::pump must react to mirrored Dashboard.ready"
     );
     assert!(
-        started,
-        "normal Settings watcher must not steal deferred trip replies forever"
+        svc.trip.started(),
+        "Service::pump must start trip using mirrored state"
     );
-    assert!(!failed, "scheduling yields are not outages");
+    let members = live_bus.set_all(SET_POWER_INHIBITS).unwrap();
+    assert!(
+        members.iter().any(|m| m == "install:dbc:block"),
+        "LiveBus::set_all must reflect mirrored power:inhibits: {members:?}"
+    );
 }
 
 #[test]
@@ -252,19 +245,19 @@ fn actual_trip_transport_failure_backs_off_even_after_broker_recovers() {
     });
     r.bus = Client::connect(&socket).unwrap();
     close.join().unwrap();
-    assert!(!r.svc.trip_work_step(&mut r.bus));
+    r.svc.pump_trip(&mut r.bus, None);
     assert!(r.svc.trip_work_failed);
     let retry_at = r.svc.trip_work_at;
     assert_eq!(retry_at, r.svc.now + 1_000);
     r.bus = Client::connect(r._broker.socket()).unwrap();
     r.svc.now = retry_at - 1;
-    assert!(!r.svc.trip_work_step(&mut r.bus));
+    r.svc.pump_trip(&mut r.bus, None);
     assert!(
         r.svc.trip_work_failed,
         "healthy broker still obeys retry backoff"
     );
     r.svc.now = retry_at;
-    assert!(!r.svc.trip_work_step(&mut r.bus));
+    r.svc.pump_trip(&mut r.bus, None);
     assert!(!r.svc.trip_work_failed);
 }
 
@@ -739,7 +732,10 @@ impl Rig {
     /// Publish `ble.status` and let the watcher see it.
     fn set_ble(&mut self, status: &str) {
         self.peer
-            .state_push(StateKey::Ble, &[("status".into(), Val::Text(status.into()))])
+            .state_push(
+                StateKey::Ble,
+                &[("status".into(), Val::Text(status.into()))],
+            )
             .expect("ble write");
         let mut hw = Hw {
             dev: &self.dev,
@@ -769,8 +765,7 @@ impl Rig {
     }
 }
 
-/// `redis_handlers.go:856` — the watchdog cut is scheduled five seconds out,
-/// not synchronous.
+/// The DBC update watchdog cut is scheduled five seconds out, not synchronous.
 #[test]
 fn watchdog_expiry_schedules_the_cut_five_seconds_out() {
     let mut r = Rig::new();
@@ -825,8 +820,8 @@ fn watchdog_expiry_schedules_the_cut_five_seconds_out() {
     );
 }
 
-/// `redis_handlers.go:318-338` — `dashboard:off` is refused mid-update
-/// unless the `force` third part is present.
+/// `dashboard:off` is refused mid-update unless the `force` third part is
+/// present.
 #[test]
 fn dashboard_off_is_refused_mid_update_and_force_overrides_it() {
     let mut r = Rig::new();
@@ -848,8 +843,8 @@ fn dashboard_off_is_refused_mid_update_and_force_overrides_it() {
     );
 }
 
-/// `install:dbc` is the installer's block, but the vehicle removes it at a
-/// clean boot (`system.go:442`) and on `complete-dbc` (`redis_handlers.go:231`).
+/// `install:dbc` is the installer's block, and the vehicle removes it at a
+/// clean boot and on `complete-dbc`.
 #[test]
 fn clean_boot_and_complete_dbc_remove_install_dbc() {
     let mut r = Rig::with_peer(|peer| {
@@ -916,9 +911,8 @@ fn dashboard_off_waits_for_the_dbc_to_halt_unless_forced() {
     );
 }
 
-/// `fsm_actions.go:754` — the shutdown's clean `dbc:command poweroff` is
-/// published only `if !updating && !mapHolding`: a shutdown while the DBC is
-/// mid-install must not tell it to halt.
+/// During shutdown, the clean `dbc:command poweroff` is suppressed while a DBC
+/// update is in progress so the DBC is not told to halt mid-install.
 ///
 /// The rig starts in `stand-by`, whose only exit to `shutting-down` is
 /// `DbcUpdateComplete` — and that clears the flag first, which is the clean
@@ -948,9 +942,8 @@ fn shutdown_suppresses_the_dbc_poweroff_during_an_update() {
 
 // ------------------------------------------------------------ hibernation
 
-/// `TestCanAbortShutdown_GuardsTheAbortTransition` — the shutdown abort is a
-/// guard on the transition, not a caller-side check: once the DBC has been
-/// told to halt, `unlock` cannot turn the vehicle around.
+/// The shutdown abort is a guard on the transition, not a caller-side check:
+/// once the DBC has been told to halt, `unlock` cannot turn the vehicle around.
 #[test]
 fn can_abort_shutdown_guards_the_abort_transition() {
     let mut r = Rig::new();
@@ -1017,8 +1010,8 @@ fn brake_hibernation_setting_gates_entry_not_cancel() {
     );
 }
 
-/// `TestBrakeHibernation_DisabledBlocksEntry` — with the setting disabled
-/// from the start, both levers held in parked stay parked.
+/// With `scooter.brake-hibernation` disabled from the start, holding both
+/// levers in parked stays parked.
 #[test]
 fn brake_hibernation_disabled_blocks_entry() {
     let mut r = Rig::new();
@@ -1029,10 +1022,9 @@ fn brake_hibernation_disabled_blocks_entry() {
     assert!(!r.journal_has("fsm:hibernation-initial-hold"));
 }
 
-/// `TestPhysicalHibernateSubmitsAfterStandbyOnce` — a brake-hold
-/// confirmation runs the full 15 s / 15 s force / 3 s sequence, reaches the
-/// shutdown, and submits exactly one `hibernate-manual` **after** stand-by is
-/// published.
+/// A brake-hold confirmation runs the full 15 s / 15 s force / 3 s sequence,
+/// reaches shutdown, and submits exactly one `hibernate-manual` **after**
+/// stand-by is published.
 #[test]
 fn physical_hibernate_submits_one_request_after_standby() {
     let mut r = Rig::new();
@@ -1078,10 +1070,9 @@ fn physical_hibernate_submits_one_request_after_standby() {
     );
 }
 
-/// `TestHibernatePreparationStateMatrix` — a `prepare-hibernate:<id>` for a
-/// live request from `parked` prepares the vehicle (shutting-down, engine
-/// power cut, DBC asked to halt) and, being PM-originated, submits **no**
-/// `hibernate-manual` at standby.
+/// A `prepare-hibernate:<id>` for a live request from `parked` prepares the
+/// vehicle (shutting-down, engine power cut, DBC asked to halt) and, being
+/// PM-originated, submits **no** `hibernate-manual` at standby.
 #[test]
 fn pm_preparation_from_parked_shuts_down_without_a_manual_request() {
     let mut r = Rig::new();
@@ -1102,14 +1093,12 @@ fn pm_preparation_from_parked_shuts_down_without_a_manual_request() {
     assert_eq!(r.state(), "stand-by");
     assert!(
         !r.journal_has("queue:scooter:power=hibernate-manual"),
-        "vehicle preparation must not overwrite pm-service's own intent"
+        "vehicle preparation must not overwrite scootie-pm's own intent"
     );
 }
 
-/// `TestHibernatePreparationStateMatrix` (non-parked) and
-/// `TestCancelledOrSupersededPreparationDoesNotLock` — a preparation whose
-/// state is not parked, or whose id no longer matches, changes nothing and
-/// reports the failure back to pm-service.
+/// A preparation whose state is not parked, or whose id no longer matches,
+/// changes nothing and reports the failure back to `scootie-pm`.
 #[test]
 fn stale_or_wrong_state_preparation_is_reported_failed() {
     // Not parked: stand-by, with a matching id.
@@ -1123,7 +1112,7 @@ fn stale_or_wrong_state_preparation_is_reported_failed() {
     );
     assert!(r.journal_has("hibernate-preparation-failed:req-1"));
 
-    // Parked, but the id was superseded.
+    // Parked, but the id was replaced by a newer request.
     let mut r = Rig::new();
     r.send(Q_STATE, "unlock");
     r.set_pm_request("replacement");
@@ -1131,15 +1120,14 @@ fn stale_or_wrong_state_preparation_is_reported_failed() {
     assert_eq!(
         r.state(),
         "parked",
-        "a superseded preparation must not shut down"
+        "a stale preparation must not shut down"
     );
     assert!(r.journal_has("hibernate-preparation-failed:obsolete"));
     assert!(!r.journal_has("queue:dbc:command=poweroff"));
 }
 
-/// `TestUnlockDuringHibernatePreparationCancelsPowerIntent` — an `unlock`
-/// that arrives once the DBC is already halting drops the armed request and
-/// tells pm-service, then replays from stand-by.
+/// An `unlock` that arrives once the DBC is already halting drops the armed
+/// request and tells `scootie-pm`, then replays from stand-by.
 #[test]
 fn unlock_during_preparation_cancels_the_power_intent() {
     let mut r = Rig::new();
@@ -1166,10 +1154,8 @@ fn unlock_during_preparation_cancels_the_power_intent() {
     assert!(!r.svc.hibernation_request && !r.svc.physical_hibernation_request);
 }
 
-/// `TestForceLock_HibernationOverridesDashboardHolds` — a hibernation
-/// request drops a DBC-download hold so the poweroff proceeds. The port
-/// never sets `install:dbc`, so on the target the block reads as absent and
-/// the branch always fires.
+/// A hibernation request drops a DBC-download hold so the poweroff proceeds
+/// when no installer-owned `install:dbc` block is present.
 #[test]
 fn hibernation_overrides_a_dbc_update_hold() {
     let mut r = Rig::new();
@@ -1194,9 +1180,9 @@ fn hibernation_overrides_a_dbc_update_hold() {
     );
 }
 
-/// `TestHibernateDoesNotRemoveDashboardInstallBlock` — an installer-owned
-/// `install:dbc` block outranks the hibernation request: the DBC is not told
-/// to halt, the rail stays powered and neither inhibitor is removed.
+/// An installer-owned `install:dbc` block outranks a hibernation request: the
+/// DBC is not told to halt, the rail stays powered, and neither inhibitor is
+/// removed.
 #[test]
 fn hibernation_does_not_remove_a_dashboard_install_block() {
     let mut r = Rig::new();
@@ -1237,11 +1223,17 @@ fn with_saved(saved: &str, marker: Option<&str>) -> Rig {
     let saved = saved.to_string();
     let marker = marker.map(str::to_string);
     Rig::with_peer(move |peer| {
-        peer.state_push(StateKey::Vehicle, &[("state".to_string(), Val::Text(saved))])
-            .expect("seed vehicle.state");
+        peer.state_push(
+            StateKey::Vehicle,
+            &[("state".to_string(), Val::Text(saved))],
+        )
+        .expect("seed vehicle.state");
         if let Some(m) = marker {
-            peer.state_push(StateKey::Vehicle, &[(F_RESTORE_ATTEMPT.to_string(), Val::Text(m))])
-                .expect("seed restore marker");
+            peer.state_push(
+                StateKey::Vehicle,
+                &[(F_RESTORE_ATTEMPT.to_string(), Val::Text(m))],
+            )
+            .expect("seed restore marker");
         }
     })
 }
@@ -1252,8 +1244,11 @@ fn with_saved_and_inputs(saved: &str, inputs: &'static [(&'static str, bool)]) -
     let saved = saved.to_string();
     Rig::with_peer_and_dev(
         move |peer| {
-            peer.state_push(StateKey::Vehicle, &[("state".to_string(), Val::Text(saved))])
-                .expect("seed vehicle.state");
+            peer.state_push(
+                StateKey::Vehicle,
+                &[("state".to_string(), Val::Text(saved))],
+            )
+            .expect("seed vehicle.state");
         },
         move |dev| {
             for (line, on) in inputs {
@@ -1263,14 +1258,13 @@ fn with_saved_and_inputs(saved: &str, inputs: &'static [(&'static str, bool)]) -
     )
 }
 
-/// `restoreFSMState` (`fsm_actions.go:161`) — a restart into each state
-/// `restorableStates` admits resumes that leaf, then drops the marker.
+/// A restart into each restorable state resumes that leaf, then drops the
+/// restore-attempt marker.
 ///
 /// One case deliberately does **not** publish back unchanged:
 /// `waiting-hibernation` resumes `HibernationInitialHold`, which publishes
-/// `parked` (`stateIDToSystemState:32`, "Keep parked state during silent 15s
-/// wait"). That asymmetry is the shipped behaviour and a user ruling, so the
-/// loop below compares against the leaf's own `wire()`, not the saved string.
+/// `parked` during the silent 15 s wait. The loop below therefore compares
+/// against the leaf's own `wire()`, not the saved string.
 #[test]
 fn restart_resumes_each_restorable_state() {
     for (saved, want) in [
@@ -1336,9 +1330,9 @@ fn restart_resumes_each_restorable_state() {
     }
 }
 
-/// A state outside `restorableStates` is refused — the machine stays in
-/// stand-by, fault 20 is raised, and `start()` still **succeeds**, so a bad
-/// restore never becomes a restart-read-fail-die loop.
+/// A state outside [`VehicleState::from_restorable_wire`] is refused — the
+/// machine stays in stand-by, fault 20 is raised, and `start()` still
+/// **succeeds**, so a bad restore never becomes a restart loop.
 #[test]
 fn an_unrestorable_saved_state_is_refused_without_failing_start() {
     for saved in ["wat", "updating", "Parked"] {
@@ -1367,10 +1361,9 @@ fn an_unrestorable_saved_state_is_refused_without_failing_start() {
     }
 }
 
-/// `shutting-down` is handed over, not refused: `Start()` forces the state
-/// after the restore, so its entry action arms the shutdown timeout and asks
-/// the DBC to halt (`system.go:718-724`), and the timeout then lands the
-/// vehicle in stand-by.
+/// `shutting-down` is handed over, not refused: `start()` forces the state
+/// after restore so its entry action arms the shutdown timeout and asks the
+/// DBC to halt, and the timeout then lands the vehicle in stand-by.
 #[test]
 fn a_saved_shutting_down_is_handed_over_not_refused() {
     let mut r = with_saved("shutting-down", None);
@@ -1417,8 +1410,8 @@ fn a_saved_shutting_down_is_handed_over_not_refused() {
 }
 
 /// A saved `shutting-down` during a DBC install still hands over — the
-/// timeout must run — but the clean halt is suppressed, exactly as a normal
-/// lock suppresses it (`fsm_actions.go:754`).
+/// timeout must run — while the clean halt stays suppressed just as during a
+/// normal lock.
 #[test]
 fn a_saved_shutting_down_during_a_dbc_update_suppresses_the_halt() {
     let r = Rig::with_peer(|peer| {
@@ -1440,9 +1433,9 @@ fn a_saved_shutting_down_during_a_dbc_update_suppresses_the_halt() {
     assert_eq!(r.svc.shutdown_at, Some(T_SHUTDOWN_TIMEOUT));
 }
 
-/// `system.go:686-715`: the post-restore cue is chosen from the state the
-/// machine actually reached and the two brake sensors — cue 1 for `parked`,
-/// cues 1 then 3 for `ready-to-drive`, cue 4 iff a lever reads pressed.
+/// The post-restore cue is chosen from the state the machine actually reached
+/// and the two brake sensors — cue 1 for `parked`, cues 1 then 3 for
+/// `ready-to-drive`, and cue 4 iff a lever reads pressed.
 #[test]
 fn a_restore_replays_cue_4_only_with_a_brake_pressed() {
     let r = with_saved_and_inputs("parked", &[(IN_BRAKE_LEFT, true)]);
@@ -1468,8 +1461,8 @@ fn a_restore_replays_cue_4_only_with_a_brake_pressed() {
 }
 
 /// `shutting-down` is the one saved state whose marker does not decide
-/// anything (`restoreFSMState` returns before the marker read): the handover
-/// still runs, and entering the state drops the marker.
+/// anything (`restore_fsm_state` returns before reading the marker): the
+/// handover still runs, and entering the state drops the marker.
 #[test]
 fn a_saved_shutting_down_drops_the_restore_marker() {
     for marker in ["shutting-down", "parked"] {
@@ -1484,8 +1477,8 @@ fn a_saved_shutting_down_drops_the_restore_marker() {
     }
 }
 
-/// The marker a crash leaves behind suppresses exactly the next restore of
-/// the same state (`fsm_actions.go:190`).
+/// The marker a crash leaves behind suppresses the next restore of the same
+/// state.
 #[test]
 fn a_restore_marker_suppresses_the_immediate_restore() {
     let mut r = with_saved("parked", Some("parked"));
@@ -1546,9 +1539,8 @@ fn a_clean_shutdown_drops_the_restore_marker() {
     );
 }
 
-/// `clearOwnedFaults` (`system.go:519`, `:1777`) — a refusal from the
-/// previous power session is reconciled at boot, so it cannot outlive its
-/// cause.
+/// A restore-refusal fault from a previous power session is reconciled at boot
+/// so it cannot outlive its cause.
 #[test]
 fn a_clean_boot_clears_a_stale_restore_fault() {
     let mut r = Rig::with_peer(|peer| {
@@ -1576,11 +1568,12 @@ fn with_saved_and(saved: &str, extra: &[(&str, &str)]) -> Rig {
     Rig::with_peer(move |peer| {
         let mut fields = vec![("state".to_string(), Val::Text(saved))];
         fields.extend(extra.iter().map(|(k, v)| (k.clone(), Val::Text(v.clone()))));
-        peer.state_push(StateKey::Vehicle, &fields).expect("seed vehicle");
+        peer.state_push(StateKey::Vehicle, &fields)
+            .expect("seed vehicle");
     })
 }
 
-/// `system.go:454-500` — which saved state seeds the **engine** rail high.
+/// Boot seeding of the **engine** rail from the saved state.
 ///
 /// The write is checked against the journal rather than only the final line
 /// value: for `parked` and `ready-to-drive` the entry action writes engine
@@ -1619,7 +1612,7 @@ fn boot_seeds_the_engine_rail_from_the_saved_state() {
                 );
         }
         // A restored `hop-on` touches no rail, so what the seed wrote is what
-        // the vehicle runs on (`EnterHopOn`, `fsm_actions.go:884`).
+        // the vehicle runs on.
         if saved == "hop-on" {
             assert_eq!(
                 r.engine_rail().as_deref(),
@@ -1631,9 +1624,8 @@ fn boot_seeds_the_engine_rail_from_the_saved_state() {
 }
 
 /// The dashboard rail is seeded from the **persisted** `vehicle.dashboard:power`
-/// (`GetDashboardPower`, `messaging/redis.go:697`) — not from the saved state —
-/// and stand-by's own entry still cuts it (`EnterStandby`), so a seeded `on`
-/// survives as the write before the cut.
+/// field — not from the saved state — and stand-by's own entry still cuts it,
+/// so a seeded `on` survives as the write before the cut.
 #[test]
 fn boot_seeds_the_dashboard_rail_from_the_persisted_value() {
     let r = with_saved_and("stand-by", &[("dashboard:power", "on")]);
@@ -1694,9 +1686,8 @@ fn a_restored_dbc_update_holds_the_dashboard_rail_through_standby() {
     );
 }
 
-/// The restore path outranks the seeding: a **refused** restore cuts the rail
-/// the seed had raised (`assertMotorSafeOutputs`, `fsm_actions.go:206`, runs
-/// after `restoreFSMState`; the seed at `system.go:454` runs before it).
+/// The restore path outranks boot seeding: a **refused** restore cuts the
+/// engine rail that pre-init seeding had raised.
 #[test]
 fn a_refused_restore_cuts_the_seeded_engine_rail() {
     let mut r = with_saved("hop-on", Some("hop-on"));
@@ -1731,9 +1722,8 @@ fn a_refused_restore_cuts_the_seeded_engine_rail() {
 
 // ------------------------------------------- user-facing behaviour tests
 
-/// `PublishAutoStandbyDeadline` writes **Unix seconds**
-/// (`messaging/redis.go:759`) and the dashboard subtracts
-/// `currentSecsSinceEpoch` (`AutoStandbyStore.cpp:41`). A boot-relative
+/// `auto-standby-deadline` is published in **Unix seconds** so the dashboard
+/// can compute the remaining countdown against wall time. A boot-relative
 /// millisecond value would read as "already expired" on the scooter.
 #[test]
 fn auto_standby_deadline_is_published_in_unix_seconds() {
@@ -1787,8 +1777,8 @@ fn auto_standby_is_disabled_until_onboarding_completes() {
     );
 }
 
-/// `SetBlinkerState` publishes an absolute Unix-nanosecond anchor; the
-/// dashboard computes its phase against `currentMSecsSinceEpoch`.
+/// `blinker:start_nanos` is published as an absolute Unix-nanosecond anchor so
+/// the dashboard can compute blink phase against wall time.
 #[test]
 fn blinker_start_nanos_is_an_absolute_unix_anchor() {
     let mut r = Rig::new();
@@ -1813,9 +1803,9 @@ fn blinker_start_nanos_is_an_absolute_unix_anchor() {
     assert_eq!(r.veh("blinker:state").as_deref(), Some("left"));
 }
 
-/// `isHornAllowed` + `seatboxBlocksHorn` (`system.go:1043-1072`): the mode
-/// gates both the physical button and the `scooter:horn` command, while the
-/// button level is still published for the UI.
+/// Horn mode and open-seatbox muting gate both the physical button and the
+/// `scooter:horn` command, while the button level is still published for the
+/// UI.
 #[test]
 fn horn_mode_and_open_seatbox_gate_the_output_not_the_button_level() {
     let mut r = Rig::new();
@@ -1890,9 +1880,9 @@ fn horn_mode_and_open_seatbox_gate_the_output_not_the_button_level() {
     );
 }
 
-/// `handleBleStatusChange` (`system.go:948`): a connected→disconnected edge
-/// while parked starts the configured grace countdown; the value is clamped
-/// to the 5 s floor, a reconnect cancels it, and expiry locks (shuts down).
+/// A connected→disconnected `ble.status` edge while parked starts the
+/// configured grace countdown; the value is clamped to the 5 s floor, a
+/// reconnect cancels it, and expiry locks (shuts down).
 #[test]
 fn ble_disconnect_arms_a_grace_countdown_and_reconnect_cancels_it() {
     let mut r = Rig::new();
@@ -1937,9 +1927,9 @@ fn ble_disconnect_arms_a_grace_countdown_and_reconnect_cancels_it() {
     );
 }
 
-/// `lockHandlebar` (`state_transitions.go:75`): out of position arms the
-/// 60 s window instead of actuating; position arrival pulses the lock, and
-/// only a sensor-confirmed engagement publishes `handlebar:lock-state`.
+/// Handlebar lock when out of position arms the 60 s window instead of
+/// actuating; position arrival pulses the lock, and only a sensor-confirmed
+/// engagement publishes `handlebar:lock-state`.
 #[test]
 fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
     let mut r = Rig::new();
@@ -1963,8 +1953,8 @@ fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
         "arrival pulses the lock"
     );
 
-    // `handlebarLockRetryDelay` (500 ms) after the 1100 ms pulse: still
-    // unlocked → retry; then the sensor confirms.
+    // After the 1100 ms pulse and 500 ms retry settle delay: still unlocked ->
+    // retry; then the sensor confirms.
     r.svc.motion_sample = Some((1_600, true));
     r.advance(1_600);
     assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
@@ -1973,9 +1963,9 @@ fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
     assert_eq!(r.veh("handlebar:lock-state").as_deref(), Some("locked"));
 }
 
-/// `EnterParked`'s ordering interlock (`fsm_actions.go:452-484`): a failed
-/// brake write leaves the ECU dark and raises fault 7; the next successful
-/// engine power-up clears it.
+/// `enter_parked`'s brake-before-power ordering interlock: a failed brake write
+/// leaves the ECU dark and raises fault 7; the next successful engine power-up
+/// clears it.
 #[test]
 fn engine_brake_failure_holds_the_ecu_unpowered_with_fault_7() {
     let mut r = Rig::new();
@@ -2007,7 +1997,7 @@ fn engine_brake_failure_holds_the_ecu_unpowered_with_fault_7() {
     );
 }
 
-/// The kickstand level is not published in stand-by (`system.go:1266`).
+/// The kickstand level is not published in stand-by.
 #[test]
 fn kickstand_level_is_suppressed_in_standby() {
     let mut r = Rig::new();
@@ -2020,8 +2010,7 @@ fn kickstand_level_is_suppressed_in_standby() {
     );
 }
 
-/// A physical blinker switch works in the hibernation substates too
-/// (`system.go:1159-1178`).
+/// A physical blinker switch works in the hibernation substates too.
 #[test]
 fn blinker_switch_is_active_in_the_hibernation_states() {
     let mut r = Rig::new();
@@ -2038,9 +2027,8 @@ fn blinker_switch_is_active_in_the_hibernation_states() {
     assert_eq!(r.veh("blinker:state").as_deref(), Some("right"));
 }
 
-/// L4: a keycard hash already `passed` when the process starts is state,
-/// not a tap — the first pump must dispatch nothing and the FSM must not
-/// move.
+/// A keycard hash already `passed` when the process starts is state, not a
+/// tap — the first pump must dispatch nothing and the FSM must not move.
 #[test]
 fn stale_keycard_auth_at_boot_is_not_a_tap() {
     let mut r = Rig::with_peer(|peer| {
@@ -2063,7 +2051,7 @@ fn stale_keycard_auth_at_boot_is_not_a_tap() {
     );
 }
 
-/// L4: every changed `tap` is exactly one `KeycardAuth`, even though
+/// Every changed `tap` is exactly one `KeycardAuth`, even though
 /// `authentication` stays the constant `passed`.
 #[test]
 fn each_tap_change_dispatches_the_keycard_event_once() {
@@ -2096,8 +2084,8 @@ fn each_tap_change_dispatches_the_keycard_event_once() {
     );
 }
 
-/// L4 fallback: a producer without `tap` still gets one dispatch per
-/// changed `authentication`, and nothing on boot.
+/// Fallback when no `tap` field is present: a producer without `tap` gets one
+/// dispatch per changed `authentication`, and nothing on boot.
 #[test]
 fn without_a_tap_field_the_authentication_change_is_the_edge() {
     let mut r = Rig::with_peer(|peer| {
@@ -2117,7 +2105,7 @@ fn without_a_tap_field_the_authentication_change_is_the_edge() {
     assert_eq!(r.keycard_auth_count(), 1, "an unchanged value is silent");
 }
 
-/// L4 + the force-standby gesture: three taps inside the 3 s window while a
+/// Force-standby gesture: three keycard taps inside the 3 s window while a
 /// brake is held force-lock from ready-to-drive.
 #[test]
 fn three_taps_with_a_brake_force_standby() {
@@ -2145,8 +2133,8 @@ fn three_taps_with_a_brake_force_standby() {
     );
 }
 
-/// `input_gestures.go`: press/long-tap/release become `input-events`; a
-/// release before 800 ms is a tap, and a second tap within 800 ms doubles.
+/// Press/long-tap/release edges become `input-events`; a release before 800 ms
+/// is a tap, and a second tap within 800 ms emits a double-tap.
 #[test]
 fn physical_edges_are_synthesized_into_input_events() {
     let mut r = Rig::new();
@@ -2515,10 +2503,9 @@ fn dbc_mirror_uses_the_loaded_fade_and_hazard_colour() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// `system.Shutdown()` (`core/system.go:2159-2178`): SIGTERM must leave no
-/// timer armed, no blinker running, both solenoid sides low, the PWM
-/// channels deactivated and the DBC mirror dark. Without this an s6 restart
-/// leaves a cue or the 1.1 s lock pulse latched.
+/// Graceful shutdown on SIGTERM must leave no timer armed, no blinker running,
+/// both solenoid sides low, the PWM channels deactivated, and the DBC mirror
+/// dark. Without this, a restart leaves a cue or the 1.1 s lock pulse latched.
 #[test]
 fn stop_turns_every_output_off_and_disarms_every_timer() {
     let mut r = Rig::new();
@@ -2540,7 +2527,7 @@ fn stop_turns_every_output_off_and_disarms_every_timer() {
     assert_eq!(r.rail_of(OUT_SEATBOX_LOCK), Some("0".into()));
     assert!(
         r.dev.recorded().iter().any(|a| a.line == "leds_off"),
-        "stop must deactivate the PWM channels (io.Cleanup)"
+        "stop must deactivate the PWM channels"
     );
     let cues: Vec<String> = r
         .dev
@@ -2558,9 +2545,9 @@ fn stop_turns_every_output_off_and_disarms_every_timer() {
     assert_eq!(r.veh("blinker:state").as_deref(), Some("off"));
 }
 
-/// The folded trip counter (the trip-service removal was reversed): the vehicle process now owns
-/// `trip:counter`, its 90 s `trip:ready`, the `trip` hash the UI bottom bar
-/// reads, and the `scooter:trip` reset contract.
+/// The in-process trip counter owned by `scootie-vehicle` publishes
+/// `trip:counter`, its 90 s `trip:ready`, the `trip` hash for the dashboard
+/// bottom bar, and handles the `scooter:trip` reset contract.
 #[test]
 fn the_folded_trip_counter_publishes_the_wire_contract_and_resets() {
     use scootie_bus::state_keys_capnp::StateKey;
@@ -2633,7 +2620,8 @@ fn seatbox_button_in_parked_pulses_the_lock_and_publishes_opened() {
     let mut r = Rig::new();
     r.dev.inject("in:kickstand", "1"); // down
     r.dev.inject("in:seatbox_lock_sensor", "1"); // closed
-    r.svc.dispatch(Event::Unlock, &mut r.bus, &mut Hw::new(&r.dev));
+    r.svc
+        .dispatch(Event::Unlock, &mut r.bus, &mut Hw::new(&r.dev));
     assert_eq!(r.svc.state, VehicleState::Parked, "precondition: parked");
 
     r.input(IN_SEATBOX_BUTTON, true);
@@ -2644,7 +2632,10 @@ fn seatbox_button_in_parked_pulses_the_lock_and_publishes_opened() {
         "opening the seatbox stays in parked"
     );
     assert!(
-        r.svc.journal().iter().any(|l| l.starts_with("bus:topic:vehicle=seatbox:opened")),
+        r.svc
+            .journal()
+            .iter()
+            .any(|l| l.starts_with("bus:topic:vehicle=seatbox:opened")),
         "seatbox:opened not published: {:?}",
         r.svc.journal()
     );
@@ -2662,7 +2653,10 @@ fn seatbox_button_in_parked_pulses_the_lock_and_publishes_opened() {
     );
     // The inhibit may still be held by the handlebar-unlock pulse enter_parked
     // starts when the lock reads engaged; the seatbox coil itself must be coasted.
-    assert!(!r.svc.coil_maybe_high[0], "the seatbox coil must be coasted");
+    assert!(
+        !r.svc.coil_maybe_high[0],
+        "the seatbox coil must be coasted"
+    );
 }
 
 /// The kickstand-down guard selects the opening rule; with the kickstand up
@@ -2672,25 +2666,38 @@ fn seatbox_button_with_kickstand_up_and_one_brake_is_inert() {
     let mut r = Rig::new();
     r.dev.inject("in:kickstand", "0"); // up
     r.dev.inject("in:seatbox_lock_sensor", "1");
-    r.svc.dispatch(Event::Unlock, &mut r.bus, &mut Hw::new(&r.dev));
+    r.svc
+        .dispatch(Event::Unlock, &mut r.bus, &mut Hw::new(&r.dev));
     assert_eq!(r.svc.state, VehicleState::Parked, "precondition: parked");
 
     r.input(IN_SEATBOX_BUTTON, true);
 
     assert!(r.svc.seatbox_pulse_off_at.is_none());
-    assert_ne!(r.out(OUT_SEATBOX_LOCK).as_deref(), Some("1"), "the solenoid must not fire");
+    assert_ne!(
+        r.out(OUT_SEATBOX_LOCK).as_deref(),
+        Some("1"),
+        "the solenoid must not fire"
+    );
 }
 
-/// `handleInputChange` drops the physical buttons in `stand-by`
-/// (`system.go:1136-1143`); the port keeps that gate (`input:ignored-in-standby`).
+/// Physical button inputs are dropped while in `stand-by`
+/// (`input:ignored-in-standby`).
 #[test]
 fn seatbox_button_is_inert_in_standby() {
     let mut r = Rig::new();
     assert_eq!(r.svc.state, VehicleState::Standby);
     r.input(IN_SEATBOX_BUTTON, true);
     assert!(r.svc.seatbox_pulse_off_at.is_none());
-    assert_ne!(r.out(OUT_SEATBOX_LOCK).as_deref(), Some("1"), "the solenoid must not fire");
-    assert!(r.svc.journal().iter().any(|l| l.starts_with("input:ignored-in-standby")));
+    assert_ne!(
+        r.out(OUT_SEATBOX_LOCK).as_deref(),
+        Some("1"),
+        "the solenoid must not fire"
+    );
+    assert!(r
+        .svc
+        .journal()
+        .iter()
+        .any(|l| l.starts_with("input:ignored-in-standby")));
 }
 
 #[test]

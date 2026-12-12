@@ -2,7 +2,8 @@
 //! hold it across NFC, bus or filesystem I/O. A failed ON may still energize a
 //! pack, so its reservation survives errors, lost tags and changed UIDs until
 //! a genuinely changed frame positively confirms OFF.
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use crate::{
     consts::BmsState,

@@ -48,7 +48,11 @@ pub trait Imu {
     fn configure_slow_no_motion(&mut self, threshold: u8, duration: u8) -> Result<(), ImuError>;
     fn enable_slow_no_motion(&mut self, on: bool) -> Result<(), ImuError>;
 
-    fn configure_interrupt_pins(&mut self, pin: InterruptPin, latched: bool) -> Result<(), ImuError>;
+    fn configure_interrupt_pins(
+        &mut self,
+        pin: InterruptPin,
+        latched: bool,
+    ) -> Result<(), ImuError>;
     fn disable_interrupt_mapping(&mut self) -> Result<(), ImuError>;
     fn map_any_motion_to_pins(&mut self, pin: InterruptPin) -> Result<(), ImuError>;
     fn map_slow_motion_to_pins(&mut self, pin: InterruptPin) -> Result<(), ImuError>;

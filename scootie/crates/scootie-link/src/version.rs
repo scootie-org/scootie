@@ -96,7 +96,9 @@ where
     F: Fn() -> Result<T, AttemptError> + Send + Sync + 'static,
 {
     if policy.attempts == 0 {
-        return Err(AttemptError::Permanent("retry policy has no attempts".into()));
+        return Err(AttemptError::Permanent(
+            "retry policy has no attempts".into(),
+        ));
     }
     let attempt = Arc::new(attempt);
     let mut last = None;
@@ -184,8 +186,14 @@ impl Version {
             }
             Err(e) => {
                 match &e {
-                    AttemptError::Transient(message) => log::warn!("version publication deferred for {}: {message}", scootie_bus::state_key_wire(key)),
-                    AttemptError::Permanent(message) => log::error!("version publication failed for {}: {message}", scootie_bus::state_key_wire(key)),
+                    AttemptError::Transient(message) => log::warn!(
+                        "version publication deferred for {}: {message}",
+                        scootie_bus::state_key_wire(key)
+                    ),
+                    AttemptError::Permanent(message) => log::error!(
+                        "version publication failed for {}: {message}",
+                        scootie_bus::state_key_wire(key)
+                    ),
                 }
                 // A transient bus failure is NOT a boot failure: the DBC broker
                 // is a pure bridge with no local state, so until the MDB peer
@@ -257,8 +265,16 @@ pub fn field_map(paths: &Paths) -> Result<Vec<(String, Val)>, String> {
     if fields.is_empty() {
         return Err(format!("{} carried no fields", path.display()));
     }
-    fields.extend(kernel_fields(paths).into_iter().map(|(k, v)| (k, Val::Text(v))));
-    fields.extend(serial_fields(paths).into_iter().map(|(k, v)| (k, Val::Text(v))));
+    fields.extend(
+        kernel_fields(paths)
+            .into_iter()
+            .map(|(k, v)| (k, Val::Text(v))),
+    );
+    fields.extend(
+        serial_fields(paths)
+            .into_iter()
+            .map(|(k, v)| (k, Val::Text(v))),
+    );
     Ok(fields)
 }
 
@@ -291,9 +307,8 @@ pub fn check_kernel(paths: &Paths, release: &str) -> Vec<(String, String)> {
     if !modules.is_dir() {
         fields[1].1 = "skew".to_string();
         fields[2].1 = "missing".to_string();
-        fields[3].1 = format!(
-            "no /lib/modules/{release}: drivers that are not built in cannot load"
-        );
+        fields[3].1 =
+            format!("no /lib/modules/{release}: drivers that are not built in cannot load");
     }
     fields
 }
@@ -306,9 +321,10 @@ pub fn serial_fields(paths: &Paths) -> Vec<(String, String)> {
         );
         return Vec::new();
     };
-    let (Some(v0), Some(v1)) =
-        (u64::from_str_radix(&cfg0, 16).ok(), u64::from_str_radix(&cfg1, 16).ok())
-    else {
+    let (Some(v0), Some(v1)) = (
+        u64::from_str_radix(&cfg0, 16).ok(),
+        u64::from_str_radix(&cfg1, 16).ok(),
+    ) else {
         log::warn!("cannot parse device OTP identifier; omitting serial fields");
         return Vec::new();
     };
@@ -333,7 +349,10 @@ fn nvmem_word(paths: &Paths, offset: u64) -> Option<String> {
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = [0u8; 4];
     file.read_exact(&mut buf).ok()?;
-    Some(format!("{:02x}{:02x}{:02x}{:02x}", buf[3], buf[2], buf[1], buf[0]))
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        buf[3], buf[2], buf[1], buf[0]
+    ))
 }
 
 /// A sysfs `HW_OCOTP_CFG*` attribute: trimmed, lowercased, `0x` stripped.
@@ -357,7 +376,9 @@ pub fn parse_os_release(text: &str) -> Vec<(String, String)> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let key = k.trim().to_ascii_lowercase();
         if key.is_empty() {
             continue;

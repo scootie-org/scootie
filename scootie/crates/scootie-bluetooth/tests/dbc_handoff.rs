@@ -404,7 +404,9 @@ fn ssh_transfer_uses_dropbear_ssh_with_byte_count_verification_and_mv() {
     for (argv, _) in &runner.calls {
         assert_ne!(argv[0], "scp", "must not rely on OpenSSH scp flags");
         assert!(
-            !argv.iter().any(|a| a.contains("StrictHostKeyChecking") || a.contains("UserKnownHostsFile")),
+            !argv
+                .iter()
+                .any(|a| a.contains("StrictHostKeyChecking") || a.contains("UserKnownHostsFile")),
             "OpenSSH-only flags break Dropbear: {argv:?}"
         );
     }
@@ -422,7 +424,11 @@ fn ssh_transfer_cleans_up_part_and_reports_which_step_failed() {
     };
     let err = ssh_transfer(&mut runner, &local, remote).unwrap_err();
     assert!(err.starts_with("ssh stream:"), "err={err}");
-    assert_eq!(runner.calls.len(), 2, "stream failure must clean up remote .part");
+    assert_eq!(
+        runner.calls.len(),
+        2,
+        "stream failure must clean up remote .part"
+    );
     assert_eq!(
         runner.calls[1].0.last().map(String::as_str),
         Some("rm -f '/data/ota/dbc/y.swu.part'")
@@ -434,7 +440,11 @@ fn ssh_transfer_cleans_up_part_and_reports_which_step_failed() {
     };
     let err = ssh_transfer(&mut runner, &local, remote).unwrap_err();
     assert!(err.starts_with("ssh verify:"), "err={err}");
-    assert_eq!(runner.calls.len(), 3, "verify failure must clean up remote .part");
+    assert_eq!(
+        runner.calls.len(),
+        3,
+        "verify failure must clean up remote .part"
+    );
     assert_eq!(
         runner.calls[2].0.last().map(String::as_str),
         Some("rm -f '/data/ota/dbc/y.swu.part'")

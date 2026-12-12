@@ -6,7 +6,7 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-// -- apdu_test.go ------------------------------------------------------
+// -- APDU framing tests ------------------------------------------------
 
 #[test]
 fn parse_apdu_data_accepts_valid_and_rejects_malformed() {
@@ -27,15 +27,14 @@ fn parse_apdu_data_accepts_valid_and_rejects_malformed() {
     }
 }
 
-// -- the framing half of pn7150_test.go --------------------------------
+// -- NCI / T2T framing tests -------------------------------------------
 
 /// Payloads captured from a live PN7150 on an i.MX6 MDB talking to a
 /// battery pack's NTAG, logged as "NCI RX" with the 3-byte DATA header
 /// stripped.
 const RX_STATUS0: &str = "a0c7d8ff021c2c35e88000001e1e640000";
 /// The same block on a pack whose voltage low byte is 0x03. Synthetic, but
-/// only in that one byte: this is the frame the old `resp[3]` test threw
-/// away.
+/// only in that one byte, exercising a payload starting with the NAK code 0x03.
 const RX_STATUS0_VOLTAGE_ENDS_IN_03: &str = "03c7d8ff021c2c35e88000001e1e640000";
 /// The NTAG refusing a read because the i²c side holds the arbiter.
 const RX_ARBITER_BUSY: &str = "0300";

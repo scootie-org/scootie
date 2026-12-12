@@ -220,8 +220,7 @@ fn digest_is_domain_separated() {
 
     let bare: [u8; 32] = Sha256::digest(challenge).into();
     assert_ne!(phone_digest(&challenge), bare);
-    let without_nul =
-        Sha256::digest([b"scootie-phone-unlock-v1".as_slice(), &challenge].concat());
+    let without_nul = Sha256::digest([b"scootie-phone-unlock-v1".as_slice(), &challenge].concat());
     assert_ne!(phone_digest(&challenge)[..], without_nul[..]);
 }
 

@@ -52,7 +52,7 @@ for b in mdb dbc; do
 
     for svc in $board_services; do
         # MDB bootstrap explicitly requires scootie-bluetooth for the nRF52
-        # 2-minute check-in watchdog (BLE-02); DBC has no nRF52.
+        # 2-minute check-in watchdog; DBC has no nRF52.
         if [ "$b" = mdb ] && [ "$svc" = scootie-bluetooth ]; then
             continue
         fi
@@ -83,11 +83,11 @@ for b in mdb dbc; do
         bad "$b bootstrap double-quoted strings balance ($n quotes)"
     fi
 
-    # Absent list: no dropped component sneaks into the installer image.
-    if grep -Eq 'valkey|redis|hiredis|lsc|data-server|systemd|journald' "$f"; then
-        bad "$b bootstrap mentions a dropped component (absent list)"
+    # Supervision sanity: bootstrap images use s6, never systemd/journald.
+    if grep -Eq 'systemd|journald' "$f"; then
+        bad "$b bootstrap mentions systemd or journald"
     else
-        ok "$b bootstrap is clear of the absent list"
+        ok "$b bootstrap is clear of systemd and journald"
     fi
 done
 

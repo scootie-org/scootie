@@ -250,7 +250,7 @@ fn blocked_reader_cannot_starve_other_packs_heartbeat() {
     let bus = Bus::new();
     let shared = Admission::new();
     {
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         a.configure(0, true);
         a.configure(1, true);
         a.vehicle(VehicleState::Parked, 0);
@@ -333,7 +333,7 @@ fn paired_workers_eventually_admit_the_second_pack_after_stability_window() {
         .unwrap();
     let shared = Admission::new();
     {
-        let mut a = shared.lock().unwrap();
+        let mut a = shared.lock();
         a.configure(0, true);
         a.configure(1, true);
     }

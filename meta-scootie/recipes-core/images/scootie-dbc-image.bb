@@ -11,7 +11,7 @@ IMAGE_FEATURES = " \
     ssh-server-dropbear \
 "
 
-# The gate-0 set, plus the dashboard board's device manager and tools. The UI
+# Base services plus the dashboard board's device manager and tools. The UI
 # package arrives with the `ui` unit; nothing graphics-related is pulled here
 # until then.
 IMAGE_INSTALL = "packagegroup-scootie-base"
@@ -19,8 +19,7 @@ IMAGE_INSTALL:append = " libubootenv-bin"
 
 # The bootloader is the one boot component outside the A/B slots, so it is the
 # only thing an update bundle has to carry; boot-assets packages u-boot-dtb.imx
-# into the rootfs for that (and the machine conf puts it in IMAGE_INSTALL, as the
-# superseded line did).
+# into the rootfs for that (and the machine conf also includes it in IMAGE_INSTALL).
 IMAGE_INSTALL:append = " boot-assets"
 
 # The dashboard UI is DBC-only (the MDB is headless). Its s6 bundle entry is
@@ -30,8 +29,7 @@ IMAGE_INSTALL:append = " boot-assets"
 IMAGE_INSTALL:append = " scootie-ui scootie-drm-holder"
 
 # The ambient illuminance → panel-brightness loop and its mode/enabled overrides
-# are folded into scootie-ui (task-21): both were DBC-only and owned the same
-# panel, so there is no separate backlight package or s6 unit any more.
+# live directly inside scootie-ui, since it owns the panel on the DBC.
 
 # Offline maps & routing, DBC-only (`scootie-maps` mounts `/data/maps/region.scootiemap`
 # at `/run/maps`; `valhalla`, `prime-server`, and `scootie-valhalla` serve `tile_dir`).

@@ -18,7 +18,7 @@
 #      every applet a udev rule or ppp hook execs has its link; and the
 #      dispatch table embeds the literal `scootie-<applet>` name. The helper
 #      binaries (bus-ready, run-limits, ...) are still checked per board, and the
-#      absent-by-design set (valkey/redis, systemd, NetworkManager, unused
+#      absent-by-design set (systemd, NetworkManager, unused
 #      services) is really absent.
 #   3. The boot contract files: resolv.conf symlink, the execline `up` + its
 #      helper, the slot ramdisk, os-release VERSION_ID, fw_env
@@ -303,9 +303,7 @@ expected_helpers() {
 }
 
 absent_bins() {
-    say "valkey-server valkey-cli redis-server redis-cli
-         NetworkManager ModemManager event-service settings-service
-         profile-service radio-gaga lsc lsd scootie-trip scootie-backlight
+    say "NetworkManager ModemManager scootie-trip scootie-backlight
          scootie-boottrace"
 }
 
@@ -332,9 +330,6 @@ check_binaries() {
     hits=
     for b in $(absent_bins); do
         sq_has "/usr/bin/$b" && hits="$hits /usr/bin/$b"
-        case "$b" in
-            valkey-*|redis-*) sq_has "/usr/libexec/$b" && hits="$hits /usr/libexec/$b" ;;
-        esac
     done
     for d in /usr/lib/systemd /lib/systemd /etc/systemd \
              /usr/lib/NetworkManager /etc/NetworkManager \
@@ -824,7 +819,7 @@ fixture_bad() {
     sed -i '0,/^s6rc-db: start$/s//s6rc-db: start\n\/work\/build\/tmp/' "$db.t"      # leak
     tr '\n' '\000' < "$db.t" > "$db"
     printf 'oneshot\n' > "$facts/tree/etc/s6-rc/source/scootie-bus/type"           # servicedir mismatch
-    echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/bin/valkey-server" >> "$facts/sq.ll"
+    echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/bin/NetworkManager" >> "$facts/sq.ll"
     [ "$board" = mdb ] && sed -i '/squashfs-root\/usr\/bin\/scootie-run-limits$/d' "$facts/sq.ll"   # helper missing
     sed -i '/squashfs-root\/usr\/bin\/scootie-broker -> scootie$/d' "$facts/sq.ll"   # missing symlink
     # A regular file where the link belongs, and a link no preset selects.

@@ -13,9 +13,9 @@ use crate::service::Screen;
 /// A row's destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// Descend into another level (`MenuStore::navigateDown` on a submenu).
+    /// Descend into a submenu level.
     Level(&'static str),
-    /// Open a full-screen surface (`closeForScreen()` + the screen target).
+    /// Open a full-screen surface and close the menu.
     Screen(Screen),
     /// Open a screen with a page index (System Info's pages 0..3).
     ScreenPage(Screen, i32),
@@ -391,7 +391,10 @@ impl Menu {
                     self.close(ctx);
                     return Selected::Close;
                 }
-                if matches!(v, Verb::SwitchToMap | Verb::SwitchToCluster | Verb::StopNavigation) {
+                if matches!(
+                    v,
+                    Verb::SwitchToMap | Verb::SwitchToCluster | Verb::StopNavigation
+                ) {
                     self.close(ctx);
                     return Selected::Verb(v);
                 }

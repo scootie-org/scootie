@@ -1,5 +1,5 @@
-use scootie_bus::state_keys_capnp::StateKey;
 use super::*;
+use scootie_bus::state_keys_capnp::StateKey;
 
 #[test]
 fn missing_vehicle_state_does_not_erase_tamper_baseline() {

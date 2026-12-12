@@ -2,8 +2,7 @@
 //! `Service::stop` (CAN socket closed, frame-summary deadline disarmed) and
 //! exit 0. The socket close itself is asserted in
 //! `src/backend/reconnect.rs::shutdown_closes_the_socket_and_stays_closed`
-//! against the scripted transport; this test covers the process wiring
-//! (`main.go:70` `NotifyContext`).
+//! against the scripted transport; this test covers the process signal wiring.
 //!
 //! No CAN interface is needed: the reconnect wrapper treats a missing interface
 //! as an outage and keeps running, which is the service's normal host path.
@@ -60,9 +59,12 @@ fn the_binary_exits_zero_on_sigterm() {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(line) if line.contains("running") => {
-                assert!(line.starts_with("INFO "), "startup uses configured leveled stderr: {line}");
+                assert!(
+                    line.starts_with("INFO "),
+                    "startup uses configured leveled stderr: {line}"
+                );
                 break;
-            },
+            }
             Ok(_) => {}
             Err(_) => {
                 let _ = child.kill();
@@ -91,22 +93,28 @@ fn the_binary_exits_zero_on_sigterm() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[test]
 fn log_level_filters_real_process_stderr_without_consuming_socket_arguments() {
-    let absent = std::env::temp_dir().join(format!("scootie-ecu-absent-{}.sock", std::process::id()));
+    let absent =
+        std::env::temp_dir().join(format!("scootie-ecu-absent-{}.sock", std::process::id()));
     for level in ["error", "0"] {
         let output = Command::new(env!("CARGO_BIN_EXE_scootie-ecu"))
-            .arg("--socket").arg(&absent)
+            .arg("--socket")
+            .arg(&absent)
             .args(["-l", level])
-            .output().expect("launch ECU logger test");
+            .output()
+            .expect("launch ECU logger test");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty(), "service logs belong on stderr");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if level == "0" { assert!(stderr.is_empty(), "off level leaked: {stderr}"); }
-        else {
+        if level == "0" {
+            assert!(stderr.is_empty(), "off level leaked: {stderr}");
+        } else {
             assert!(stderr.starts_with("ERROR "), "{stderr}");
-            assert!(stderr.contains(&absent.display().to_string()), "log flag replaced socket: {stderr}");
+            assert!(
+                stderr.contains(&absent.display().to_string()),
+                "log flag replaced socket: {stderr}"
+            );
             assert!(!stderr.contains("INFO "));
         }
     }

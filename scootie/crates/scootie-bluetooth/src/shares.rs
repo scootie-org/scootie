@@ -372,7 +372,9 @@ mod tests {
 
         // A wrong proof fails with denied.
         let (dir, mut store) = temp_store("proof");
-        let grant = store.create(SCOPE_RIDE, 600, "guest", 1_000, entropy(1)).unwrap();
+        let grant = store
+            .create(SCOPE_RIDE, 600, "guest", 1_000, entropy(1))
+            .unwrap();
         let challenge = [7u8; 32];
         let good = proof(&grant.secret, "scooter", &grant.id, &challenge);
         let mut bad = good;
@@ -393,7 +395,9 @@ mod tests {
             Err(ShareError::DENIED)
         );
         // Expiry is a distinct code; a later create prunes this entry.
-        let expired = store.create(SCOPE_CONTROL, 10, "short", 2_000, entropy(2)).unwrap();
+        let expired = store
+            .create(SCOPE_CONTROL, 10, "short", 2_000, entropy(2))
+            .unwrap();
         let p = proof(&expired.secret, "s", &expired.id, &[0; 32]);
         assert_eq!(
             store.redeem(&expired.id, &p, "s", &[0; 32], 2_010),
@@ -439,10 +443,7 @@ mod tests {
         );
         assert_eq!(store.grants()[0].id, existing.id);
 
-        assert_eq!(
-            store.revoke(&existing.id_hex()),
-            Err(ShareError::INTERNAL)
-        );
+        assert_eq!(store.revoke(&existing.id_hex()), Err(ShareError::INTERNAL));
         assert!(
             !store.grants()[0].revoked,
             "failed revoke must not mark grant revoked in memory"

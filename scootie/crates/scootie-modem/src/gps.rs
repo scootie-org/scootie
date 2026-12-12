@@ -26,10 +26,9 @@ pub mod clock;
 pub mod gpsd;
 pub mod model;
 
-use scootie_bus::state_keys_capnp::StateKey;
+use crate::bus::Bus;
 use scootie_bus::broker::Val;
-use scootie_bus::client::Client;
-
+use scootie_bus::state_keys_capnp::StateKey;
 
 use at::{AtChannel, AtConfig};
 use clock::{ClockSetter, SetOutcome};
@@ -341,7 +340,11 @@ impl GpsService {
     fn fail(&mut self, now_ms: u64, restarter: &mut dyn ServiceRestarter, err: &str) {
         self.state = State::Error;
         self.retries += 1;
-        let stage = if self.awaiting_gpsd { "gpsd connection" } else { "configuration" };
+        let stage = if self.awaiting_gpsd {
+            "gpsd connection"
+        } else {
+            "configuration"
+        };
         log::warn!("GPS {stage} attempt {} failed: {err}", self.retries);
         if self.retries > self.cfg.max_retries {
             log::warn!(
@@ -371,10 +374,9 @@ impl GpsService {
     }
 
     fn lose_fix(&mut self, now_ms: u64) {
-        if (self.fix != FixMode::None || self.active)
-            && self.lost_ms.is_none() {
-                self.lost_ms = Some(now_ms);
-            }
+        if (self.fix != FixMode::None || self.active) && self.lost_ms.is_none() {
+            self.lost_ms = Some(now_ms);
+        }
         self.fix = FixMode::None;
         self.active = false;
     }
@@ -561,7 +563,7 @@ impl GpsService {
     /// the service every tick, whether or not a fix exists. A clock set since
     /// the previous publish also writes the `clock` hash once; any other tick
     /// leaves it untouched.
-    pub fn publish(&mut self, bus: &mut Client) -> bool {
+    pub fn publish(&mut self, bus: &mut dyn Bus) -> bool {
         if let Some(ms) = self.pending_clock_sync {
             let fields = [
                 ("source".to_string(), Val::Text("gps".into())),

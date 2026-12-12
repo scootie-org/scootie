@@ -38,7 +38,7 @@ impl From<std::io::Error> for LinkError {
 
 /// A byte pipe to the nRF52.
 pub trait NrfLink {
-    /// Open the port. Called only after the bus is reachable (BLE-02).
+    /// Open the port. Called only after the bus is reachable.
     fn open(&mut self) -> Result<(), LinkError>;
     /// Close the port; idempotent.
     fn close(&mut self);
@@ -249,7 +249,10 @@ impl LinkManager {
             attempts: 1,
             deadline_ms: now_ms + LINK_PROBE_TIMEOUT_MS,
         });
-        if self.send(link, T_LINK, S_LINK_CAPS, &Value::U64(0)).is_err() {
+        if self
+            .send(link, T_LINK, S_LINK_CAPS, &Value::U64(0))
+            .is_err()
+        {
             // The probe lost the descriptor; repair it through the recovery
             // path.
             self.fallback(link);
@@ -283,13 +286,14 @@ impl LinkManager {
                     attempts: 1,
                     deadline_ms: now_ms + LINK_ACK_TIMEOUT_MS,
                 });
-                if self.send(
-                    link,
-                    T_LINK,
-                    S_LINK_BAUD_SET,
-                    &Value::U64(LINK_BAUD_FAST as u64),
-                )
-                .is_err()
+                if self
+                    .send(
+                        link,
+                        T_LINK,
+                        S_LINK_BAUD_SET,
+                        &Value::U64(LINK_BAUD_FAST as u64),
+                    )
+                    .is_err()
                 {
                     self.fallback(link);
                 }
@@ -324,7 +328,10 @@ impl LinkManager {
                     deadline_ms: now_ms + LINK_PING_TIMEOUT_MS,
                     nonce,
                 });
-                if self.send(link, T_LINK, S_LINK_PING, &Value::U64(nonce as u64)).is_err() {
+                if self
+                    .send(link, T_LINK, S_LINK_PING, &Value::U64(nonce as u64))
+                    .is_err()
+                {
                     self.fallback(link);
                 }
             }
@@ -394,7 +401,9 @@ impl LinkManager {
             if !fall_back {
                 garbage = stats.sync_discards.saturating_sub(k.stats.sync_discards)
                     >= GARBAGE_DISCARD_LIMIT
-                    || stats.header_crc_fails.saturating_sub(k.stats.header_crc_fails)
+                    || stats
+                        .header_crc_fails
+                        .saturating_sub(k.stats.header_crc_fails)
                         >= GARBAGE_CRC_LIMIT;
                 // The window closes every tick, but garbage alone is not a link
                 // failure: it only condemns a tick that also missed its PING.
@@ -427,7 +436,9 @@ impl LinkManager {
         let sent = self
             .send(link, T_LINK, S_LINK_PING, &Value::U64(nonce as u64))
             .is_ok();
-        let Some(k) = &mut self.keepalive else { return false };
+        let Some(k) = &mut self.keepalive else {
+            return false;
+        };
         k.next_ping_ms = now_ms + KEEPALIVE_PERIOD_MS;
         if sent {
             k.awaiting = Some((now_ms + KEEPALIVE_TIMEOUT_MS, nonce));
@@ -445,7 +456,10 @@ impl LinkManager {
                         attempts: attempts + 1,
                         deadline_ms: now_ms + LINK_PROBE_TIMEOUT_MS,
                     });
-                    if self.send(link, T_LINK, S_LINK_CAPS, &Value::U64(0)).is_err() {
+                    if self
+                        .send(link, T_LINK, S_LINK_CAPS, &Value::U64(0))
+                        .is_err()
+                    {
                         self.fallback(link);
                     }
                 } else {
@@ -461,13 +475,14 @@ impl LinkManager {
                         attempts: attempts + 1,
                         deadline_ms: now_ms + LINK_ACK_TIMEOUT_MS,
                     });
-                    if self.send(
-                        link,
-                        T_LINK,
-                        S_LINK_BAUD_SET,
-                        &Value::U64(LINK_BAUD_FAST as u64),
-                    )
-                    .is_err()
+                    if self
+                        .send(
+                            link,
+                            T_LINK,
+                            S_LINK_BAUD_SET,
+                            &Value::U64(LINK_BAUD_FAST as u64),
+                        )
+                        .is_err()
                     {
                         self.fallback(link);
                     }
@@ -486,7 +501,10 @@ impl LinkManager {
                         deadline_ms: now_ms + LINK_PING_TIMEOUT_MS,
                         nonce,
                     });
-                    if self.send(link, T_LINK, S_LINK_PING, &Value::U64(nonce as u64)).is_err() {
+                    if self
+                        .send(link, T_LINK, S_LINK_PING, &Value::U64(nonce as u64))
+                        .is_err()
+                    {
                         self.fallback(link);
                     }
                 } else {
@@ -555,8 +573,7 @@ impl LinkManager {
         if self.current_baud == LINK_BAUD_DEFAULT {
             return;
         }
-        if self.reopen_default(link) {
-        }
+        if self.reopen_default(link) {}
     }
 
     fn reopen_default(&mut self, link: &mut dyn NrfLink) -> bool {

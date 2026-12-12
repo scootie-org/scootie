@@ -386,7 +386,9 @@ fn battery_cycle_never_creates_aux_or_cb_state() {
 /// aux/cb are produced by bluetooth-service, not this service.
 #[test]
 fn aux_and_cb_are_annotated_as_bluetooth_service_owned() {
-    let reg = scootie_bus::state_keys_capnp::REGISTRY.get().expect("registry");
+    let reg = scootie_bus::state_keys_capnp::REGISTRY
+        .get()
+        .expect("registry");
     let mut owners = Vec::new();
     for d in reg.iter() {
         owners.push((

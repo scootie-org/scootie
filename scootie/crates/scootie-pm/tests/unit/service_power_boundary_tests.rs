@@ -1,6 +1,6 @@
-use scootie_bus::state_keys_capnp::StateKey;
 use super::*;
 use crate::device::PlatformError;
+use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::{
     broker::{self, Broker},
     settings::Schema,
@@ -29,7 +29,10 @@ impl Bus {
         // `Bus::safe()` writes settings (`fsync` on settings.toml); give CI
         // runners headroom under parallel test I/O contention.
         client.set_io_timeout(Duration::from_secs(3));
-        Self { _root: root, client }
+        Self {
+            _root: root,
+            client,
+        }
     }
     fn state(&mut self, key: StateKey, values: &[(&str, &str)]) {
         self.client
@@ -565,11 +568,19 @@ fn c1_cold_boot_power_confirmed_off_and_present_false_arm_pre_suspend() {
     bus2.state(StateKey::Vehicle, &[(F_STATE, VEHICLE_STANDBY)]);
     bus2.state(
         StateKey::Battery0,
-        &[(F_STATE, "idle"), (F_PRESENT, "true"), (F_POWER_CONFIRMED_OFF, "true")],
+        &[
+            (F_STATE, "idle"),
+            (F_PRESENT, "true"),
+            (F_POWER_CONFIRMED_OFF, "true"),
+        ],
     );
     bus2.state(
         StateKey::Battery1,
-        &[(F_STATE, "idle"), (F_PRESENT, "false"), (F_POWER_CONFIRMED_OFF, "true")],
+        &[
+            (F_STATE, "idle"),
+            (F_PRESENT, "false"),
+            (F_POWER_CONFIRMED_OFF, "true"),
+        ],
     );
     let mut svc2 = Service::new(ServiceConfig::default());
     svc2.start(&mut bus2.client, &mut dev).unwrap();
@@ -648,13 +659,20 @@ fn c2_transient_suspend_abort_keeps_default_target_and_retries_after_backoff() {
     svc.advance_to(60_000, &mut bus.client, &mut dev);
     svc.advance_to(65_000, &mut bus.client, &mut dev);
     assert_eq!(svc.state(), S_ISSUING_LOW_POWER);
-    bus.state(StateKey::PowerManager, &[(F_POWER_STATE_SENT, "suspending")]);
+    bus.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "suspending")],
+    );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(65_000, &mut bus.client, &mut dev);
     // 200 ms margin elapses -> dev.power(Suspend) returns Err (-EBUSY).
     svc.advance_to(65_200, &mut bus.client, &mut dev);
     assert_eq!(dev.calls, vec![PowerCmd::Suspend]);
-    assert_eq!(svc.state(), S_RUNNING, "failed suspend must return to running");
+    assert_eq!(
+        svc.state(),
+        S_RUNNING,
+        "failed suspend must return to running"
+    );
     assert_eq!(
         svc.target(),
         T_SUSPEND,
@@ -674,7 +692,10 @@ fn c2_transient_suspend_abort_keeps_default_target_and_retries_after_backoff() {
     // Second attempt succeeds cleanly!
     svc.advance_to(135_200, &mut bus.client, &mut dev);
     svc.advance_to(140_200, &mut bus.client, &mut dev);
-    bus.state(StateKey::PowerManager, &[(F_POWER_STATE_SENT, "suspending")]);
+    bus.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "suspending")],
+    );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(140_200, &mut bus.client, &mut dev);
     svc.advance_to(140_400, &mut bus.client, &mut dev);
@@ -691,7 +712,10 @@ fn c3_wakeup_seq_increments_and_persists_across_immediate_re_suspend_state() {
     svc.start(&mut bus.client, &mut dev).unwrap();
     svc.advance_to(60_000, &mut bus.client, &mut dev);
     svc.advance_to(65_000, &mut bus.client, &mut dev);
-    bus.state(StateKey::PowerManager, &[(F_POWER_STATE_SENT, "suspending")]);
+    bus.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "suspending")],
+    );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(65_000, &mut bus.client, &mut dev);
     svc.advance_to(65_200, &mut bus.client, &mut dev);
@@ -718,7 +742,9 @@ fn c4_hibernate_publishes_state_and_waits_for_quiesce_ack_or_timeout() {
     let mut dev = Device::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus.client, &mut dev).unwrap();
-    bus.client.queue_send(Q_POWER, b"hibernate-for:300").unwrap();
+    bus.client
+        .queue_send(Q_POWER, b"hibernate-for:300")
+        .unwrap();
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(0, &mut bus.client, &mut dev);
     svc.advance_to(5_000, &mut bus.client, &mut dev);
@@ -733,7 +759,10 @@ fn c4_hibernate_publishes_state_and_waits_for_quiesce_ack_or_timeout() {
     // Wake timer ACK arrives -> now publishes hibernating-for and clears power-state-sent.
     bus.state(
         StateKey::PowerManager,
-        &[(F_WAKE_TIMER_ARMED, "true"), (F_WAKE_TIMER_ACK_SECONDS, "300")],
+        &[
+            (F_WAKE_TIMER_ARMED, "true"),
+            (F_WAKE_TIMER_ACK_SECONDS, "300"),
+        ],
     );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(6_000, &mut bus.client, &mut dev);
@@ -745,7 +774,10 @@ fn c4_hibernate_publishes_state_and_waits_for_quiesce_ack_or_timeout() {
         get_field(&mut bus.client, StateKey::PowerManager, F_POWER_STATE_SENT).as_deref(),
         Some("")
     );
-    assert!(dev.calls.is_empty(), "poweroff must wait for bluetooth quiesce ACK");
+    assert!(
+        dev.calls.is_empty(),
+        "poweroff must wait for bluetooth quiesce ACK"
+    );
 
     // Bluetooth ACKs power-state-sent -> poweroff runs!
     bus.state(
@@ -772,7 +804,10 @@ fn c4_hibernate_publishes_state_and_waits_for_quiesce_ack_or_timeout() {
         Some("hibernating-manual")
     );
     svc2.advance_to(7_999, &mut bus2.client, &mut dev2);
-    assert!(dev2.calls.is_empty(), "must wait full 3 s before timeout fallback");
+    assert!(
+        dev2.calls.is_empty(),
+        "must wait full 3 s before timeout fallback"
+    );
     svc2.advance_to(8_000, &mut bus2.client, &mut dev2);
     assert_eq!(dev2.calls, vec![PowerCmd::PowerOff]);
     assert!(
@@ -841,7 +876,9 @@ fn c6_pre_suspend_timeout_when_guard_becomes_false_returns_to_running() {
 fn c7_modem_wait_timeout_proceeds_without_ping_pong_and_re_disables_restarted_modem() {
     let mut bus = Bus::new();
     bus.safe();
-    bus.client.set_add(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap();
+    bus.client
+        .set_add(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
     let mut dev = Device::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus.client, &mut dev).unwrap();
@@ -858,7 +895,10 @@ fn c7_modem_wait_timeout_proceeds_without_ping_pong_and_re_disables_restarted_mo
     // 15 s inhibitor wait expires while scootie-modem is STILL held.
     svc.advance_to(80_000, &mut bus.client, &mut dev);
     assert_eq!(svc.state(), S_ISSUING_LOW_POWER);
-    bus.state(StateKey::PowerManager, &[(F_POWER_STATE_SENT, "suspending")]);
+    bus.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "suspending")],
+    );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(80_000, &mut bus.client, &mut dev);
     svc.advance_to(80_200, &mut bus.client, &mut dev);
@@ -871,7 +911,9 @@ fn c7_modem_wait_timeout_proceeds_without_ping_pong_and_re_disables_restarted_mo
     // Now verify another late blocker is still rejected even after modem wait timeout.
     let mut bus2 = Bus::new();
     bus2.safe();
-    bus2.client.set_add(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap();
+    bus2.client
+        .set_add(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
     let mut dev2 = Device::default();
     let mut svc2 = Service::new(ServiceConfig::default());
     svc2.start(&mut bus2.client, &mut dev2).unwrap();
@@ -881,10 +923,16 @@ fn c7_modem_wait_timeout_proceeds_without_ping_pong_and_re_disables_restarted_mo
     let _ = bus2.client.queue_receive(Q_MODEM, 1).unwrap();
 
     // Modem disappears and re-appears (simulating scootie-modem restart) while modem_disabled=true.
-    bus2.client.set_remove(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap();
-    bus2.client.set_add(SET_POWER_INHIBITS, "installer").unwrap();
+    bus2.client
+        .set_remove(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
+    bus2.client
+        .set_add(SET_POWER_INHIBITS, "installer")
+        .unwrap();
     svc2.pump(&mut bus2.client, &mut dev2);
-    bus2.client.set_add(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap();
+    bus2.client
+        .set_add(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
     svc2.pump(&mut bus2.client, &mut dev2);
     assert_eq!(
         bus2.client.queue_receive(Q_MODEM, 1).unwrap(),
@@ -909,7 +957,9 @@ fn h2_stale_wake_timer_ack_is_cleared_and_duration_validated() {
     let mut dev = Device::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus.client, &mut dev).unwrap();
-    bus.client.queue_send(Q_POWER, b"hibernate-for:300").unwrap();
+    bus.client
+        .queue_send(Q_POWER, b"hibernate-for:300")
+        .unwrap();
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(0, &mut bus.client, &mut dev);
 
@@ -919,7 +969,12 @@ fn h2_stale_wake_timer_ack_is_cleared_and_duration_validated() {
         Some("")
     );
     assert_eq!(
-        get_field(&mut bus.client, StateKey::PowerManager, F_WAKE_TIMER_ACK_SECONDS).as_deref(),
+        get_field(
+            &mut bus.client,
+            StateKey::PowerManager,
+            F_WAKE_TIMER_ACK_SECONDS
+        )
+        .as_deref(),
         Some("")
     );
 
@@ -933,13 +988,13 @@ fn h2_stale_wake_timer_ack_is_cleared_and_duration_validated() {
     );
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(5_000, &mut bus.client, &mut dev);
-    assert!(svc.awaiting_wake_timer, "mismatched ack_seconds must not validate");
+    assert!(
+        svc.awaiting_wake_timer,
+        "mismatched ack_seconds must not validate"
+    );
 
     // Matching duration validates and transitions to hibernate quiesce.
-    bus.state(
-        StateKey::PowerManager,
-        &[(F_WAKE_TIMER_ACK_SECONDS, "300")],
-    );
+    bus.state(StateKey::PowerManager, &[(F_WAKE_TIMER_ACK_SECONDS, "300")]);
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(5_100, &mut bus.client, &mut dev);
     assert!(!svc.awaiting_wake_timer);
@@ -973,13 +1028,19 @@ fn h4_start_cleans_stale_busy_services_from_previous_crash() {
         StateKey::PowerManagerBusy,
         &[("crashed-service", "block"), ("live-service", "block")],
     );
-    bus.client.set_add(SET_POWER_INHIBITS, "live-service").unwrap();
+    bus.client
+        .set_add(SET_POWER_INHIBITS, "live-service")
+        .unwrap();
     let mut dev = Device::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus.client, &mut dev).unwrap();
 
     assert_eq!(
-        get_field(&mut bus.client, StateKey::PowerManagerBusy, "crashed-service"),
+        get_field(
+            &mut bus.client,
+            StateKey::PowerManagerBusy,
+            "crashed-service"
+        ),
         None
     );
     assert_eq!(
@@ -1029,8 +1090,12 @@ fn reboot_is_not_blocked_by_modem_inhibitor_but_still_honors_other_blockers() {
     let mut bus = Bus::new();
     bus.safe();
     bus.state(StateKey::Settings, &[(S_DEFAULT_STATE, "run")]);
-    bus.client.set_add(SET_POWER_INHIBITS, INHIBIT_MODEM).unwrap();
-    bus.client.set_add(SET_POWER_INHIBITS, "install:mdb").unwrap();
+    bus.client
+        .set_add(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
+    bus.client
+        .set_add(SET_POWER_INHIBITS, "install:mdb")
+        .unwrap();
     let mut dev = Device::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus.client, &mut dev).unwrap();
@@ -1045,7 +1110,9 @@ fn reboot_is_not_blocked_by_modem_inhibitor_but_still_honors_other_blockers() {
 
     // Once `install:mdb` releases, reboot must proceed immediately without
     // waiting on `scootie-modem` or sending `scooter:modem disable`.
-    bus.client.set_remove(SET_POWER_INHIBITS, "install:mdb").unwrap();
+    bus.client
+        .set_remove(SET_POWER_INHIBITS, "install:mdb")
+        .unwrap();
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(5_000, &mut bus.client, &mut dev);
     assert_eq!(dev.calls, vec![PowerCmd::Reboot]);
@@ -1075,10 +1142,7 @@ fn ble_and_nrf_rtc_clock_publications_validate_time_sync_in_pm() {
 
         bus.state(
             StateKey::Clock,
-            &[
-                (F_SOURCE, source),
-                (F_SYNCED_AT, "2025-06-15T12:00:00Z"),
-            ],
+            &[(F_SOURCE, source), (F_SYNCED_AT, "2025-06-15T12:00:00Z")],
         );
         svc.pump(&mut bus.client, &mut dev);
         assert!(svc.time_synced, "PM must accept {source} clock evidence");

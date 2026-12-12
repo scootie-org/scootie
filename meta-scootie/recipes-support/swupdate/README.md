@@ -99,7 +99,7 @@ pre-seed `source.zhr` from a sparsely written flash: the chunks will mismatch
 and the install fails (safely) at the first copied chunk. Either flash the
 slots with a full write (`dd` of the slot image, not a bmap copy) and then the
 published `.zhr` describes them exactly, or expect the first delta after a
-reflash to index the source once (no file → the old path).
+reflash to index the source once (no file → full source scan).
 
 A missing file means SWUpdate indexes the source as before (or uses the idle
 precomputed index once built). A *stale* one is caught, not trusted: every
@@ -175,8 +175,8 @@ python3 sources/tools/release-publish.py \
 ```
 
 The slot the publisher consumes is the deployed `slot.ext4` the image recipe
-already builds (`scootie-slot-payload.inc`, 256 MiB, `--source rawcopy`). The
-old seed include (`.mender` staged into dataimg) and its host test are deleted.
+already builds (`scootie-slot-payload.inc`, 256 MiB, `--source rawcopy`). No
+`.mender` seed is staged into dataimg.
 
 ## Deletions
 

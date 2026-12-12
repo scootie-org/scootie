@@ -1,4 +1,4 @@
-//! rtnetlink reader for a CAN link (`canlink_netlink.go`).
+//! rtnetlink reader for a CAN link.
 //!
 //! One `RTM_GETLINK` round-trip per sample feeds [`read_link`]; the reply is
 //! decoded from the nested attributes into [`LinkSample`]. Hand-built replies
@@ -31,14 +31,13 @@ const IFLA_CAN_BERR_COUNTER: u16 = 8;
 /// `NLA_F_NESTED | NLA_F_NET_BYTEORDER` stripped from the attribute type.
 const TYPE_MASK: u16 = 0x3fff;
 
-/// If a reply never arrives, fail instead of parking the caller forever
-/// (`canLinkRecvTimeout`).
+/// If a reply never arrives, fail instead of parking the caller forever.
 const RECV_TIMEOUT_SECS: i64 = 2;
-/// One RTM_NEWLINK for a device without qdiscs is ~2 KB (`canLinkBufLen`).
+/// Buffer size for one `RTM_NEWLINK` reply (a device without qdiscs is ~2 KB).
 const RECV_BUF_LEN: usize = 8192;
 
 /// Read the CAN link state and counters for `ifname` with one `RTM_GETLINK`
-/// round-trip (`canlink_netlink.go`).
+/// round-trip.
 pub fn read_link(ifname: &str) -> io::Result<LinkSample> {
     let name = CString::new(ifname)
         .map_err(|_| invalid(format!("interface name {ifname:?} contains a NUL")))?;
@@ -144,10 +143,13 @@ fn invalid(message: String) -> io::Error {
 }
 
 /// Decode one netlink reply: header validation, then `NLMSG_ERROR` or
-/// `RTM_NEWLINK` (`parseCANLinkReply`).
+/// `RTM_NEWLINK`.
 fn parse_reply(buf: &[u8], seq: u32, ifname: &str) -> io::Result<LinkSample> {
     if buf.len() < NLMSGHDR_LEN {
-        return Err(invalid(format!("netlink reply too short ({} bytes)", buf.len())));
+        return Err(invalid(format!(
+            "netlink reply too short ({} bytes)",
+            buf.len()
+        )));
     }
     let msg_len = u32::from_ne_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
     if msg_len < NLMSGHDR_LEN || msg_len > buf.len() {
@@ -181,7 +183,10 @@ fn parse_reply(buf: &[u8], seq: u32, ifname: &str) -> io::Result<LinkSample> {
 /// Decode `ifinfomsg` plus the nested attributes a CAN link carries.
 fn parse_newlink(payload: &[u8], ifname: &str) -> io::Result<LinkSample> {
     if payload.len() < IFINFOMSG_LEN {
-        return Err(invalid(format!("short ifinfomsg ({} bytes)", payload.len())));
+        return Err(invalid(format!(
+            "short ifinfomsg ({} bytes)",
+            payload.len()
+        )));
     }
     let mut kind: Option<String> = None;
     let mut state: Option<u32> = None;
@@ -247,7 +252,10 @@ fn parse_newlink(payload: &[u8], ifname: &str) -> io::Result<LinkSample> {
     let state = state.ok_or_else(|| invalid(format!("no CAN state attribute on {ifname}")))?;
     counters.stats = stats;
     counters.berr = berr;
-    Ok(LinkSample { state: state_name(state), counters: Some(counters) })
+    Ok(LinkSample {
+        state: state_name(state),
+        counters: Some(counters),
+    })
 }
 
 /// Iterate rtattr records (also the layout of nested attributes), stripping
@@ -269,7 +277,7 @@ fn walk_attrs(mut b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 }
 
 /// `IFLA_CAN_STATE` is a u8 today; a u32 payload must not be truncated if that
-/// changes (`fixedUint`).
+/// changes.
 fn fixed_uint(value: &[u8]) -> Option<u32> {
     match value.len() {
         1 => Some(value[0] as u32),
@@ -278,7 +286,7 @@ fn fixed_uint(value: &[u8]) -> Option<u32> {
     }
 }
 
-/// `enum can_state`, spelled as iproute2 prints it (`canStateName`).
+/// Map kernel `enum can_state` values to [`LinkState`].
 fn state_name(value: u32) -> LinkState {
     match value {
         0 => LinkState::ErrorActive,

@@ -1,20 +1,20 @@
-//! The LED fade/cue curve files, ported from `vehicle-service/internal/led/`.
+//! LED fade and cue curve files shared by the PWM kernel driver and the DBC
+//! blinker mirror.
 //!
-//! The PWM kernel module and the DBC blinker mirror share these files. Fades are
-//! little-endian `u16` samples of the 12000-count duty period at 4 ms per
-//! sample; cues are 4-byte actions (`led index | action type | u16 LE value`).
-//! Only what the DBC mirror needs is ported: the sample lookup and the first
-//! fade a cue references, plus the curve library that loads both directories.
-//! Cue/fade timing for the PWM driver itself lives in [`crate::hw::pwm`].
+//! Fades are little-endian `u16` samples of the 12000-count duty period at
+//! 4 ms per sample; cues are 4-byte actions (`led index | action type | u16 LE
+//! value`). This module provides sample lookup, first-fade inspection for the
+//! DBC mirror, and loading both curve directories. Cue/fade playback for the
+//! PWM driver itself lives in [`crate::hw::pwm`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::hw::pwm::{CUES_DIR, FADES_DIR};
 
-/// Curve samples use this duty-cycle range (`PWMPeriod`).
+/// Duty-cycle period range used by curve samples.
 pub const PWM_PERIOD: u16 = 12_000;
-/// Curves are sampled at 4 ms intervals (`SampleRate = 250`).
+/// Curve sample interval in milliseconds (250 Hz).
 pub const SAMPLE_MS: u64 = 4;
 
 const ACTION_FADE: u8 = 0;
@@ -58,8 +58,7 @@ impl Fade {
         self.samples.len() as u64 * SAMPLE_MS
     }
 
-    /// The sampled duty normalised to `[0, 1]`, clamped to the curve
-    /// (`Fade.DutyAt`).
+    /// The sampled duty normalised to `[0, 1]`, clamped to the curve bounds.
     pub fn duty_at(&self, t_ms: u64) -> f64 {
         if self.samples.is_empty() {
             return 0.0;
@@ -80,7 +79,7 @@ pub struct CueAction {
     pub duty_cycle: f64,
 }
 
-/// One parsed cue (`Cue.Actions`).
+/// One parsed cue.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cue {
     pub index: i32,
@@ -131,7 +130,7 @@ impl Cue {
         })
     }
 
-    /// The first fade action the cue references (`runBlinker`'s scan).
+    /// The first fade action the cue references.
     pub fn first_fade_index(&self) -> Option<u16> {
         self.actions
             .iter()

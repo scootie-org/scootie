@@ -18,14 +18,14 @@
 //! The Slint views under `ui/` are compiled by `build.rs`; they cannot be
 //! measured off-hardware (no GPU here), so the observable assertions live in
 //! the view-model, the state machine and the bus/device interactions — see
-//! `tests/unit.rs` and `crates/scootie-harness/src/scenarios/bot.rs`.
+//! `tests/unit.rs`.
 
 pub mod address_search;
 pub mod backdrop;
 pub mod backlight;
-pub mod design_arc;
 pub mod bus;
 pub mod consts;
+pub mod design_arc;
 pub mod device;
 pub mod geocoder;
 pub mod hopon;
@@ -55,6 +55,6 @@ pub use device::{Display, DisplayError};
 pub use hopon::{Action, HopOn, HopOnMode, HopOnResult, Inputs, Token};
 pub use input::{Detector, Event, Gesture};
 pub use menu::{Ctx, Item, Menu, Selected, Target, Verb};
-pub use service::{Notice, Phase, Screen, Service, ShortcutItem};
 pub use notification::Severity;
+pub use service::{Notice, Phase, Screen, Service, ShortcutItem};
 pub use viewmodel::{Blinker, Cluster};

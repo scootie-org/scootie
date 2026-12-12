@@ -1,7 +1,36 @@
 use super::*;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::thread;
+
+/// Read one complete HTTP/1.1 request (headers + `Content-Length` body) from a mock server socket.
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut head = String::new();
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        head.push_str(&line);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).unwrap();
+    }
+    head.push_str(&String::from_utf8_lossy(&body));
+    head
+}
 
 /// Encode a sequence of LatLng points with Google Polyline6 for round-trip tests.
 fn encode_polyline6(points: &[LatLng]) -> String {
@@ -191,9 +220,7 @@ fn query_valhalla_talks_http_to_local_mock_server_and_handles_unavailable() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]);
+        let req = read_http_request(&mut stream);
         assert!(req.starts_with("POST /route HTTP/1.1"));
         assert!(req.contains("\"motor_scooter\""));
         let http = format!(
@@ -284,9 +311,7 @@ fn query_valhalla_locate_talks_to_local_mock_server() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]);
+        let req = read_http_request(&mut stream);
         assert!(req.starts_with("POST /locate HTTP/1.1"));
         assert!(req.contains("\"verbose\":true"));
         let http = format!(
@@ -450,4 +475,66 @@ fn query_valhalla_non_200_keep_alive_returns_status_immediately() {
     let _ = done_tx.send(());
     server.join().unwrap();
     assert_eq!(err, "Valhalla HTTP 400");
+}
+
+#[test]
+fn query_valhalla_rejects_oversized_response_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        let huge_len = MAX_RESPONSE_BODY_BYTES + 1;
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {huge_len}\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(http.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let err = query_valhalla_locate(
+        &format!("http://{addr}/locate"),
+        LatLng::new(52.5170, 13.3888),
+        None,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+    )
+    .expect_err("oversized Content-Length must be rejected");
+    server.join().unwrap();
+    assert_eq!(err, "Valhalla response too large");
+}
+
+#[test]
+fn persistent_agent_reuses_keep_alive_connection() {
+    let resp1 = r#"[{"edges":[{"edge_info":{"names":["Torstraße"]},"edge":{"speed_limit":50}}]}]"#;
+    let resp2 =
+        r#"[{"edges":[{"edge_info":{"names":["Rosenthaler Straße"]},"edge":{"speed_limit":30}}]}]"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        // Accept ONLY ONE TCP connection and serve both requests on it.
+        let (mut stream, _) = listener.accept().unwrap();
+        for body in [resp1, resp2] {
+            let req = read_http_request(&mut stream);
+            assert!(req.starts_with("POST /locate HTTP/1.1"));
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let agent = build_agent(Duration::from_millis(500), Duration::from_millis(500));
+    let url = format!("http://{addr}/locate");
+    let ctx1 = query_valhalla_locate_with(&agent, &url, LatLng::new(52.52, 13.40), None)
+        .expect("first keep-alive request");
+    let ctx2 = query_valhalla_locate_with(&agent, &url, LatLng::new(52.53, 13.41), None)
+        .expect("second keep-alive request on same socket");
+    server.join().unwrap();
+    assert_eq!(ctx1.road_name.as_deref(), Some("Torstraße"));
+    assert_eq!(ctx2.road_name.as_deref(), Some("Rosenthaler Straße"));
 }

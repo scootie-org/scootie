@@ -4344,6 +4344,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "log",
+ "parking_lot",
  "scootie-bus",
  "scootie-log",
  "scootie-pn7150",
@@ -4406,23 +4407,13 @@ dependencies = [
 name = "scootie-harness"
 version = "0.1.0"
 dependencies = [
- "p256",
- "scootie-alarm",
- "scootie-battery",
- "scootie-bluetooth",
  "scootie-bus",
  "scootie-cli",
- "scootie-ecu",
  "scootie-keycard",
  "scootie-link",
- "scootie-modem",
- "scootie-motion",
  "scootie-pm",
- "scootie-ui",
  "scootie-update",
- "scootie-uplink",
  "scootie-vehicle",
- "sha2",
 ]
 
 [[package]]
@@ -4505,6 +4496,7 @@ version = "0.1.0"
 dependencies = [
  "i-slint-core",
  "libc",
+ "parking_lot",
  "scootie-bus",
  "scootie-log",
  "scootie-map",
@@ -4513,6 +4505,7 @@ dependencies = [
  "slint",
  "slint-build",
  "ttf-parser",
+ "ureq",
 ]
 
 [[package]]
@@ -4553,6 +4546,7 @@ dependencies = [
  "chrono",
  "libc",
  "log",
+ "parking_lot",
  "scootie-access",
  "scootie-bus",
  "scootie-harness",

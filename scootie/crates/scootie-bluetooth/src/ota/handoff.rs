@@ -26,7 +26,9 @@ impl Installer for QueueInstaller<'_> {
     fn install(&mut self, component: Component, path: &Path) -> Result<(), String> {
         let queue = format!("scooter:update:{}", component.name());
         let request = format!("update-from-file:{}", path.display());
-        self.bus.queue_send(&queue, request.as_bytes())
+        self.bus
+            .queue_send(&queue, request.as_bytes())
+            .map_err(|e| e.to_string())
     }
 }
 

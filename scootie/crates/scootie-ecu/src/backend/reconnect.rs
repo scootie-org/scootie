@@ -2,10 +2,9 @@
 //! device is rebuilt on a bounded backoff instead of being reported as a silent
 //! controller.
 //!
-//! Ported from `ecu-service/app.go:255-301` (`runCANBusLoop`) and
-//! `app.go:360-390` (`socketUnavailable`, the transport cause). The loop is
-//! clock-injected, so the schedule is deterministic on the host, and the
-//! [`CanTransport`] seam makes open/read/write failures injectable.
+//! The reconnect loop is clock-injected so the schedule is deterministic on the
+//! host, and the [`CanTransport`] seam makes open/read/write failures
+//! injectable.
 //!
 //! Two latches are deliberately separate:
 //!
@@ -17,7 +16,7 @@
 //!   transport, and its probe must still be transmitted. A socket that will not
 //!   open is a failed transport, though, so that attempt latches it.
 //!   Reopening alone never clears it: a fresh socket proves nothing until the
-//!   controller is heard from (`app.go:360-378`).
+//!   controller is heard from.
 //!
 //! Reconnect never touches [`Ecu`](crate::decode::Ecu) liveness or the last
 //! frame timestamp; those are updated only by a decoded frame.
@@ -27,21 +26,20 @@ use std::io;
 use crate::backend::socketcan::SocketCanDevice;
 use crate::can::{CanDevice, Frame, LinkLevel, LinkSample};
 
-/// `canReconnectInitialBackoff` (`app.go:18-22`).
+/// Initial backoff before retrying a failed CAN socket open.
 pub const RECONNECT_INITIAL_MS: u64 = 500;
-/// `canReconnectMaxBackoff` (`app.go:18-22`).
+/// Maximum backoff between CAN socket reopen attempts.
 pub const RECONNECT_MAX_MS: u64 = 10_000;
-/// The transport cause the watchdog reports while the socket is unavailable
-/// (`app.go:380-390`).
+/// The transport cause the watchdog reports while the socket is unavailable.
 pub const UNAVAILABLE_CAUSE: &str = "CAN receive socket unavailable; awaiting valid ECU traffic";
 
 /// The socket operations the reconnect loop owns, so every failure mode is
-/// injectable on the host. The production implementation wraps L4's
+/// injectable on the host. The production implementation wraps
 /// [`SocketCanDevice`].
 ///
 /// `Ok(None)` from [`CanTransport::read`] is the empty-queue signal;
-/// `EAGAIN`/`EWOULDBLOCK`/`EINTR` are consumed inside L4's read path and never
-/// surface here as failures.
+/// `EAGAIN`/`EWOULDBLOCK`/`EINTR` are consumed inside [`SocketCanDevice::read_frame`]
+/// and never surface here as failures.
 pub trait CanTransport {
     fn open(&mut self) -> io::Result<()>;
     fn read(&mut self) -> io::Result<Option<Frame>>;
@@ -54,8 +52,8 @@ pub trait CanTransport {
     }
 }
 
-/// The shipped transport: L4's raw socket, opened on demand and dropped by
-/// [`CanTransport::close`].
+/// The shipped transport: raw [`SocketCanDevice`], opened on demand and dropped
+/// by [`CanTransport::close`].
 pub struct SocketCanTransport {
     ifname: String,
     dev: Option<SocketCanDevice>,
@@ -63,7 +61,10 @@ pub struct SocketCanTransport {
 
 impl SocketCanTransport {
     pub fn new(ifname: impl Into<String>) -> SocketCanTransport {
-        SocketCanTransport { ifname: ifname.into(), dev: None }
+        SocketCanTransport {
+            ifname: ifname.into(),
+            dev: None,
+        }
     }
 
     fn not_open() -> io::Error {
@@ -153,7 +154,7 @@ impl<T: CanTransport> ReconnectingCanDevice<T> {
         }
     }
 
-    /// Close the socket and stay closed (`app.Run`'s deferred `a.bus.Close()`).
+    /// Close the socket and stay closed.
     /// The next receive does not reopen: this device belongs to the process
     /// that is exiting.
     pub fn shutdown(&mut self) {
@@ -232,10 +233,13 @@ impl<T: CanTransport> ReconnectingCanDevice<T> {
 }
 
 /// `EAGAIN`/`EWOULDBLOCK`/`EINTR` are retry signals, not transport failures.
-/// L4 consumes them in its read path; this keeps a hand-rolled transport from
-/// turning one into a reconnect.
+/// [`SocketCanDevice::read_frame`] consumes them; this keeps a hand-rolled
+/// transport from turning one into a reconnect.
 fn is_retry_signal(err: &io::Error) -> bool {
-    matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 impl<T: CanTransport> CanDevice for ReconnectingCanDevice<T> {

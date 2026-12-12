@@ -69,7 +69,7 @@ to `scootie/target/simulator`. Subsequent launches reuse those caches. Set
 `SCOOTIE_MAP_MBTILES` to point to a local offline MBTiles file.
 
 It opens the real dashboard and a desktop control panel. The simulator hosts
-the existing Rust broker in a thread, so no separate broker or Redis startup
+the embedded Rust broker in a thread, so no separate broker startup
 is needed. Each launch gets a private socket and settings directory under the
 system temporary directory. Closing either window or pressing Ctrl-C stops
 the dashboard and removes that directory.

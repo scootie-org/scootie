@@ -207,7 +207,8 @@ fn waiting_for_settings_storage_does_not_block_live_vehicle_state() {
 
 #[test]
 fn trip_checkpoint_does_not_persist_service_overlay_values() {
-    let dir = std::env::temp_dir().join(format!("scootie-checkpoint-overlay-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("scootie-checkpoint-overlay-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), path.clone());
@@ -327,7 +328,8 @@ fn settings_persist_failure_raises_one_system_fault_and_clears_on_success() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("scootie-data-store-{}-{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("scootie-data-store-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // Boot with a normal (absent) settings file, then make the store
     // unwritable by replacing its parent directory with a file. A read-only
@@ -641,14 +643,28 @@ fn every_write_path_advances_the_field_generation() {
 fn retired_update_opcode_never_mutates_state() {
     let b = broker();
     let (conn, rx) = b.connect();
-    drive(&b, conn, |r| {
-        let mut ticket = r.reborrow().init_update_check_and_mark();
-        ticket.set_version("");
-        ticket.set_status("update-available");
+    // Encode a `Status` request (union tag 21) and patch its union tag to the
+    // retired `updateCheckAndMark` discriminant (22 / `@23`).
+    let mut bytes = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(0x1122_3344_5566_7788);
+        r.set_status(());
     });
+    let id_bytes = 0x1122_3344_5566_7788u64.to_le_bytes();
+    let id_pos = bytes
+        .windows(8)
+        .position(|w| w == id_bytes)
+        .expect("request id in wire frame");
+    // Union tag sits immediately after the 8-byte `id` field in `Request`.
+    let tag_pos = id_pos + 8;
+    assert_eq!(u16::from_le_bytes([bytes[tag_pos], bytes[tag_pos + 1]]), 21);
+    bytes[tag_pos..tag_pos + 2].copy_from_slice(&22u16.to_le_bytes());
+
+    let msg = wire::read(&mut bytes.as_slice()).unwrap().unwrap();
+    b.dispatch(conn, &msg);
     let response = recv_response(&rx);
     assert!(!response.ok);
-    assert_eq!(response.error, "updateCheckAndMark has been retired");
+    assert_eq!(response.error, "unknown request variant");
     drive(&b, conn, |r| {
         r.reborrow().init_state_get().set_key(StateKey::Ota)
     });
@@ -910,7 +926,10 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     let err = c
         .rpc_call(settings::OVERLAY_METHOD, b"explode", 500)
         .expect_err("invalid overlay payload must be rejected");
-    assert!(err.contains("unknown service overlay command"), "{err}");
+    assert!(
+        matches!(&err, crate::client::BusError::Broker(msg) if msg.contains("unknown service overlay command")),
+        "{err}"
+    );
 
     let external = c.state_push(
         StateKey::Settings,
@@ -919,8 +938,10 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
             Val::Text("true".to_string()),
         )],
     );
-    assert!(external.is_err(), "status must stay unwritable externally");
-    assert!(external.unwrap_err().contains("read-only"));
+    assert!(
+        matches!(&external, Err(crate::client::BusError::Broker(msg)) if msg.contains("read-only")),
+        "status must stay unwritable externally: {external:?}"
+    );
 
     let toml = std::fs::read_to_string(&settings_file).unwrap_or_default();
     assert!(
@@ -937,8 +958,10 @@ fn service_overlay_reapplies_after_a_boot() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("scootie-overlay-boot-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-overlay-boot-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let settings_file = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), settings_file.clone());
@@ -952,7 +975,9 @@ fn service_overlay_reapplies_after_a_boot() {
     let state = second.inner.lock();
     let hash = state.state.get(&StateKey::Settings).cloned().unwrap();
     assert_eq!(
-        hash.get(settings::OVERLAY_STATUS).map(|v| v.to_string()).as_deref(),
+        hash.get(settings::OVERLAY_STATUS)
+            .map(|v| v.to_string())
+            .as_deref(),
         Some("true"),
         "boot re-apply must set service-mode-active"
     );
@@ -1031,7 +1056,7 @@ fn malformed_state_key_discriminants_return_error_instead_of_panicking() {
     assert!(!resp.ok);
     assert_eq!(resp.error, "bad key");
     assert!(
-        b.inner.lock().sets.get("tx:guard").is_none(),
+        !b.inner.lock().sets.contains_key("tx:guard"),
         "transaction mutated state despite bad key"
     );
 
@@ -1277,42 +1302,327 @@ fn dead_client_unblocks_infinite_queue_receive_and_rpc_call() {
         srv_thread.join().unwrap();
         let _ = done_tx.send(());
     });
-    done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("serve_conn leaked threads after client closed socket during infinite QueueReceive");
+    done_rx.recv_timeout(Duration::from_secs(2)).expect(
+        "serve_conn leaked threads after client closed socket during infinite QueueReceive",
+    );
 }
 
 #[test]
-fn transient_accept_errors_are_distinguished_from_fatal_listener_errors() {
+fn accept_errors_classify_transient_backoff_and_fatal() {
     for code in [
         libc::EINTR,
         libc::ECONNABORTED,
         libc::ECONNRESET,
-        libc::EAGAIN,
         libc::EPROTO,
+    ] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert_eq!(
+            classify_accept_error(&err),
+            AcceptErrorKind::Transient,
+            "errno {code} ({err}) should be classified as transient"
+        );
+    }
+
+    for kind in [
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::ConnectionAborted,
+        std::io::ErrorKind::ConnectionReset,
+    ] {
+        let err = std::io::Error::new(kind, "synthetic transient");
+        assert_eq!(
+            classify_accept_error(&err),
+            AcceptErrorKind::Transient,
+            "ErrorKind::{kind:?} should be classified as transient"
+        );
+    }
+
+    for code in [
+        libc::EPERM,
+        libc::EAGAIN,
         libc::EMFILE,
         libc::ENFILE,
         libc::ENOBUFS,
         libc::ENOMEM,
     ] {
         let err = std::io::Error::from_raw_os_error(code);
-        assert!(
-            is_transient_accept_error(&err),
-            "errno {code} ({err}) should be treated as transient"
+        assert_eq!(
+            classify_accept_error(&err),
+            AcceptErrorKind::Backoff,
+            "errno {code} ({err}) should require exponential backoff"
         );
     }
-    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
-        let err = std::io::Error::from_raw_os_error(code);
-        assert!(
-            is_accept_resource_exhaustion(&err),
-            "errno {code} ({err}) should trigger resource-exhaustion backoff"
+
+    for kind in [
+        std::io::ErrorKind::WouldBlock,
+        std::io::ErrorKind::OutOfMemory,
+    ] {
+        let err = std::io::Error::new(kind, "synthetic backoff");
+        assert_eq!(
+            classify_accept_error(&err),
+            AcceptErrorKind::Backoff,
+            "ErrorKind::{kind:?} should require exponential backoff"
         );
     }
-    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+
+    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EACCES] {
         let err = std::io::Error::from_raw_os_error(code);
-        assert!(
-            !is_transient_accept_error(&err),
+        assert_eq!(
+            classify_accept_error(&err),
+            AcceptErrorKind::Fatal,
             "errno {code} ({err}) should remain fatal"
         );
     }
+}
+
+#[test]
+fn accept_backoff_progression_cap_and_log_rate_limiting() {
+    let mut backoff = AcceptBackoff::new();
+    let t0 = Instant::now();
+    let mut now = t0;
+    let mut sleeps = Vec::new();
+    let mut logs: Vec<(log::Level, String)> = Vec::new();
+
+    // Drive 9 consecutive persistent-spin-risk errors across EPERM, WouldBlock,
+    // and resource exhaustion errnos, advancing synthetic time by each sleep.
+    let errnos = [
+        libc::EPERM,
+        libc::EAGAIN,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+        libc::EPERM,
+        libc::EMFILE,
+        libc::EPERM,
+    ];
+    for code in errnos {
+        let mut step_sleep = Duration::ZERO;
+        let out: io::Result<Option<u32>> = accept_or_backoff_impl(
+            Err(io::Error::from_raw_os_error(code)),
+            "test-listener",
+            &mut backoff,
+            now,
+            |d| {
+                step_sleep = d;
+                sleeps.push(d);
+            },
+            |lvl, args| logs.push((lvl, args.to_string())),
+        );
+        assert!(matches!(out, Ok(None)));
+        now += step_sleep;
+    }
+
+    // Backoff starts at 50ms, doubles each time, and caps at 2s.
+    assert_eq!(
+        sleeps,
+        vec![
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1600),
+            Duration::from_millis(2000),
+            Duration::from_millis(2000),
+            Duration::from_millis(2000),
+        ]
+    );
+
+    // Cumulative timestamps of the 9 calls:
+    // #1: 0ms    -> logged (first consecutive occurrence, 0 suppressed)
+    // #2: 50ms   -> suppressed (1)
+    // #3: 150ms  -> suppressed (2)
+    // #4: 350ms  -> suppressed (3)
+    // #5: 750ms  -> suppressed (4)
+    // #6: 1550ms -> suppressed (5)
+    // #7: 3150ms -> suppressed (6)
+    // #8: 5150ms -> logged (>= 5s since 0ms, reports 6 suppressed)
+    // #9: 7150ms -> suppressed (1, only 2s since 5150ms)
+    assert_eq!(
+        logs.len(),
+        2,
+        "expected rate-limited warnings, got: {logs:?}"
+    );
+    assert_eq!(logs[0].0, log::Level::Warn);
+    assert!(logs[0].1.contains("test-listener"));
+    assert!(logs[0].1.contains("50ms"));
+    assert!(!logs[0].1.contains("suppressed"));
+
+    assert_eq!(logs[1].0, log::Level::Warn);
+    assert!(logs[1].1.contains("2s"));
+    assert!(
+        logs[1].1.contains("6 suppressed"),
+        "expected suppressed count in warning, got: {}",
+        logs[1].1
+    );
+}
+
+#[test]
+fn accept_backoff_wouldblock_kind_and_reset_on_ok_and_transient() {
+    let mut backoff = AcceptBackoff::new();
+    let t0 = Instant::now();
+    let mut sleeps = Vec::new();
+    let mut logs: Vec<(log::Level, String)> = Vec::new();
+
+    // Two WouldBlock errors escalate 50ms -> 100ms, second log suppressed.
+    for i in 0..2 {
+        let out: io::Result<Option<u32>> = accept_or_backoff_impl(
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "would block")),
+            "test-wb",
+            &mut backoff,
+            t0 + Duration::from_millis(i * 50),
+            |d| sleeps.push(d),
+            |lvl, args| logs.push((lvl, args.to_string())),
+        );
+        assert!(matches!(out, Ok(None)));
+    }
+    assert_eq!(
+        sleeps,
+        vec![Duration::from_millis(50), Duration::from_millis(100)]
+    );
+    assert_eq!(logs.len(), 1);
+
+    // Ok(stream) returns Ok(Some(stream)) without sleeping and resets backoff
+    // and consecutive-error warning state.
+    let out = accept_or_backoff_impl(
+        Ok(77u32),
+        "test-wb",
+        &mut backoff,
+        t0 + Duration::from_millis(200),
+        |d| sleeps.push(d),
+        |lvl, args| logs.push((lvl, args.to_string())),
+    )
+    .unwrap();
+    assert_eq!(out, Some(77));
+    assert_eq!(sleeps.len(), 2);
+    assert_eq!(logs.len(), 1);
+
+    // Next EPERM after Ok starts back at 50ms and logs immediately as a new
+    // consecutive streak.
+    let out: io::Result<Option<u32>> = accept_or_backoff_impl(
+        Err(io::Error::from_raw_os_error(libc::EPERM)),
+        "test-wb",
+        &mut backoff,
+        t0 + Duration::from_millis(250),
+        |d| sleeps.push(d),
+        |lvl, args| logs.push((lvl, args.to_string())),
+    );
+    assert!(matches!(out, Ok(None)));
+    assert_eq!(sleeps.last(), Some(&Duration::from_millis(50)));
+    assert_eq!(logs.len(), 2);
+    assert!(!logs[1].1.contains("suppressed"));
+
+    // Escalate once more to 100ms, then hit a transient handshake error
+    // (ECONNRESET): must not sleep, must reset backoff back to 50ms, and
+    // rate-limit its own debug log.
+    let _ = accept_or_backoff_impl::<u32, _, _>(
+        Err(io::Error::from_raw_os_error(libc::EMFILE)),
+        "test-wb",
+        &mut backoff,
+        t0 + Duration::from_millis(300),
+        |d| sleeps.push(d),
+        |lvl, args| logs.push((lvl, args.to_string())),
+    );
+    assert_eq!(sleeps.last(), Some(&Duration::from_millis(100)));
+
+    let sleep_count_before_transient = sleeps.len();
+    for offset_ms in [350u64, 400, 450, 5400] {
+        let out: io::Result<Option<u32>> = accept_or_backoff_impl(
+            Err(io::Error::from_raw_os_error(libc::ECONNRESET)),
+            "test-wb",
+            &mut backoff,
+            t0 + Duration::from_millis(offset_ms),
+            |d| sleeps.push(d),
+            |lvl, args| logs.push((lvl, args.to_string())),
+        );
+        assert!(matches!(out, Ok(None)));
+    }
+    // Transient handshake errors never sleep.
+    assert_eq!(sleeps.len(), sleep_count_before_transient);
+
+    // Transient logs: first at 350ms, suppressed at 400ms & 450ms, logged
+    // again at 5400ms with "2 suppressed".
+    let transient_logs: Vec<_> = logs
+        .iter()
+        .filter(|(lvl, _)| *lvl == log::Level::Debug)
+        .collect();
+    assert_eq!(transient_logs.len(), 2, "got: {transient_logs:?}");
+    assert!(!transient_logs[0].1.contains("suppressed"));
+    assert!(
+        transient_logs[1].1.contains("2 suppressed"),
+        "got: {}",
+        transient_logs[1].1
+    );
+
+    // Next persistent error starts back at 50ms because the transient error
+    // reset backoff.
+    let _ = accept_or_backoff_impl::<u32, _, _>(
+        Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+        "test-wb",
+        &mut backoff,
+        t0 + Duration::from_millis(5500),
+        |d| sleeps.push(d),
+        |lvl, args| logs.push((lvl, args.to_string())),
+    );
+    assert_eq!(sleeps.last(), Some(&Duration::from_millis(50)));
+}
+
+#[test]
+fn accept_or_backoff_propagates_fatal_errors_and_handles_direct_calls() {
+    let mut backoff = AcceptBackoff::new();
+    let t0 = Instant::now();
+    let mut slept = false;
+    let mut logged = false;
+
+    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+        let err = accept_or_backoff_impl::<u32, _, _>(
+            Err(io::Error::from_raw_os_error(code)),
+            "test-fatal",
+            &mut backoff,
+            t0,
+            |_| slept = true,
+            |_, _| logged = true,
+        )
+        .expect_err("fatal accept error must be returned");
+        assert_eq!(err.raw_os_error(), Some(code));
+    }
+    assert!(!slept, "fatal errors must not sleep");
+    assert!(!logged, "fatal errors must not emit retry logs");
+
+    // Exercise the public-in-crate `accept_or_backoff` wrapper end-to-end.
+    assert_eq!(
+        accept_or_backoff(Ok(42u32), "test-direct", &mut backoff).unwrap(),
+        Some(42)
+    );
+    assert_eq!(
+        accept_or_backoff::<u32>(
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            "test-direct",
+            &mut backoff,
+        )
+        .unwrap(),
+        None
+    );
+    let start = Instant::now();
+    assert_eq!(
+        accept_or_backoff::<u32>(
+            Err(io::Error::from_raw_os_error(libc::EPERM)),
+            "test-direct",
+            &mut backoff,
+        )
+        .unwrap(),
+        None
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(40),
+        "expected initial 50ms backoff sleep on EPERM, elapsed {:?}",
+        start.elapsed()
+    );
+    let fatal = accept_or_backoff::<u32>(
+        Err(io::Error::from_raw_os_error(libc::EBADF)),
+        "test-direct",
+        &mut backoff,
+    )
+    .expect_err("EBADF must propagate from accept_or_backoff");
+    assert_eq!(fatal.raw_os_error(), Some(libc::EBADF));
 }

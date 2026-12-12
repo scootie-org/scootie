@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use scootie_bus::client::Client;
 
-use crate::bus::Q_MODEM;
+use crate::bus::{Bus, LiveBus, Q_MODEM};
 
 use crate::device::mm::MmControl;
 use crate::device::{
@@ -88,21 +88,10 @@ pub fn parse_args(argv: &[String]) -> Options {
 /// notices at its next iteration and the service shuts down in order.
 static STOP: AtomicBool = AtomicBool::new(false);
 
-/// Async-signal-safe: one relaxed atomic store, nothing else.
-extern "C" fn on_stop_signal(_sig: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
 /// Install the SIGTERM/SIGINT handlers. Returns `false` if the kernel refused
 /// (the loop then only stops on a fatal error), so the caller can log it.
 pub fn install_stop_handlers() -> bool {
-    // SAFETY: `on_stop_signal` is a plain `extern "C"` function that only
-    // stores an atomic; `signal` is the libc entry point for exactly this.
-    unsafe {
-        let handler = on_stop_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
+    scootie_bus::sys::install_shutdown_handlers(&STOP)
 }
 
 /// The loop's clock. Real on target; a virtual one in tests so the loop never
@@ -140,7 +129,7 @@ impl Clock for RealClock {
 /// One monitor iteration: watch the inputs, then fire every due tick.
 pub fn step(
     service: &mut Service,
-    bus: &mut Client,
+    bus: &mut dyn Bus,
     dev: &mut dyn ModemDevice,
     link: &mut dyn LinkDevice,
     probe: &mut dyn NetProbe,
@@ -154,7 +143,7 @@ pub fn step(
 /// sequence so the process can still flush and release the inhibitor.
 pub fn run_until_stopped(
     service: &mut Service,
-    bus: &mut Client,
+    bus: &mut dyn Bus,
     dev: &mut dyn ModemDevice,
     link: &mut dyn LinkDevice,
     probe: &mut dyn NetProbe,
@@ -171,9 +160,10 @@ pub fn run_until_stopped(
 /// delivered by the dedicated watcher thread (clearing the preempt flag before
 /// `disable_modem` so cleanup D-Bus calls run to completion), wakes immediately
 /// when a command arrives during idle, and exits once `stop` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_commands(
     service: &mut Service,
-    bus: &mut Client,
+    bus: &mut dyn Bus,
     dev: &mut dyn ModemDevice,
     link: &mut dyn LinkDevice,
     probe: &mut dyn NetProbe,
@@ -444,8 +434,11 @@ impl BoardRecovery<CancellableClock, Sysfs> {
         modem: &BoardModem,
         cancel: Arc<AtomicBool>,
     ) -> BoardRecovery<CancellableClock, Sysfs> {
-        let mut recovery =
-            BoardRecovery::with(modem, CancellableClock::new(Some(Arc::clone(&cancel))), Sysfs);
+        let mut recovery = BoardRecovery::with(
+            modem,
+            CancellableClock::new(Some(Arc::clone(&cancel))),
+            Sysfs,
+        );
         recovery.cancel = Some(cancel);
         recovery
     }
@@ -575,7 +568,8 @@ pub fn main(argv: &[String]) -> i32 {
         Err(e) => log::warn!("modem power pulse failed: {e}"),
     }
 
-    let mut bus = match Client::connect(Path::new(&opts.socket)) {
+    let mirror_stop = Arc::new(AtomicBool::new(false));
+    let mut bus = match LiveBus::connect(&opts.socket, Arc::clone(&mirror_stop)) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {}: {e}", opts.socket);
@@ -676,6 +670,7 @@ pub fn main(argv: &[String]) -> i32 {
         }
         Err(e) => log::warn!("modem power-off pulse failed: {e}"),
     }
+    mirror_stop.store(true, Ordering::SeqCst);
     log::info!("shutdown complete");
     0
 }

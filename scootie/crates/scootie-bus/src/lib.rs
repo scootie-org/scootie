@@ -43,9 +43,14 @@ pub mod bus_capnp {
 pub mod bridge;
 pub mod broker;
 pub mod client;
+pub mod mirror;
 pub mod nav;
 pub mod settings;
+pub mod sys;
 pub mod wire;
+
+pub use client::BusError;
+pub use mirror::StateMirror;
 
 // The generated enum is more useful as a map key in the broker. Derived `Eq`
 // stays; `Hash`/`Ord` are the discriminant, which is what the schema orders by.
@@ -141,7 +146,12 @@ pub fn state_key_wire(key: state_keys_capnp::StateKey) -> String {
     let reg = state_keys_capnp::REGISTRY.get().expect("registry const");
     for d in reg.iter() {
         if d.get_key().expect("key") == key {
-            return d.get_wire().expect("wire").to_str().expect("utf8").to_string();
+            return d
+                .get_wire()
+                .expect("wire")
+                .to_str()
+                .expect("utf8")
+                .to_string();
         }
     }
     format!("{key:?}")
@@ -321,8 +331,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             }
         };
         match listener.local_addr() {
-            Ok(a) => log::info!(target: "scootie_broker", "scootie-broker: bridge listening on {a}"),
-            Err(_) => log::info!(target: "scootie_broker", "scootie-broker: bridge listening on {addr}"),
+            Ok(a) => {
+                log::info!(target: "scootie_broker", "scootie-broker: bridge listening on {a}")
+            }
+            Err(_) => {
+                log::info!(target: "scootie_broker", "scootie-broker: bridge listening on {addr}")
+            }
         }
         let b = broker.clone();
         std::thread::spawn(move || {

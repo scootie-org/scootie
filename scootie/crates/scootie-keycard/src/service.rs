@@ -28,7 +28,7 @@ use crate::uid::{normalize_uid, uid_from_bytes, MASTER_DISABLED};
 pub const AUTH_TTL_MS: u64 = 10_000;
 /// LED flash duration (the "once" of a confirmation flash).
 pub const FLASH_MS: u64 = 500;
-/// RGB blink interval while master bootstrap waits for its card.
+/// RGB blink interval for reader faults and master teach-in.
 pub const BLINK_MS: u64 = 500;
 
 /// The management-command queue name.
@@ -59,8 +59,6 @@ pub const FIELD_MASTER_COUNT: &str = "keycard-master-count";
 pub const FIELD_AUTHORIZED_COUNT: &str = "keycard-authorized-count";
 pub const FIELD_LAST_USED: &str = "keycard-last-used-uid";
 pub const FIELD_LEARN_STATE: &str = "keycard-learn-state";
-/// Settings overlay flag that suppresses first-boot bootstrap.
-pub const SERVICE_MODE_FIELD: &str = "dashboard.service-mode-active";
 pub const LEARN_STATE_IDLE: &str = "idle";
 
 /// Learn-mode turn-signal indicators and the `ledcontrol.sh` linear on/off modes.
@@ -87,8 +85,6 @@ pub const OPEN_BACKOFF_MAX_MS: u64 = 5_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Idle,
-    /// First boot: the next card presented becomes master.
-    Bootstrap,
     /// A master tap (or `learn:start`) appends the session's cards to the
     /// authorized list.
     Learn,
@@ -103,7 +99,6 @@ pub enum Mode {
 pub enum Trigger {
     Card,
     Command,
-    Bootstrap,
     TeachIn,
 }
 
@@ -112,7 +107,6 @@ impl Trigger {
         match self {
             Trigger::Card => "card",
             Trigger::Command => "command",
-            Trigger::Bootstrap => "bootstrap",
             Trigger::TeachIn => "teach-in",
         }
     }
@@ -238,85 +232,17 @@ impl Service {
         match self.mode {
             Mode::Idle => "idle",
             Mode::Learn => "learn",
-            Mode::Bootstrap => "master-bootstrap",
             Mode::MasterTeachIn => "master-teach-in",
         }
     }
 
     /// Open the reader and load the credential lists from settings.
-    /// Cards are optional: an unprovisioned reader stays idle with the LED off
-    /// instead of blinking in automatic first-boot bootstrap.
-    pub fn start(&mut self, bus: &mut dyn Bus, nfc: &mut dyn NfcDevice, _led: &mut dyn LedDevice) {
-        self.try_open_reader(bus, nfc, _led);
+    /// Cards are optional: an unprovisioned reader stays idle with the LED off.
+    pub fn start(&mut self, bus: &mut dyn Bus, nfc: &mut dyn NfcDevice, led: &mut dyn LedDevice) {
+        self.try_open_reader(bus, nfc, led);
         self.sync_settings(bus);
         self.publish_snapshot(bus);
         self.publish_learn_state(bus, LEARN_STATE_IDLE);
-    }
-
-    /// Gate for first-boot bootstrap: only a factory-fresh reader bootstraps.
-    /// With an authorized card or a phone credential enrolled, the next tap is
-    /// an owner expecting to unlock (a master never unlocks); in service mode
-    /// a technician is driving the vehicle over commands. An unreadable phone
-    /// store is not factory-fresh either, so its temporary absence must not
-    /// re-arm next-tap master bootstrap.
-    #[cfg(test)]
-    fn should_bootstrap(&self, bus: &mut dyn Bus) -> bool {
-        // Ambient pairing state lives in the shared `system` hash, not in the
-        // transient `keycard` auth hash; missing/corrupt persistence is not
-        // evidence of a factory reset.
-        let Ok(system) = bus.state_get(StateKey::System) else {
-            return false;
-        };
-        if text_of(&system, "settings-store-health") != "healthy" {
-            return false;
-        }
-        let Ok(settings) = bus.state_get(StateKey::Settings) else {
-            return false;
-        };
-        // Even malformed nonempty credentials must never enable enrollment.
-        if !text_of(&settings, KEY_MASTERS).trim().is_empty()
-            || !text_of(&settings, KEY_AUTHORIZED).trim().is_empty()
-            || !text_of(&settings, KEY_PHONES).trim().is_empty()
-        {
-            return false;
-        }
-
-        if self.store.has_master_on_file() {
-            return false;
-        }
-        if let Err(err) = self.phones.health() {
-            log::warn!(
-                "scootie-keycard: phone credentials unavailable ({err}) - not entering master bootstrap"
-            );
-            return false;
-        }
-        if self.store.count() > 0 || !self.phones.list().is_empty() {
-            log::info!(
-                "scootie-keycard: no master stored, but unlocking credentials exist - not entering master bootstrap"
-            );
-            return false;
-        }
-        if Self::service_mode_active(bus) {
-            log::info!(
-                "scootie-keycard: no master stored, but service mode is active - not entering master bootstrap"
-            );
-            return false;
-        }
-        true
-    }
-
-    /// Returns whether service mode is active; a missing field or read error
-    /// reads as inactive.
-    #[cfg(test)]
-    fn service_mode_active(bus: &mut dyn Bus) -> bool {
-        let Ok(hash) = bus.state_get(StateKey::Settings) else {
-            return false;
-        };
-        match hash.get(SERVICE_MODE_FIELD) {
-            Some(Val::Bool(active)) => *active,
-            Some(Val::Text(text)) => text == "true",
-            _ => false,
-        }
     }
 
     /// One explicit step. The scenario declares when time advances; this reads
@@ -430,7 +356,10 @@ impl Service {
         let result = change(&mut next).map_err(|e| e.to_string())?;
         let raw = next.raw();
         if raw != self.phones.raw() {
-            bus.state_push(StateKey::Settings, &[(KEY_PHONES.to_string(), Val::Text(raw.clone()))])?;
+            bus.state_push(
+                StateKey::Settings,
+                &[(KEY_PHONES.to_string(), Val::Text(raw.clone()))],
+            )?;
             self.seen_phones = Some(raw);
         }
         self.phones = next;
@@ -514,7 +443,10 @@ impl Service {
         if let Ok(hash) = bus.state_get(StateKey::System) {
             if let Some(Val::Text(uid)) = hash.get(FIELD_LAST_USED) {
                 if !uid.is_empty() && !self.store.can_unlock(uid) {
-                    let _ = bus.state_push(StateKey::System, &[(FIELD_LAST_USED.to_string(), Val::Absent)]);
+                    let _ = bus.state_push(
+                        StateKey::System,
+                        &[(FIELD_LAST_USED.to_string(), Val::Absent)],
+                    );
                 }
             }
         }
@@ -530,7 +462,9 @@ impl Service {
     ) {
         match nfc.initialize() {
             Ok(()) => {
-                if !self.reader_up && !self.fault_active { log::info!("PN7150 reader initialized"); }
+                if !self.reader_up && !self.fault_active {
+                    log::info!("PN7150 reader initialized");
+                }
                 self.reader_up = true;
                 self.next_open_at = 0;
                 self.open_backoff_ms = OPEN_BACKOFF_MIN_MS;
@@ -539,7 +473,7 @@ impl Service {
                     let _ = bus.fault_clear(FAULT_GROUP, FAULT_NFC_UNAVAILABLE);
                     self.fault_active = false;
                     led.stop_blink();
-                    if matches!(self.mode, Mode::Bootstrap | Mode::MasterTeachIn) {
+                    if self.mode == Mode::MasterTeachIn {
                         led.set_rgb(Rgb::Amber);
                         led.start_blink(BLINK_MS);
                     }
@@ -621,8 +555,11 @@ impl Service {
             PhoneProof::NotPhone => self.handle_tap(uid, bus, led),
             PhoneProof::Verified(der) => self.handle_phone(&der, bus, led),
             PhoneProof::Failed { selected } => {
-                if selected { log::warn!("authentication denied: phone proof failed"); }
-                else { log::debug!("phone application unavailable on presented tag"); }
+                if selected {
+                    log::warn!("authentication denied: phone proof failed");
+                } else {
+                    log::debug!("phone application unavailable on presented tag");
+                }
                 if !selected && self.enrollment_mode() {
                     // A SELECT that could not be exchanged leaves a plain
                     // ISO-DEP card eligible for UID enrolment.
@@ -638,12 +575,9 @@ impl Service {
     }
 
     /// Whether a mode is armed that may enrol an unknown tag. A phone can never
-    /// become a master, but bootstrap/teach-in still report `phone-rejected`.
+    /// become a master, but teach-in still reports `phone-rejected`.
     fn enrollment_mode(&self) -> bool {
-        matches!(
-            self.mode,
-            Mode::Learn | Mode::Bootstrap | Mode::MasterTeachIn
-        )
+        matches!(self.mode, Mode::Learn | Mode::MasterTeachIn)
     }
 
     /// Attempt the phone-unlock proof: only an ISO-DEP tag is asked, only an
@@ -688,7 +622,7 @@ impl Service {
         }
         let fp = phone_fingerprint(der);
         match self.mode {
-            Mode::Bootstrap | Mode::MasterTeachIn => {
+            Mode::MasterTeachIn => {
                 self.publish_event(bus, "phone-rejected");
                 self.flash(Rgb::Red, led);
             }
@@ -720,7 +654,6 @@ impl Service {
     fn handle_tap(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
         led.set_rgb(Rgb::Amber);
         match self.mode {
-            Mode::Bootstrap => self.bootstrap_master(uid, bus, led),
             Mode::MasterTeachIn => self.teach_in_master(uid, bus, led),
             Mode::Learn => {
                 if self.store.is_master(uid) {
@@ -761,7 +694,9 @@ impl Service {
                 ("tap".to_string(), Val::Int(self.tap_seq as i64)),
             ],
         );
-        if published.is_err() { log::error!("authentication accepted but publication failed"); }
+        if published.is_err() {
+            log::error!("authentication accepted but publication failed");
+        }
         // A phone grants as `PHONE-<fp>`, which is not an authorized card UID:
         // only physical authorized cards write `keycard-last-used-uid`.
         if self.store.can_unlock(uid) {
@@ -798,68 +733,8 @@ impl Service {
         false
     }
 
-    #[cfg(test)]
-    fn enter_bootstrap(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
-        self.mode = Mode::Bootstrap;
-        self.random_uid_pending = None;
-        led.start_blink(BLINK_MS);
-        self.publish_learn_state(bus, "master-bootstrap");
-        self.publish_event(bus, "mode-entered:master-bootstrap:boot");
-    }
-
-    /// Leave bootstrap without writing anything. Idempotent, so a blind
-    /// `learn:master:stop` is harmless.
-    fn cancel_bootstrap(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice, trigger: Trigger) {
-        if self.mode != Mode::Bootstrap {
-            return;
-        }
-        self.mode = Mode::Idle;
-        self.random_uid_pending = None;
-        led.stop_blink();
-        led.set_rgb(Rgb::Off);
-        self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        self.publish_event(
-            bus,
-            &format!("mode-exited:master-bootstrap:{}", trigger.as_str()),
-        );
-    }
-
-    /// First-boot master bootstrap: the first card becomes master and bootstrap
-    /// ends with a confirmation flash. A failed settings write reports the tap
-    /// and leaves the mode armed. `set_master` replaces only the master list,
-    /// so authorized cards survive.
-    fn bootstrap_master(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
-        if !self.accept_enrollment_uid(uid, bus, led) {
-            return;
-        }
-        if self.store.set_master(uid).is_err() {
-            self.publish_event(bus, &format!("rejected:already-authorized:{uid}"));
-            self.flash(Rgb::Red, led);
-            return;
-        }
-        if self.persist(bus).is_err() {
-            self.publish_event(bus, &format!("error:save-failed:{uid}"));
-            self.flash(Rgb::Red, led);
-            return;
-        }
-        self.publish_snapshot(bus);
-        self.mode = Mode::Idle;
-        self.random_uid_pending = None;
-        self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        led.stop_blink();
-        self.flash(Rgb::Amber, led);
-        self.publish_event(
-            bus,
-            &format!("master-added:{uid}:{}", Trigger::Bootstrap.as_str()),
-        );
-        self.publish_event(
-            bus,
-            &format!("mode-exited:master-bootstrap:{}", Trigger::Card.as_str()),
-        );
-    }
-
-    /// Command-driven counterpart to bootstrap: blinks like bootstrap, but
-    /// appends the presented card via `add_master`.
+    /// Arm command-driven master teach-in: blink amber until a card is presented
+    /// and appended via `add_master`.
     fn enter_master_teach_in(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
         self.mode = Mode::MasterTeachIn;
         self.random_uid_pending = None;
@@ -985,8 +860,11 @@ impl Service {
             self.flash(Rgb::Amber, led);
         }
 
-        if save_failed { log::error!("keycard enrollment commit failed"); }
-        else { log::info!("keycard enrollment committed: {added} cards added"); }
+        if save_failed {
+            log::error!("keycard enrollment commit failed");
+        } else {
+            log::info!("keycard enrollment committed: {added} cards added");
+        }
         self.learned.clear();
         self.random_uid_pending = None;
         self.mode = Mode::Idle;
@@ -1045,19 +923,13 @@ impl Service {
                 }
             }
             "master:clear" => self.command_master_clear(bus),
-            "master:bootstrap-cancel" => {
-                self.cancel_bootstrap(bus, led, Trigger::Command);
-                self.publish_ok(bus);
-            }
+            "master:bootstrap-cancel" => self.publish_ok(bus),
             "learn:start" => match self.mode {
                 Mode::Learn => {
                     self.publish_error("wrong-mode:learn", "error:already in learn mode", bus)
                 }
                 Mode::MasterTeachIn => self.publish_mode_error("error:in master teach-in", bus),
-                _ => {
-                    // A command supersedes the bootstrap: it answered the
-                    // question the bootstrap was waiting on.
-                    self.cancel_bootstrap(bus, led, Trigger::Command);
+                Mode::Idle => {
                     self.enter_learn(bus, led, Trigger::Command);
                     self.publish_ok(bus);
                 }
@@ -1070,28 +942,20 @@ impl Service {
                     self.publish_ok(bus);
                 }
             }
-            // A command supersedes bootstrap; an already-armed enrollment mode
-            // reports an error instead of restarting.
+            // An already-armed enrollment mode reports an error instead of restarting.
             "learn:master:start" => match self.mode {
                 Mode::Learn => self.publish_mode_error("error:in learn mode", bus),
                 Mode::MasterTeachIn => {
                     self.publish_mode_error("error:already in master teach-in", bus)
                 }
-                _ => {
-                    self.cancel_bootstrap(bus, led, Trigger::Command);
+                Mode::Idle => {
                     self.enter_master_teach_in(bus, led);
                     self.publish_ok(bus);
                 }
             },
-            // The installer sends this blind after a service start, so it ends
-            // bootstrap too even though bootstrap is not "teach-in".
             "learn:master:stop" => match self.mode {
                 Mode::MasterTeachIn => {
                     self.exit_master_teach_in(bus, led);
-                    self.publish_ok(bus);
-                }
-                Mode::Bootstrap => {
-                    self.cancel_bootstrap(bus, led, Trigger::Command);
                     self.publish_ok(bus);
                 }
                 _ => self.publish_mode_error("error:not in master teach-in", bus),
@@ -1106,11 +970,11 @@ impl Service {
                     let (uid, force) = parse_remove_arg(arg);
                     self.command_remove(uid, force, bus);
                 } else if let Some(uid) = cmd.strip_prefix("master:add:") {
-                    self.command_master_add(uid, bus, led);
+                    self.command_master_add(uid, bus);
                 } else if let Some(uid) = cmd.strip_prefix("master:remove:") {
                     self.command_master_remove(uid, bus);
                 } else if let Some(uid) = cmd.strip_prefix("set-master:") {
-                    self.command_set_master(uid, bus, led);
+                    self.command_set_master(uid, bus);
                 } else {
                     self.publish_error("unknown-command", "error:unknown command", bus);
                 }
@@ -1170,7 +1034,7 @@ impl Service {
         }
     }
 
-    fn command_master_add(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
+    fn command_master_add(&mut self, uid: &str, bus: &mut dyn Bus) {
         match self.store.add_master(uid) {
             Ok(true) => {
                 if self.persist(bus).is_err() {
@@ -1178,7 +1042,6 @@ impl Service {
                     return;
                 }
                 let normalized = normalize_uid(uid).unwrap_or_default();
-                self.cancel_bootstrap(bus, led, Trigger::Command);
                 self.publish_snapshot(bus);
                 self.publish_event(bus, &format!("master-added:{normalized}:command"));
                 self.publish_ok(bus);
@@ -1223,7 +1086,7 @@ impl Service {
         self.publish_ok(bus);
     }
 
-    fn command_set_master(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
+    fn command_set_master(&mut self, uid: &str, bus: &mut dyn Bus) {
         match self.store.set_master(uid) {
             Ok(()) => {
                 if self.persist(bus).is_err() {
@@ -1231,7 +1094,6 @@ impl Service {
                     return;
                 }
                 let normalized = normalize_uid(uid).unwrap_or_default();
-                self.cancel_bootstrap(bus, led, Trigger::Command);
                 self.publish_snapshot(bus);
                 if normalized == MASTER_DISABLED {
                     self.publish_event(bus, "masters-cleared");
@@ -1279,7 +1141,6 @@ impl Service {
         if self.mode == Mode::MasterTeachIn {
             self.exit_master_teach_in(bus, led);
         }
-        self.cancel_bootstrap(bus, led, Trigger::Command);
         if self.mode == Mode::Learn {
             // Nothing queued this session is committed.
             self.learned.clear();

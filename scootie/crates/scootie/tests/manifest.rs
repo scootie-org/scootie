@@ -54,7 +54,7 @@ fn preset(applets: &toml::value::Table, manifest: &toml::value::Table, board: &s
     features
 }
 
-fn declared_features<'a>(cargo: &'a toml::value::Table, section: &str) -> Vec<String> {
+fn declared_features(cargo: &toml::value::Table, section: &str) -> Vec<String> {
     cargo[section]
         .as_table()
         .unwrap_or_else(|| panic!("Cargo.toml has no [{section}] table"))

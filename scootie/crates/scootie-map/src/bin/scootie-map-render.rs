@@ -24,8 +24,8 @@ fn usage() -> ! {
 
 fn main() {
     let mut out = None;
-    let mut mbtiles = std::env::var("SCOOTIE_MAP_MBTILES")
-        .unwrap_or_else(|_| "/data/maps/map.mbtiles".into());
+    let mut mbtiles =
+        std::env::var("SCOOTIE_MAP_MBTILES").unwrap_or_else(|_| "/data/maps/map.mbtiles".into());
     let mut cam = scootie_map::Camera::default();
     let mut view2d = false;
     let mut dark = true;
@@ -46,7 +46,8 @@ fn main() {
             "--offset" => cam.offset_y = next().parse().unwrap_or_else(|_| usage()),
             "--route" => {
                 let f = next();
-                route = Some(std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("read {f}: {e}")));
+                route =
+                    Some(std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("read {f}: {e}")));
             }
             "--2d" => view2d = true,
             "--light" => dark = false,
@@ -67,13 +68,16 @@ fn main() {
     }
 
     if !scootie_map::available() {
-        eprintln!("scootie-map-render: the maplibre-native-slint backend is not built into this binary");
+        eprintln!(
+            "scootie-map-render: the maplibre-native-slint backend is not built into this binary"
+        );
         std::process::exit(3);
     }
 
     let style = scootie_map::style::compose(dark, view2d, &mbtiles, route.as_deref());
     let (_path, url) =
-        scootie_map::style::write_temp_style(&style, if view2d { "2d" } else { "3d" }).expect("write style");
+        scootie_map::style::write_temp_style(&style, if view2d { "2d" } else { "3d" })
+            .expect("write style");
 
     let frame = match scootie_map::render(&url, cam, w, h, settle) {
         Ok(f) => f,

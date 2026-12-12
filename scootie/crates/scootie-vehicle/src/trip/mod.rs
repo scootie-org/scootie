@@ -16,11 +16,11 @@ mod async_store;
 pub mod command;
 pub mod counter;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::Client;
+use scootie_bus::client::{BusError, Client};
 use scootie_bus::state_keys_capnp::StateKey;
 
 use command::{
@@ -30,7 +30,7 @@ use counter::{Counter, MemoryStore, Snapshot, POLICY_BATTERY, POLICY_RIDE};
 
 /// The command queue the Bluetooth bridge writes a reset request to.
 pub const Q_TRIP: &str = "scooter:trip";
-/// `publishers.ReadyTTL`: longer than the refresh interval, so a dead owner's
+/// TTL for `trip:ready`: longer than the refresh interval, so a dead owner's
 /// readiness lapses instead of staying true forever.
 pub const READY_TTL_MS: u64 = 90_000;
 /// The ticker interval: checkpoint the counter and refresh readiness.
@@ -44,32 +44,60 @@ pub const COMMAND_RESULT: StateKey = StateKey::TripCommandResult;
 /// The narrow bus slice the counter uses, so its unit tests can drive a
 /// recording double instead of a broker.
 pub trait Bus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String>;
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
     fn state_push(
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String>;
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), String>;
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String>;
+    ) -> Result<Vec<String>, BusError>;
+    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError>;
+    fn queue_receive(&mut self, queue: &str, deadline_ms: u64)
+        -> Result<Option<Vec<u8>>, BusError>;
 }
 
 impl Bus for Client {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
         Client::state_get(self, key)
     }
     fn state_push(
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, BusError> {
         Client::state_push(self, key, fields)
     }
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), String> {
+    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
         Client::state_expire(self, key, ttl_ms)
     }
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String> {
+    fn queue_receive(
+        &mut self,
+        queue: &str,
+        deadline_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BusError> {
         Client::queue_receive(self, queue, deadline_ms)
+    }
+}
+
+impl Bus for crate::bus::LiveBus {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+        crate::bus::Bus::state_get(self, key)
+    }
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        crate::bus::Bus::state_push(self, key, fields)
+    }
+    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
+        crate::bus::Bus::state_expire(self, key, ttl_ms)
+    }
+    fn queue_receive(
+        &mut self,
+        queue: &str,
+        deadline_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BusError> {
+        crate::bus::Bus::queue_receive(self, queue, deadline_ms)
     }
 }
 
@@ -94,9 +122,6 @@ pub struct Trip {
     dual_battery: bool,
     next_tick_ms: i64,
     pending_results: BTreeMap<String, counter::CommandResult>,
-    watch_cursor: usize,
-    start_phase: usize,
-    start_hashes: Vec<Hash>,
 }
 
 impl Trip {
@@ -113,9 +138,6 @@ impl Trip {
             dual_battery: false,
             next_tick_ms: i64::MAX,
             pending_results: BTreeMap::new(),
-            watch_cursor: 0,
-            start_phase: 0,
-            start_hashes: Vec::new(),
         }
     }
 
@@ -128,56 +150,47 @@ impl Trip {
         self.counter.snapshot()
     }
 
-    /// Hydrate from the bus and start publishing (the trip service's
-    /// `app.Run` startup order, minus the recorder).
-    #[cfg(any(test, feature = "test-support"))]
+    /// Hydrate from the bus and start publishing trip state and readiness.
     pub fn start(&mut self, now_ms: i64, bus: &mut dyn Bus) -> Result<(), String> {
-        while !self.started {
-            self.start_step(now_ms, bus)?;
-            if self.loading_store.is_some() { break; }
+        if self.started {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Production startup resumes after each single bus exchange. A failed
-    /// exchange retains its phase: never rehydrate or reread successful inputs
-    /// merely because the vehicle's work budget expired before publishing.
-    pub fn start_step(&mut self, now_ms: i64, bus: &mut dyn Bus) -> Result<(), String> {
-        if self.started { return Ok(()); }
         if let Some(store) = &self.loading_store {
-            if !store.loaded() { return Ok(()); }
+            if !store.loaded() {
+                return Ok(());
+            }
             let store = self.loading_store.take().unwrap();
             self.counter = Counter::new(Box::new(store))?;
         }
         self.now_ms = now_ms;
         self.counter.set_clock(now_ms.div_euclid(1000));
-        const KEYS: [StateKey; 5] = [StateKey::EngineEcu, StateKey::Settings,
-            StateKey::Battery0, StateKey::Battery1, StateKey::Vehicle];
-        match self.start_phase {
-            0..=4 => self.start_hashes.push(bus.state_get(KEYS[self.start_phase])?),
-            5 => {
-                let hashes = std::mem::take(&mut self.start_hashes);
-                for (key, hash) in KEYS.iter().zip(&hashes) {
-                    if let Some((_, fields)) = WATCH.iter().find(|(watched, _)| watched == key) {
-                        for field in *fields {
-                            self.seen.insert(field_key(*key, field), text(hash, field));
-                        }
-                    }
-                }
-                self.hydrate_start(&hashes);
-            }
-            6 => { bus.state_push(COUNTER, &self.counter.snapshot().fields())?; }
-            7 => self.publish_trip(bus, &self.counter.snapshot())?,
-            8 => { bus.state_push(READY, &[("value".into(), Val::Int(1))])?; }
-            9 => {
-                bus.state_expire(READY, READY_TTL_MS)?;
-                self.next_tick_ms = now_ms.saturating_add(TICK_MS);
-                self.started = true;
-                log::info!("trip counter ready (folded into vehicle)");
-            }
-            _ => unreachable!("completed startup is marked started"),
+        const KEYS: [StateKey; 5] = [
+            StateKey::EngineEcu,
+            StateKey::Settings,
+            StateKey::Battery0,
+            StateKey::Battery1,
+            StateKey::Vehicle,
+        ];
+        let mut hashes = Vec::with_capacity(KEYS.len());
+        for key in KEYS {
+            hashes.push(bus.state_get(key)?);
         }
-        self.start_phase += 1;
+        for (key, hash) in KEYS.iter().zip(&hashes) {
+            if let Some((_, fields)) = WATCH.iter().find(|(watched, _)| watched == key) {
+                for field in *fields {
+                    self.seen.insert(field_key(*key, field), text(hash, field));
+                }
+            }
+        }
+        self.hydrate_start(&hashes);
+        let snapshot = self.counter.snapshot();
+        bus.state_push(COUNTER, &snapshot.fields())?;
+        self.publish_trip(bus, &snapshot)?;
+        bus.state_push(READY, &[("value".into(), Val::Int(1))])?;
+        bus.state_expire(READY, READY_TTL_MS)?;
+        self.next_tick_ms = now_ms.saturating_add(TICK_MS);
+        self.started = true;
+        log::info!("trip counter ready (folded into vehicle)");
         Ok(())
     }
 
@@ -202,7 +215,9 @@ impl Trip {
         for slot in 0..2 {
             let hash = &hashes[slot + 2];
             self.batteries[slot] = Some((
-                parse_bool(&text(hash, "present")), text(hash, "serial-number")));
+                parse_bool(&text(hash, "present")),
+                text(hash, "serial-number"),
+            ));
         }
         if let Err(e) = self.counter.configure_dual_battery(self.dual_battery) {
             log::warn!("trip: configure dual battery: {e}");
@@ -238,25 +253,27 @@ impl Trip {
         }
     }
 
-    /// Diff the watched hashes, then drain the command queue.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Diff all watched hashes, flush any newly durable reset results, and
+    /// drain the `scooter:trip` command queue.
     pub fn pump(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        self.pump_watches(bus, WATCH)
+        self.pump_dirty(bus, None)
     }
 
-    pub fn pump_step(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        let cursor = self.watch_cursor;
-        self.pump_watches(bus, &WATCH[cursor..cursor + 1])?;
-        self.watch_cursor = (cursor + 1) % WATCH.len();
-        Ok(())
-    }
-
-    fn pump_watches(&mut self, bus: &mut dyn Bus, watches: &[(StateKey, &[&str])]) -> Result<(), String> {
+    /// Like [`Trip::pump`], inspecting only keys listed in `dirty_keys` when
+    /// backed by a push-based [`scootie_bus::StateMirror`].
+    pub(crate) fn pump_dirty(
+        &mut self,
+        bus: &mut dyn Bus,
+        dirty_keys: Option<&BTreeSet<StateKey>>,
+    ) -> Result<(), String> {
         if !self.started {
             return Ok(());
         }
         let mut dirty = false;
-        for (key, fields) in watches {
+        for (key, fields) in WATCH {
+            if dirty_keys.is_some_and(|keys| !keys.contains(key)) {
+                continue;
+            }
             let hash = bus.state_get(*key)?;
             if matches!(key, StateKey::Battery0 | StateKey::Battery1) {
                 let slot = usize::from(*key == StateKey::Battery1);
@@ -291,7 +308,12 @@ impl Trip {
         if dirty {
             self.publish_counter(bus)?;
         }
-        let ready: Vec<_> = self.pending_results.keys().filter(|id| self.counter.command_durable(id)).cloned().collect();
+        let ready: Vec<_> = self
+            .pending_results
+            .keys()
+            .filter(|id| self.counter.command_durable(id))
+            .cloned()
+            .collect();
         for id in ready {
             if let Some(result) = self.pending_results.remove(&id) {
                 self.publish_result(bus, &result.id, &result.op, &result.status, &result.error)?;
@@ -303,8 +325,7 @@ impl Trip {
     fn apply(&mut self, key: &StateKey, field: &str, value: &str) -> Result<bool, String> {
         match (*key, field) {
             (StateKey::Vehicle, "state") => {
-                self.counter
-                    .vehicle_state_with_odometer(value, 0, false)?;
+                self.counter.vehicle_state_with_odometer(value, 0, false)?;
                 Ok(true)
             }
             (StateKey::EngineEcu, "odometer") => match value.parse::<i64>() {
@@ -388,7 +409,9 @@ impl Trip {
                 self.publish_snapshot(bus, &snapshot)?;
                 if result.id.is_empty() || self.counter.command_durable(&result.id) {
                     self.publish_result(bus, &result.id, &result.op, &result.status, &result.error)
-                } else if self.pending_results.len() < counter::COMMAND_LIMIT || self.pending_results.contains_key(&result.id) {
+                } else if self.pending_results.len() < counter::COMMAND_LIMIT
+                    || self.pending_results.contains_key(&result.id)
+                {
                     self.pending_results.insert(result.id.clone(), result);
                     Ok(())
                 } else {
@@ -437,8 +460,6 @@ impl Trip {
         let _ = self.publish_counter(bus);
         let _ = bus.state_push(READY, &[("value".to_string(), Val::Int(0))]);
         self.started = false;
-        self.start_phase = 0;
-        self.start_hashes.clear();
     }
 
     // ---------------------------------------------------------------- publishing
@@ -449,24 +470,29 @@ impl Trip {
     }
 
     fn publish_snapshot(&mut self, bus: &mut dyn Bus, snapshot: &Snapshot) -> Result<(), String> {
-        // Both projections must reach Client's coalesced owned-state queue,
-        // even when the first write consumes the work budget. The watcher has
-        // already recorded this change and will not rediscover it next pass.
-        let counter = bus.state_push(COUNTER, &snapshot.fields()).map(|_| ());
+        let counter = bus
+            .state_push(COUNTER, &snapshot.fields())
+            .map(|_| ())
+            .map_err(String::from);
         let trip = self.publish_trip(bus, snapshot);
         counter.and(trip)
     }
 
     fn publish_trip(&self, bus: &mut dyn Bus, snapshot: &Snapshot) -> Result<(), String> {
-        // The UI's bottom bar read the recorder's `trip` hash. Keep the same
-        // key and field names, sourced from the counter (the recorder's
-        // id/profile fields are intentionally gone with ride history).
+        // Publish the dashboard bottom-bar `trip` summary derived from the
+        // counter snapshot.
         let text = |v: String| Val::Text(v);
         bus.state_push(
             TRIP,
             &[
-                ("distance-m".to_string(), text(snapshot.distance_m.to_string())),
-                ("duration-s".to_string(), text(snapshot.duration_s.to_string())),
+                (
+                    "distance-m".to_string(),
+                    text(snapshot.distance_m.to_string()),
+                ),
+                (
+                    "duration-s".to_string(),
+                    text(snapshot.duration_s.to_string()),
+                ),
                 (
                     "average-speed-kmh".to_string(),
                     text(snapshot.average_speed_kmh.to_string()),
@@ -498,12 +524,13 @@ impl Trip {
     }
 
     fn publish_ready(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        let ready = bus.state_push(READY, &[("value".to_string(), Val::Int(1))]).map(|_| ());
-        let expiry = bus.state_expire(READY, READY_TTL_MS);
+        let ready = bus
+            .state_push(READY, &[("value".to_string(), Val::Int(1))])
+            .map(|_| ())
+            .map_err(String::from);
+        let expiry = bus.state_expire(READY, READY_TTL_MS).map_err(String::from);
         ready.and(expiry)
     }
-
-
 }
 
 /// Watchers are per hash, so the diff baseline must be too.

@@ -78,5 +78,6 @@ fn edge(client: &mut Client, fields: &[&str], pressed: bool) -> Result<(), Strin
     }
     // The UI reads held levels as well as edges. Commit both together, including
     // simultaneous lever presses, so subscribers cannot see a partial update.
-    client.transaction(&ops)
+    client.transaction(&ops)?;
+    Ok(())
 }

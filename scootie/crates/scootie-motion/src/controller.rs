@@ -1,5 +1,4 @@
-//! The profile controller — the sole writer of BMX055 chip configuration
-//! (`motion.md` "Apply Sequence"; `profile/controller.go`).
+//! The profile controller — the sole writer of BMX055 chip configuration.
 //!
 //! `Apply` is idempotent: re-applying the current profile is a no-op. On a real
 //! change the sequence is: gate the interrupt sources, soft-reset, reconfigure
@@ -13,8 +12,8 @@
 //! up to the first clear, `finish_apply` the rest — and `advance` closes it when
 //! the virtual clock reaches `begin + 100 ms`. No wall-clock sleep.
 
-use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::broker::Val;
+use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::Bus;
 use crate::consts::T_SETTLE_MS;
@@ -185,7 +184,12 @@ impl Controller {
     }
 
     /// Complete a pending apply once its settle deadline has passed.
-    pub fn advance(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu, now: u64) -> Result<(), ImuError> {
+    pub fn advance(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn Imu,
+        now: u64,
+    ) -> Result<(), ImuError> {
         if let Some(pd) = &self.pending {
             if now >= pd.settle_deadline {
                 return self.finish_apply(bus, dev);
@@ -193,5 +197,4 @@ impl Controller {
         }
         Ok(())
     }
-
 }

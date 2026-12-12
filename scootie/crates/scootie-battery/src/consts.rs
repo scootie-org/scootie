@@ -1,8 +1,9 @@
 //! Hardware register, command, fault, and timing constants for `scootie-battery`.
 
 /// Battery BMS state words (STATUS1 bytes 0..4, little-endian).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BmsState {
+    #[default]
     Unknown,
     Asleep,
     Idle,
@@ -46,7 +47,7 @@ impl BmsCommand {
     }
 }
 
-/// Fault codes (`battery-service/battery/types.go`).
+/// Battery fault codes.
 pub type Fault = u8;
 pub const FAULT_BMS_NOT_FOLLOWING_CMD: Fault = 32;
 pub const FAULT_BMS_ZERO_DATA: Fault = 33;
@@ -74,8 +75,7 @@ pub fn fault_is_critical(f: Fault) -> bool {
     CRITICAL_FAULTS.contains(&f)
 }
 
-/// Description used for the `events:faults` topic payload, mirroring
-/// `faultConfigs` in `fault.go`.
+/// Description used for the `events:faults` topic payload.
 pub fn fault_description(f: Fault) -> &'static str {
     match f {
         1 => "High temperature during charging",
@@ -102,7 +102,7 @@ pub fn fault_description(f: Fault) -> &'static str {
     }
 }
 
-/// Debounce (set, reset) in ms for a fault, `faultConfigs` in `fault.go`.
+/// Debounce `(set, reset)` durations in milliseconds for a fault.
 pub fn fault_debounce(f: Fault) -> (u64, u64) {
     match f {
         FAULT_BMS_NOT_FOLLOWING_CMD => (5_000, 10_000),

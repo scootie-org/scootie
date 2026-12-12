@@ -1,14 +1,11 @@
-//! The DBC panel backlight, folded into the UI process (task-21).
+//! The DBC panel backlight controller, driven in-process by `scootie-ui`.
 //!
-//! The former `scootie-backlight` service and the UI are both DBC-only and own
-//! the same panel, so the 50 ms illuminance → brightness loop and its overrides
-//! live here and are driven from the UI binary's timer. The bus contract is
-//! unchanged: `dashboard.brightness` (fallback source and published lux),
-//! `dashboard.backlight` (the output), `dashboard.backlight-enabled` and
-//! `settings.dashboard.backlight-mode`.
+//! Runs the 50 ms illuminance → brightness loop and its overrides from the UI
+//! timer, using the bus keys `dashboard.brightness` (fallback source and
+//! published lux), `dashboard.backlight` (output), `dashboard.backlight-enabled`,
+//! and `settings.dashboard.backlight-mode`.
 
-/// One backlight log line on the UI's stderr (the UI binary uses `eprintln!`;
-/// the former service used `log`, and this keeps its messages visible).
+/// One backlight log line on stderr.
 #[macro_export]
 macro_rules! ui_log {
     ($($t:tt)*) => {

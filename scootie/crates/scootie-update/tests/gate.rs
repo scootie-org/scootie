@@ -137,13 +137,19 @@ impl UpdateTransport for Scripted {
         {
             let mut model = self.model.borrow_mut();
             model.state_calls += 1;
-            if model.state_fail_from.is_some_and(|n| model.state_calls >= n) {
+            if model
+                .state_fail_from
+                .is_some_and(|n| model.state_calls >= n)
+            {
                 return Err(DeviceError::Missing("scripted state".into()));
             }
         }
         // The production snapshot reads the record once and then os-release.
         let observation = self.observe_install()?;
-        Ok(UpdateState::from_observation(&observation, &self.running_version()?))
+        Ok(UpdateState::from_observation(
+            &observation,
+            &self.running_version()?,
+        ))
     }
     fn observe_install(&mut self) -> Result<UpdateObservation, DeviceError> {
         let mut model = self.model.borrow_mut();
@@ -405,12 +411,7 @@ fn gate_deadline_excludes_power_off_time() {
 
     // Three evaluated ticks later the window does expire.
     for n in 1..=3 {
-        tick(
-            &mut svc,
-            &mut rig,
-            &model,
-            10 * 60_000 + n * gate::TICK_MS,
-        );
+        tick(&mut svc, &mut rig, &model, 10 * 60_000 + n * gate::TICK_MS);
     }
     assert_eq!(model.borrow().rollbacks, 1);
     assert_eq!(rig.ota("commit-gate").as_deref(), Some("rolled-back"));
@@ -436,7 +437,10 @@ fn gate_commit_requires_identity_match() {
     // The install record moves on under the gate: the artifact it now holds is
     // not the one this window judged.
     model.borrow_mut().pending = Some("release-1.2.5".to_string());
-    model.borrow_mut().probes.insert(gate::PROBE_VEHICLE.into(), true);
+    model
+        .borrow_mut()
+        .probes
+        .insert(gate::PROBE_VEHICLE.into(), true);
     tick(&mut svc, &mut rig, &model, gate::TICK_MS);
 
     assert!(
@@ -466,7 +470,10 @@ fn gate_commit_requires_identity_match() {
         svc.start(&mut rig.client, &mut dev);
     }
     model.borrow_mut().running = "9.9.9".to_string();
-    model.borrow_mut().probes.insert(gate::PROBE_VEHICLE.into(), true);
+    model
+        .borrow_mut()
+        .probes
+        .insert(gate::PROBE_VEHICLE.into(), true);
     tick(&mut svc, &mut rig, &model, gate::TICK_MS);
 
     assert!(
@@ -474,11 +481,10 @@ fn gate_commit_requires_identity_match() {
         "a changed running version was committed"
     );
     assert_eq!(model.borrow().rollbacks, 1);
-    assert_eq!(
+    assert!(
         rig.ota("commit-gate-reason")
             .unwrap_or_default()
             .contains("running version changed"),
-        true,
         "reason={:?}",
         rig.ota("commit-gate-reason")
     );
@@ -741,12 +747,18 @@ fn gate_refuses_to_open_a_window_it_cannot_record() {
     std::fs::set_permissions(&blocked, perms).unwrap();
     let model = Rc::new(RefCell::new(Model::pending_commit("1.2.4")));
     let mut svc = service(&rig.dir);
-    svc.gate_store = Store::at(blocked.join("commit-gate-mdb.json"), rig.dir.join("quarantine.json"));
+    svc.gate_store = Store::at(
+        blocked.join("commit-gate-mdb.json"),
+        rig.dir.join("quarantine.json"),
+    );
     {
         let mut dev = Scripted::new(&model);
         svc.start(&mut rig.client, &mut dev);
     }
-    assert!(model.borrow().commits.is_empty(), "an unrecorded window committed");
+    assert!(
+        model.borrow().commits.is_empty(),
+        "an unrecorded window committed"
+    );
     assert_eq!(
         rig.ota("error").as_deref(),
         Some("commit-gate-held"),
@@ -777,7 +789,7 @@ fn gate_reboot_mid_window_is_adopted() {
         assert!(svc.gate_window_open(), "the window is not open");
     }
     tick(&mut svc, &mut rig, &model, gate::TICK_MS);
-    assert!(!svc.gate_window_open() == false);
+    assert!(svc.gate_window_open());
     model.borrow_mut().boot_id = "boot-b".into();
     let mut restarted = service(&rig.dir);
     {
@@ -1097,7 +1109,10 @@ fn gate_hold_when_the_rollback_cannot_be_recorded() {
     let mut perms = std::fs::metadata(&blockers).unwrap().permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
     std::fs::set_permissions(&blockers, perms).unwrap();
-    svc.gate_store = Store::at(blockers.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
+    svc.gate_store = Store::at(
+        blockers.join("commit-gate-mdb.json"),
+        rig.dir.join("q.json"),
+    );
     for n in 1..=TICKS_TO_DEADLINE {
         tick(&mut svc, &mut rig, &model, n as u64 * gate::TICK_MS);
     }
@@ -1151,10 +1166,7 @@ fn gate_marker_storage_failures_are_recovery_failed() {
     let mut rig = Rig::new();
     let sealed = rig.dir.join("sealed");
     std::fs::create_dir_all(&sealed).unwrap();
-    let store = Store::at(
-        sealed.join("commit-gate-mdb.json"),
-        rig.dir.join("q.json"),
-    );
+    let store = Store::at(sealed.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
     store
         .save(&scootie_update::commitgate::Marker {
             artifact: PENDING.into(),
@@ -1189,10 +1201,7 @@ fn gate_marker_storage_failures_are_recovery_failed() {
     let mut rig = Rig::new();
     let sealed = rig.dir.join("sealed-stale");
     std::fs::create_dir_all(&sealed).unwrap();
-    let store = Store::at(
-        sealed.join("commit-gate-mdb.json"),
-        rig.dir.join("q.json"),
-    );
+    let store = Store::at(sealed.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
     store
         .save(&scootie_update::commitgate::Marker {
             artifact: "release-1.2.0".into(),
@@ -1221,10 +1230,7 @@ fn gate_marker_storage_failures_are_recovery_failed() {
     let mut rig = Rig::new();
     let sealed = rig.dir.join("sealed-clear");
     std::fs::create_dir_all(&sealed).unwrap();
-    let store = Store::at(
-        sealed.join("commit-gate-mdb.json"),
-        rig.dir.join("q.json"),
-    );
+    let store = Store::at(sealed.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
     store
         .save(&scootie_update::commitgate::Marker {
             artifact: PENDING.into(),
@@ -1286,7 +1292,10 @@ fn gate_commit_without_a_clearable_marker_fails_closed() {
     }
     let blockers = rig.dir.join("sealed-clear");
     std::fs::create_dir_all(&blockers).unwrap();
-    let blocked_store = Store::at(blockers.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
+    let blocked_store = Store::at(
+        blockers.join("commit-gate-mdb.json"),
+        rig.dir.join("q.json"),
+    );
     // The open window's marker, copied where the commit will look for it.
     blocked_store.save(&rig.marker()).unwrap();
     let mut perms = std::fs::metadata(&blockers).unwrap().permissions();
@@ -1310,10 +1319,7 @@ fn gate_reverted_window_reports_storage_failures() {
     let mut rig = Rig::new();
     let sealed = rig.dir.join("sealed-revert");
     std::fs::create_dir_all(&sealed).unwrap();
-    let store = Store::at(
-        sealed.join("commit-gate-mdb.json"),
-        rig.dir.join("q.json"),
-    );
+    let store = Store::at(sealed.join("commit-gate-mdb.json"), rig.dir.join("q.json"));
     store
         .save(&scootie_update::commitgate::Marker {
             artifact: PENDING.into(),

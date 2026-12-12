@@ -217,7 +217,7 @@ fn lock_hibernate_only_from_parked_and_only_for_a_current_request() {
     assert_eq!(rule.to, VehicleState::ShuttingDown);
     assert_eq!(rule.action, Some(Action::OnLockHibernate));
 
-    // A stale/superseded id fails the guard.
+    // A stale or replaced id fails the guard.
     c.hibernate_prep_current = false;
     assert!(lookup(VehicleState::Parked, Event::LockHibernate, &c).is_none());
     // No other state defines it.

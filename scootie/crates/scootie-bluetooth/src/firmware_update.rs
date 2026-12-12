@@ -74,16 +74,9 @@ impl ProcessCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
-    Success {
-        output: String,
-    },
-    Failed {
-        code: Option<i32>,
-        output: String,
-    },
-    TimedOut {
-        output: String,
-    },
+    Success { output: String },
+    Failed { code: Option<i32>, output: String },
+    TimedOut { output: String },
 }
 
 /// Executes a DFU tool with a hard deadline. Implementations must kill the
@@ -201,10 +194,8 @@ static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 impl Runner for ProcessRunner {
     fn run(&mut self, command: &ProcessCommand, timeout_ms: u64) -> RunOutcome {
         let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-        let log_path = std::env::temp_dir().join(format!(
-            "scootie-dfu-{}-{seq}.log",
-            std::process::id()
-        ));
+        let log_path =
+            std::env::temp_dir().join(format!("scootie-dfu-{}-{seq}.log", std::process::id()));
         let log = match fs::File::create(&log_path) {
             Ok(f) => f,
             Err(e) => {
@@ -613,9 +604,16 @@ impl FirmwareUpdater {
 
         // Probe failure is not fatal: flash the bootloader anyway (the Nordic
         // tool soft-fails if it is already current) and continue with the app.
-        let current_bl = link.probe_bootloader_version(self.config.probe_timeout_ms).unwrap_or_default();
+        let current_bl = link
+            .probe_bootloader_version(self.config.probe_timeout_ms)
+            .unwrap_or_default();
 
-        let plan = dfu::build_dfu_plan(pair, current_bl, bl_target.fw_version, app_target.fw_version);
+        let plan = dfu::build_dfu_plan(
+            pair,
+            current_bl,
+            bl_target.fw_version,
+            app_target.fw_version,
+        );
         for (idx, stage) in plan.stages.iter().enumerate() {
             if let Err(failure) = self.run_stage_with_retry(stage, idx, runner) {
                 let status = match failure.phase {
@@ -922,10 +920,8 @@ fn map_run(outcome: RunOutcome, tool: &str, timeout_ms: u64) -> Result<(), Strin
             timeout_ms / 1000,
             output.trim()
         )),
-        RunOutcome::Failed { code, output } => Err(format!(
-            "{tool} exited with {:?}: {}",
-            code,
-            output.trim()
-        )),
+        RunOutcome::Failed { code, output } => {
+            Err(format!("{tool} exited with {:?}: {}", code, output.trim()))
+        }
     }
 }

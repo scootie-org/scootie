@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn cleanup(dir: &str) -> io::Result<()> {
     cleanup_at(Path::new(dir))
@@ -43,7 +43,7 @@ fn is_staged_artifact(name: &str) -> bool {
     stem.ends_with(".swu") || stem.ends_with(".zck")
 }
 
-fn report_remove(path: &PathBuf, result: io::Result<()>) {
+fn report_remove(path: &Path, result: io::Result<()>) {
     match result {
         Ok(()) => log::info!("removed stale OTA cache {}", path.display()),
         Err(e) => log::warn!("remove stale OTA cache {}: {e}", path.display()),

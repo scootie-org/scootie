@@ -1,11 +1,10 @@
 //! One battery slot: its NFC reader, its `battery:N` state, and its
-//! hierarchical state machine. Ported from `battery-service/battery/{reader,
-//! actions,battery_status,nfc_operations}.go` and `battery/fsm/state_machine.go`
-//! with an explicit clock: virtual in scenarios, monotonic completion time
-//! in production. Admission is shared between independent reader workers.
+//! hierarchical state machine, driven by an explicit clock (virtual in
+//! scenarios, monotonic completion time in production). Admission is shared
+//! between independent reader workers.
 
-use scootie_bus::state_keys_capnp::StateKey;
 use crate::admission::{Admission, SharedAdmission};
+use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -21,18 +20,7 @@ use scootie_bus::client::Client;
 
 /// Linux suspend-inclusive clock. A clock failure is fatal: preserving stale
 /// admission evidence by falling back to MONOTONIC would be unsafe.
-pub fn boottime_ms() -> u64 {
-    let mut value = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut value) },
-        0,
-        "battery CLOCK_BOOTTIME unavailable"
-    );
-    (value.tv_sec as u64).saturating_mul(1_000) + value.tv_nsec as u64 / 1_000_000
-}
+pub use scootie_bus::sys::boottime_ms;
 
 #[derive(Clone, Copy)]
 enum PhysicalClock {
@@ -334,10 +322,7 @@ pub struct Env<'a> {
 impl Reader {
     pub fn new(index: usize, role: Role, enabled: bool, now: u64) -> Reader {
         let admission = Admission::new();
-        admission
-            .lock()
-            .unwrap()
-            .configure(index, role == Role::Active);
+        admission.lock().configure(index, role == Role::Active);
         Reader {
             index,
             role,
@@ -386,7 +371,6 @@ impl Reader {
     pub fn share_admission(&mut self, admission: SharedAdmission) {
         admission
             .lock()
-            .unwrap()
             .configure(self.index, self.role == Role::Active);
         self.admission = admission;
     }
@@ -412,7 +396,7 @@ impl Reader {
 
     pub fn coordinate_dual(&mut self, enabled: bool) {
         self.sync_now();
-        self.admission.lock().unwrap().dual(enabled);
+        self.admission.lock().dual(enabled);
         // Turning dual mode on makes admission coordinated; the tick that
         // drives its rounds is armed from here because `start` ran long ago.
         self.arm_admission_poll();
@@ -420,7 +404,7 @@ impl Reader {
 
     pub fn refresh_vehicle_evidence(&mut self, state: Option<VehicleState>) {
         self.sync_now();
-        let mut admission = self.admission.lock().unwrap();
+        let mut admission = self.admission.lock();
         match state {
             Some(state) => admission.vehicle(state, self.now),
             None => admission.vehicle_unavailable(),
@@ -433,7 +417,7 @@ impl Reader {
     /// the fail-closed freshness guard across suspend or broker loss.
     fn ensure_fresh_vehicle_evidence(&mut self, env: &mut Env) {
         self.sync_now();
-        if self.admission.lock().unwrap().vehicle_fresh(self.now) {
+        if self.admission.lock().vehicle_fresh(self.now) {
             return;
         }
         match env.bus.state_get(StateKey::Vehicle) {
@@ -600,13 +584,13 @@ impl Reader {
                 // tick: the round has to be opened and claimed for both slots.
                 // Single-pack operation is driven purely by the FSM's own
                 // timers, so the tick stops here.
-                if !self.admission.lock().unwrap().coordinated() {
+                if !self.admission.lock().coordinated() {
                     return;
                 }
                 // Poll in a settled state only: never interrupt a physical
                 // command's settling interval or a pending OFF confirmation.
                 if self.st == St::WaitUpdate {
-                    let round = self.admission.lock().unwrap().claim(self.index, self.now);
+                    let round = self.admission.lock().claim(self.index, self.now);
                     if let Some(round) = round {
                         self.read_status_round(env, Some(round));
                     }
@@ -619,7 +603,6 @@ impl Reader {
                         let ready = self
                             .admission
                             .lock()
-                            .unwrap()
                             .check_on(self.index, self.now, env.live.max_voltage_delta_mv)
                             .is_ok();
                         if ready {
@@ -648,7 +631,7 @@ impl Reader {
     /// coordinated. Single-pack operation has nothing to poll: the FSM's own
     /// timers already drive every command.
     fn arm_admission_poll(&mut self) {
-        if self.admission.lock().unwrap().coordinated() {
+        if self.admission.lock().coordinated() {
             self.set_timer(Tk::AdmissionPoll, self.now + 250, None);
         } else {
             self.clear_timer(Tk::AdmissionPoll);
@@ -733,10 +716,9 @@ impl Reader {
                     self.queue.push_back(Ev::TagDeparted);
                 }
             }
-            TrAct::RestartDiscovery
-                if self.start_discovery(env).is_err() => {
-                    self.queue.push_back(Ev::Reinit);
-                }
+            TrAct::RestartDiscovery if self.start_discovery(env).is_err() => {
+                self.queue.push_back(Ev::Reinit);
+            }
             _ => {}
         }
     }
@@ -897,9 +879,15 @@ impl Reader {
                         self.clear_nfc_reader_error(env);
                     }
                     Err(error) => {
-                        if !self.nfc_reader_error_raised { log::error!("battery {}: NFC reader initialization failed: {:?}", self.index, error); }
+                        if !self.nfc_reader_error_raised {
+                            log::error!(
+                                "battery {}: NFC reader initialization failed: {:?}",
+                                self.index,
+                                error
+                            );
+                        }
                         self.queue.push_back(Ev::Reinit);
-                    },
+                    }
                 }
             }
             St::WaitArrival => {
@@ -909,11 +897,7 @@ impl Reader {
                 }
                 // Wait on the reader descriptor so a tag arrival wakes the
                 // slot immediately rather than waiting out the departure window.
-                self.set_timer(
-                    Tk::AbsentPoll,
-                    self.now + self.absent_wait_ms(),
-                    None,
-                );
+                self.set_timer(Tk::AbsentPoll, self.now + self.absent_wait_ms(), None);
             }
             St::TagAbsent => {
                 if self.start_discovery(env).is_err() {
@@ -943,7 +927,11 @@ impl Reader {
             }
             St::Heartbeat => {
                 let interval = self.get_heartbeat_interval(env);
-                self.set_timer(Tk::Heartbeat, self.now + interval, Some(Ev::HeartbeatTimeout));
+                self.set_timer(
+                    Tk::Heartbeat,
+                    self.now + interval,
+                    Some(Ev::HeartbeatTimeout),
+                );
             }
             St::HeartbeatActions => {
                 self.take_inhibitor(env);
@@ -1025,12 +1013,7 @@ impl Reader {
     // --------------------------------------------------------- reader actions
 
     fn check_state_correct(&self) -> bool {
-        if self
-            .admission
-            .lock()
-            .unwrap()
-            .waiting(self.index, self.data.state)
-        {
+        if self.admission.lock().waiting(self.index, self.data.state) {
             return true;
         }
         if self.enabled && !is_battery_empty(&self.data) {
@@ -1210,10 +1193,11 @@ impl Reader {
     }
 
     pub fn set_role(&mut self, role: Role) {
-        if self.role != role { log::info!("battery {}: role {:?} -> {:?}", self.index, self.role, role); }
+        if self.role != role {
+            log::info!("battery {}: role {:?} -> {:?}", self.index, self.role, role);
+        }
         self.admission
             .lock()
-            .unwrap()
             .configure(self.index, role == Role::Active);
         self.role = role;
         self.enabled = role == Role::Active;
@@ -1313,7 +1297,7 @@ impl Reader {
         };
         if tags.is_empty() {
             self.sync_now();
-            self.admission.lock().unwrap().absent(self.index, self.now);
+            self.admission.lock().absent(self.index, self.now);
             if self.prev_tag_present {
                 self.prev_tag_present = false;
                 self.tags_discovered = false;
@@ -1343,7 +1327,7 @@ impl Reader {
         if uid.is_empty() || self.current_tag_uid.as_deref() == Some(uid) {
             return;
         }
-        self.admission.lock().unwrap().tag(self.index, uid);
+        self.admission.lock().tag(self.index, uid);
         log::info!("battery {}: pack detected", self.index);
         self.current_tag_uid = Some(uid.to_vec());
         self.fresh.mark(self.now);
@@ -1410,7 +1394,7 @@ impl Reader {
     fn read_status_round(&mut self, env: &mut Env, round: Option<u64>) -> bool {
         let ok = self.acquire_status(env, round);
         if !ok {
-            self.admission.lock().unwrap().invalidate(self.index);
+            self.admission.lock().invalidate(self.index);
         }
         ok
     }
@@ -1418,10 +1402,9 @@ impl Reader {
     fn acquire_status(&mut self, env: &mut Env, round: Option<u64>) -> bool {
         self.sync_now();
         self.last_state_decoded = false;
-        if !self.tags_discovered
-            && !self.discover_battery_tag(env) {
-                return false;
-            }
+        if !self.tags_discovered && !self.discover_battery_tag(env) {
+            return false;
+        }
         self.sync_now();
         let acquisition_start = self.now;
         let s0 = match self.read_with_verification(ADDR_STATUS0, env) {
@@ -1459,7 +1442,7 @@ impl Reader {
         if !decode_status_blocks(&mut self.data, &s0, &s1, &s2) {
             // Empty/zero data: report fault 33 and not-present.
             self.set_fault(FAULT_BMS_ZERO_DATA, true, env);
-            self.admission.lock().unwrap().invalidate(self.index);
+            self.admission.lock().invalidate(self.index);
             return true;
         }
         // `parseStatusData` clears the zero-data fault on a decoded frame, and
@@ -1467,13 +1450,18 @@ impl Reader {
         self.set_fault(FAULT_BMS_ZERO_DATA, false, env);
         self.last_state_decoded = s1.len() >= 16;
         if self.last_state_decoded && previous_state != self.data.state {
-            log::info!("battery {}: pack state {:?} -> {:?}", self.index, previous_state, self.data.state);
+            log::info!(
+                "battery {}: pack state {:?} -> {:?}",
+                self.index,
+                previous_state,
+                self.data.state
+            );
         }
 
         // Admission sees only complete, raw NFC measurements. UI substitution
         // and the tag-freshness timeout must never manufacture safety evidence.
         if s0.len() >= 16 && s1.len() >= 16 && s2.len() >= 16 {
-            self.admission.lock().unwrap().observe(
+            self.admission.lock().observe(
                 self.index,
                 self.data.clone(),
                 acquisition_start,
@@ -1482,7 +1470,7 @@ impl Reader {
                 round,
             );
         } else {
-            self.admission.lock().unwrap().invalidate(self.index);
+            self.admission.lock().invalidate(self.index);
         }
         let mut artifacts = 0;
         let use_sensors01 = apply_sensors01_guard(
@@ -1508,15 +1496,14 @@ impl Reader {
             return false;
         }
         matches!(self.data.state, BmsState::Idle | BmsState::Asleep)
-            && self.admission.lock().unwrap().off_confirmed(self.index)
+            && self.admission.lock().off_confirmed(self.index)
     }
 
     fn write_command(&mut self, cmd: BmsCommand, env: &mut Env) -> Result<(), NfcError> {
-        if !self.tags_discovered
-            && !self.discover_battery_tag(env) {
-                self.stop_discovery(env);
-                return Err(NfcError::Transient);
-            }
+        if !self.tags_discovered && !self.discover_battery_tag(env) {
+            self.stop_discovery(env);
+            return Err(NfcError::Transient);
+        }
         // `writeCommand` brackets the write with the suspend inhibitor.
         self.take_inhibitor(env);
         let bytes = cmd.word().to_le_bytes();
@@ -1524,11 +1511,11 @@ impl Reader {
         for _ in 0..MAX_READ_RETRIES {
             self.sync_now();
             if cmd == BmsCommand::On {
-                let maintaining = self.admission.lock().unwrap().maintaining(self.index);
+                let maintaining = self.admission.lock().maintaining(self.index);
                 if !maintaining {
                     self.ensure_fresh_vehicle_evidence(env);
                 }
-                let decision = self.admission.lock().unwrap().request_on(
+                let decision = self.admission.lock().request_on(
                     self.index,
                     self.now,
                     env.live.max_voltage_delta_mv,
@@ -1548,7 +1535,10 @@ impl Reader {
                 // established supplies still get heartbeats during bus loss.
                 if !self.publish_power_state(env) && !maintaining {
                     if self.logged_admission != Some("power publication unavailable") {
-                        log::warn!("battery {}: ON refused: power interlock publication unavailable", self.index);
+                        log::warn!(
+                            "battery {}: ON refused: power interlock publication unavailable",
+                            self.index
+                        );
                         self.logged_admission = Some("power publication unavailable");
                     }
                     self.stop_discovery(env);
@@ -1557,10 +1547,7 @@ impl Reader {
                     return Err(NfcError::Transient);
                 }
             } else if cmd == BmsCommand::Off {
-                self.admission
-                    .lock()
-                    .unwrap()
-                    .off_attempt(self.index, self.now);
+                self.admission.lock().off_attempt(self.index, self.now);
                 self.publish_power_state(env);
             }
             if cmd == BmsCommand::On && self.logged_admission.take().is_some() {
@@ -1612,9 +1599,11 @@ impl Reader {
     }
 
     fn handle_nfc_error(&mut self, err: NfcError, env: &mut Env) {
-        self.admission.lock().unwrap().invalidate(self.index);
+        self.admission.lock().invalidate(self.index);
         if self.logged_nfc_error != Some(err) {
-            if err != NfcError::TagDeparted { log::warn!("battery {}: NFC error {:?}", self.index, err); }
+            if err != NfcError::TagDeparted {
+                log::warn!("battery {}: NFC error {:?}", self.index, err);
+            }
             self.logged_nfc_error = Some(err);
         }
         match err {
@@ -1634,7 +1623,11 @@ impl Reader {
     fn note_comms_failure(&mut self, env: &mut Env) {
         self.comms_fault_count += 1;
         if self.comms_fault_count.is_power_of_two() {
-            log::warn!("battery {}: comms failure {} (status/heartbeat unavailable)", self.index, self.comms_fault_count);
+            log::warn!(
+                "battery {}: comms failure {} (status/heartbeat unavailable)",
+                self.index,
+                self.comms_fault_count
+            );
         }
         if self.comms_fault_count >= MAX_COMMS_FAILURE_BEFORE_FAULT {
             self.set_fault(FAULT_BMS_COMMS_ERROR, true, env);
@@ -1677,7 +1670,7 @@ impl Reader {
                 return;
             }
             Err(e) => {
-                self.admission.lock().unwrap().invalidate(self.index);
+                self.admission.lock().invalidate(self.index);
                 if e.is_hal() {
                     self.queue.push_back(Ev::Reinit);
                     return;
@@ -1693,7 +1686,7 @@ impl Reader {
                     // A foreign or ambiguous tag is not an arrival; the FSM
                     // stays in its current state and discovery retries.
                     if tags.len() > 1 || !tags[0].t2t {
-                        self.admission.lock().unwrap().invalidate(self.index);
+                        self.admission.lock().invalidate(self.index);
                         self.sync_now();
                         self.set_timer(Tk::AbsentPoll, self.now + window, None);
                         return;
@@ -1705,12 +1698,12 @@ impl Reader {
                     return;
                 }
                 self.sync_now();
-                self.admission.lock().unwrap().absent(self.index, self.now);
+                self.admission.lock().absent(self.index, self.now);
                 self.publish_power_state(env);
                 self.set_timer(Tk::AbsentPoll, self.now + window, None);
             }
             Err(e) => {
-                self.admission.lock().unwrap().invalidate(self.index);
+                self.admission.lock().invalidate(self.index);
                 if e.is_hal() {
                     self.queue.push_back(Ev::Reinit);
                     return;
@@ -1785,8 +1778,11 @@ impl Reader {
         let group = format!("battery:{}", self.index);
         let code = format!("{f}");
         let desc = fault_description(f);
-        if present { log::warn!("battery {}: fault {} raised ({})", self.index, code, desc); }
-        else { log::info!("battery {}: fault {} cleared ({})", self.index, code, desc); }
+        if present {
+            log::warn!("battery {}: fault {} raised ({})", self.index, code, desc);
+        } else {
+            log::info!("battery {}: fault {} cleared ({})", self.index, code, desc);
+        }
         let key = self.battery_key();
         if present {
             let _ = env.bus.fault_raise(&group, &code, desc);
@@ -1828,10 +1824,12 @@ impl Reader {
     }
 
     fn handle_departure(&mut self, env: &mut Env) {
-        if self.current_tag_uid.is_some() { log::info!("battery {}: pack departed", self.index); }
+        if self.current_tag_uid.is_some() {
+            log::info!("battery {}: pack departed", self.index);
+        }
         self.logged_admission = None;
         self.sync_now();
-        self.admission.lock().unwrap().absent(self.index, self.now);
+        self.admission.lock().absent(self.index, self.now);
         self.current_tag_uid = None;
         self.fresh = TagFreshness::default();
         self.data = BmsData::default();
@@ -1877,7 +1875,6 @@ impl Reader {
         let off = self
             .admission
             .lock()
-            .unwrap()
             .power_confirmed_off(self.index, self.now);
         if self.published_generation != env.bus.generation() {
             self.published_power_off = None;
@@ -1979,7 +1976,6 @@ impl Reader {
         let off = self
             .admission
             .lock()
-            .unwrap()
             .power_confirmed_off(self.index, self.now);
         let resync =
             self.published_generation != env.bus.generation() || self.published_power_off.is_none();

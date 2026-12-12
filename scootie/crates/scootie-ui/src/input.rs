@@ -93,7 +93,7 @@ impl Detector {
 
         if pressed {
             if gs.pressed {
-                return out; // already down; the Go detector only reacts to edges
+                return out; // already down; gesture detection only reacts to edges
             }
             gs.pressed = true;
             gs.press_ms = now_ms;
@@ -105,7 +105,8 @@ impl Detector {
             out.push(ev(name, Gesture::Release));
             if !gs.long_tap_fired && !gs.hold_fired {
                 out.push(ev(name, Gesture::Tap));
-                if gs.last_tap_valid && now_ms.saturating_sub(gs.last_tap_ms) <= self.double_tap_ms {
+                if gs.last_tap_valid && now_ms.saturating_sub(gs.last_tap_ms) <= self.double_tap_ms
+                {
                     gs.last_tap_valid = false;
                     out.push(ev(name, Gesture::DoubleTap));
                 } else {

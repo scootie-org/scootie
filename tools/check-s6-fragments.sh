@@ -2,8 +2,8 @@
 # check-s6-fragments — the static gate over the s6-rc source database.
 #
 # The image-time `s6-rc-compile` only runs inside a Yocto build (the database
-# needs every installed package's fragment, see scootie-s6-rc.inc), so the two
-# properties P0-7 added cannot be proven here by compiling. This script proves
+# needs every installed package's fragment, see scootie-s6-rc.inc), so these
+# fragment invariants cannot be proven here by compiling. This script proves
 # them from the source tree instead, and is cheap enough for CI:
 #
 #   1. every longrun ships a `finish` (restart pacing: s6-supervise restarts

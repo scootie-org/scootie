@@ -1,10 +1,4 @@
-//! The observable trace and its comparison diff.
-//!
-//! An oracle-assisted run compares the trace of the superseded system against
-//! the trace of the port on the same fixtures; the port is done when the two
-//! match (§4.2). The trace is also the machine-readable half of a run record,
-//! so an oracle-free run carries the same observable shape it will be diffed on
-//! later.
+//! The observable scenario trace.
 //!
 //! Line protocol (one event per line, tab-separated, no escaping — fixtures are
 //! ASCII by construction):
@@ -14,17 +8,24 @@
 //! publish\t<channel>\t<payload>
 //! queue_push\t<queue>\t<payload>
 //! ```
-//!
-//! The oracle capture command (`SCOOTIE_ORACLE_CMD`, see `oracle.rs`) prints these
-//! lines on stdout; the harness parses them and diffs by position.
 
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceEvent {
-    StateSet { key: String, field: String, value: String },
-    Publish { channel: String, payload: String },
-    QueuePush { queue: String, payload: String },
+    StateSet {
+        key: String,
+        field: String,
+        value: String,
+    },
+    Publish {
+        channel: String,
+        payload: String,
+    },
+    QueuePush {
+        queue: String,
+        payload: String,
+    },
 }
 
 impl TraceEvent {
@@ -107,30 +108,6 @@ impl Trace {
             .map(|e| e.to_line())
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    /// Positional diff, reference first. Empty means parity. Deliberately
-    /// positional, not set-based: the corpus asserts *ordering* (the
-    /// GPIO-before-publish rule of VS-02), so a reordered trace must not compare
-    /// equal. A named ceiling: no subsequence alignment — a port that both drops
-    /// and adds an event reports two mismatches rather than one.
-    pub fn diff(reference: &Trace, actual: &Trace) -> Vec<String> {
-        let mut out = Vec::new();
-        let n = reference.0.len().max(actual.0.len());
-        for i in 0..n {
-            match (reference.0.get(i), actual.0.get(i)) {
-                (Some(r), Some(a)) if r == a => {}
-                (Some(r), Some(a)) => out.push(format!(
-                    "event {i}: reference `{}` != actual `{}`",
-                    r.to_line(),
-                    a.to_line()
-                )),
-                (Some(r), None) => out.push(format!("event {i}: missing from actual: `{}`", r.to_line())),
-                (None, Some(a)) => out.push(format!("event {i}: unexpected in actual: `{}`", a.to_line())),
-                (None, None) => unreachable!(),
-            }
-        }
-        out
     }
 }
 

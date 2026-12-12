@@ -28,7 +28,12 @@ const EMPTY_ROUTE: &str = "{\"type\":\"FeatureCollection\",\"features\":[]}";
 /// Compose the style for the given theme/2-D flags, pointing at `mbtiles_path`
 /// (an absolute filesystem path — the caller need not URL-encode it) and
 /// embedding `route_geojson` (a GeoJSON FeatureCollection, or `None`).
-pub fn compose(dark: bool, view2d: bool, mbtiles_path: &str, route_geojson: Option<&str>) -> String {
+pub fn compose(
+    dark: bool,
+    view2d: bool,
+    mbtiles_path: &str,
+    route_geojson: Option<&str>,
+) -> String {
     let template = match (dark, view2d) {
         (true, false) => DARK_3D,
         (true, true) => DARK_2D,

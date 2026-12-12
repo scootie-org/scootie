@@ -13,3 +13,6 @@ scootie-bus = { workspace = true }
 [[bin]]
 name = "scootie-link"
 path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -2,8 +2,8 @@
 //!
 //! vcan is a kernel CAN interface with no controller: it proves the `AF_CAN`
 //! socket ABI, the raw-frame conversion and the transmit gate, but not bit
-//! timing, ACK, controller state or bus-off (board items B1/B2/B6 in the
-//! hardware-in-the-loop matrix). The tests are `#[ignore]`d so they never make
+//! timing, ACK, controller state or bus-off (which remain board-only). The
+//! tests are `#[ignore]`d so they never make
 //! `cargo test -p scootie-ecu` depend on host networking; run them on a machine
 //! that can create the interface:
 //!
@@ -94,7 +94,14 @@ impl Injector {
 
     /// Write one standard-ID data frame exactly as the kernel ABI expects it.
     fn send(&self, id: u32, bytes: &[u8]) {
-        let mut raw = RawFrame { can_id: id, can_dlc: 0, pad: 0, res0: 0, res1: 0, data: [0; 8] };
+        let mut raw = RawFrame {
+            can_id: id,
+            can_dlc: 0,
+            pad: 0,
+            res0: 0,
+            res1: 0,
+            data: [0; 8],
+        };
         let n = bytes.len().min(raw.data.len());
         raw.can_dlc = n as u8;
         raw.data[..n].copy_from_slice(&bytes[..n]);
@@ -212,7 +219,10 @@ fn vcan_status1_is_received_and_decoded() {
 #[ignore = "requires vcan0 on the host: sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set vcan0 up"]
 fn vcan_power_gate_drops_transmit_and_frame_arrival_does_not_reopen_it() {
     let (inner, injector) = require_vcan();
-    let mut dev = RecordingDevice { inner, sent: Vec::new() };
+    let mut dev = RecordingDevice {
+        inner,
+        sent: Vec::new(),
+    };
     let mut ecu = Ecu::new(Vec::new());
 
     // Rail on: the gate opens and the control frames reach the real socket.
@@ -230,7 +240,11 @@ fn vcan_power_gate_drops_transmit_and_frame_arrival_does_not_reopen_it() {
     let gate_closed = dev.sent.len();
     ecu.set_kers_enabled(false, 5_002, &mut dev);
     ecu.request_status(5_002, &mut dev);
-    assert_eq!(dev.sent.len(), gate_closed, "power-observed-off drops every transmit");
+    assert_eq!(
+        dev.sent.len(),
+        gate_closed,
+        "power-observed-off drops every transmit"
+    );
 
     // An arriving frame is liveness but not permission: the observed rail
     // still forbids TX, so nothing reaches the socket after the receive.

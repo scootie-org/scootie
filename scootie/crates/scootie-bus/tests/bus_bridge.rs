@@ -33,7 +33,10 @@ fn unique_dir(tag: &str) -> PathBuf {
 }
 
 fn fields(pairs: &[(&str, Val)]) -> Vec<(String, Val)> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 fn connect(socket: &Path) -> Client {
@@ -42,7 +45,11 @@ fn connect(socket: &Path) -> Client {
         match Client::connect(socket) {
             Ok(c) => return c,
             Err(e) => {
-                assert!(Instant::now() < deadline, "connect {}: {e}", socket.display());
+                assert!(
+                    Instant::now() < deadline,
+                    "connect {}: {e}",
+                    socket.display()
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -113,7 +120,10 @@ fn start_owner_at(dir: &Path, settings: &str, listen: &str) -> (BrokerProc, Sock
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
             if tx.send(line).is_err() {
                 break;
             }
@@ -123,7 +133,9 @@ fn start_owner_at(dir: &Path, settings: &str, listen: &str) -> (BrokerProc, Sock
     let mut addr = None;
     while Instant::now() < deadline {
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let Some(rest) = line.strip_prefix("INFO scootie_broker: scootie-broker: bridge listening on ") {
+            if let Some(rest) =
+                line.strip_prefix("INFO scootie_broker: scootie-broker: bridge listening on ")
+            {
                 addr = rest.trim().parse().ok();
                 break;
             }
@@ -286,7 +298,10 @@ fn bridge_carries_state_queue_and_rpc_across_tcp() {
         )
         .unwrap();
     assert_eq!(
-        owner.state_get(StateKey::VersionDbc).unwrap().get("version_id"),
+        owner
+            .state_get(StateKey::VersionDbc)
+            .unwrap()
+            .get("version_id"),
         Some(&Val::Text("dbc-v1".into())),
         "the write behind the bridge never landed on the owning broker"
     );
@@ -473,6 +488,52 @@ fn peer_appearing_later_is_joined_in_the_background() {
         Some(&Val::Text("dbc-v2".into())),
         "the client that arrived after the peer came up was not relayed"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Event-driven bridge liveness: once the initial startup probe sees a healthy
+/// peer, the monitor parks with zero periodic TCP probes; a mid-session relay
+/// failure marks the peer down and wakes recovery probing until the link returns.
+#[test]
+fn healthy_peer_is_not_polled_and_relay_loss_triggers_recovery_log() {
+    let dir = unique_dir("event-liveness");
+    let (mdb, bridge_addr) = start_owner(&dir, "[scooter]\n");
+    let mut link = Link::start(bridge_addr);
+    let dbc = start_bridge_logging(&dir, &link.addr.to_string());
+    let log = dir.join("dbc.stderr");
+
+    wait_for_log(&log, "peer up", Duration::from_secs(5));
+
+    // Open an active bridged client, push a value, then kill the link mid-session.
+    let mut owner = connect(&mdb.socket);
+    let mut behind = connect(&dbc.socket);
+    behind
+        .state_push(StateKey::Vehicle, &fields(&[("speed", Val::Int(11))]))
+        .unwrap();
+    assert_eq!(
+        owner.state_get(StateKey::Vehicle).unwrap().get("speed"),
+        Some(&Val::Int(11))
+    );
+
+    // Mid-session link drop must notify PeerHealth ("peer down") and wake recovery.
+    link.kill();
+    wait_for_log(&log, "peer down", Duration::from_secs(5));
+
+    // Restart the link and confirm the monitor detects recovery ("peer up" twice total).
+    link.restart();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.matches("peer up").count() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge never logged recovery 'peer up' after relay loss:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

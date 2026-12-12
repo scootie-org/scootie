@@ -100,13 +100,33 @@ impl Fragment {
 /// A LINK-channel frame. Binary, never CBOR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkFrame {
-    Ack { channel: u8, msg_id: u16 },
-    Window { channel: u8, credits: u16 },
-    Ping { nonce: u16 },
-    Pong { nonce: u16 },
-    Error { code: u8, channel: u8, msg_id: u16 },
-    HostUnavailable { reason: u8 },
-    Drop { channel: u8, msg_id: u16, reason: u8 },
+    Ack {
+        channel: u8,
+        msg_id: u16,
+    },
+    Window {
+        channel: u8,
+        credits: u16,
+    },
+    Ping {
+        nonce: u16,
+    },
+    Pong {
+        nonce: u16,
+    },
+    Error {
+        code: u8,
+        channel: u8,
+        msg_id: u16,
+    },
+    HostUnavailable {
+        reason: u8,
+    },
+    Drop {
+        channel: u8,
+        msg_id: u16,
+        reason: u8,
+    },
 }
 
 impl LinkFrame {
@@ -223,7 +243,10 @@ pub enum MuxError {
     BadFlags(u8),
     BadLinkFrame,
     UnknownChannel(u8),
-    MessageTooLarge { channel: u8, len: usize },
+    MessageTooLarge {
+        channel: u8,
+        len: usize,
+    },
     /// The reliable channel's send backlog overflowed.
     BacklogFull,
 }
@@ -237,7 +260,10 @@ impl std::fmt::Display for MuxError {
             MuxError::BadLinkFrame => f.write_str("malformed LINK frame"),
             MuxError::UnknownChannel(c) => write!(f, "channel {c:#04x} is not reliable"),
             MuxError::MessageTooLarge { channel, len } => {
-                write!(f, "channel {channel:#04x} message of {len} bytes is too large")
+                write!(
+                    f,
+                    "channel {channel:#04x} message of {len} bytes is too large"
+                )
             }
             MuxError::BacklogFull => f.write_str("reliable send backlog is full"),
         }
@@ -480,11 +506,10 @@ impl Mux {
         }
         self.started = true;
         for channel in [CH_CTRL, CH_BULK, CH_OTA] {
-            self.out
-                .push_back(self.link_fragment(&LinkFrame::Window {
-                    channel,
-                    credits: FRAGMENT_CREDITS,
-                }));
+            self.out.push_back(self.link_fragment(&LinkFrame::Window {
+                channel,
+                credits: FRAGMENT_CREDITS,
+            }));
         }
     }
 
@@ -693,7 +718,11 @@ impl Mux {
                     let start = idx as usize * chunk;
                     let end = (start + chunk).min(msg.data.len());
                     let flags = (if idx == 0 { FRAG_FIRST } else { 0 })
-                        | (if idx + 1 == msg.frag_count { FRAG_LAST } else { 0 });
+                        | (if idx + 1 == msg.frag_count {
+                            FRAG_LAST
+                        } else {
+                            0
+                        });
                     let fragment = Fragment {
                         channel,
                         flags,
@@ -724,7 +753,9 @@ impl Mux {
             CH_LINK => {
                 let frame = LinkFrame::decode(&fragment.payload)?;
                 match &frame {
-                    LinkFrame::Ack { channel, msg_id } => self.on_ack(*channel, *msg_id, now_ms, &mut events),
+                    LinkFrame::Ack { channel, msg_id } => {
+                        self.on_ack(*channel, *msg_id, now_ms, &mut events)
+                    }
                     LinkFrame::Window { channel, credits } => {
                         if let Some(rel) = self.reliable.get_mut(channel) {
                             rel.credits = (rel.credits + credits).min(FRAGMENT_CREDITS);
@@ -754,17 +785,11 @@ impl Mux {
         let Some(rel) = self.reliable.get_mut(&channel) else {
             return;
         };
-        rel.inflight
-            .retain(|msg| !serial_le(msg.msg_id, msg_id));
+        rel.inflight.retain(|msg| !serial_le(msg.msg_id, msg_id));
         self.flush_tx(now_ms, events);
     }
 
-    fn ingest_reliable(
-        &mut self,
-        channel: u8,
-        fragment: Fragment,
-        events: &mut Vec<Inbound>,
-    ) {
+    fn ingest_reliable(&mut self, channel: u8, fragment: Fragment, events: &mut Vec<Inbound>) {
         // Every received fragment returns a credit (batched).
         let pending = self.credit_pending.entry(channel).or_insert(0);
         *pending += 1;
@@ -880,11 +905,7 @@ impl Mux {
         let mut drained = None;
         loop {
             let next = *self.next_expected.entry(channel).or_insert(0);
-            let Some(payload) = self
-                .ready
-                .get_mut(&channel)
-                .and_then(|m| m.remove(&next))
-            else {
+            let Some(payload) = self.ready.get_mut(&channel).and_then(|m| m.remove(&next)) else {
                 break;
             };
             drained = Some(next);
@@ -1009,8 +1030,14 @@ mod tests {
         assert_eq!(
             acks,
             vec![
-                LinkFrame::Ack { channel: CH_CTRL, msg_id: 0 },
-                LinkFrame::Ack { channel: CH_CTRL, msg_id: 1 },
+                LinkFrame::Ack {
+                    channel: CH_CTRL,
+                    msg_id: 0
+                },
+                LinkFrame::Ack {
+                    channel: CH_CTRL,
+                    msg_id: 1
+                },
             ]
         );
 
@@ -1022,7 +1049,13 @@ mod tests {
             .into_iter()
             .filter(|f| matches!(f, LinkFrame::Ack { .. }))
             .collect();
-        assert_eq!(acks, vec![LinkFrame::Ack { channel: CH_CTRL, msg_id: 0 }]);
+        assert_eq!(
+            acks,
+            vec![LinkFrame::Ack {
+                channel: CH_CTRL,
+                msg_id: 0
+            }]
+        );
 
         // A msg_id outside the window is dropped with DROP[2].
         let far = frag(CH_CTRL, FRAG_FIRST | FRAG_LAST, 9, 0, b"far");
@@ -1030,7 +1063,13 @@ mod tests {
         assert!(messages(&ev).is_empty());
         let out = links(&mux.take_outbound());
         assert!(
-            out.iter().any(|f| matches!(f, LinkFrame::Drop { reason: DROP_BAD_FRAME, .. })),
+            out.iter().any(|f| matches!(
+                f,
+                LinkFrame::Drop {
+                    reason: DROP_BAD_FRAME,
+                    ..
+                }
+            )),
             "out-of-window fragment must be DROP[2], got {out:?}"
         );
         assert_eq!(mux.drops, vec![(CH_CTRL, 9)]);
@@ -1051,9 +1090,18 @@ mod tests {
         receiver.on_tx_ready(247);
         let _ = receiver.take_outbound();
         let delivered = receiver.ingest(&first[0], 0).unwrap();
-        assert_eq!(messages(&delivered), vec![(CH_CTRL, b"the message".to_vec())]);
+        assert_eq!(
+            messages(&delivered),
+            vec![(CH_CTRL, b"the message".to_vec())]
+        );
         let ack = receiver.take_outbound();
-        assert!(links(&ack).iter().any(|f| matches!(f, LinkFrame::Ack { channel: CH_CTRL, msg_id: 0 })));
+        assert!(links(&ack).iter().any(|f| matches!(
+            f,
+            LinkFrame::Ack {
+                channel: CH_CTRL,
+                msg_id: 0
+            }
+        )));
 
         // The ACK is lost: exactly one retransmit at 500 ms.
         assert!(sender.tick(499).is_empty());
@@ -1063,17 +1111,21 @@ mod tests {
         assert_eq!(resend.len(), 1, "exactly one retransmit");
         assert_eq!(resend[0], first[0], "same fragment bytes");
         assert!(sender.tick(700).is_empty());
-        assert!(sender.take_outbound().is_empty(), "one retransmit per timeout");
+        assert!(
+            sender.take_outbound().is_empty(),
+            "one retransmit per timeout"
+        );
 
         // The duplicate is still delivered exactly once.
         let again = receiver.ingest(&resend[0], 500).unwrap();
-        assert!(messages(&again).is_empty(), "duplicate must not be delivered twice");
+        assert!(
+            messages(&again).is_empty(),
+            "duplicate must not be delivered twice"
+        );
 
         // A later ACK retires the message.
         let all_acks = receiver.take_outbound();
-        sender
-            .ingest(&all_acks[0], 520)
-            .unwrap();
+        sender.ingest(&all_acks[0], 520).unwrap();
         sender.tick(521);
         assert!(sender.take_outbound().is_empty());
     }
@@ -1090,7 +1142,11 @@ mod tests {
         sender.send(CH_CTRL, &vec![7u8; 24 * 20]).unwrap();
         sender.tick(0);
         let mut sent = sender.take_outbound();
-        assert_eq!(sent.len(), FRAGMENT_CREDITS as usize, "credits bound the burst");
+        assert_eq!(
+            sent.len(),
+            FRAGMENT_CREDITS as usize,
+            "credits bound the burst"
+        );
         let mut uncredited = sent.len() as u32;
 
         let mut total = sent.len();
@@ -1098,7 +1154,20 @@ mod tests {
         while total < 20 && rounds < 10 {
             // WINDOW in 4-fragment batches only.
             sender
-                .ingest(&frag(CH_LINK, FRAG_FIRST | FRAG_LAST, 0, 0, &LinkFrame::Window { channel: CH_CTRL, credits: 4 }.encode()), 1)
+                .ingest(
+                    &frag(
+                        CH_LINK,
+                        FRAG_FIRST | FRAG_LAST,
+                        0,
+                        0,
+                        &LinkFrame::Window {
+                            channel: CH_CTRL,
+                            credits: 4,
+                        }
+                        .encode(),
+                    ),
+                    1,
+                )
                 .unwrap();
             let mut batch = sender.take_outbound();
             assert!(batch.len() <= 4, "never more than the returned credits");
@@ -1128,14 +1197,22 @@ mod tests {
         let out = mux.take_outbound();
         // Three messages → three ACKs and no WINDOW yet.
         assert!(
-            !links(&out).iter().any(|f| matches!(f, LinkFrame::Window { .. })),
+            !links(&out)
+                .iter()
+                .any(|f| matches!(f, LinkFrame::Window { .. })),
             "credits wait for a batch of four"
         );
         mux.ingest(&frag(CH_CTRL, FRAG_FIRST | FRAG_LAST, 3, 0, b"x"), 0)
             .unwrap();
         let out = links(&mux.take_outbound());
         assert!(
-            out.iter().any(|f| matches!(f, LinkFrame::Window { channel: CH_CTRL, credits: 4 })),
+            out.iter().any(|f| matches!(
+                f,
+                LinkFrame::Window {
+                    channel: CH_CTRL,
+                    credits: 4
+                }
+            )),
             "fourth fragment flushes one WINDOW{{4}}, got {out:?}"
         );
     }
@@ -1159,13 +1236,29 @@ mod tests {
     #[test]
     fn link_frames_round_trip() {
         for frame in [
-            LinkFrame::Ack { channel: CH_CTRL, msg_id: 300 },
-            LinkFrame::Window { channel: CH_BULK, credits: 8 },
+            LinkFrame::Ack {
+                channel: CH_CTRL,
+                msg_id: 300,
+            },
+            LinkFrame::Window {
+                channel: CH_BULK,
+                credits: 8,
+            },
             LinkFrame::Ping { nonce: 9 },
             LinkFrame::Pong { nonce: 9 },
-            LinkFrame::Error { code: E_TIMEOUT as u8, channel: CH_OTA, msg_id: 1 },
-            LinkFrame::HostUnavailable { reason: HOST_HIBERNATING },
-            LinkFrame::Drop { channel: CH_BULK, msg_id: 2, reason: DROP_TX_FULL },
+            LinkFrame::Error {
+                code: E_TIMEOUT as u8,
+                channel: CH_OTA,
+                msg_id: 1,
+            },
+            LinkFrame::HostUnavailable {
+                reason: HOST_HIBERNATING,
+            },
+            LinkFrame::Drop {
+                channel: CH_BULK,
+                msg_id: 2,
+                reason: DROP_TX_FULL,
+            },
         ] {
             let bytes = frame.encode();
             assert_eq!(LinkFrame::decode(&bytes).unwrap(), frame);
@@ -1198,13 +1291,25 @@ mod tests {
         mux.set_mtu(247);
 
         // Message 0 loses its last fragment (frag 1); message 1 arrives in full.
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 0).unwrap().is_empty());
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 0).unwrap().is_empty());
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 0).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 0)
+            .unwrap()
+            .is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 0)
+            .unwrap()
+            .is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 0)
+            .unwrap()
+            .is_empty());
         let _ = mux.take_outbound();
 
         // Retransmitting already-buffered frag 0 of msg 0 must not emit DROP.
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 500).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 500)
+            .unwrap()
+            .is_empty());
         let out = links(&mux.take_outbound());
         assert!(
             !out.iter().any(|f| matches!(f, LinkFrame::Drop { .. })),
@@ -1212,12 +1317,20 @@ mod tests {
         );
 
         // Retransmitting already-ready msg 1 must not re-reassemble or emit ACK on non-LAST.
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 500).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_FIRST, 1, 0, b"next0-"), 500)
+            .unwrap()
+            .is_empty());
         assert!(
-            !links(&mux.take_outbound()).iter().any(|f| matches!(f, LinkFrame::Ack { .. })),
+            !links(&mux.take_outbound())
+                .iter()
+                .any(|f| matches!(f, LinkFrame::Ack { .. })),
             "non-LAST duplicate of ready message should not spam ACK"
         );
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 500).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_LAST, 1, 1, b"next1"), 500)
+            .unwrap()
+            .is_empty());
         let ready_acks: Vec<LinkFrame> = links(&mux.take_outbound())
             .into_iter()
             .filter(|f| matches!(f, LinkFrame::Ack { .. }))
@@ -1225,7 +1338,9 @@ mod tests {
         assert_eq!(ready_acks.len(), 1);
 
         // Delivering missing frag 1 of msg 0 drains both msg 0 and msg 1 in order.
-        let ev = mux.ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 500).unwrap();
+        let ev = mux
+            .ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 500)
+            .unwrap();
         assert_eq!(
             messages(&ev),
             vec![
@@ -1236,16 +1351,30 @@ mod tests {
         let _ = mux.take_outbound();
 
         // Retransmitting already-delivered 2-frag msg 0 emits ACK only once (on LAST).
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 600).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_FIRST, 0, 0, b"part0-"), 600)
+            .unwrap()
+            .is_empty());
         assert!(
-            !links(&mux.take_outbound()).iter().any(|f| matches!(f, LinkFrame::Ack { .. })),
+            !links(&mux.take_outbound())
+                .iter()
+                .any(|f| matches!(f, LinkFrame::Ack { .. })),
             "non-LAST duplicate of delivered message should not emit ACK"
         );
-        assert!(mux.ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 600).unwrap().is_empty());
+        assert!(mux
+            .ingest(&frag(CH_OTA, FRAG_LAST, 0, 1, b"part1"), 600)
+            .unwrap()
+            .is_empty());
         let dup_acks: Vec<LinkFrame> = links(&mux.take_outbound())
             .into_iter()
             .filter(|f| matches!(f, LinkFrame::Ack { .. }))
             .collect();
-        assert_eq!(dup_acks, vec![LinkFrame::Ack { channel: CH_OTA, msg_id: 0 }]);
+        assert_eq!(
+            dup_acks,
+            vec![LinkFrame::Ack {
+                channel: CH_OTA,
+                msg_id: 0
+            }]
+        );
     }
 }

@@ -182,7 +182,11 @@ impl Service {
         if !ready {
             return Err("broker settings capability not ready".to_string());
         }
-        log::info!("cloud bridge starting; endpoint configured={}, credentials configured={}", !self.cfg.server_url.is_empty(), !self.cfg.token.is_empty());
+        log::info!(
+            "cloud bridge starting; endpoint configured={}, credentials configured={}",
+            !self.cfg.server_url.is_empty(),
+            !self.cfg.token.is_empty()
+        );
         self.now = 0;
         self.publish_status(bus, false);
         let st = self.collect(bus);
@@ -262,7 +266,10 @@ impl Service {
                 if status == "success" {
                     self.on_connected(bus, link);
                 } else {
-                    log::warn!("cloud authentication rejected; retry in {} ms", self.retry_ms);
+                    log::warn!(
+                        "cloud authentication rejected; retry in {} ms",
+                        self.retry_ms
+                    );
                     note!(self, "auth-rejected:{error}");
                     self.on_disconnect(bus, link, "authentication rejected");
                 }
@@ -367,7 +374,11 @@ impl Service {
     }
 
     fn backoff_link_str(&mut self, link: &mut dyn CloudLink, why: &str) {
-        log::warn!("cloud connection attempt failed ({}); retry in {} ms", connection_failure_class(why), self.retry_ms);
+        log::warn!(
+            "cloud connection attempt failed ({}); retry in {} ms",
+            connection_failure_class(why),
+            self.retry_ms
+        );
         note!(self, "dial-failed:{why}");
         self.backoff_link(link);
     }
@@ -379,7 +390,9 @@ impl Service {
     /// and the debounced flush.
     pub fn advance_to(&mut self, now: u64, bus: &mut Client, link: &mut dyn CloudLink) {
         self.now = now;
-        if self.conn == Conn::AwaitingAuth && self.auth_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.conn == Conn::AwaitingAuth
+            && self.auth_deadline.is_some_and(|deadline| now >= deadline)
+        {
             log::warn!("cloud authentication deadline exceeded");
             self.on_disconnect(bus, link, "authentication timeout");
         }
@@ -849,7 +862,7 @@ impl Service {
             other => match bus::command_target(other) {
                 Some((queue, payload)) => match bus.queue_send(queue, payload.as_bytes()) {
                     Ok(()) => self.respond(link, request_id, "success", None),
-                    Err(e) => self.respond(link, request_id, "failed", Some(&e)),
+                    Err(e) => self.respond(link, request_id, "failed", Some(&e.to_string())),
                 },
                 None => self.respond(link, request_id, "failed", Some("command not supported")),
             },
@@ -880,12 +893,19 @@ impl Service {
 /// Log an operation category, never URL/userinfo/token or a remote error body.
 fn connection_failure_class(reason: &str) -> &'static str {
     let lower = reason.to_ascii_lowercase();
-    if lower.contains("resolve") { "DNS resolution" }
-    else if lower.contains("tls") || lower.contains("certificate") { "TLS handshake" }
-    else if lower.contains("url") { "endpoint configuration" }
-    else if lower.contains("dial") || lower.contains("connect") { "TCP connection" }
-    else if lower.contains("handshake") { "WebSocket handshake" }
-    else { "transport/authentication send" }
+    if lower.contains("resolve") {
+        "DNS resolution"
+    } else if lower.contains("tls") || lower.contains("certificate") {
+        "TLS handshake"
+    } else if lower.contains("url") {
+        "endpoint configuration"
+    } else if lower.contains("dial") || lower.contains("connect") {
+        "TCP connection"
+    } else if lower.contains("handshake") {
+        "WebSocket handshake"
+    } else {
+        "transport/authentication send"
+    }
 }
 
 /// Parse an integer telemetry field, treating unparsable text as zero.

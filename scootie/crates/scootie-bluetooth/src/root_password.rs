@@ -5,10 +5,11 @@
 //! the password via glibc `crypt()` with zero external tools or crates, and
 //! without modifying the read-only squashfs rootfs.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sha2::{Digest, Sha512};
 
@@ -16,8 +17,28 @@ use sha2::{Digest, Sha512};
 pub const DEFAULT_HASH_PATH: &str = "/data/scootie/root-password.hash";
 /// Pristine shadow template baked into the read-only squashfs.
 pub const DEFAULT_SHADOW_TEMPLATE: &str = "/etc/shadow.default";
-/// Tmpfs shadow file symlinked from `/etc/shadow`.
+/// Tmpfs shadow file symlinked or bind-mounted from `/etc/shadow`.
 pub const DEFAULT_RUNTIME_SHADOW: &str = "/run/shadow";
+
+/// Configurable paths and SSH restart hook for [`set_root_password_with_paths`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootPasswordPaths {
+    pub hash_path: PathBuf,
+    pub shadow_template: PathBuf,
+    pub runtime_shadow: PathBuf,
+    pub restart_ssh: bool,
+}
+
+impl Default for RootPasswordPaths {
+    fn default() -> Self {
+        RootPasswordPaths {
+            hash_path: PathBuf::from(DEFAULT_HASH_PATH),
+            shadow_template: PathBuf::from(DEFAULT_SHADOW_TEMPLATE),
+            runtime_shadow: PathBuf::from(DEFAULT_RUNTIME_SHADOW),
+            restart_ssh: true,
+        }
+    }
+}
 
 const MIN_PASSWORD_LEN: usize = 4;
 const MAX_PASSWORD_LEN: usize = 128;
@@ -199,23 +220,57 @@ pub fn render_shadow_with_root_hash(template: &str, hash: &str) -> String {
 
 fn write_secret_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
     }
     let tmp = path.with_extension("tmp");
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("unlink {}: {e}", tmp.display())),
+    }
     let mut f = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    f.set_permissions(Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     f.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     f.sync_all()
         .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     drop(f);
     fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("sync dir {}: {e}", dir.display()))?;
     Ok(())
+}
+
+/// Update `path` in-place when it already exists so a bind-mounted `/etc/shadow`
+/// never detaches from the underlying inode. When `path` does not exist yet,
+/// create it atomically with `0o600` permissions via [`write_secret_atomic`].
+fn write_runtime_shadow(path: &Path, content: &str) -> Result<(), String> {
+    match OpenOptions::new().write(true).truncate(true).open(path) {
+        Ok(mut f) => {
+            f.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+            f.write_all(content.as_bytes())
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", path.display()))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => write_secret_atomic(path, content),
+        Err(e) => Err(format!("open {}: {e}", path.display())),
+    }
 }
 
 /// Hash `password`, persist the hash to `hash_path`, and immediately apply it
@@ -236,23 +291,39 @@ pub fn set_root_password_at(
         .or_else(|_| fs::read_to_string(runtime_shadow))
         .unwrap_or_else(|_| "root::0:0:99999:7:::\n".to_string());
     let rendered = render_shadow_with_root_hash(&template, &hash);
-    write_secret_atomic(runtime_shadow, &rendered)?;
+    write_runtime_shadow(runtime_shadow, &rendered)?;
+    Ok(hash)
+}
+
+/// Hash `password`, persist it using `paths`, and best-effort restart
+/// `scootie-ssh` when `paths.restart_ssh` is enabled so Dropbear drops `-B`.
+pub fn set_root_password_with_paths(
+    password: &str,
+    paths: &RootPasswordPaths,
+) -> Result<String, String> {
+    let hash = set_root_password_at(
+        password,
+        &paths.hash_path,
+        &paths.shadow_template,
+        &paths.runtime_shadow,
+    )?;
+    if paths.restart_ssh {
+        let _ = Command::new("s6-svc")
+            .args(["-r", "/run/service/scootie-ssh"])
+            .status();
+    }
     Ok(hash)
 }
 
 /// Set the MDB root password using the production paths.
 pub fn set_default(password: &str) -> Result<(), String> {
-    set_root_password_at(
-        password,
-        Path::new(DEFAULT_HASH_PATH),
-        Path::new(DEFAULT_SHADOW_TEMPLATE),
-        Path::new(DEFAULT_RUNTIME_SHADOW),
-    )
-    .map(|_| ())
+    set_root_password_with_paths(password, &RootPasswordPaths::default()).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
 
     #[test]
@@ -291,10 +362,56 @@ mod tests {
             .expect("set root password");
         assert!(hash.starts_with("$6$"));
         assert_eq!(fs::read_to_string(&hash_path).unwrap().trim(), hash);
+        assert_eq!(fs::metadata(&hash_path).unwrap().mode() & 0o777, 0o600);
 
         let rt = fs::read_to_string(&rt_path).unwrap();
         assert!(rt.contains(&format!("root:{hash}:0:0:99999:7:::")));
         assert!(rt.contains("daemon:!:0:0:99999:7:::"));
+        assert_eq!(fs::metadata(&rt_path).unwrap().mode() & 0o777, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_runtime_shadow_preserves_existing_inode_and_tightens_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("scootie-pw-inode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hash_path = dir.join("root-password.hash");
+        let tpl_path = dir.join("shadow.default");
+        let rt_path = dir.join("shadow");
+        fs::write(&tpl_path, "root::0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n").unwrap();
+        fs::write(&rt_path, "root::0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n").unwrap();
+        fs::set_permissions(&rt_path, Permissions::from_mode(0o644)).unwrap();
+
+        let original_ino = fs::metadata(&rt_path).unwrap().ino();
+
+        // Direct in-place update keeps the inode and tightens permissions to 0o600.
+        write_runtime_shadow(&rt_path, "root:$6$first:0:0:99999:7:::\n").unwrap();
+        let after_direct = fs::metadata(&rt_path).unwrap();
+        assert_eq!(after_direct.ino(), original_ino, "inode must be preserved");
+        assert_eq!(after_direct.mode() & 0o777, 0o600);
+
+        // Full set_root_password_with_paths also preserves the inode.
+        let paths = RootPasswordPaths {
+            hash_path: hash_path.clone(),
+            shadow_template: tpl_path,
+            runtime_shadow: rt_path.clone(),
+            restart_ssh: false,
+        };
+        let hash = set_root_password_with_paths("new-scooter-pass", &paths).unwrap();
+        let after_set = fs::metadata(&rt_path).unwrap();
+        assert_eq!(
+            after_set.ino(),
+            original_ino,
+            "inode must survive password set"
+        );
+        assert_eq!(after_set.mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(&rt_path)
+            .unwrap()
+            .contains(&format!("root:{hash}:0:0:99999:7:::")));
+        assert_eq!(fs::read_to_string(&hash_path).unwrap().trim(), hash);
 
         let _ = fs::remove_dir_all(&dir);
     }

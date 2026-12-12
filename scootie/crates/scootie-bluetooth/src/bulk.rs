@@ -50,9 +50,8 @@ pub fn valid_path(path: &str) -> bool {
     if path.is_empty() {
         return true;
     }
-    path.split('/').all(|c| {
-        !c.is_empty() && c != "." && c != ".." && c.len() <= 255
-    })
+    path.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255)
 }
 
 fn encode_path(path: &str) -> Vec<String> {
@@ -232,9 +231,12 @@ impl Bulk {
         }
         let root = self.root(root_name)?;
         // `data` reads are refused while another session writes a `.part`.
-        if root_name == "data" && self.sessions.values().any(|s| {
-            s.kind == Kind::Write && s.root == "data" && s.path == path
-        }) {
+        if root_name == "data"
+            && self
+                .sessions
+                .values()
+                .any(|s| s.kind == Kind::Write && s.root == "data" && s.path == path)
+        {
             return Err(E_CONFLICT);
         }
         let comps = encode_path(path);
@@ -278,11 +280,7 @@ impl Bulk {
             Some("replace") => Intent::Replace,
             _ => return Err(E_INVALID),
         };
-        if size > MAX_FILE_SIZE
-            || sha.len() != 32
-            || !valid_path(path)
-            || path.is_empty()
-        {
+        if size > MAX_FILE_SIZE || sha.len() != 32 || !valid_path(path) || path.is_empty() {
             return Err(E_INVALID);
         }
         let mut sha256 = [0u8; 32];
@@ -291,7 +289,13 @@ impl Bulk {
         if !root.writable {
             return Err(E_DENIED);
         }
-        if self.sessions.values().filter(|s| s.kind == Kind::Write).count() >= MAX_PARTIALS {
+        if self
+            .sessions
+            .values()
+            .filter(|s| s.kind == Kind::Write)
+            .count()
+            >= MAX_PARTIALS
+        {
             return Err(E_NO_SPACE);
         }
         let comps = encode_path(path);
@@ -340,7 +344,8 @@ impl Bulk {
             &sidecar,
             OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW,
         )?;
-        sc.write_all(identity.as_bytes()).map_err(|_| E_UNAVAILABLE)?;
+        sc.write_all(identity.as_bytes())
+            .map_err(|_| E_UNAVAILABLE)?;
         sc.sync_all().map_err(|_| E_UNAVAILABLE)?;
         drop(sc);
         let id = self.alloc_session();
@@ -417,12 +422,18 @@ impl Bulk {
             self.sessions.remove(&session);
             return Ok(None);
         }
-        let (root_name, path, offset, want) = (sess.root, sess.path.clone(), sess.offset, sess.chunk as usize);
+        let (root_name, path, offset, want) = (
+            sess.root,
+            sess.path.clone(),
+            sess.offset,
+            sess.chunk as usize,
+        );
         let root = self.root(root_name)?;
         let comps = encode_path(&path);
         let (dir_fd, name) = open_parent(&root.dir, &comps)?;
         let mut file = open_file(&dir_fd, &name, OFlags::RDONLY | OFlags::NOFOLLOW)?;
-        file.seek(SeekFrom::Start(offset)).map_err(|_| E_UNAVAILABLE)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| E_UNAVAILABLE)?;
         let mut buf = vec![0u8; want];
         let n = file.read(&mut buf).map_err(|_| E_UNAVAILABLE)?;
         if n == 0 {
@@ -444,8 +455,13 @@ impl Bulk {
         if sess.kind != Kind::Write {
             return Err(E_INVALID);
         }
-        let (root_name, path, size, want_sha, intent) =
-            (sess.root, sess.path.clone(), sess.size, sess.sha256, sess.intent);
+        let (root_name, path, size, want_sha, intent) = (
+            sess.root,
+            sess.path.clone(),
+            sess.size,
+            sess.sha256,
+            sess.intent,
+        );
         let root = self.root(root_name)?;
         let comps = encode_path(&path);
         let (dir_fd, name) = open_parent(&root.dir, &comps)?;
@@ -495,11 +511,7 @@ impl Bulk {
             let comps = encode_path(&sess.path);
             if let Ok((dir_fd, name)) = open_parent(&root.dir, &comps) {
                 let _ = rfs::unlinkat(&dir_fd, format!("{name}.part"), AtFlags::empty());
-                let _ = rfs::unlinkat(
-                    &dir_fd,
-                    format!("{name}.part.json"),
-                    AtFlags::empty(),
-                );
+                let _ = rfs::unlinkat(&dir_fd, format!("{name}.part.json"), AtFlags::empty());
             }
         }
         Ok(())
@@ -554,7 +566,6 @@ struct NrfStage {
     received: u64,
     file: File,
 }
-
 
 impl Ota {
     pub fn new(staging_dir: impl Into<PathBuf>) -> Ota {
@@ -646,7 +657,10 @@ impl Ota {
             sha256,
             bundle_id: bundle_id.to_string(),
         };
-        let mut capture = CaptureHost { inner: host, last: Vec::new() };
+        let mut capture = CaptureHost {
+            inner: host,
+            last: Vec::new(),
+        };
         self.receiver
             .control(ota::Control::Start(start), now_ms, &mut capture);
         let Some(ack) = capture
@@ -679,7 +693,12 @@ impl Ota {
         ]))
     }
 
-    pub fn complete(&mut self, p: &Value, now_ms: u64, host: &mut dyn ota::Host) -> Result<Value, u16> {
+    pub fn complete(
+        &mut self,
+        p: &Value,
+        now_ms: u64,
+        host: &mut dyn ota::Host,
+    ) -> Result<Value, u16> {
         let _ = self.session_of(p)?;
         if let Some(nrf) = self.nrf.take() {
             let NrfStage {
@@ -719,9 +738,15 @@ impl Ota {
                 self.session = None;
                 return Err(E_UNAVAILABLE);
             }
-            log::info!("nRF DFU image staged at {}; serial flash queued", staged.display());
+            log::info!(
+                "nRF DFU image staged at {}; serial flash queued",
+                staged.display()
+            );
             self.session = None;
-            return Ok(crate::ble_cbor::map([("status", Value::Text("installing".into()))]));
+            return Ok(crate::ble_cbor::map([(
+                "status",
+                Value::Text("installing".into()),
+            )]));
         }
         self.receiver.control(ota::Control::Complete, now_ms, host);
         let status = match self.receiver.state() {
@@ -730,7 +755,10 @@ impl Ota {
             ota::State::Idle => "idle",
         };
         self.session = None;
-        Ok(crate::ble_cbor::map([("status", Value::Text(status.into()))]))
+        Ok(crate::ble_cbor::map([(
+            "status",
+            Value::Text(status.into()),
+        )]))
     }
 
     pub fn abort(&mut self, p: &Value, now_ms: u64, host: &mut dyn ota::Host) -> Result<(), u16> {
@@ -780,7 +808,12 @@ impl Ota {
     }
 
     /// One OTA-channel data frame: `u32 session | u64 offset | bytes`.
-    pub fn on_data(&mut self, frame: &[u8], now_ms: u64, host: &mut dyn ota::Host) -> Result<(), u16> {
+    pub fn on_data(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        host: &mut dyn ota::Host,
+    ) -> Result<(), u16> {
         let (session, offset, data) = decode_data_frame(frame)?;
         if let Some(nrf) = self.nrf.as_mut() {
             if session != nrf.session {
@@ -817,7 +850,12 @@ impl Ota {
         self.receiver.poll(now_ms, host);
     }
 
-    pub fn range_open(&mut self, p: &Value, now_ms: u64, host: &mut dyn ota::Host) -> Result<Value, u16> {
+    pub fn range_open(
+        &mut self,
+        p: &Value,
+        now_ms: u64,
+        host: &mut dyn ota::Host,
+    ) -> Result<Value, u16> {
         let component = match p.get("component") {
             None | Some(Value::Null) => otap::Component::Mdb,
             Some(Value::Text(s)) if s == "mdb" => otap::Component::Mdb,
@@ -839,7 +877,10 @@ impl Ota {
             zck_sha256: zck,
         };
         let was_open = self.receiver.range_session().is_some();
-        let mut capture = CaptureHost { inner: host, last: Vec::new() };
+        let mut capture = CaptureHost {
+            inner: host,
+            last: Vec::new(),
+        };
         self.receiver
             .control(ota::Control::RangeOpen(open), now_ms, &mut capture);
         let Some(ack) = capture
@@ -875,23 +916,40 @@ impl Ota {
         Ok(crate::ble_cbor::map([("session", Value::U64(id as u64))]))
     }
 
-    pub fn range_req(&mut self, p: &Value, now_ms: u64, host: &mut dyn ota::Host) -> Result<(), u16> {
+    pub fn range_req(
+        &mut self,
+        p: &Value,
+        now_ms: u64,
+        host: &mut dyn ota::Host,
+    ) -> Result<(), u16> {
         let _ = self.range_session_of(p)?;
         let offset = p.u64_field("offset").ok_or(E_INVALID)?;
         let length = p.u32_field("length").ok_or(E_INVALID)?;
         if length == 0 || length > otap::MAX_RANGE_LEN {
             return Err(E_INVALID);
         }
-        let req = otap::RangeReq { offset, len: length };
+        let req = otap::RangeReq {
+            offset,
+            len: length,
+        };
         self.receiver
             .control(ota::Control::RangeReq(req), now_ms, host);
         Ok(())
     }
 
-    pub fn range_end(&mut self, p: &Value, now_ms: u64, host: &mut dyn ota::Host) -> Result<Value, u16> {
+    pub fn range_end(
+        &mut self,
+        p: &Value,
+        now_ms: u64,
+        host: &mut dyn ota::Host,
+    ) -> Result<Value, u16> {
         self.range_session_of(p)?;
-        let mut capture = CaptureHost { inner: host, last: Vec::new() };
-        self.receiver.control(ota::Control::RangeEnd, now_ms, &mut capture);
+        let mut capture = CaptureHost {
+            inner: host,
+            last: Vec::new(),
+        };
+        self.receiver
+            .control(ota::Control::RangeEnd, now_ms, &mut capture);
         self.range_session = None;
         let (fetched, reused) = capture
             .last
@@ -1114,9 +1172,21 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         let bulk = Bulk::new(
             vec![
-                Root { name: "logs", dir: logs, writable: false },
-                Root { name: "inbox", dir: inbox, writable: true },
-                Root { name: "data", dir: data, writable: true },
+                Root {
+                    name: "logs",
+                    dir: logs,
+                    writable: false,
+                },
+                Root {
+                    name: "inbox",
+                    dir: inbox,
+                    writable: true,
+                },
+                Root {
+                    name: "data",
+                    dir: data,
+                    writable: true,
+                },
             ],
             4110,
         );
@@ -1257,7 +1327,11 @@ mod tests {
                 Some(Value::Array(e)) => e.clone(),
                 _ => panic!("entries"),
             };
-            seen.extend(entries.iter().map(|e| e.text_field("name").unwrap().to_string()));
+            seen.extend(
+                entries
+                    .iter()
+                    .map(|e| e.text_field("name").unwrap().to_string()),
+            );
             cursor = page.u64_field("next").map(|n| n as u32);
             if cursor.is_none() {
                 break;

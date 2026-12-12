@@ -82,7 +82,10 @@ pub fn parse_line(line: &str) -> Option<Report> {
             let num = |k: &str| value.get(k).and_then(Value::as_f64).unwrap_or(0.0);
             Some(Report::Tpv(Tpv {
                 mode: value.get("mode").and_then(Value::as_u64).unwrap_or(0) as u8,
-                time: value.get("time").and_then(Value::as_str).map(str::to_string),
+                time: value
+                    .get("time")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 lat: num("lat"),
                 lon: num("lon"),
                 alt: num("alt"),
@@ -144,8 +147,8 @@ impl TcpSession {
 impl GpsdSession for TcpSession {
     fn connect(&mut self) -> Result<(), String> {
         self.close();
-        let mut stream = TcpStream::connect(&self.addr)
-            .map_err(|e| format!("connect {}: {e}", self.addr))?;
+        let mut stream =
+            TcpStream::connect(&self.addr).map_err(|e| format!("connect {}: {e}", self.addr))?;
         stream
             .set_read_timeout(Some(Duration::from_millis(READ_TIMEOUT_MS)))
             .map_err(|e| format!("gpsd read timeout: {e}"))?;
@@ -178,10 +181,10 @@ impl GpsdSession for TcpSession {
             Ok(0) => return Err(format!("gpsd {addr} closed the connection")),
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
             Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            ) => {}
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(format!("gpsd read: {e}")),
         }
         let mut out = Vec::new();

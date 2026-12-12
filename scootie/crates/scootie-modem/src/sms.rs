@@ -195,7 +195,11 @@ pub fn parse_send_request(payload: &str) -> Option<SendRequest> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
     let fields = value.as_object()?;
     let field = |key: &str| {
-        fields.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_owned()
+        fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned()
     };
     let req = SendRequest {
         id: field("id"),

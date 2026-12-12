@@ -1,5 +1,5 @@
 #!/usr/bin/execlineb -P
-# The device manager (§7.4): eudev, not busybox mdev — the .rules and .link
+# The device manager: eudev, not busybox mdev — the .rules and .link
 # files the modem/WWAN path depends on are load-bearing. Started by the
 # supervisor, not by an init script: there is no sysvinit here.
 #

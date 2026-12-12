@@ -35,7 +35,9 @@ fn broker_binary() -> PathBuf {
             return p;
         }
     }
-    panic!("scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker");
+    panic!(
+        "scootie-broker binary not found; repro: cargo build -p scootie-bus --bin scootie-broker"
+    );
 }
 
 struct Child_(Child);

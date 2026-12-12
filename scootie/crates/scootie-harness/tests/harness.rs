@@ -1,4 +1,4 @@
-//! Harness self-verification plus the acceptance runs.
+//! Harness self-verification plus the integration corpus run.
 //!
 //! These tests spawn the **real** `scootie-broker` binary, so build the workspace
 //! first (`cargo build --workspace`) or run `cargo test --workspace`, which
@@ -9,9 +9,8 @@ use std::path::PathBuf;
 use scootie_harness::broker_proc::broker_binary;
 use scootie_harness::clock::Clock;
 use scootie_harness::devices::Devices;
-use scootie_harness::oracle::OracleEnv;
 use scootie_harness::run::{
-    record_json, record_text, run_scenario, write_records, Mode, Outcome, RunOpts, RunRecord,
+    record_json, record_text, run_scenario, write_records, Outcome, RunOpts, RunRecord,
 };
 use scootie_harness::scenario::{find, scenarios, Fail, Hw, Layer};
 use scootie_harness::trace::{Trace, TraceEvent};
@@ -25,13 +24,8 @@ fn base_dir(tag: &str) -> PathBuf {
 
 fn opts(tag: &str) -> RunOpts {
     RunOpts {
-        mode: Mode::OracleFree,
         base_dir: base_dir(tag),
         broker_bin: None,
-        oracle: OracleEnv {
-            cmd: None,
-            version: None,
-        },
     }
 }
 
@@ -96,7 +90,7 @@ fn devices_record_in_virtual_time_and_verify_expectations() {
 // ---------------------------------------------------------------------- H1: trace
 
 #[test]
-fn trace_lines_round_trip_and_diff_is_positional() {
+fn trace_lines_round_trip() {
     let mut t = Trace::new();
     t.state_set("settings", "alarm.enabled", "true");
     t.publish("settings", "alarm.enabled");
@@ -106,50 +100,39 @@ fn trace_lines_round_trip_and_diff_is_positional() {
     });
     let text = t.to_text();
     assert_eq!(Trace::parse_lines(&text).unwrap(), t);
-
-    assert!(Trace::diff(&t, &t).is_empty());
-    assert_eq!(Trace::diff(&t, &Trace::new()).len(), 3);
-    // Ordering matters: a reordered trace must not compare equal (VS-02's
-    // GPIO-before-publish rule).
-    let mut a = Trace::new();
-    a.state_set("settings", "alarm.enabled", "true");
-    a.publish("settings", "alarm.enabled");
-    let mut b = Trace::new();
-    b.publish("settings", "alarm.enabled");
-    b.state_set("settings", "alarm.enabled", "true");
-    assert_eq!(Trace::diff(&a, &b).len(), 2);
 }
 
 // ------------------------------------------------------------ H2: real process runs
 
 #[test]
-fn oracle_free_corpus_scenarios_all_pass() {
+fn corpus_scenarios_all_pass() {
     require_broker();
     let opts = opts("corpus");
     let corpus: Vec<_> = scenarios().iter().filter(|s| s.corpus).collect();
-    assert!(!corpus.is_empty(), "the executable corpus must not be empty");
+    assert!(
+        !corpus.is_empty(),
+        "the executable corpus must not be empty"
+    );
     for sc in corpus {
         let rec = run_scenario(sc, &opts);
         assert!(
             rec.result.is_passed(),
-            "{} did not pass oracle-free: {} — {}",
+            "{} did not pass: {} — {}",
             sc.id,
             rec.result.as_str(),
             record_json(&rec)
         );
-        assert_eq!(rec.mode, Mode::OracleFree);
-        assert!(rec.oracle_version.is_none());
     }
 }
 
 #[test]
 fn cli_unlock_reaches_the_unlocked_state() {
     require_broker();
-    let sc = find("CLI-01").expect("CLI-01 registered");
+    let sc = find("cli-owner-unlock").expect("cli-owner-unlock registered");
     let rec = run_scenario(sc, &opts("cli-unlock"));
     assert!(
         rec.result.is_passed(),
-        "CLI-01 did not pass: {} — {}",
+        "cli-owner-unlock did not pass: {} — {}",
         rec.result.as_str(),
         record_json(&rec)
     );
@@ -158,7 +141,7 @@ fn cli_unlock_reaches_the_unlocked_state() {
 #[test]
 fn deliberately_failing_scenario_is_reported_not_passed() {
     require_broker();
-    let sc = find("SELFTEST-FAIL").expect("SELFTEST-FAIL registered");
+    let sc = find("selftest-deliberate-fail").expect("selftest-deliberate-fail registered");
     let rec = run_scenario(sc, &opts("fail"));
     match &rec.result {
         Outcome::Failed(msg) => assert!(
@@ -174,9 +157,13 @@ fn deliberately_failing_scenario_is_reported_not_passed() {
 #[test]
 fn scenario_advancing_virtual_time_does_not_sleep_on_wall_time() {
     require_broker();
-    let sc = find("SELFTEST-01").expect("SELFTEST-01 registered");
+    let sc = find("selftest-devices-clock").expect("selftest-devices-clock registered");
     let rec = run_scenario(sc, &opts("clock"));
-    assert!(rec.result.is_passed(), "SELFTEST-01 failed: {}", rec.result.as_str());
+    assert!(
+        rec.result.is_passed(),
+        "selftest-devices-clock failed: {}",
+        rec.result.as_str()
+    );
     // The scenario advanced 1700 ms of virtual time; the wall-clock run must be
     // far below that, proving no sleep happened.
     assert!(
@@ -186,68 +173,20 @@ fn scenario_advancing_virtual_time_does_not_sleep_on_wall_time() {
     );
 }
 
-// ------------------------------------------------------------------- modes/records
+// ------------------------------------------------------------------- records
 
 #[test]
-fn run_record_names_its_mode() {
+fn run_record_formats_text_and_json() {
     require_broker();
-    let sc = find("SET-06").expect("SET-06 registered");
-    let rec = run_scenario(sc, &opts("mode"));
+    let sc = find("settings-factory-reset").expect("settings-factory-reset registered");
+    let rec = run_scenario(sc, &opts("record"));
     let json = record_json(&rec);
-    assert!(json.contains("\"mode\":\"oracle-free\""), "{json}");
-    assert!(json.contains("\"oracle_version\":null"), "{json}");
-    assert!(record_text(&rec).contains("oracle-free"));
-}
-
-#[test]
-fn oracle_mode_without_environment_is_blocked_with_repro() {
-    let sc = find("SET-01").expect("SET-01 registered");
-    let mut o = opts("oracle-blocked");
-    o.mode = Mode::Oracle;
-    let rec = run_scenario(sc, &o);
-    match &rec.result {
-        Outcome::Blocked(msg) => {
-            assert!(msg.contains("SCOOTIE_ORACLE_CMD"), "repro missing: {msg}");
-            assert_eq!(rec.mode, Mode::Oracle);
-        }
-        other => panic!("an absent oracle must be BLOCKED, got {other:?}"),
-    }
-    assert_eq!(rec.result.as_str(), "blocked");
-}
-
-#[test]
-fn oracle_mode_captures_and_diffs_the_reference_trace() {
-    require_broker();
-    let sc = find("SET-02").expect("SET-02 registered");
-
-    // A matching reference trace: the oracle-assisted run passes and the record
-    // names the oracle version.
-    let mut o = opts("oracle-match");
-    o.mode = Mode::Oracle;
-    o.oracle = OracleEnv {
-        cmd: Some("printf 'state_set\\tsettings\\tscooter.auto-standby-seconds\\t450\\n'".into()),
-        version: Some("old-settings-service@test-rev".into()),
-    };
-    let rec = run_scenario(sc, &o);
-    assert!(rec.result.is_passed(), "oracle-assisted run failed: {}", rec.result.as_str());
-    assert_eq!(rec.oracle_version.as_deref(), Some("old-settings-service@test-rev"));
-    let json = record_json(&rec);
-    assert!(json.contains("\"mode\":\"oracle\""), "{json}");
-    assert!(json.contains("old-settings-service@test-rev"), "{json}");
-
-    // A diverging reference trace: parity must fail the run.
-    let mut o = opts("oracle-mismatch");
-    o.mode = Mode::Oracle;
-    o.oracle = OracleEnv {
-        cmd: Some("printf 'state_set\\tsettings\\tscooter.auto-standby-seconds\\t999\\n'".into()),
-        version: Some("old-settings-service@test-rev".into()),
-    };
-    let rec = run_scenario(sc, &o);
-    match &rec.result {
-        Outcome::Failed(m) => assert!(m.contains("parity mismatch"), "{m}"),
-        other => panic!("a diverging oracle trace must fail parity, got {other:?}"),
-    }
-    assert_eq!(rec.parity.len(), 1);
+    assert!(
+        json.contains("\"scenario\":\"settings-factory-reset\""),
+        "{json}"
+    );
+    assert!(json.contains("\"result\":\"passed\""), "{json}");
+    assert!(record_text(&rec).contains("scenario settings-factory-reset"));
 }
 
 // ------------------------------------------------------------------- registry shape
@@ -258,20 +197,20 @@ fn registry_ids_are_unique_and_layered() {
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(sorted.len(), ids.len(), "duplicate scenario id in the registry");
+    assert_eq!(
+        sorted.len(),
+        ids.len(),
+        "duplicate scenario id in the registry"
+    );
     for s in scenarios() {
         assert!(matches!(s.layer, Layer::H1 | Layer::H2 | Layer::H3));
         assert!(matches!(s.hw, Hw::N | Hw::P | Hw::Y));
         assert!(!s.title.is_empty());
     }
     // The harness self-test is not a scooter scenario id.
-    assert!(find("SELFTEST-01").is_some());
-    assert!(!find("SELFTEST-01").unwrap().corpus);
-    // A scenario that needs a service the harness cannot drive is absent, not a
-    // stub. `TRIP-*` is the stable example: it is not ported (no trip service),
-    // so it will never be registered — unlike a scenario id, which appears when its
-    // service lands.
-    assert!(find("TRIP-01").is_none());
+    assert!(find("selftest-devices-clock").is_some());
+    assert!(!find("selftest-devices-clock").unwrap().corpus);
+    assert!(find("nonexistent-scenario").is_none());
 }
 
 /// The `Fail` type carries a message and is not a panic, so the runner can
@@ -298,21 +237,21 @@ fn write_records_creates_a_missing_parent_directory() {
     );
 
     let rec = RunRecord {
-        scenario: "SET-01".into(),
+        scenario: "settings-seed-barrier".into(),
         title: "a record".into(),
-        mode: Mode::OracleFree,
-        oracle_version: None,
         layer: Layer::H2,
         hw: Hw::N,
         result: Outcome::Passed,
         steps: Vec::new(),
         trace: Trace::new(),
-        parity: Vec::new(),
         duration_ms: 0,
     };
     write_records(&target, &[rec]).expect("recording into a missing directory must succeed");
 
     let text = std::fs::read_to_string(&target).expect("record file must exist");
-    assert!(text.contains("\"scenario\":\"SET-01\""), "{text}");
+    assert!(
+        text.contains("\"scenario\":\"settings-seed-barrier\""),
+        "{text}"
+    );
     assert!(text.ends_with('\n'), "each record is one line: {text:?}");
 }

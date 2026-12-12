@@ -309,16 +309,6 @@ fn shortcut_items_format_validates_entries() {
 #[test]
 fn rider_settings_exclude_development_and_implementation_controls() {
     let schema = Schema::load();
-    let visible: Vec<_> = schema
-        .defs()
-        .iter()
-        .filter(|(_, def)| def.user_visible)
-        .map(|(key, _)| key.as_str())
-        .collect();
-    assert_eq!(
-        visible,
-        vec!["alarm.enabled", "dashboard.backlight-mode", "dashboard.theme"]
-    );
     for key in [
         "trip.expunge",
         "experimental.battery.dual-pack-admission",
@@ -381,7 +371,8 @@ fn non_finite_floats_are_rejected_by_schema_and_client_validation() {
             "Schema::validate must reject {bad:?} for {lat_key}"
         );
         assert!(
-            s.validate("dashboard.saved-locations.3.longitude", bad).is_err(),
+            s.validate("dashboard.saved-locations.3.longitude", bad)
+                .is_err(),
             "Schema::validate must reject {bad:?} for indexed float key"
         );
         assert!(

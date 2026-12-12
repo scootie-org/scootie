@@ -55,10 +55,22 @@ pub const T_REBOOT: &str = "reboot";
 pub enum Payload {
     None,
     Vehicle(String),
-    Battery { slot: String, state: String },
-    Power { target: String, explicit: bool, wake_seconds: u32 },
-    Wakeup { reason: String },
-    HibernatePrep { request_id: String, error: String },
+    Battery {
+        slot: String,
+        state: String,
+    },
+    Power {
+        target: String,
+        explicit: bool,
+        wake_seconds: u32,
+    },
+    Wakeup {
+        reason: String,
+    },
+    HibernatePrep {
+        request_id: String,
+        error: String,
+    },
 }
 
 /// One FSM event.
@@ -70,7 +82,10 @@ pub struct Event {
 
 impl Event {
     pub fn new(id: EventId) -> Event {
-        Event { id, payload: Payload::None }
+        Event {
+            id,
+            payload: Payload::None,
+        }
     }
     pub fn with(id: EventId, payload: Payload) -> Event {
         Event { id, payload }
@@ -78,8 +93,20 @@ impl Event {
     pub fn vehicle(state: impl Into<String>) -> Event {
         Event::with(EV_VEHICLE_STATE_CHANGED, Payload::Vehicle(state.into()))
     }
-    pub fn power(id: EventId, target: impl Into<String>, explicit: bool, wake_seconds: u32) -> Event {
-        Event::with(id, Payload::Power { target: target.into(), explicit, wake_seconds })
+    pub fn power(
+        id: EventId,
+        target: impl Into<String>,
+        explicit: bool,
+        wake_seconds: u32,
+    ) -> Event {
+        Event::with(
+            id,
+            Payload::Power {
+                target: target.into(),
+                explicit,
+                wake_seconds,
+            },
+        )
     }
 }
 
@@ -131,12 +158,22 @@ pub struct Transition {
 }
 
 const HIGH: &[Guard] = &[IsPowerCommandHigherPriority, CanEnterLowPowerState];
-const LASTDITCH: &[Guard] =
-    &[IsLastDitchTriggered, IsLastDitchApplicableTarget, IsPowerCommandHigherPriority, CanEnterLowPowerState];
+const LASTDITCH: &[Guard] = &[
+    IsLastDitchTriggered,
+    IsLastDitchApplicableTarget,
+    IsPowerCommandHigherPriority,
+    CanEnterLowPowerState,
+];
 
 macro_rules! t {
     ($from:expr, $ev:expr, $to:expr, $g:expr, $a:expr) => {
-        Transition { from: $from, event: $ev, to: $to, guards: $g, action: $a }
+        Transition {
+            from: $from,
+            event: $ev,
+            to: $to,
+            guards: $g,
+            action: $a,
+        }
     };
 }
 
@@ -144,102 +181,621 @@ macro_rules! t {
 /// first transition whose guards all pass wins.
 pub static TRANSITIONS: &[Transition] = &[
     // === from Running ===
-    t!(S_RUNNING, EV_POWER_SUSPEND, S_SUSPEND_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_SUSPEND, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE_FOR, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE_TIMER, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_HIBERNATE_TIMER, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_REBOOT, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_REBOOT, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_HIBERNATION_TIMER_EXPIRED, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_RUNNING, EV_HIBERNATION_TIMER_EXPIRED, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_HIBERNATE_PREPARATION_FAILED, S_RUNNING, &[], Action::OnHibernatePreparationFailed),
-    t!(S_RUNNING, EV_DEFAULT_STATE_CHANGED, S_RUNNING, &[], Action::OnDefaultStateChanged),
-    t!(S_RUNNING, EV_LAST_DITCH_CHECK, S_LOW_POWER_IMMINENT, LASTDITCH, Action::OnLastDitchTriggered),
-    t!(S_RUNNING, EV_VEHICLE_STATE_CHANGED, S_PRE_SUSPEND, &[CanEnterLowPowerState, IsTargetSuspend], Action::OnVehicleStateChanged),
-    t!(S_RUNNING, EV_VEHICLE_STATE_CHANGED, S_LOW_POWER_IMMINENT, &[CanEnterLowPowerState, IsTargetHibernate], Action::OnVehicleStateChanged),
-    t!(S_RUNNING, EV_VEHICLE_STATE_CHANGED, S_RUNNING, &[], Action::OnVehicleStateChanged),
-    t!(S_RUNNING, EV_BATTERY_BECAME_INACTIVE, S_PRE_SUSPEND, &[CanEnterLowPowerState, IsTargetSuspend], Action::OnBatteryStateChanged),
-    t!(S_RUNNING, EV_BATTERY_BECAME_INACTIVE, S_RUNNING, &[], Action::OnBatteryStateChanged),
-    t!(S_RUNNING, EV_EXPLICIT_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate], Action::OnPowerCommand),
-    t!(S_RUNNING, EV_REEVALUATE, S_PRE_SUSPEND, &[CanEnterLowPowerState, IsTargetSuspend], Action::None),
-    t!(S_RUNNING, EV_REEVALUATE, S_LOW_POWER_IMMINENT, &[CanEnterLowPowerState, IsTargetHibernate], Action::None),
-
+    t!(
+        S_RUNNING,
+        EV_POWER_SUSPEND,
+        S_SUSPEND_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_SUSPEND,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE_FOR,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE_TIMER,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_HIBERNATE_TIMER,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_REBOOT,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_REBOOT,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_HIBERNATION_TIMER_EXPIRED,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_HIBERNATION_TIMER_EXPIRED,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_HIBERNATE_PREPARATION_FAILED,
+        S_RUNNING,
+        &[],
+        Action::OnHibernatePreparationFailed
+    ),
+    t!(
+        S_RUNNING,
+        EV_DEFAULT_STATE_CHANGED,
+        S_RUNNING,
+        &[],
+        Action::OnDefaultStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_LAST_DITCH_CHECK,
+        S_LOW_POWER_IMMINENT,
+        LASTDITCH,
+        Action::OnLastDitchTriggered
+    ),
+    t!(
+        S_RUNNING,
+        EV_VEHICLE_STATE_CHANGED,
+        S_PRE_SUSPEND,
+        &[CanEnterLowPowerState, IsTargetSuspend],
+        Action::OnVehicleStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_VEHICLE_STATE_CHANGED,
+        S_LOW_POWER_IMMINENT,
+        &[CanEnterLowPowerState, IsTargetHibernate],
+        Action::OnVehicleStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_VEHICLE_STATE_CHANGED,
+        S_RUNNING,
+        &[],
+        Action::OnVehicleStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_BATTERY_BECAME_INACTIVE,
+        S_PRE_SUSPEND,
+        &[CanEnterLowPowerState, IsTargetSuspend],
+        Action::OnBatteryStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_BATTERY_BECAME_INACTIVE,
+        S_RUNNING,
+        &[],
+        Action::OnBatteryStateChanged
+    ),
+    t!(
+        S_RUNNING,
+        EV_EXPLICIT_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_RUNNING,
+        EV_REEVALUATE,
+        S_PRE_SUSPEND,
+        &[CanEnterLowPowerState, IsTargetSuspend],
+        Action::None
+    ),
+    t!(
+        S_RUNNING,
+        EV_REEVALUATE,
+        S_LOW_POWER_IMMINENT,
+        &[CanEnterLowPowerState, IsTargetHibernate],
+        Action::None
+    ),
     // === from PreSuspend ===
-    t!(S_PRE_SUSPEND, EV_PRE_SUSPEND_TIMEOUT, S_SUSPEND_IMMINENT, &[CanEnterLowPowerState], Action::None),
-    t!(S_PRE_SUSPEND, EV_PRE_SUSPEND_TIMEOUT, S_RUNNING, &[], Action::None),
-    t!(S_PRE_SUSPEND, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_VEHICLE_STATE_CHANGED, S_RUNNING, &[IsVehicleNotInStandby], Action::OnVehicleLeftLowPowerState),
-    t!(S_PRE_SUSPEND, EV_BATTERY_BECAME_ACTIVE, S_RUNNING, &[], Action::OnBatteryStateChanged),
-    t!(S_PRE_SUSPEND, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_POWER_HIBERNATE_TIMER, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_POWER_REBOOT, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_HIBERNATION_TIMER_EXPIRED, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_PRE_SUSPEND, EV_LAST_DITCH_CHECK, S_LOW_POWER_IMMINENT, LASTDITCH, Action::OnLastDitchTriggered),
-    t!(S_PRE_SUSPEND, EV_EXPLICIT_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate], Action::OnPowerCommand),
-
+    t!(
+        S_PRE_SUSPEND,
+        EV_PRE_SUSPEND_TIMEOUT,
+        S_SUSPEND_IMMINENT,
+        &[CanEnterLowPowerState],
+        Action::None
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_PRE_SUSPEND_TIMEOUT,
+        S_RUNNING,
+        &[],
+        Action::None
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_VEHICLE_STATE_CHANGED,
+        S_RUNNING,
+        &[IsVehicleNotInStandby],
+        Action::OnVehicleLeftLowPowerState
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_BATTERY_BECAME_ACTIVE,
+        S_RUNNING,
+        &[],
+        Action::OnBatteryStateChanged
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_POWER_HIBERNATE_TIMER,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_POWER_REBOOT,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_HIBERNATION_TIMER_EXPIRED,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_LAST_DITCH_CHECK,
+        S_LOW_POWER_IMMINENT,
+        LASTDITCH,
+        Action::OnLastDitchTriggered
+    ),
+    t!(
+        S_PRE_SUSPEND,
+        EV_EXPLICIT_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate],
+        Action::OnPowerCommand
+    ),
     // === from SuspendImminent ===
-    t!(S_SUSPEND_IMMINENT, EV_SUSPEND_IMMINENT_TIMEOUT, S_WAITING_INHIBITORS, &[], Action::None),
-    t!(S_SUSPEND_IMMINENT, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_VEHICLE_STATE_CHANGED, S_RUNNING, &[IsVehicleNotInStandby], Action::OnVehicleLeftLowPowerState),
-    t!(S_SUSPEND_IMMINENT, EV_BATTERY_BECAME_ACTIVE, S_RUNNING, &[], Action::OnBatteryStateChanged),
-    t!(S_SUSPEND_IMMINENT, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_POWER_HIBERNATE_TIMER, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_POWER_REBOOT, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_HIBERNATION_TIMER_EXPIRED, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_SUSPEND_IMMINENT, EV_LAST_DITCH_CHECK, S_LOW_POWER_IMMINENT, LASTDITCH, Action::OnLastDitchTriggered),
-    t!(S_SUSPEND_IMMINENT, EV_EXPLICIT_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate], Action::OnPowerCommand),
-
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_SUSPEND_IMMINENT_TIMEOUT,
+        S_WAITING_INHIBITORS,
+        &[],
+        Action::None
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_VEHICLE_STATE_CHANGED,
+        S_RUNNING,
+        &[IsVehicleNotInStandby],
+        Action::OnVehicleLeftLowPowerState
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_BATTERY_BECAME_ACTIVE,
+        S_RUNNING,
+        &[],
+        Action::OnBatteryStateChanged
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_POWER_HIBERNATE_TIMER,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_POWER_REBOOT,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_HIBERNATION_TIMER_EXPIRED,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_LAST_DITCH_CHECK,
+        S_LOW_POWER_IMMINENT,
+        LASTDITCH,
+        Action::OnLastDitchTriggered
+    ),
+    t!(
+        S_SUSPEND_IMMINENT,
+        EV_EXPLICIT_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate],
+        Action::OnPowerCommand
+    ),
     // === from LowPowerImminent ===
-    t!(S_LOW_POWER_IMMINENT, EV_SUSPEND_IMMINENT_TIMEOUT, S_WAITING_INHIBITORS, &[], Action::None),
-    t!(S_LOW_POWER_IMMINENT, EV_DEFAULT_STATE_CHANGED, S_LOW_POWER_IMMINENT, &[IsAutomaticLastDitch], Action::OnLastDitchDefaultStateChanged),
-    t!(S_LOW_POWER_IMMINENT, EV_LAST_DITCH_DISABLED, S_RUNNING, &[IsAutomaticLastDitch], Action::OnLastDitchDisabled),
-    t!(S_LOW_POWER_IMMINENT, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_LOW_POWER_IMMINENT, EV_VEHICLE_STATE_CHANGED, S_RUNNING, &[IsVehicleNotInStandby], Action::OnVehicleLeftLowPowerState),
-    t!(S_LOW_POWER_IMMINENT, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_LOW_POWER_IMMINENT, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_LOW_POWER_IMMINENT, EV_EXPLICIT_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate], Action::OnPowerCommand),
-
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_SUSPEND_IMMINENT_TIMEOUT,
+        S_WAITING_INHIBITORS,
+        &[],
+        Action::None
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_DEFAULT_STATE_CHANGED,
+        S_LOW_POWER_IMMINENT,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDefaultStateChanged
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_LAST_DITCH_DISABLED,
+        S_RUNNING,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDisabled
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_VEHICLE_STATE_CHANGED,
+        S_RUNNING,
+        &[IsVehicleNotInStandby],
+        Action::OnVehicleLeftLowPowerState
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_LOW_POWER_IMMINENT,
+        EV_EXPLICIT_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate],
+        Action::OnPowerCommand
+    ),
     // === from WaitingInhibitors ===
-    t!(S_WAITING_INHIBITORS, EV_INHIBITORS_CHANGED, S_ISSUING_LOW_POWER, &[HasNoBlockingInhibitors], Action::None),
-    t!(S_WAITING_INHIBITORS, EV_INHIBITORS_CHANGED, S_WAITING_INHIBITORS, &[HasOnlyModemInhibitors], Action::OnDisableModem),
-    t!(S_WAITING_INHIBITORS, EV_INHIBITOR_WAIT_TIMEOUT, S_ISSUING_LOW_POWER, &[CanProceedPastModemWait], Action::OnProceedPastModemWait),
-    t!(S_WAITING_INHIBITORS, EV_DEFAULT_STATE_CHANGED, S_WAITING_INHIBITORS, &[IsAutomaticLastDitch], Action::OnLastDitchDefaultStateChanged),
-    t!(S_WAITING_INHIBITORS, EV_LAST_DITCH_DISABLED, S_RUNNING, &[IsAutomaticLastDitch], Action::OnLastDitchDisabled),
-    t!(S_WAITING_INHIBITORS, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_VEHICLE_STATE_CHANGED, S_RUNNING, &[IsVehicleNotInStandby], Action::OnVehicleLeftLowPowerState),
-    t!(S_WAITING_INHIBITORS, EV_BATTERY_BECAME_ACTIVE, S_RUNNING, &[IsTargetSuspend], Action::OnBatteryStateChanged),
-    t!(S_WAITING_INHIBITORS, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_POWER_HIBERNATE_TIMER, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_POWER_REBOOT, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_HIBERNATION_TIMER_EXPIRED, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_WAITING_INHIBITORS, EV_EXPLICIT_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate], Action::OnPowerCommand),
-
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_INHIBITORS_CHANGED,
+        S_ISSUING_LOW_POWER,
+        &[HasNoBlockingInhibitors],
+        Action::None
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_INHIBITORS_CHANGED,
+        S_WAITING_INHIBITORS,
+        &[HasOnlyModemInhibitors],
+        Action::OnDisableModem
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_INHIBITOR_WAIT_TIMEOUT,
+        S_ISSUING_LOW_POWER,
+        &[CanProceedPastModemWait],
+        Action::OnProceedPastModemWait
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_DEFAULT_STATE_CHANGED,
+        S_WAITING_INHIBITORS,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDefaultStateChanged
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_LAST_DITCH_DISABLED,
+        S_RUNNING,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDisabled
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_VEHICLE_STATE_CHANGED,
+        S_RUNNING,
+        &[IsVehicleNotInStandby],
+        Action::OnVehicleLeftLowPowerState
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_BATTERY_BECAME_ACTIVE,
+        S_RUNNING,
+        &[IsTargetSuspend],
+        Action::OnBatteryStateChanged
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_POWER_HIBERNATE_TIMER,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_POWER_REBOOT,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_HIBERNATION_TIMER_EXPIRED,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_WAITING_INHIBITORS,
+        EV_EXPLICIT_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority, CanAcceptExplicitHibernate],
+        Action::OnPowerCommand
+    ),
     // === from IssuingLowPower ===
-    t!(S_ISSUING_LOW_POWER, EV_LATE_BLOCKING_INHIBITOR, S_WAITING_INHIBITORS, &[], Action::None),
-    t!(S_ISSUING_LOW_POWER, EV_LOW_POWER_ABORTED, S_RUNNING, &[], Action::OnLowPowerAborted),
-    t!(S_ISSUING_LOW_POWER, EV_POWER_HIBERNATE, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_ISSUING_LOW_POWER, EV_POWER_HIBERNATE, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_ISSUING_LOW_POWER, EV_POWER_HIBERNATE_FOR, S_LOW_POWER_IMMINENT, HIGH, Action::OnPowerCommand),
-    t!(S_ISSUING_LOW_POWER, EV_POWER_HIBERNATE_FOR, S_RUNNING, &[IsPowerCommandHigherPriority], Action::OnPowerCommand),
-    t!(S_ISSUING_LOW_POWER, EV_DEFAULT_STATE_CHANGED, S_ISSUING_LOW_POWER, &[IsAutomaticLastDitch], Action::OnLastDitchDefaultStateChanged),
-    t!(S_ISSUING_LOW_POWER, EV_LAST_DITCH_DISABLED, S_RUNNING, &[IsAutomaticLastDitch], Action::OnLastDitchDisabled),
-    t!(S_ISSUING_LOW_POWER, EV_POWER_RUN, S_RUNNING, &[], Action::OnPowerCommand),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP, S_LOW_POWER_IMMINENT, &[IsLastDitchTriggered, IsLastDitchApplicableTarget, CanEnterLowPowerState], Action::OnLastDitchWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP_RTC, S_LOW_POWER_IMMINENT, &[IsLastDitchTriggered, IsLastDitchApplicableTarget, CanEnterLowPowerState], Action::OnLastDitchWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP, S_PRE_SUSPEND, &[CanEnterLowPowerState, IsTargetSuspend], Action::OnWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP, S_LOW_POWER_IMMINENT, &[CanEnterLowPowerState, IsTargetHibernate], Action::OnWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP, S_RUNNING, &[], Action::OnWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP_RTC, S_SUSPEND_IMMINENT, &[CanEnterLowPowerState, IsTargetSuspend], Action::OnWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP_RTC, S_LOW_POWER_IMMINENT, &[CanEnterLowPowerState, IsTargetHibernate], Action::OnWakeup),
-    t!(S_ISSUING_LOW_POWER, EV_WAKEUP_RTC, S_RUNNING, &[], Action::OnWakeup),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_LATE_BLOCKING_INHIBITOR,
+        S_WAITING_INHIBITORS,
+        &[],
+        Action::None
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_LOW_POWER_ABORTED,
+        S_RUNNING,
+        &[],
+        Action::OnLowPowerAborted
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_POWER_HIBERNATE,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_POWER_HIBERNATE,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_POWER_HIBERNATE_FOR,
+        S_LOW_POWER_IMMINENT,
+        HIGH,
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_POWER_HIBERNATE_FOR,
+        S_RUNNING,
+        &[IsPowerCommandHigherPriority],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_DEFAULT_STATE_CHANGED,
+        S_ISSUING_LOW_POWER,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDefaultStateChanged
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_LAST_DITCH_DISABLED,
+        S_RUNNING,
+        &[IsAutomaticLastDitch],
+        Action::OnLastDitchDisabled
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_POWER_RUN,
+        S_RUNNING,
+        &[],
+        Action::OnPowerCommand
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP,
+        S_LOW_POWER_IMMINENT,
+        &[
+            IsLastDitchTriggered,
+            IsLastDitchApplicableTarget,
+            CanEnterLowPowerState
+        ],
+        Action::OnLastDitchWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP_RTC,
+        S_LOW_POWER_IMMINENT,
+        &[
+            IsLastDitchTriggered,
+            IsLastDitchApplicableTarget,
+            CanEnterLowPowerState
+        ],
+        Action::OnLastDitchWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP,
+        S_PRE_SUSPEND,
+        &[CanEnterLowPowerState, IsTargetSuspend],
+        Action::OnWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP,
+        S_LOW_POWER_IMMINENT,
+        &[CanEnterLowPowerState, IsTargetHibernate],
+        Action::OnWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP,
+        S_RUNNING,
+        &[],
+        Action::OnWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP_RTC,
+        S_SUSPEND_IMMINENT,
+        &[CanEnterLowPowerState, IsTargetSuspend],
+        Action::OnWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP_RTC,
+        S_LOW_POWER_IMMINENT,
+        &[CanEnterLowPowerState, IsTargetHibernate],
+        Action::OnWakeup
+    ),
+    t!(
+        S_ISSUING_LOW_POWER,
+        EV_WAKEUP_RTC,
+        S_RUNNING,
+        &[],
+        Action::OnWakeup
+    ),
 ];
 
 /// Per-state timeout kinds.
@@ -259,12 +815,36 @@ pub struct StateDef {
 }
 
 pub static STATES: &[StateDef] = &[
-    StateDef { id: S_RUNNING, timeout_event: None, timeout_kind: TimeoutKind::None },
-    StateDef { id: S_PRE_SUSPEND, timeout_event: Some(EV_PRE_SUSPEND_TIMEOUT), timeout_kind: TimeoutKind::PreSuspend },
-    StateDef { id: S_SUSPEND_IMMINENT, timeout_event: Some(EV_SUSPEND_IMMINENT_TIMEOUT), timeout_kind: TimeoutKind::SuspendImminent },
-    StateDef { id: S_LOW_POWER_IMMINENT, timeout_event: Some(EV_SUSPEND_IMMINENT_TIMEOUT), timeout_kind: TimeoutKind::SuspendImminent },
-    StateDef { id: S_WAITING_INHIBITORS, timeout_event: Some(EV_INHIBITOR_WAIT_TIMEOUT), timeout_kind: TimeoutKind::InhibitorWait },
-    StateDef { id: S_ISSUING_LOW_POWER, timeout_event: None, timeout_kind: TimeoutKind::None },
+    StateDef {
+        id: S_RUNNING,
+        timeout_event: None,
+        timeout_kind: TimeoutKind::None,
+    },
+    StateDef {
+        id: S_PRE_SUSPEND,
+        timeout_event: Some(EV_PRE_SUSPEND_TIMEOUT),
+        timeout_kind: TimeoutKind::PreSuspend,
+    },
+    StateDef {
+        id: S_SUSPEND_IMMINENT,
+        timeout_event: Some(EV_SUSPEND_IMMINENT_TIMEOUT),
+        timeout_kind: TimeoutKind::SuspendImminent,
+    },
+    StateDef {
+        id: S_LOW_POWER_IMMINENT,
+        timeout_event: Some(EV_SUSPEND_IMMINENT_TIMEOUT),
+        timeout_kind: TimeoutKind::SuspendImminent,
+    },
+    StateDef {
+        id: S_WAITING_INHIBITORS,
+        timeout_event: Some(EV_INHIBITOR_WAIT_TIMEOUT),
+        timeout_kind: TimeoutKind::InhibitorWait,
+    },
+    StateDef {
+        id: S_ISSUING_LOW_POWER,
+        timeout_event: None,
+        timeout_kind: TimeoutKind::None,
+    },
 ];
 
 pub fn state_def(id: StateId) -> &'static StateDef {

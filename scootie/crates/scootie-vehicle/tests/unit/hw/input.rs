@@ -226,7 +226,7 @@ fn resync_emits_only_differences() {
 }
 
 #[test]
-fn generation_cancels_a_superseded_edge() {
+fn generation_cancels_a_replaced_edge() {
     let mut source = FakeSource::new();
     source.push(event(EV_KEY, 38, 1));
     let mut r = reader(source);

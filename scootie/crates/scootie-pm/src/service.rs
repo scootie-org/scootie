@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use scootie_bus::broker::Val;
+#[cfg(test)]
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
 
@@ -196,16 +197,18 @@ pub struct Service {
 
     published_state: Option<String>,
     published_busy: Vec<String>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     journal: Vec<String>,
     /// Ordered record of every `power-manager:state` label actually published to
     /// the broker — the observable transition sequence a scenario asserts on.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     published_states: Vec<String>,
 }
 
-fn get_field(bus: &mut Client, key: StateKey, f: &str) -> Option<String> {
-    bus.state_get(key).ok().and_then(|h| h.get(f).map(|v| v.to_string()))
+fn get_field(bus: &mut dyn Bus, key: StateKey, f: &str) -> Option<String> {
+    bus.state_get(key)
+        .ok()
+        .and_then(|h| h.get(f).map(|v| v.to_string()))
 }
 
 fn parse_bool(v: &str) -> bool {
@@ -345,9 +348,9 @@ impl Service {
             remote_grace_recheck_at: None,
             published_state: None,
             published_busy: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             journal: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             published_states: Vec::new(),
         }
     }
@@ -366,13 +369,13 @@ impl Service {
         self.wakeup_seq
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn journal(&self) -> &[String] {
         &self.journal
     }
 
     /// The ordered `power-manager:state` labels published to the broker.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn published_states(&self) -> &[String] {
         &self.published_states
     }
@@ -399,14 +402,18 @@ impl Service {
         let what = what.into();
         if what.starts_with("no transition ") {
             log::debug!("{what}");
-        } else if what.contains("failed") || what.contains("rejected")
-            || what.contains("abort") || what.contains("Aborting")
-            || what.contains("timeout") || what.contains("budget exhausted") {
+        } else if what.contains("failed")
+            || what.contains("rejected")
+            || what.contains("abort")
+            || what.contains("Aborting")
+            || what.contains("timeout")
+            || what.contains("budget exhausted")
+        {
             log::warn!("{what}");
         } else {
             log::info!("{what}");
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         self.journal.push(what);
     }
 
@@ -445,11 +452,11 @@ impl Service {
     /// Stop the service on SIGTERM/SIGINT: release the modem if this process was
     /// the one that disabled it (otherwise the queued `disable` outlives the
     /// restart and the uplink never comes back).
-    pub fn stop(&mut self, bus: &mut Client) {
+    pub fn stop(&mut self, bus: &mut dyn Bus) {
         self.enable_modem(bus);
     }
 
-    pub fn start(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) -> Result<(), String> {
+    pub fn start(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) -> Result<(), String> {
         self.last_ditch_grace_until = self.now_ms + self.cfg.last_ditch_boot_grace_ms;
         self.last_ditch_recheck_at = Some(self.last_ditch_grace_until + 1_000);
         self.remote_grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
@@ -511,7 +518,7 @@ impl Service {
         Ok(())
     }
 
-    fn seed(&mut self, bus: &mut Client) {
+    fn seed(&mut self, bus: &mut dyn Bus) {
         if let Some(v) = get_field(bus, StateKey::Vehicle, F_STATE) {
             self.vehicle = v.clone();
             self.vehicle_standby = v == VEHICLE_STANDBY;
@@ -585,7 +592,7 @@ impl Service {
         }
     }
 
-    fn load_settings(&mut self, bus: &mut Client) {
+    fn load_settings(&mut self, bus: &mut dyn Bus) {
         let Ok(h) = bus.state_get(StateKey::Settings) else {
             return;
         };
@@ -621,7 +628,7 @@ impl Service {
         .min()
     }
 
-    pub fn pump(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) {
+    pub fn pump(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         self.flush_modem_command(bus);
         // Settings are read first, so a target change is in effect before any
         // telemetry event it should gate.
@@ -821,7 +828,7 @@ impl Service {
         self.ntp_ok
     }
 
-    fn pump_battery(&mut self, bus: &mut Client, slot: u8, key: StateKey) {
+    fn pump_battery(&mut self, bus: &mut dyn Bus, slot: u8, key: StateKey) {
         let prefix = if slot == 0 { "battery0" } else { "battery1" };
         let mut emitted_inactive = false;
         if let Some(v) = get_field(bus, key, F_STATE) {
@@ -926,7 +933,7 @@ impl Service {
         }
     }
 
-    fn apply_setting(&mut self, key: &str, value: &str, bus: &mut Client, runtime: bool) {
+    fn apply_setting(&mut self, key: &str, value: &str, bus: &mut dyn Bus, runtime: bool) {
         match key {
             S_HIBERNATION_TIMER => {
                 if let Ok(secs) = value.trim().parse::<i64>() {
@@ -996,7 +1003,7 @@ impl Service {
         }
     }
 
-    fn drain_commands(&mut self, bus: &mut Client) {
+    fn drain_commands(&mut self, bus: &mut dyn Bus) {
         while let Ok(Some(payload)) = bus.queue_receive(Q_POWER, 1) {
             let cmd = String::from_utf8_lossy(&payload).trim().to_string();
             self.on_power_command(&cmd);
@@ -1011,14 +1018,23 @@ impl Service {
 
     fn on_power_command(&mut self, command: &str) {
         let kind = match command.split(':').next().unwrap_or("") {
-            "run" => "run", "suspend" => "suspend", "hibernate" => "hibernate",
-            "hibernate-manual" => "hibernate-manual", "hibernate-auto" => "hibernate-auto",
-            "hibernate-timer" => "hibernate-timer", "hibernate-for" => "hibernate-for",
-            "hibernate-cancel" => "hibernate-cancel", "reboot" => "reboot",
-            "hibernate-preparation-failed" => "hibernate-preparation-failed", _ => "unknown",
+            "run" => "run",
+            "suspend" => "suspend",
+            "hibernate" => "hibernate",
+            "hibernate-manual" => "hibernate-manual",
+            "hibernate-auto" => "hibernate-auto",
+            "hibernate-timer" => "hibernate-timer",
+            "hibernate-for" => "hibernate-for",
+            "hibernate-cancel" => "hibernate-cancel",
+            "reboot" => "reboot",
+            "hibernate-preparation-failed" => "hibernate-preparation-failed",
+            _ => "unknown",
         };
-        if kind == "unknown" { log::warn!("unknown power command ignored"); }
-        else { log::info!("power command={kind}"); }
+        if kind == "unknown" {
+            log::warn!("unknown power command ignored");
+        } else {
+            log::info!("power command={kind}");
+        }
         // The vehicle service reports a rejected preparation as
         // `hibernate-preparation-failed:<id>`. Checked before `hibernate-for:`;
         // an empty id or a missing colon is ignored.
@@ -1071,7 +1087,7 @@ impl Service {
 
     // ----------------------------------------------------------------- advance
 
-    pub fn advance_to(&mut self, now_ms: u64, bus: &mut Client, dev: &mut dyn PmDevice) {
+    pub fn advance_to(&mut self, now_ms: u64, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         let delta = now_ms.saturating_sub(self.now_ms);
         let wall_ms = self.wall_ms + delta as i64;
         self.advance_to_at(now_ms, wall_ms, bus, dev);
@@ -1084,7 +1100,7 @@ impl Service {
         &mut self,
         now_ms: u64,
         wall_ms: i64,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn PmDevice,
     ) {
         self.advance_to_at(now_ms, wall_ms, bus, dev);
@@ -1094,7 +1110,7 @@ impl Service {
         &mut self,
         now_ms: u64,
         wall_ms: i64,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn PmDevice,
     ) {
         self.now_ms = now_ms;
@@ -1173,7 +1189,7 @@ impl Service {
         self.drain(bus, dev);
     }
 
-    fn drain(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn drain(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         let mut budget = 512usize;
         while let Some(ev) = self.queue.pop_front() {
             if budget == 0 {
@@ -1185,7 +1201,7 @@ impl Service {
         }
     }
 
-    fn step(&mut self, ev: Event, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn step(&mut self, ev: Event, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         let found = TRANSITIONS
             .iter()
             .find(|t| {
@@ -1201,7 +1217,13 @@ impl Service {
         if on_exit(self.state) {
             self.modem_wait_timed_out = false;
         }
-        log::info!("power transition {} -> {} event={} target={}", self.state, tr.to, ev.id, self.target);
+        log::info!(
+            "power transition {} -> {} event={} target={}",
+            self.state,
+            tr.to,
+            ev.id,
+            self.target
+        );
         self.action(tr.action, &ev, bus);
         self.state = tr.to;
         self.arm_timeout(tr.to);
@@ -1243,7 +1265,7 @@ impl Service {
         }
     }
 
-    fn guard(&mut self, g: Guard, ev: &Event, bus: &mut Client) -> bool {
+    fn guard(&mut self, g: Guard, ev: &Event, bus: &mut dyn Bus) -> bool {
         match g {
             Guard::IsPowerCommandHigherPriority => self.higher_priority(&self.target_from_ctx(ev)),
             Guard::CanEnterLowPowerState => self.can_enter_low_power(ev, bus),
@@ -1309,7 +1331,7 @@ impl Service {
         }
     }
 
-    fn can_enter_low_power(&mut self, ev: &Event, bus: &mut Client) -> bool {
+    fn can_enter_low_power(&mut self, ev: &Event, bus: &mut dyn Bus) -> bool {
         let target = self.target_from_ctx(ev);
         let vehicle = self.vehicle_from_ctx(ev);
         if target == T_RUN {
@@ -1332,11 +1354,11 @@ impl Service {
         true
     }
 
-    fn live_vehicle(&mut self, bus: &mut Client) -> String {
+    fn live_vehicle(&mut self, bus: &mut dyn Bus) -> String {
         get_field(bus, StateKey::Vehicle, F_STATE).unwrap_or_else(|| "unknown".into())
     }
 
-    fn live_battery_active(&mut self, bus: &mut Client) -> bool {
+    fn live_battery_active(&mut self, bus: &mut dyn Bus) -> bool {
         [StateKey::Battery0, StateKey::Battery1].iter().any(|key| {
             let Ok(hash) = bus.state_get(*key) else {
                 return true;
@@ -1354,7 +1376,7 @@ impl Service {
         })
     }
 
-    fn live_battery_present(&mut self, bus: &mut Client) -> bool {
+    fn live_battery_present(&mut self, bus: &mut dyn Bus) -> bool {
         let p0 = get_field(bus, StateKey::Battery0, F_PRESENT)
             .map(|v| parse_bool(&v))
             .unwrap_or(self.b0_present);
@@ -1400,7 +1422,7 @@ impl Service {
         true
     }
 
-    fn refresh_last_ditch(&mut self, bus: &mut Client) {
+    fn refresh_last_ditch(&mut self, bus: &mut dyn Bus) {
         if let Some(v) = get_field(bus, StateKey::Battery0, F_PRESENT) {
             self.b0_present = parse_bool(&v);
         }
@@ -1432,7 +1454,7 @@ impl Service {
 
     // ---------------------------------------------------------------- actions
 
-    fn action(&mut self, action: Action, ev: &Event, bus: &mut Client) {
+    fn action(&mut self, action: Action, ev: &Event, bus: &mut dyn Bus) {
         match action {
             Action::None => {}
             Action::OnPowerCommand => self.on_power_command_action(ev, bus),
@@ -1469,7 +1491,7 @@ impl Service {
         }
     }
 
-    fn on_power_command_action(&mut self, ev: &Event, bus: &mut Client) {
+    fn on_power_command_action(&mut self, ev: &Event, bus: &mut dyn Bus) {
         let Payload::Power {
             target,
             explicit,
@@ -1488,12 +1510,12 @@ impl Service {
                     // and blocked the transition, so this arm is normally
                     // unreachable; if it is reached it must not publish a
                     // second, contradictory status.
-                    self.clear_hibernate_request("cancelled", "request superseded", bus);
+                    self.clear_hibernate_request("cancelled", "request replaced", bus);
                     self.target = T_RUN.to_string();
                     return;
                 }
             };
-            self.clear_hibernate_request("cancelled", "request superseded", bus);
+            self.clear_hibernate_request("cancelled", "request replaced", bus);
             self.target = target.clone();
             self.clear_automatic_last_ditch();
             self.hibernate_for_wake_seconds = if target == T_HIBERNATE_FOR {
@@ -1509,7 +1531,7 @@ impl Service {
             }
             return;
         }
-        self.clear_hibernate_request("cancelled", "request superseded", bus);
+        self.clear_hibernate_request("cancelled", "request replaced", bus);
         self.target = target.clone();
         self.clear_automatic_last_ditch();
         if target == T_RUN {
@@ -1523,7 +1545,7 @@ impl Service {
         self.wake_timer_armed = false;
     }
 
-    fn on_vehicle_state_action(&mut self, ev: &Event, bus: &mut Client) {
+    fn on_vehicle_state_action(&mut self, ev: &Event, bus: &mut dyn Bus) {
         let Payload::Vehicle(state) = &ev.payload else {
             return;
         };
@@ -1571,7 +1593,7 @@ impl Service {
         }
     }
 
-    fn on_vehicle_left_low_power(&mut self, ev: &Event, bus: &mut Client) {
+    fn on_vehicle_left_low_power(&mut self, ev: &Event, bus: &mut dyn Bus) {
         self.clear_hibernate_request("cancelled", "vehicle left stand-by", bus);
         if let Payload::Vehicle(state) = &ev.payload {
             let old = self.vehicle.clone();
@@ -1602,7 +1624,7 @@ impl Service {
         }
     }
 
-    fn on_wakeup(&mut self, ev: &Event, bus: &mut Client) {
+    fn on_wakeup(&mut self, ev: &Event, bus: &mut dyn Bus) {
         self.abort_retry_at = None;
         self.abort_retry_count = 0;
         self.wakeup_seq = self.wakeup_seq.saturating_add(1);
@@ -1619,7 +1641,7 @@ impl Service {
         self.set_state("running", true, bus);
     }
 
-    fn on_low_power_aborted(&mut self, bus: &mut Client) {
+    fn on_low_power_aborted(&mut self, bus: &mut dyn Bus) {
         self.awaiting_quiesce = false;
         self.quiesce_margin_until = None;
         self.quiesce_expected.clear();
@@ -1642,7 +1664,7 @@ impl Service {
         }
     }
 
-    fn on_hibernate_prep_failed(&mut self, ev: &Event, bus: &mut Client) {
+    fn on_hibernate_prep_failed(&mut self, ev: &Event, bus: &mut dyn Bus) {
         if let Payload::HibernatePrep { request_id, error } = &ev.payload {
             if request_id.is_empty() || *request_id != self.hibernate_request_id {
                 return;
@@ -1671,7 +1693,7 @@ impl Service {
         self.last_ditch_fallback.clear();
     }
 
-    fn on_last_ditch_disabled(&mut self, bus: &mut Client) {
+    fn on_last_ditch_disabled(&mut self, bus: &mut dyn Bus) {
         let fallback = if self.last_ditch_fallback.is_empty() {
             self.cfg.default_state.clone()
         } else {
@@ -1690,7 +1712,7 @@ impl Service {
 
     // ------------------------------------------------------------- enter/exit
 
-    fn enter(&mut self, state: StateId, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn enter(&mut self, state: StateId, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         match on_enter(state) {
             Enter::None => {}
             Enter::LowPowerImminent => {
@@ -1750,7 +1772,7 @@ impl Service {
         }
     }
 
-    fn begin_issue(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn begin_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         if self.automatic_last_ditch_disabled() {
             self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
             return;
@@ -1814,7 +1836,7 @@ impl Service {
     /// Publish `power-manager:state = "<hibernating*>"` and wait up to
     /// `QUIESCE_TIMEOUT_MS` for `scootie-bluetooth` to acknowledge
     /// `power-state-sent = "<hibernating*>"` before invoking `/sbin/poweroff`.
-    fn start_hibernate_quiesce(&mut self, bus: &mut Client) {
+    fn start_hibernate_quiesce(&mut self, bus: &mut dyn Bus) {
         if self.automatic_last_ditch_disabled() {
             self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
             return;
@@ -1845,7 +1867,7 @@ impl Service {
         self.ack_armed_flag
     }
 
-    fn resolve_pending_issue(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn resolve_pending_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         if self.awaiting_quiesce {
             if self.state != S_ISSUING_LOW_POWER {
                 // An event (e.g. `run`) took the FSM out of the issue state.
@@ -1917,7 +1939,7 @@ impl Service {
     /// A positive RPC proves the wake profile is in the hardware for this
     /// attempt. Merely finding no alarm inhibitor is insufficient: alarm's
     /// watcher may not have observed the imminent state yet.
-    fn confirm_wake_profile(&mut self, bus: &mut Client) -> Result<(), String> {
+    fn confirm_wake_profile(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
         if self.target == T_REBOOT {
             return Ok(());
         }
@@ -1948,7 +1970,7 @@ impl Service {
         }
     }
 
-    fn commit_issue(&mut self, bus: &mut Client, dev: &mut dyn PmDevice) {
+    fn commit_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         self.awaiting_wake_timer = false;
         if let Err(error) = self.confirm_wake_profile(bus) {
             self.abort_low_power(bus, &format!("wake profile not ready: {error}"));
@@ -2001,7 +2023,9 @@ impl Service {
                     return;
                 }
                 self.program_rtc_wakealarm_for_suspend(dev);
-                log::info!("suspend requested; wake profile, inhibitors and battery OFF proof verified");
+                log::info!(
+                    "suspend requested; wake profile, inhibitors and battery OFF proof verified"
+                );
                 match dev.power(PowerCmd::Suspend) {
                     Ok(Some(irq)) => self.handle_wakeup_after_suspend(&irq, bus),
                     Ok(None) => self.abort_low_power(bus, "suspend returned without a wake source"),
@@ -2082,13 +2106,13 @@ impl Service {
         }
     }
 
-    fn abort_low_power(&mut self, bus: &mut Client, why: &str) {
+    fn abort_low_power(&mut self, bus: &mut dyn Bus, why: &str) {
         self.log(format!("abort low power: {why}"));
         self.enable_modem(bus);
         self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
     }
 
-    fn handle_wakeup_after_suspend(&mut self, irq: &str, bus: &mut Client) {
+    fn handle_wakeup_after_suspend(&mut self, irq: &str, bus: &mut dyn Bus) {
         log::info!("resumed from suspend; wake IRQ={irq}");
         self.remote_grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
         self.remote_grace_recheck_at = Some(self.remote_grace_until);
@@ -2112,7 +2136,7 @@ impl Service {
         ));
     }
 
-    fn refresh_battery_after_wake(&mut self, bus: &mut Client) {
+    fn refresh_battery_after_wake(&mut self, bus: &mut dyn Bus) {
         if let Some(v) = get_field(bus, StateKey::Battery0, F_STATE) {
             self.battery0 = v;
         }
@@ -2128,7 +2152,7 @@ impl Service {
     fn explicit_hibernate_state(
         &mut self,
         target: &str,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
     ) -> Result<String, String> {
         let state = match get_field(bus, StateKey::Vehicle, F_STATE) {
             Some(s) => s,
@@ -2148,7 +2172,7 @@ impl Service {
         Ok(state)
     }
 
-    fn prepare_explicit_hibernate(&mut self, state: &str, bus: &mut Client) {
+    fn prepare_explicit_hibernate(&mut self, state: &str, bus: &mut dyn Bus) {
         self.request_seq += 1;
         let id = format!("{}-{}", self.now_ms, self.request_seq);
         self.hibernate_request_id = id.clone();
@@ -2182,7 +2206,7 @@ impl Service {
         }
     }
 
-    fn clear_hibernate_request(&mut self, status: &str, reason: &str, bus: &mut Client) {
+    fn clear_hibernate_request(&mut self, status: &str, reason: &str, bus: &mut dyn Bus) {
         self.prep_deadline_ms = None;
         if !self.hibernate_request_id.is_empty() {
             self.hibernate_request_id.clear();
@@ -2201,7 +2225,7 @@ impl Service {
         self.awaiting_wake_timer = false;
     }
 
-    fn disable_modem(&mut self, bus: &mut Client) {
+    fn disable_modem(&mut self, bus: &mut dyn Bus) {
         if self.modem_disabled {
             return;
         }
@@ -2210,13 +2234,13 @@ impl Service {
         self.flush_modem_command(bus);
     }
 
-    fn resend_disable_modem(&mut self, bus: &mut Client) {
+    fn resend_disable_modem(&mut self, bus: &mut dyn Bus) {
         self.modem_disabled = true;
         self.modem_command_pending = Some(false);
         self.flush_modem_command(bus);
     }
 
-    fn enable_modem(&mut self, bus: &mut Client) {
+    fn enable_modem(&mut self, bus: &mut dyn Bus) {
         if !self.modem_disabled {
             return;
         }
@@ -2227,7 +2251,7 @@ impl Service {
 
     /// The command may have reached the broker even if its response was lost.
     /// Retrying the latest desired state is safe: enable/disable are idempotent.
-    fn flush_modem_command(&mut self, bus: &mut Client) {
+    fn flush_modem_command(&mut self, bus: &mut dyn Bus) {
         let Some(enabled) = self.modem_command_pending else {
             return;
         };
@@ -2256,7 +2280,7 @@ impl Service {
         }
     }
 
-    fn publish(&mut self, bus: &mut Client, key: StateKey, fields: &[(&str, &str)]) {
+    fn publish(&mut self, bus: &mut dyn Bus, key: StateKey, fields: &[(&str, &str)]) {
         let owned: Vec<(String, Val)> = fields
             .iter()
             .map(|(k, v)| ((*k).to_string(), Val::Text((*v).to_string())))
@@ -2264,17 +2288,17 @@ impl Service {
         let _ = bus.state_push(key, &owned);
     }
 
-    fn set_state(&mut self, label: &str, force: bool, bus: &mut Client) {
+    fn set_state(&mut self, label: &str, force: bool, bus: &mut dyn Bus) {
         if !force && self.published_state.as_deref() == Some(label) {
             return;
         }
         self.published_state = Some(label.to_string());
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         self.published_states.push(label.to_string());
         self.publish(bus, StateKey::PowerManager, &[(F_STATE, label)]);
     }
 
-    fn notify_state(&mut self, state: StateId, bus: &mut Client) {
+    fn notify_state(&mut self, state: StateId, bus: &mut dyn Bus) {
         let label = match state {
             S_RUNNING => "running".to_string(),
             S_PRE_SUSPEND => format!("{}-pending", map_power_state(&self.target)),
@@ -2297,9 +2321,12 @@ impl Service {
     /// keyed by the `power:inhibits` member verbatim, value = type. A removed
     /// member's field is deleted via `Val::Absent` so the hash stays in sync
     /// atomically. The producer's own member is also its acknowledgement key.
-    fn publish_inhibitors(&mut self, bus: &mut Client) {
-        log::info!("power inhibitors changed count={} blocking={}", self.inhibitors.len(),
-            inhibitor::has_blocking(&self.inhibitors, &self.target));
+    fn publish_inhibitors(&mut self, bus: &mut dyn Bus) {
+        log::info!(
+            "power inhibitors changed count={} blocking={}",
+            self.inhibitors.len(),
+            inhibitor::has_blocking(&self.inhibitors, &self.target)
+        );
         let current: Vec<String> = self.inhibitors.iter().map(|i| i.member.clone()).collect();
         let mut fields: Vec<(String, Val)> = self
             .inhibitors

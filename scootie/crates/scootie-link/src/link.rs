@@ -195,7 +195,7 @@ impl Manage {
                     }
                 }
                 Ok(_) => {}
-                Err(e) if e == "broker idle" => continue,
+                Err(scootie_bus::BusError::Idle) => continue,
                 Err(e) => {
                     return Err(SessionEnd {
                         subscribed: true,
@@ -223,10 +223,13 @@ impl PppService {
     }
 
     pub fn set_desired(&self, want: bool) -> bool {
-        self.tools.call("s6-svc", &[
-            if want { "-U" } else { "-D" }.into(),
-            self.service.to_string_lossy().into_owned(),
-        ])
+        self.tools.call(
+            "s6-svc",
+            &[
+                if want { "-U" } else { "-D" }.into(),
+                self.service.to_string_lossy().into_owned(),
+            ],
+        )
     }
 
     fn apply(&self, power: Option<&str>) {
@@ -235,9 +238,19 @@ impl PppService {
 
     /// Report the supervised process, never the requested power state.
     pub fn observed(&self) -> &'static str {
-        match self.tools.capture("s6-svstat", &[
-            "-o".into(), "up".into(), self.service.to_string_lossy().into_owned(),
-        ]).as_deref().map(str::trim) {
+        match self
+            .tools
+            .capture(
+                "s6-svstat",
+                &[
+                    "-o".into(),
+                    "up".into(),
+                    self.service.to_string_lossy().into_owned(),
+                ],
+            )
+            .as_deref()
+            .map(str::trim)
+        {
             Some("true") => "started",
             _ => "stopped",
         }
@@ -261,11 +274,16 @@ impl PppService {
             if let Some(bus) = client.as_mut() {
                 let result = bus.state_get(StateKey::System).and_then(|fields| {
                     if fields.get(FIELD_PPP_LINK).map(|v| v.to_string()).as_deref() != Some(state) {
-                        bus.state_push(StateKey::System, &[(FIELD_PPP_LINK.into(), Val::Text(state.into()))])?;
+                        bus.state_push(
+                            StateKey::System,
+                            &[(FIELD_PPP_LINK.into(), Val::Text(state.into()))],
+                        )?;
                     }
                     Ok(())
                 });
-                if result.is_err() { client = None; }
+                if result.is_err() {
+                    client = None;
+                }
             }
             sleep(Duration::from_secs(1));
         }

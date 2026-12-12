@@ -16,12 +16,9 @@ fn main() {
     // The fonts and icons are embedded as **files** (`EmbedFiles`), so the whole
     // face is registered with femtovg at startup and every glyph the face
     // carries is drawable — including bus-supplied text (street names,
-    // manoeuvres) that appears in no `.slint` literal. The old
-    // `EmbedForSoftwareRenderer` bitmap-font path needed a bundled
-    // character-coverage catalog to pre-rasterise such glyphs; `EmbedFiles`
-    // makes that workaround dead, and it was deleted with this change
-    // (`tests/unit.rs::embedded_fonts_cover_the_runtime_repertoire` now reads
-    // the embedded faces' cmaps instead).
+    // manoeuvres) that appears in no `.slint` literal
+    // (`tests/unit.rs::embedded_fonts_cover_the_runtime_repertoire` verifies
+    // coverage directly against the embedded font cmaps).
     let config = slint_build::CompilerConfiguration::new()
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
 

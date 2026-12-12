@@ -18,8 +18,8 @@ fn representative_imx(csf: bool) -> Vec<u8> {
     data[44..60].copy_from_slice(&[
         0xd2, 0, 16, 0x40, 0xcc, 0, 12, 4, 0x02, 0x0e, 0, 0, 0, 0, 0, 1,
     ]);
-    for i in 0xc00..data.len() {
-        data[i] = (i % 251 + 1) as u8;
+    for (i, byte) in data.iter_mut().enumerate().skip(0xc00) {
+        *byte = (i % 251 + 1) as u8;
     }
     if csf {
         put(&mut data, 24, SELF + 0x2c00);
@@ -79,7 +79,8 @@ fn ivt_accepts_the_supported_layouts() {
 
 #[test]
 fn ivt_rejects_a_broken_layout() {
-    let cases: &[(&str, fn(&mut Vec<u8>))] = &[
+    type Corruptor = (&'static str, fn(&mut Vec<u8>));
+    let cases: &[Corruptor] = &[
         ("empty", |d| d.clear()),
         ("signature only", |d| d.truncate(32)),
         ("truncated", |d| d.truncate(0x1c00)),
@@ -462,7 +463,10 @@ struct FakeEnv {
 
 impl FakeEnv {
     fn with_part(part: &str) -> FakeEnv {
-        FakeEnv { part: part.to_string(), writes: Vec::new() }
+        FakeEnv {
+            part: part.to_string(),
+            writes: Vec::new(),
+        }
     }
 }
 
@@ -569,8 +573,14 @@ fn cmdline_identifies_booted_emmc_slot() {
         collection_from_cmdline("root=/dev/mmcblk3p3 quiet"),
         Some(Collection::Copy2)
     );
-    assert_eq!(collection_from_cmdline("root=/dev/slot_a"), Some(Collection::Copy1));
-    assert_eq!(collection_from_cmdline("root=/dev/slot_b"), Some(Collection::Copy2));
+    assert_eq!(
+        collection_from_cmdline("root=/dev/slot_a"),
+        Some(Collection::Copy1)
+    );
+    assert_eq!(
+        collection_from_cmdline("root=/dev/slot_b"),
+        Some(Collection::Copy2)
+    );
     // Host workstation roots or non-A/B partitions must not match.
     assert_eq!(collection_from_cmdline("root=/dev/nvme0n1p2"), None);
     assert_eq!(collection_from_cmdline("root=UUID=1234-5678"), None);
@@ -696,6 +706,9 @@ fn commit_slot_and_is_upgrade_armed_track_uboot_state() {
     assert!(!is_upgrade_armed(&mut env, Collection::Copy2).unwrap());
     assert_eq!(env.0.get(BOOT_PART_ENV).map(String::as_str), Some("3"));
     assert_eq!(env.0.get(BOOT_PART_HEX_ENV).map(String::as_str), Some("3"));
-    assert_eq!(env.0.get(UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("0"));
+    assert_eq!(
+        env.0.get(UPGRADE_AVAILABLE_ENV).map(String::as_str),
+        Some("0")
+    );
     assert_eq!(env.0.get(BOOTCOUNT_ENV).map(String::as_str), Some("0"));
 }

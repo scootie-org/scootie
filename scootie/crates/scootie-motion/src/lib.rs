@@ -53,24 +53,20 @@ pub use service::{RpcHandled, Service};
 // the loop's idle wait).
 
 use crate::bmx055::{Bmx055, EVDEV_DEVICE};
-use crate::bus::Bus;
+use crate::bus::{Bus, LiveBus};
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::{Client, Inbound};
 use scootie_bus::state_keys_capnp::StateKey;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_signal(_: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Idle cap for bus/input servicing (the old loop woke every 20 ms). The
-/// sensor/heading/interrupt/apply timers are real work and pull the sleep down
-/// to their own deadline.
+/// Idle cap for bus/input servicing. The sensor/heading/interrupt/apply timers
+/// are real work and pull the sleep down to their own deadline; watched state
+/// updates and RPC invokes wake earlier.
 const IDLE_CAP_MS: u64 = 500;
 
 /// Sleep before the next pass: to the earliest armed deadline, capped.
@@ -96,10 +92,10 @@ fn sync_wall(svc: &mut Service) {
 }
 
 /// A `Bus` that answers `next_invoke` from the reader thread and forwards every
-/// other operation to the main connection (the broker accepts an RPC reply on
+/// other operation to the main [`LiveBus`] (the broker accepts an RPC reply on
 /// any connection, keyed by the call id).
 struct ForwardBus<'a> {
-    bus: &'a mut Client,
+    bus: &'a mut LiveBus,
     invoke: Option<(u64, String, Vec<u8>)>,
 }
 
@@ -133,11 +129,17 @@ impl Bus for ForwardBus<'_> {
 /// Register the method on a dedicated connection and forward invokes. The
 /// worker never replies itself: the main loop answers so the chip/controller
 /// state stays single-threaded.
-fn spawn_rpc_reader(socket: &str) -> mpsc::Receiver<(u64, String, Vec<u8>)> {
+fn spawn_rpc_reader(
+    socket: &str,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+) -> mpsc::Receiver<(u64, String, Vec<u8>)> {
     let (tx, rx) = mpsc::channel();
     let path = PathBuf::from(socket);
     std::thread::spawn(move || {
         let mut conn = loop {
+            if SHUTDOWN.load(Ordering::SeqCst) {
+                return;
+            }
             match Client::connect(&path) {
                 Ok(c) => break c,
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -147,17 +149,37 @@ fn spawn_rpc_reader(socket: &str) -> mpsc::Receiver<(u64, String, Vec<u8>)> {
         // this method onto this connection, so the main connection only ever
         // sees responses to its own requests.
         while conn.rpc_register(rpc::METHOD_PREPARE_HIBERNATION).is_err() {
+            if SHUTDOWN.load(Ordering::SeqCst) {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         loop {
+            if SHUTDOWN.load(Ordering::SeqCst) {
+                return;
+            }
             match conn.read() {
                 Ok(Inbound::Invoke(i)) => {
                     if tx.send((i.call_id, i.method, i.payload)).is_err() {
                         return;
                     }
+                    let (lock, cvar) = &*wake;
+                    if let Ok(mut seq) = lock.lock() {
+                        *seq = seq.wrapping_add(1);
+                        cvar.notify_all();
+                    }
                 }
                 Ok(_) => {}
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(scootie_bus::BusError::Idle | scootie_bus::BusError::WorkBudgetExhausted) => {
+                    continue;
+                }
+                Err(err) => {
+                    if SHUTDOWN.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    log::warn!("scootie-motion: rpc reader error: {err}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     });
@@ -196,14 +218,26 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         i += 1;
     }
 
-    let mut cfg = ServiceConfig::default();
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_for_mirror = Arc::clone(&wake);
+    let mirror_wake = Arc::new(move || {
+        let (lock, cvar) = &*wake_for_mirror;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    });
+
     // Configure the default gpio-keys node; the service only calls
     // `int_edge_pending` when configured. A missing node is not an error — the
     // backend reports no edge and the I2C poller covers it.
-    cfg.evdev_device = Some(EVDEV_DEVICE.to_string());
+    let cfg = ServiceConfig {
+        evdev_device: Some(EVDEV_DEVICE.to_string()),
+        ..ServiceConfig::default()
+    };
     let mut service = Service::new(cfg);
-    let mut bus = match Client::connect(&PathBuf::from(&socket)) {
-        Ok(c) => c,
+    let mut bus = match LiveBus::connect_with_wake(PathBuf::from(&socket), mirror_wake) {
+        Ok(b) => b,
         Err(e) => {
             log::error!("scootie-motion: cannot connect to {socket}: {e}");
             std::process::exit(1);
@@ -215,18 +249,19 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     sync_wall(&mut service);
     service.start(&mut bus, &mut dev);
     bus.forget_rpc_registration(rpc::METHOD_PREPARE_HIBERNATION);
-    let rpc_rx = spawn_rpc_reader(&socket);
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    let rpc_rx = spawn_rpc_reader(&socket, Arc::clone(&wake));
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+        log::error!("scootie-motion: could not install SIGTERM/SIGINT handlers");
     }
 
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
+            bus.stop();
             break;
         }
+        let wake_seq = wake.0.lock().map(|g| *g).unwrap_or(0);
         let now = start.elapsed().as_millis() as u64;
-        if let Ok(invoke) = rpc_rx.try_recv() {
+        while let Ok(invoke) = rpc_rx.try_recv() {
             let mut forward = ForwardBus {
                 bus: &mut bus,
                 invoke: Some(invoke),
@@ -238,10 +273,30 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         service.advance_to(now, &mut bus, &mut dev);
         sync_wall(&mut service);
         service.pump(&mut bus, &mut dev);
-        let sleep = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        std::thread::sleep(Duration::from_millis(sleep));
+        let wait_ms = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
+        wait_wake(&wake, wake_seq, Duration::from_millis(wait_ms));
     }
     0
+}
+
+fn wait_wake(wake: &(Mutex<u64>, Condvar), since_seq: u64, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let Ok(mut seq) = wake.0.lock() else {
+        return;
+    };
+    while *seq == since_seq && !SHUTDOWN.load(Ordering::SeqCst) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((guard, res)) = wake.1.wait_timeout(seq, remaining) else {
+            break;
+        };
+        seq = guard;
+        if res.timed_out() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

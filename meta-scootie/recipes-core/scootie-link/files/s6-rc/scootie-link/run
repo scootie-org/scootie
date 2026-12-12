@@ -1,5 +1,5 @@
 #!/usr/bin/execlineb -P
-# The link manager (LNK-02, LNK-03): pppd slaved to the dashboard's power on the
+# The link manager: pppd slaved to the dashboard's power on the
 # MDB, started at boot on the DBC, plus the route monitor. Both need the bus, so
 # this is a longrun under s6-supervise with the bus as its one dependency.
 # s6 separately supervises pppd; scootie-link changes its desired state.

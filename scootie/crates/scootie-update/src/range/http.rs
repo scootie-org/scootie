@@ -130,7 +130,12 @@ fn read_request(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Option<
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             // An idle keep-alive connection: close it, the next request opens
             // a new one. Also the read timeout firing during `stop()`.
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Ok(None)
             }
             Err(e) => return Err(e),
@@ -360,11 +365,7 @@ fn write_range(
 /// Write `data` to `stream`, tolerating consumer backpressure up to
 /// [`WRITE_INACTIVITY_TIMEOUT`] of zero forward progress while still exiting
 /// within [`WRITE_POLL_TIMEOUT`] when `stop` is raised.
-fn write_all_checked(
-    stream: &mut TcpStream,
-    mut data: &[u8],
-    stop: &AtomicBool,
-) -> io::Result<()> {
+fn write_all_checked(stream: &mut TcpStream, mut data: &[u8], stop: &AtomicBool) -> io::Result<()> {
     let mut last_progress = Instant::now();
     while !data.is_empty() {
         if stop.load(Ordering::Relaxed) {
@@ -385,7 +386,12 @@ fn write_all_checked(
                 last_progress = Instant::now();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 if last_progress.elapsed() >= WRITE_INACTIVITY_TIMEOUT {
                     return Err(e);
                 }
@@ -481,23 +487,11 @@ mod tests {
         let Ranges::Ok(r) = parse_ranges("bytes=0-99", 4096) else {
             panic!("single range")
         };
-        assert_eq!(
-            r,
-            vec![Range {
-                start: 0,
-                end: 99
-            }]
-        );
+        assert_eq!(r, vec![Range { start: 0, end: 99 }]);
         let Ranges::Ok(r) = parse_ranges("bytes=0-9,10-19", 4096) else {
             panic!("coalesced")
         };
-        assert_eq!(
-            r,
-            vec![Range {
-                start: 0,
-                end: 19
-            }]
-        );
+        assert_eq!(r, vec![Range { start: 0, end: 19 }]);
         assert!(
             matches!(parse_ranges("bytes=9-2", 4096), Ranges::Unsatisfiable),
             "an inverted range is unsatisfiable, not invalid"

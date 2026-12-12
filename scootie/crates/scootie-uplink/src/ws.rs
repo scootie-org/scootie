@@ -130,7 +130,8 @@ impl CloudLink for WsCloud {
             .ok_or_else(|| LinkError::Offline(format!("cloud URL has no host: {server_url}")))?
             .to_string();
         let stream = self.dial(&url, &host)?;
-        let timeout_socket = stream.try_clone()
+        let timeout_socket = stream
+            .try_clone()
             .map_err(|e| LinkError::Offline(format!("socket timeout handle: {e}")))?;
         let stream = if url.scheme() == "wss" {
             self.tls_stream(stream, &host)?
@@ -148,7 +149,8 @@ impl CloudLink for WsCloud {
                 .map_err(|e| LinkError::Offline(format!("websocket handshake: {e}")))?;
         // The clone shares socket options with the plain/TLS transport.
         // Only an established session uses the short nonblocking poll budget.
-        timeout_socket.set_read_timeout(Some(self.read_timeout))
+        timeout_socket
+            .set_read_timeout(Some(self.read_timeout))
             .map_err(|e| LinkError::Offline(format!("read timeout: {e}")))?;
         self.socket = Some(socket);
         Ok(())

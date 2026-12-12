@@ -53,12 +53,12 @@
 //! this is not a privilege boundary; it only stops an accidental or stale
 //! symlink from silently pointing elsewhere.
 
+use crate::config::Component;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use crate::config::Component;
 
 use super::{Range, RangeSet};
 
@@ -83,7 +83,9 @@ const FRAME: u64 = 16;
 pub enum CacheError {
     Io(io::Error),
     /// [`MAX_FETCH_ATTEMPTS`] is used up: retrying will not help.
-    BudgetExhausted { attempts: u32 },
+    BudgetExhausted {
+        attempts: u32,
+    },
 }
 
 impl fmt::Display for CacheError {
@@ -357,16 +359,10 @@ impl RangeCache {
                 stale = true;
                 break;
             }
-            let start = u64::from_le_bytes(
-                header[4..12]
-                    .try_into()
-                    .expect("8 bytes for the offset"),
-            );
-            let len = u32::from_le_bytes(
-                header[12..16]
-                    .try_into()
-                    .expect("4 bytes for the length"),
-            ) as u64;
+            let start =
+                u64::from_le_bytes(header[4..12].try_into().expect("8 bytes for the offset"));
+            let len = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes for the length"))
+                as u64;
             let payload_offset = pos + FRAME;
             let Some(end) = payload_offset.checked_add(len) else {
                 stale = true;
@@ -379,7 +375,9 @@ impl RangeCache {
             // A record outside the current plan's missing set (or past the
             // ceiling) cannot be used; it is dropped from the log below, never
             // left to occupy space the new plan's appends may reuse.
-            if len > 0 && self.missing.contains(start, len) && self.bytes + FRAME + len <= self.limit
+            if len > 0
+                && self.missing.contains(start, len)
+                && self.bytes + FRAME + len <= self.limit
             {
                 self.entries.push(IndexEntry {
                     range: Range {

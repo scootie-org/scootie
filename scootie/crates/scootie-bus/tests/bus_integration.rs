@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
-use scootie_bus::client::{Client, Inbound, Notification, Op};
+use scootie_bus::client::{BusError, Client, Inbound, Notification, Op};
 use scootie_bus::state_keys_capnp::StateKey;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -47,7 +47,11 @@ fn start_broker(dir: &Path, settings: &str) -> BrokerProc {
         .expect("spawning scootie-broker");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
-        assert!(Instant::now() < deadline, "broker never bound {}", socket.display());
+        assert!(
+            Instant::now() < deadline,
+            "broker never bound {}",
+            socket.display()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     BrokerProc { child, socket }
@@ -59,7 +63,11 @@ fn connect(socket: &Path) -> Client {
         match Client::connect(socket) {
             Ok(c) => return c,
             Err(e) => {
-                assert!(Instant::now() < deadline, "connect {}: {e}", socket.display());
+                assert!(
+                    Instant::now() < deadline,
+                    "connect {}: {e}",
+                    socket.display()
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -67,7 +75,10 @@ fn connect(socket: &Path) -> Client {
 }
 
 fn fields(pairs: &[(&str, Val)]) -> Vec<(String, Val)> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 /// The full pattern round trip: every operation is exercised across multiple
@@ -98,10 +109,17 @@ fn bus_end_to_end_across_clients() {
     let changed = c
         .state_push(
             StateKey::Vehicle,
-            &fields(&[("speed", Val::Int(42)), ("mode", Val::Text("parked".into()))]),
+            &fields(&[
+                ("speed", Val::Int(42)),
+                ("mode", Val::Text("parked".into())),
+            ]),
         )
         .unwrap();
-    assert_eq!(changed.len(), 2, "first push changes both fields: {changed:?}");
+    assert_eq!(
+        changed.len(),
+        2,
+        "first push changes both fields: {changed:?}"
+    );
     let changed = c
         .state_push(StateKey::Vehicle, &fields(&[("speed", Val::Int(42))]))
         .unwrap();
@@ -126,17 +144,17 @@ fn bus_end_to_end_across_clients() {
         );
         let (_, gens) = c.state_get_gen(StateKey::Vehicle).unwrap();
         let gen = *gens.get("speed").expect("speed generation");
-        assert!(gen > last, "generation must advance on an equal write: {gen} <= {last}");
+        assert!(
+            gen > last,
+            "generation must advance on an equal write: {gen} <= {last}"
+        );
         last = gen;
     }
     // Only a real value change reaches the subscriber. Restore 42 so the
     // second client below observes `speed == 42`.
     for value in [43, 42] {
-        c.state_push(
-            StateKey::Vehicle,
-            &fields(&[("speed", Val::Int(value))]),
-        )
-        .unwrap();
+        c.state_push(StateKey::Vehicle, &fields(&[("speed", Val::Int(value))]))
+            .unwrap();
         match c.next_notification().unwrap() {
             Notification::StateDelta { key, changed } => {
                 assert_eq!(key, StateKey::Vehicle);
@@ -166,7 +184,10 @@ fn bus_end_to_end_across_clients() {
     // deadline on an empty queue
     let t0 = Instant::now();
     assert_eq!(c.queue_receive("scooter:empty", 200).unwrap(), None);
-    assert!(t0.elapsed() >= Duration::from_millis(150), "receive returned early");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(150),
+        "receive returned early"
+    );
     // leave one item for the second client to pick up
     c.queue_send("scooter:power", b"go").unwrap();
 
@@ -175,13 +196,19 @@ fn bus_end_to_end_across_clients() {
 
     // ---- set + fault -------------------------------------------------------
     assert!(c.set_add("battery:0:fault", "E1").unwrap());
-    assert!(!c.set_add("battery:0:fault", "E1").unwrap(), "add is idempotent");
+    assert!(
+        !c.set_add("battery:0:fault", "E1").unwrap(),
+        "add is idempotent"
+    );
     assert!(c.set_has("battery:0:fault", "E1").unwrap());
     // fault raise/clear must be change-detecting: raising E1 again (already in
     // the set from the raw set_add above) emits nothing.
     assert!(!c.fault_raise("battery:0", "E1", "").unwrap());
     assert!(c.fault_clear("battery:0", "E1").unwrap());
-    assert!(!c.fault_clear("battery:0", "E1").unwrap(), "clear is idempotent");
+    assert!(
+        !c.fault_clear("battery:0", "E1").unwrap(),
+        "clear is idempotent"
+    );
     assert!(!c.set_has("battery:0:fault", "E1").unwrap());
     assert!(c.set_add("battery:0:fault", "E1").unwrap());
 
@@ -189,10 +216,16 @@ fn bus_end_to_end_across_clients() {
     let seeded = c
         .seed_if_absent(
             StateKey::Vehicle,
-            &fields(&[("speed", Val::Int(999)), ("seeded-by-rust", Val::Text("yes".into()))]),
+            &fields(&[
+                ("speed", Val::Int(999)),
+                ("seeded-by-rust", Val::Text("yes".into())),
+            ]),
         )
         .unwrap();
-    assert_eq!(seeded, fields(&[("seeded-by-rust", Val::Text("yes".into()))]));
+    assert_eq!(
+        seeded,
+        fields(&[("seeded-by-rust", Val::Text("yes".into()))])
+    );
     assert_eq!(
         c.state_get(StateKey::Vehicle).unwrap().get("speed"),
         Some(&Val::Int(42)),
@@ -233,14 +266,23 @@ fn bus_end_to_end_across_clients() {
             &fields(&[("scooter.not-a-real-key", Val::Text("1".into()))]),
         )
         .unwrap_err();
-    assert!(err.contains("unknown settings key"), "got {err:?}");
+    assert!(
+        matches!(&err, BusError::Broker(msg) if msg.contains("unknown settings key")),
+        "got {err:?}"
+    );
     let err = c
         .state_push(
             StateKey::Settings,
-            &fields(&[("scooter.auto-standby-seconds", Val::Text("not-a-number".into()))]),
+            &fields(&[(
+                "scooter.auto-standby-seconds",
+                Val::Text("not-a-number".into()),
+            )]),
         )
         .unwrap_err();
-    assert!(err.contains("not an integer"), "got {err:?}");
+    assert!(
+        matches!(&err, BusError::Broker(msg) if msg.contains("not an integer")),
+        "got {err:?}"
+    );
 
     // ---- keycard credentials live in the settings schema -------------------
     // A write to a keycard key must be ACCEPTED (not an unknown-key rejection)
@@ -293,7 +335,10 @@ fn bus_end_to_end_across_clients() {
     .unwrap();
     peer.set_add("battery:0:fault", "E2").unwrap();
     peer.transaction(&[
-        Op::Push(StateKey::Dashboard, fields(&[("tx", Val::Text("1".into()))])),
+        Op::Push(
+            StateKey::Dashboard,
+            fields(&[("tx", Val::Text("1".into()))]),
+        ),
         Op::SetAdd("peer:tx".into(), "a".into()),
     ])
     .unwrap();
@@ -305,7 +350,10 @@ fn bus_end_to_end_across_clients() {
         Some(&Val::Text("true".into()))
     );
     let all = c.set_all("battery:0:fault").unwrap();
-    assert!(all.contains(&"E1".to_string()) && all.contains(&"E2".to_string()), "{all:?}");
+    assert!(
+        all.contains(&"E1".to_string()) && all.contains(&"E2".to_string()),
+        "{all:?}"
+    );
     assert_eq!(
         c.state_get(StateKey::Dashboard).unwrap().get("tx"),
         Some(&Val::Text("1".into()))
@@ -342,7 +390,10 @@ fn bus_end_to_end_across_clients() {
         .expect("rpc under deadline");
     assert_eq!(cal, b"cal:42");
     let slow = c.rpc_call("motion.getCalibration", b"slow", 300);
-    assert_eq!(slow.unwrap_err(), "rpc deadline exceeded");
+    assert_eq!(
+        slow.unwrap_err(),
+        BusError::Broker("rpc deadline exceeded".into())
+    );
     rpc_server.join().unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);

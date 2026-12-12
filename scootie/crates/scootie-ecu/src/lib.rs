@@ -61,7 +61,7 @@ pub mod watchdog;
 
 pub use can::{CanDevice, Frame, LinkCounters, LinkEvent, LinkLevel, LinkSample, LinkState};
 pub use decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
-pub use faults::{FaultCfg, Diagnostics, Fault};
+pub use faults::{Diagnostics, Fault, FaultCfg};
 pub use kers::{BatteryTracker, KersActions, KersController, KersReason, RegenState, TempState};
 pub use odometer::{FileStore, Store};
 pub use service::{Service, ServiceConfig};
@@ -95,12 +95,11 @@ use std::time::{Duration, Instant};
 use crate::backend::reconnect::{ReconnectingCanDevice, SocketCanTransport};
 use crate::odometer::DEFAULT_ODOMETER_FILE;
 
-/// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
-/// notices at its next iteration (`main.go:70`'s `NotifyContext`).
+/// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the main loop
+/// checks it on its next iteration.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Frame-drain cadence while the controller is powered (it is streaming CAN;
-/// the old loop used this always).
+/// Frame-drain cadence while the controller is powered and streaming CAN.
 const ACTIVE_POLL_MS: u64 = 20;
 /// Idle cap: the 500 ms power/watchdog tick and 1 s link sample bound the
 /// quiet case, and the bus `vehicle` rails are polled at this cadence.
@@ -117,23 +116,8 @@ fn idle_sleep_ms(powered: bool, next_deadline: Option<u64>, now_ms: u64) -> u64 
         .unwrap_or(IDLE_CAP_MS)
 }
 
-/// Async-signal-safe: one `SeqCst` atomic store, nothing else.
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGTERM/SIGINT handlers; `false` if the kernel refused.
-fn install_signal_handlers() -> bool {
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe.
-    unsafe {
-        let handler = on_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
-}
-
 /// Write the comm-lost lines the watchdog decided on: E20 raises warn, clears
-/// are info, and a power-off clear is not a recovery (`watchdog.go:117-128`).
+/// are info, and a power-off clear is not a recovery.
 fn log_watchdog_events(service: &mut Service) {
     for event in service.drain_watchdog_events() {
         match event {
@@ -237,7 +221,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         gear_ratios,
     } = parse_args(&args);
 
-    let cfg = ServiceConfig { can_device, gear_ratios };
+    let cfg = ServiceConfig {
+        can_device,
+        gear_ratios,
+    };
     let mut service = Service::new(cfg, Box::new(FileStore::new(odometer_file)));
     let mut bus = match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
         Ok(c) => c,
@@ -249,20 +236,17 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // The reconnect wrapper owns the socket lifecycle: the interface may not
     // exist yet while `scootie-netcfg` brings it up, and a suspend kills it, so
     // open failures are retried on the backoff schedule instead of exiting.
-    let mut dev = ReconnectingCanDevice::new(
-        SocketCanTransport::new(&service.cfg.can_device),
-        {
-            let start = Instant::now();
-            move || start.elapsed().as_millis() as u64
-        },
-    );
+    let mut dev = ReconnectingCanDevice::new(SocketCanTransport::new(&service.cfg.can_device), {
+        let start = Instant::now();
+        move || start.elapsed().as_millis() as u64
+    });
 
     bus.set_io_timeout(Duration::from_millis(10));
     service.use_realtime_motion_clock();
     let start = Instant::now();
     service.start(&mut bus, &mut dev, 0);
     log::info!("ECU service running");
-    if !install_signal_handlers() {
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
 
@@ -283,7 +267,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
         log_watchdog_events(&mut service);
         for ev in service.drain_link_events() {
-            let from = ev.from.map(|s| s.name()).unwrap_or_else(|| "first sample".to_string());
+            let from = ev
+                .from
+                .map(|s| s.name())
+                .unwrap_or_else(|| "first sample".to_string());
             let counters = ev.counters.map(|c| c.to_text()).unwrap_or_default();
             let line = format!(
                 "CAN link {}: {} -> {}, {}",

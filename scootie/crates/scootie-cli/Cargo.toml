@@ -19,3 +19,6 @@ scootie-log = { workspace = true }
 # A local `.zck`/`.swu` digest is verified by the CLI before dispatching to
 # the update service.
 sha2 = "0.10"
+
+[lints]
+workspace = true

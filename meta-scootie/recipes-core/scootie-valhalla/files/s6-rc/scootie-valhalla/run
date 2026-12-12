@@ -6,8 +6,8 @@
 #   * Primary tile path: /run/maps/valhalla/2 (`tile_dir` inside the mounted
 #     .scootiemap SquashFS image — Valhalla uses its 50 MB max_cache_size
 #     instead of mmaps over one giant tar).
-#   * Legacy fallback: if /run/maps/valhalla/2 is absent but
-#     /data/valhalla/tiles.tar exists, generates a legacy runtime config
+#   * Tar-extract fallback: if /run/maps/valhalla/2 is absent but
+#     /data/valhalla/tiles.tar exists, generates a runtime config
 #     pointing tile_extract at /data/valhalla/tiles.tar.
 #   * Tile gate: if neither exists, logs once and stays down instead of
 #     crash-looping.
@@ -31,14 +31,14 @@ ifelse { /bin/test -f /data/valhalla/tiles.tar }
 {
     foreground { /bin/rm -f /run/scootie/valhalla-gated }
     foreground {
-        /bin/sh -c "sed 's|\"tile_dir\": \"/run/maps/valhalla\",|\"tile_dir\": \"/data/valhalla\", \"tile_extract\": \"/data/valhalla/tiles.tar\",|' /etc/valhalla/valhalla_config.json > /run/scootie/valhalla-legacy.json"
+        /bin/sh -c "sed 's|\"tile_dir\": \"/run/maps/valhalla\",|\"tile_dir\": \"/data/valhalla\", \"tile_extract\": \"/data/valhalla/tiles.tar\",|' /etc/valhalla/valhalla_config.json > /run/scootie/valhalla-extract.json"
     }
     cd /data/valhalla
     pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-valhalla }
     fdmove -c 2 1
     exec /usr/bin/scootie-run-limits
         --name scootie-valhalla --cpu-weight 25 --affinity 0 --
-        /usr/bin/valhalla_service /run/scootie/valhalla-legacy.json 1
+        /usr/bin/valhalla_service /run/scootie/valhalla-extract.json 1
 }
 
 foreground {

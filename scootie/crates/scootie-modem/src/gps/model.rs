@@ -147,7 +147,10 @@ pub fn describe(status: &Status<'_>) -> Vec<(String, Val)> {
         ),
         ("updated", Val::Text(rfc3339(status.updated_ms))),
     ];
-    fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    fields
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
 }
 
 /// The `gps:tpv` JSON snapshot: the same fields and values as [`describe`].

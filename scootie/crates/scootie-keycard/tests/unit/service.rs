@@ -1,7 +1,7 @@
-use scootie_bus::state_keys_capnp::StateKey;
 use super::*;
 use crate::device::{NfcError, NfcTag, TagProtocol};
 use scootie_bus::broker::Hash;
+use scootie_bus::state_keys_capnp::StateKey;
 
 /// A recording bus double: enough for the reader-fault and expiry paths,
 /// which the harness scenarios cannot drive without real hardware/clock,
@@ -22,8 +22,6 @@ struct FakeBus {
     fail_settings_push: bool,
     fail_set_all: bool,
     fail_transaction: bool,
-    /// Boolean settings, typed as the real broker does (`Val::Bool`).
-    bools: Vec<(String, bool)>,
 }
 
 impl FakeBus {
@@ -95,11 +93,6 @@ impl Bus for FakeBus {
         };
         for (k, v) in fields {
             h.insert(k.clone(), Val::Text(v.clone()));
-        }
-        if key == StateKey::Settings {
-            for (k, v) in &self.bools {
-                h.insert(k.clone(), Val::Bool(*v));
-            }
         }
         Ok(h)
     }
@@ -183,31 +176,6 @@ impl Bus for FakeBus {
         self.faults.push((false, g.to_string(), c.to_string()));
         Ok(true)
     }
-}
-
-#[test]
-fn corrupt_preferences_never_reopen_master_enrollment() {
-    let mut service = Service::new();
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    assert!(
-        !service.should_bootstrap(&mut bus),
-        "unloaded credentials are not factory-fresh"
-    );
-    service.sync_settings(&mut bus);
-    assert!(service.should_bootstrap(&mut bus));
-    bus.system
-        .push(("settings-store-health".into(), "recovery-required".into()));
-    assert!(!service.should_bootstrap(&mut bus));
-}
-
-#[test]
-fn malformed_nonempty_credentials_do_not_mean_factory_fresh() {
-    let mut service = Service::new();
-    let mut bus = FakeBus::default();
-    bus.seed("invalid-card", "");
-    service.sync_settings(&mut bus);
-    assert!(!service.should_bootstrap(&mut bus));
 }
 
 struct FakeNfc {
@@ -546,39 +514,14 @@ fn start_publishes_three_sets_counts_and_idle() {
     );
     assert!(bus.wrote(StateKey::System, FIELD_MASTER_COUNT, &Val::Int(0)));
     assert!(bus.wrote(StateKey::System, FIELD_AUTHORIZED_COUNT, &Val::Int(2)));
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
 }
 
-// ------------------------------------------------------------ startup gate
-
-/// Starts a service against seeded settings and returns the doubles, so a
-/// test can assert both the resulting mode and what start published.
-fn start_gate(
-    phones: PhoneStore,
-    masters: &str,
-    authorized: &str,
-    bools: &[(&str, bool)],
-    text_settings: &[(&str, &str)],
-) -> (Service, FakeBus, FakeLed) {
-    let mut bus = FakeBus::default();
-    bus.seed(masters, authorized);
-    for (k, v) in text_settings {
-        bus.settings.push((k.to_string(), v.to_string()));
-    }
-    for (k, v) in bools {
-        bus.bools.push((k.to_string(), *v));
-    }
-    let mut svc = Service::with_phones(phones);
-    let mut nfc = FakeNfc {
-        up: true,
-        uid: None,
-        opens: 0,
-        ..FakeNfc::default()
-    };
-    let mut led = FakeLed::default();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    (svc, bus, led)
-}
+// ------------------------------------------------------------ startup
 
 /// Index of the first typed write of `value` to a `system` field.
 fn write_index(bus: &FakeBus, field: &str, value: &Val) -> usize {
@@ -588,101 +531,34 @@ fn write_index(bus: &FakeBus, field: &str, value: &Val) -> usize {
         .unwrap_or_else(|| panic!("no write of {field}={value:?}: {:?}", bus.state_writes))
 }
 
-/// A suppressed bootstrap decision still publishes the snapshot and the
-/// idle learn state first, and arms neither the blink nor the event.
-fn assert_gate_suppressed(svc: &Service, bus: &FakeBus, led: &FakeLed) {
-    assert_eq!(svc.mode(), Mode::Idle, "must not enter bootstrap");
-    assert!(
-        topic_payloads(bus).is_empty(),
-        "no event: {:?}",
-        topic_payloads(bus)
-    );
-    assert!(led.blinks.is_empty(), "no blink: {:?}", led.blinks);
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
-    assert!(
-        write_index(
-            bus,
-            FIELD_AUTHORIZED_COUNT,
-            &Val::Int(svc.store.count() as i64)
-        ) < write_index(bus, FIELD_LEARN_STATE, &Val::Text("idle".into())),
-        "the snapshot must precede the learn state"
-    );
-}
-
 /// Factory-fresh reader: cards are optional, so boot publishes the snapshot and
-/// idle learn state and does NOT blink the LED or enter master bootstrap.
+/// idle learn state and does NOT blink the LED.
 #[test]
 fn start_without_cards_stays_idle_without_blinking() {
-    let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "", &[], &[]);
-    assert_gate_suppressed(&svc, &bus, &led);
-}
+    let mut bus = FakeBus::default();
+    bus.seed("", "");
+    let mut svc = Service::with_phones(PhoneStore::in_memory());
+    let mut nfc = FakeNfc::default();
+    let mut led = FakeLed::default();
+    svc.start(&mut bus, &mut nfc, &mut led);
 
-/// A master on file (sentinel included) always suppresses bootstrap, even
-/// with no authorized cards.
-#[test]
-fn start_with_master_on_file_does_not_bootstrap() {
-    for masters in ["NONE", "04AA00000000"] {
-        let (svc, bus, led) = start_gate(PhoneStore::in_memory(), masters, "", &[], &[]);
-        assert_gate_suppressed(&svc, &bus, &led);
-    }
-}
-
-/// An unreadable phone store is not a factory-fresh reader: its temporary
-/// absence must not re-arm next-tap master bootstrap.
-#[test]
-fn start_with_unhealthy_phone_store_does_not_bootstrap() {
-    let (svc, bus, led) = start_gate(unhealthy_phones(), "", "", &[], &[]);
-
-    assert!(svc.phones.health().is_err());
-    assert_gate_suppressed(&svc, &bus, &led);
-    assert!(bus.wrote(StateKey::System, FIELD_MASTER_COUNT, &Val::Int(0)));
-}
-
-/// A phone-only credential means the next tap is an unlock attempt, so no
-/// bootstrap; the snapshot still lists the fingerprint.
-#[test]
-fn start_with_phone_credential_does_not_bootstrap() {
-    let key = phone_key(9);
-    let fp = phone_fingerprint(&test_der(&key));
-    let (svc, bus, led) = start_gate(phones_with(&[key]), "", "", &[], &[]);
-
-    assert_gate_suppressed(&svc, &bus, &led);
-    assert_eq!(bus.set_members(SET_PHONES), vec![fp]);
-}
-
-/// An authorized card without a master also suppresses bootstrap.
-#[test]
-fn start_with_authorized_card_does_not_bootstrap() {
-    let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "04AABBCCDD", &[], &[]);
-
-    assert_gate_suppressed(&svc, &bus, &led);
-    assert!(bus.wrote(StateKey::System, FIELD_AUTHORIZED_COUNT, &Val::Int(1)));
-}
-
-/// Service mode means a technician is driving over commands: no bootstrap.
-/// Accepts either a boolean-typed value or a string `"true"`.
-#[test]
-fn start_in_service_mode_does_not_bootstrap() {
-    for (bools, text) in [
-        (&[("dashboard.service-mode-active", true)][..], &[][..]),
-        (&[][..], &[("dashboard.service-mode-active", "true")][..]),
-    ] {
-        let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "", bools, text);
-        assert_gate_suppressed(&svc, &bus, &led);
-    }
-}
-
-/// With service mode explicitly false, a cardless reader still stays idle
-/// without blinking on boot because keycards are optional.
-#[test]
-fn start_with_service_mode_false_stays_idle_without_blinking() {
-    for (bools, text) in [
-        (&[("dashboard.service-mode-active", false)][..], &[][..]),
-        (&[][..], &[("dashboard.service-mode-active", "false")][..]),
-    ] {
-        let (svc, bus, led) = start_gate(PhoneStore::in_memory(), "", "", bools, text);
-        assert_gate_suppressed(&svc, &bus, &led);
-    }
+    assert_eq!(svc.mode(), Mode::Idle);
+    assert!(
+        topic_payloads(&bus).is_empty(),
+        "no event: {:?}",
+        topic_payloads(&bus)
+    );
+    assert!(led.blinks.is_empty(), "no blink: {:?}", led.blinks);
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
+    assert!(
+        write_index(&bus, FIELD_AUTHORIZED_COUNT, &Val::Int(0))
+            < write_index(&bus, FIELD_LEARN_STATE, &Val::Text("idle".into())),
+        "the snapshot must precede the learn state"
+    );
 }
 
 /// Stale members are removed and current members added in the same one
@@ -808,7 +684,11 @@ fn authorized_tap_publishes_last_used_and_access_granted() {
     svc.start(&mut bus, &mut nfc, &mut led);
     svc.advance_to(10, &mut bus, &mut nfc, &mut led);
 
-    assert!(bus.wrote(StateKey::System, FIELD_LAST_USED, &Val::Text("04AABBCCDD".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LAST_USED,
+        &Val::Text("04AABBCCDD".into())
+    ));
     assert!(
         bus.topic("access-granted:04AABBCCDD"),
         "event stream: {:?}",
@@ -872,43 +752,6 @@ fn command_persist_failure_answers_save_failed() {
         .pushes
         .iter()
         .any(|(k, v)| k == "command-result" && v == "error:save failed"));
-    assert!(
-        bus.transactions
-            .iter()
-            .flatten()
-            .all(|op| !op.starts_with("add:")),
-        "no success snapshot after a failed write: {:?}",
-        bus.transactions
-    );
-}
-
-/// A failed bootstrap write flashes red, emits `error:save-failed:<uid>` and
-/// stays in bootstrap.
-#[test]
-fn bootstrap_persist_failure_flashes_red_and_stays_in_bootstrap() {
-    let mut bus = FakeBus::default();
-    let mut nfc = FakeNfc {
-        up: true,
-        uid: Some(vec![0x04, 0xAA, 0x11, 0x11, 0x11, 0x11]),
-        opens: 0,
-        ..FakeNfc::default()
-    };
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-
-    bus.fail_settings_push = true;
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert_eq!(led.rgb.last(), Some(&Rgb::Red));
-    assert!(
-        bus.topic("error:save-failed:04AA11111111"),
-        "{:?}",
-        bus.topics
-    );
-    assert_eq!(svc.mode(), Mode::Bootstrap);
     assert!(
         bus.transactions
             .iter()
@@ -1214,7 +1057,11 @@ fn learn_commands_publish_state_and_command_trigger() {
     bus.queued.push_back(b"learn:start".to_vec());
     svc.advance_to(10, &mut bus, &mut nfc, &mut led);
     assert_eq!(svc.mode(), Mode::Learn);
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("learn".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("learn".into())
+    ));
     assert!(bus.topic("mode-entered:learn:command"), "{:?}", bus.topics);
     assert!(led.patterns.contains(&(LED_3, LED_MODE_LINEAR_ON)));
     assert!(led.patterns.contains(&(LED_7, LED_MODE_LINEAR_ON)));
@@ -1226,7 +1073,11 @@ fn learn_commands_publish_state_and_command_trigger() {
     bus.queued.push_back(b"learn:stop".to_vec());
     svc.advance_to(20, &mut bus, &mut nfc, &mut led);
     assert_eq!(svc.mode(), Mode::Idle);
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
     assert!(bus.topic("mode-exited:learn:command"), "{:?}", bus.topics);
     assert!(led.patterns.contains(&(LED_3, LED_MODE_LINEAR_OFF)));
     assert!(led.patterns.contains(&(LED_7, LED_MODE_LINEAR_OFF)));
@@ -1320,7 +1171,6 @@ fn learn_tap_flashes_green_then_settles_amber() {
 fn trigger_strings_match_wire_suffixes() {
     assert_eq!(Trigger::Card.as_str(), "card");
     assert_eq!(Trigger::Command.as_str(), "command");
-    assert_eq!(Trigger::Bootstrap.as_str(), "bootstrap");
     assert_eq!(Trigger::TeachIn.as_str(), "teach-in");
 }
 
@@ -1404,7 +1254,7 @@ fn snapshot_survives_broker_set_failures() {
 // -------------------------------------------------------- phone tap auth
 
 const PHONE_UID: [u8; 6] = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55];
-/// `phone_auth.go:199`: SELECT by AID, length `len(AID) = 08`, Le = 00.
+/// SELECT by AID, length `len(AID) = 08`, Le = 00.
 const SELECT_APDU: [u8; 14] = [
     0x00, 0xA4, 0x04, 0x00, 0x08, 0xF0, 0x4C, 0x53, 0x43, 0x4F, 0x4F, 0x54, 0x01, 0x00,
 ];
@@ -1701,31 +1551,14 @@ fn verified_phone_in_idle_grants_access_without_last_used() {
         bus.topics
     );
     assert!(
-        !bus.wrote(StateKey::System, FIELD_LAST_USED, &Val::Text(format!("PHONE-{fp}"))),
+        !bus.wrote(
+            StateKey::System,
+            FIELD_LAST_USED,
+            &Val::Text(format!("PHONE-{fp}"))
+        ),
         "a phone fingerprint is not an authorized UID"
     );
     assert_eq!(led.rgb.last(), Some(&Rgb::Green));
-}
-
-/// A verified phone in bootstrap cannot become master: red + rejected, the
-/// mode stays armed for a physical card.
-#[test]
-fn verified_phone_in_bootstrap_is_rejected() {
-    let key = test_key();
-    let mut svc = Service::new();
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = phone_nfc(&key);
-    let mut led = FakeLed::default();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert!(bus.topic("phone-rejected"), "{:?}", bus.topics);
-    assert_eq!(led.rgb.last(), Some(&Rgb::Red));
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert!(!bus.pushes.iter().any(|(_, v)| v == "passed"));
 }
 
 /// A verified phone in learn is queued (LED stays amber) and committed by
@@ -1905,7 +1738,7 @@ fn held_iso_dep_tag_runs_proof_once() {
     );
 }
 
-// ------------------------------------------------- bootstrap / teach-in
+// ------------------------------------------------------------ teach-in
 
 fn topic_payloads(bus: &FakeBus) -> Vec<String> {
     bus.topics
@@ -1913,192 +1746,6 @@ fn topic_payloads(bus: &FakeBus) -> Vec<String> {
         .filter(|(t, _, _)| t == EVENTS_TOPIC)
         .map(|(_, p, _)| p.clone())
         .collect()
-}
-
-/// Bootstrap announces itself on the event stream and the learn state, and
-/// blinks amber at the 500 ms cadence.
-#[test]
-fn bootstrap_enter_blinks_publishes_state_and_boot_event() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert_eq!(svc.current_mode_name(), "master-bootstrap");
-    assert!(
-        led.blinks.contains(&format!("start:{BLINK_MS}")),
-        "{:?}",
-        led.blinks
-    );
-    assert!(bus.wrote(
-        StateKey::System,
-        FIELD_LEARN_STATE,
-        &Val::Text("master-bootstrap".into())
-    ));
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["mode-entered:master-bootstrap:boot"]
-    );
-}
-
-/// The bootstrap tap replaces the master list, leaves the authorized list
-/// untouched, exits to idle, and emits the expected events in order.
-#[test]
-fn bootstrap_tap_sets_master_preserves_authorized_and_orders_events() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "04CC00000000");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    assert_eq!(svc.mode(), Mode::Idle);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    bus.transactions.clear();
-    bus.topics.clear();
-
-    nfc.uid = Some(vec![0x04, 0xAA, 0x00, 0x00, 0x00, 0x00]);
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert_eq!(svc.mode(), Mode::Idle);
-    assert_eq!(svc.current_mode_name(), "idle");
-    assert_eq!(
-        bus.set_members(SET_MASTERS),
-        vec!["04AA00000000".to_string()]
-    );
-    assert_eq!(
-        bus.set_members(SET_AUTHORIZED),
-        vec!["04CC00000000".to_string()],
-        "bootstrap must never clear authorized"
-    );
-    assert!(svc.store.can_unlock("04CC00000000"));
-    assert_eq!(
-        topic_payloads(&bus),
-        vec![
-            "master-added:04AA00000000:bootstrap",
-            "mode-exited:master-bootstrap:card",
-        ]
-    );
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
-    assert!(led.blinks.contains(&"stop".to_string()), "{:?}", led.blinks);
-    assert_eq!(led.rgb.last(), Some(&Rgb::Amber));
-    assert_eq!(
-        bus.transactions.len(),
-        1,
-        "one snapshot after the successful tap"
-    );
-}
-
-/// A UID that already holds a role is rejected in bootstrap: red, exact
-/// event, mode stays armed and nothing is written.
-#[test]
-fn bootstrap_rejects_registered_uid_and_stays_armed() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "04CC00000000");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    bus.transactions.clear();
-    bus.topics.clear();
-
-    nfc.uid = Some(vec![0x04, 0xCC, 0x00, 0x00, 0x00, 0x00]);
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["rejected:already-authorized:04CC00000000"],
-        "only the rejection event is emitted"
-    );
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert_eq!(led.rgb.last(), Some(&Rgb::Red));
-    assert!(
-        bus.transactions.is_empty(),
-        "no success snapshot: {:?}",
-        bus.transactions
-    );
-    assert_eq!(
-        bus.set_members(SET_AUTHORIZED),
-        vec!["04CC00000000".to_string()]
-    );
-}
-
-/// `cancelBootstrap` leaves no write behind, turns the LED off and is
-/// idempotent (a second cancel emits nothing).
-#[test]
-fn cancel_bootstrap_is_idempotent_and_clears_blink() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    bus.topics.clear();
-    let writes = bus.pushes.len();
-
-    svc.cancel_bootstrap(&mut bus, &mut led, Trigger::Command);
-    assert_eq!(svc.mode(), Mode::Idle);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["mode-exited:master-bootstrap:command"]
-    );
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
-    assert_eq!(led.blinks.last().map(String::as_str), Some("stop"));
-    assert_eq!(led.rgb.last(), Some(&Rgb::Off));
-    assert_eq!(
-        bus.pushes.iter().filter(|(k, _)| k == KEY_MASTERS).count(),
-        0,
-        "cancel writes no credential list"
-    );
-
-    svc.cancel_bootstrap(&mut bus, &mut led, Trigger::Card);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["mode-exited:master-bootstrap:command"]
-    );
-    assert!(
-        bus.pushes.len() > writes,
-        "the first cancel did publish state"
-    );
-}
-
-/// `learn:master:stop` cancels bootstrap as well as teach-in.
-#[test]
-fn learn_master_stop_cancels_bootstrap() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    bus.topics.clear();
-    bus.transactions.clear();
-
-    bus.queued.push_back(b"learn:master:stop".to_vec());
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert_eq!(svc.mode(), Mode::Idle);
-    assert!(bus
-        .pushes
-        .iter()
-        .any(|(k, v)| k == "command-result" && v == "ok"));
-    assert_eq!(
-        topic_payloads(&bus),
-        vec!["mode-exited:master-bootstrap:command"]
-    );
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
-    assert_eq!(led.blinks.last().map(String::as_str), Some("stop"));
-    assert_eq!(led.rgb.last(), Some(&Rgb::Off));
-    assert!(bus.transactions.is_empty());
 }
 
 /// `learn:master:start` arms teach-in with the learn state, the blink and
@@ -2170,7 +1817,11 @@ fn teach_in_appends_master_and_emits_three_events() {
             "mode-exited:master",
         ]
     );
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
     assert!(led.blinks.contains(&"stop".to_string()));
     assert_eq!(led.rgb.last(), Some(&Rgb::Amber));
     assert_eq!(bus.transactions.len(), 1);
@@ -2248,43 +1899,6 @@ fn teach_in_persist_failure_stays_in_teach_in() {
     assert!(bus.transactions.is_empty());
 }
 
-/// `learn:master:start` supersedes bootstrap: the bootstrap exit event
-/// precedes the teach-in entry, and the command succeeds.
-#[test]
-fn learn_master_start_supersedes_bootstrap() {
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = FakeNfc::default();
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    bus.topics.clear();
-
-    bus.queued.push_back(b"learn:master:start".to_vec());
-    svc.advance_to(10, &mut bus, &mut nfc, &mut led);
-
-    assert_eq!(svc.mode(), Mode::MasterTeachIn);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec![
-            "mode-exited:master-bootstrap:command",
-            "mode-entered:master"
-        ]
-    );
-    assert!(bus
-        .pushes
-        .iter()
-        .any(|(k, v)| k == "command-result" && v == "ok"));
-    assert!(bus.wrote(
-        StateKey::System,
-        FIELD_LEARN_STATE,
-        &Val::Text("master-teach-in".into())
-    ));
-    assert_eq!(led.blinks.last(), Some(&format!("start:{BLINK_MS}")));
-}
-
 /// Every mode conflict answers with its error message and `wrong-mode:<mode>`.
 #[test]
 fn teach_in_commands_use_expected_prose_and_modes() {
@@ -2344,7 +1958,11 @@ fn teach_in_commands_use_expected_prose_and_modes() {
     svc.advance_to(60, &mut bus, &mut nfc, &mut led);
     assert_eq!(svc.mode(), Mode::Idle);
     assert_eq!(topic_payloads(&bus), vec!["mode-exited:master"]);
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
     assert_eq!(led.blinks.last().map(String::as_str), Some("stop"));
 
     // learn:master:stop outside a master mode is a wrong-mode answer.
@@ -2361,7 +1979,7 @@ fn teach_in_commands_use_expected_prose_and_modes() {
 }
 
 /// A verified phone can never become master: red + `phone-rejected` in
-/// teach-in as in bootstrap, and the mode stays armed.
+/// teach-in, and the mode stays armed.
 #[test]
 fn verified_phone_in_teach_in_is_rejected() {
     let key = test_key();
@@ -2415,30 +2033,9 @@ fn select_error_falls_back_to_card_path_in_teach_in() {
     assert_eq!(svc.mode(), Mode::Idle);
 }
 
-/// Reader recovery re-arms the amber blink in bootstrap as well as teach-in.
+/// Reader recovery re-arms the amber blink in teach-in.
 #[test]
-fn reader_recovery_restores_amber_blink_in_master_modes() {
-    // Bootstrap: the factory-fresh start fails to open, then the reader
-    // comes back.
-    let mut bus = FakeBus::default();
-    bus.seed("", "");
-    let mut nfc = FakeNfc {
-        up: false,
-        ..FakeNfc::default()
-    };
-    let mut led = FakeLed::default();
-    let mut svc = Service::new();
-    svc.start(&mut bus, &mut nfc, &mut led);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert_eq!(led.rgb.last(), Some(&Rgb::Red), "reader fault is red");
-    nfc.up = true;
-    svc.advance_to(1_000, &mut bus, &mut nfc, &mut led);
-    assert_eq!(led.rgb.last(), Some(&Rgb::Amber));
-    assert_eq!(led.blinks.last(), Some(&format!("start:{BLINK_MS}")));
-
-    // Teach-in: reader down at start (authorized card suppresses bootstrap),
-    // command arms teach-in, reader returns.
+fn reader_recovery_restores_amber_blink_in_teach_in() {
     let mut bus = FakeBus::default();
     bus.seed("NONE", "04CC00000000");
     let mut nfc = FakeNfc {
@@ -2458,7 +2055,7 @@ fn reader_recovery_restores_amber_blink_in_master_modes() {
     assert_eq!(led.blinks.last(), Some(&format!("start:{BLINK_MS}")));
 }
 
-/// The mode-name contract covers all four states; idle is the default.
+/// The mode-name contract covers all three states; idle is the default.
 #[test]
 fn current_mode_names_match_contract() {
     assert_eq!(Service::new().current_mode_name(), "idle");
@@ -2723,36 +2320,13 @@ fn master_errors_use_expected_code_and_prose() {
 }
 
 #[test]
-fn master_add_and_set_master_cancel_bootstrap_before_snapshot() {
+fn master_bootstrap_cancel_returns_ok_as_noop() {
     let (mut svc, mut bus) = start_seeded("", "");
-    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
-    bus.topics.clear();
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-
-    run(&mut svc, &mut bus, "master:add:04AA00000000");
-    assert_eq!(svc.mode(), Mode::Idle);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec![
-            "mode-exited:master-bootstrap:command",
-            "master-added:04AA00000000:command"
-        ]
-    );
+    run(&mut svc, &mut bus, "master:bootstrap-cancel");
     assert_eq!(answers(&bus), vec![answer("ok", "")]);
-
-    let (mut svc, mut bus) = start_seeded("", "");
-    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
-    bus.topics.clear();
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    run(&mut svc, &mut bus, "set-master:04BB00000000");
     assert_eq!(svc.mode(), Mode::Idle);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec![
-            "mode-exited:master-bootstrap:command",
-            "master-added:04BB00000000:command"
-        ]
-    );
+    assert!(bus.topics.is_empty());
+    assert!(bus.transactions.is_empty());
 }
 
 #[test]
@@ -2906,9 +2480,17 @@ fn phone_removal_speaks_one_wire_name_and_answers_it() {
     // The one accepted spelling answers `ok`, publishes that it removed this
     // exact fingerprint, and drops it from the published set.
     bus.pushes.clear();
-    run(&mut svc, &mut bus, &format!("phone:remove:{}", fp.to_lowercase()));
+    run(
+        &mut svc,
+        &mut bus,
+        &format!("phone:remove:{}", fp.to_lowercase()),
+    );
     assert_eq!(answers(&bus), vec![answer("ok", "")]);
-    assert!(bus.topic(&format!("phone-removed:{fp}")), "{:?}", bus.topics);
+    assert!(
+        bus.topic(&format!("phone-removed:{fp}")),
+        "{:?}",
+        bus.topics
+    );
     assert!(svc.phones.list().is_empty());
     assert!(bus.set_members(SET_PHONES).is_empty());
 }
@@ -2943,21 +2525,12 @@ fn phone_commands_report_unhealthy_store_as_save_failed() {
 }
 
 #[test]
-fn learn_start_cancels_bootstrap_and_rejects_active_modes() {
+fn learn_start_rejects_active_modes() {
     let (mut svc, mut bus) = start_seeded("", "");
-    svc.enter_bootstrap(&mut bus, &mut FakeLed::default());
-    bus.topics.clear();
-    assert_eq!(svc.mode(), Mode::Bootstrap);
 
     run(&mut svc, &mut bus, "learn:start");
     assert_eq!(svc.mode(), Mode::Learn);
-    assert_eq!(
-        topic_payloads(&bus),
-        vec![
-            "mode-exited:master-bootstrap:command",
-            "mode-entered:learn:command"
-        ]
-    );
+    assert_eq!(topic_payloads(&bus), vec!["mode-entered:learn:command"]);
     assert_eq!(answers(&bus), vec![answer("ok", "")]);
 
     bus.pushes.clear();
@@ -3005,7 +2578,11 @@ fn reset_clears_cards_phones_and_announces() {
     for set in [SET_MASTERS, SET_AUTHORIZED, SET_PHONES] {
         assert!(bus.set_members(set).is_empty(), "{set}");
     }
-    assert!(bus.wrote(StateKey::System, FIELD_LEARN_STATE, &Val::Text("idle".into())));
+    assert!(bus.wrote(
+        StateKey::System,
+        FIELD_LEARN_STATE,
+        &Val::Text("idle".into())
+    ));
     assert!(bus.wrote(StateKey::System, FIELD_MASTER_COUNT, &Val::Int(0)));
     assert!(bus.wrote(StateKey::System, FIELD_AUTHORIZED_COUNT, &Val::Int(0)));
     assert_eq!(topic_payloads(&bus), vec!["reset"]);
@@ -3239,7 +2816,6 @@ fn unhealthy_settings_disables_cached_credentials_until_reloaded() {
     assert!(svc.phones.health().is_err());
     assert!(!svc.phones.has(&der));
     assert!(!svc.store.can_unlock("04CC00000000"));
-    assert!(!svc.should_bootstrap(&mut bus));
     svc.store.add_authorized("04DD00000000").unwrap();
     assert!(svc.persist(&mut bus).is_err());
     assert!(!svc.store.can_unlock("04DD00000000"));
@@ -3250,7 +2826,7 @@ fn unhealthy_settings_disables_cached_credentials_until_reloaded() {
 }
 
 #[test]
-fn corrupt_broker_phone_setting_blocks_bootstrap() {
+fn corrupt_broker_phone_setting_marks_phones_unhealthy() {
     let mut bus = FakeBus::default();
     bus.seed("", "");
     bus.settings.push((KEY_PHONES.into(), "bad-key".into()));
@@ -3313,24 +2889,12 @@ fn learn_discards_random_uid_until_repeated_and_mode_change_clears_pending() {
 }
 
 #[test]
-fn master_bootstrap_and_teach_in_discard_random_uid_until_repeated() {
-    // Bootstrap: first tap rejected, mode stays armed; repeat tap enrolls.
+fn master_teach_in_discards_random_uid_until_repeated() {
     let mut bus = FakeBus::default();
     bus.seed("", "");
     let mut svc = Service::new();
     let mut led = FakeLed::default();
     start_with(&mut bus, &mut svc);
-    svc.enter_bootstrap(&mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-
-    svc.bootstrap_master("08A1B2C3", &mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Bootstrap);
-    assert!(!svc.store.has_master_on_file());
-    assert!(bus.topic("card-random-id:08A1B2C3"));
-
-    svc.bootstrap_master("08A1B2C3", &mut bus, &mut led);
-    assert_eq!(svc.mode(), Mode::Idle);
-    assert!(svc.store.is_master("08A1B2C3"));
 
     // Teach-in: first tap rejected, mode stays armed; repeat tap enrolls.
     svc.enter_master_teach_in(&mut bus, &mut led);

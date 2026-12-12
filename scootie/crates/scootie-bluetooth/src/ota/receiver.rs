@@ -452,13 +452,7 @@ impl Receiver {
         // A BULK file-transfer session holds the transfer slot; answer busy
         // before accepting a new OTA transfer.
         if host.file_transfer_busy() {
-            host.send_status(&status_start_ack(
-                START_BUSY,
-                0,
-                0,
-                0,
-                MAX_CHUNK_SIZE,
-            ));
+            host.send_status(&status_start_ack(START_BUSY, 0, 0, 0, MAX_CHUNK_SIZE));
             return;
         }
 
@@ -509,21 +503,20 @@ impl Receiver {
                 .strip_suffix(".swu")
                 .unwrap_or(&start.bundle_id),
         );
-        if !target.is_empty()
-            && same_version(&target, &host.installed_version(start.component)) {
-                log::warn!(
-                    "OTA: {target} is already installed on {}, refusing START",
-                    start.component.name()
-                );
-                host.send_status(&status_start_ack(
-                    START_ALREADY_INSTALLED,
-                    0,
-                    WINDOW_CHUNKS,
-                    ACK_EVERY,
-                    MAX_CHUNK_SIZE,
-                ));
-                return;
-            }
+        if !target.is_empty() && same_version(&target, &host.installed_version(start.component)) {
+            log::warn!(
+                "OTA: {target} is already installed on {}, refusing START",
+                start.component.name()
+            );
+            host.send_status(&status_start_ack(
+                START_ALREADY_INSTALLED,
+                0,
+                WINDOW_CHUNKS,
+                ACK_EVERY,
+                MAX_CHUNK_SIZE,
+            ));
+            return;
+        }
 
         // A START while receiving replaces the session: a reconnect resumes
         // the same bundle, a different one restarts.
@@ -543,9 +536,9 @@ impl Receiver {
             total_size: start.total_size,
             chunk_size: start.chunk_size,
         };
-        let resume = self
-            .staging
-            .resume_offset(start.component.name(), &start.bundle_id, &identity);
+        let resume =
+            self.staging
+                .resume_offset(start.component.name(), &start.bundle_id, &identity);
         let resume = u32::try_from(resume).unwrap_or(0);
 
         if resume == 0 {
@@ -553,7 +546,10 @@ impl Receiver {
             if !self.space_for(need) {
                 self.staging.cleanup_stale();
                 if !self.space_for(need) {
-                    log::warn!("OTA: not enough staging space for {} bytes", start.total_size);
+                    log::warn!(
+                        "OTA: not enough staging space for {} bytes",
+                        start.total_size
+                    );
                     host.send_status(&status_start_ack(
                         START_NO_SPACE,
                         0,
@@ -643,11 +639,7 @@ impl Receiver {
 
         let start = sess.start.clone();
         self.last_phase = PHASE_VERIFYING;
-        host.send_status(&status_progress(
-            PHASE_VERIFYING,
-            0,
-            "verifying sha256",
-        ));
+        host.send_status(&status_progress(PHASE_VERIFYING, 0, "verifying sha256"));
 
         let part = self
             .staging
@@ -1030,11 +1022,7 @@ impl Receiver {
                 } else {
                     "reboots after 3 min in stand-by"
                 };
-                host.send_status(&status_progress(
-                    self.last_phase,
-                    self.last_percent,
-                    msg,
-                ));
+                host.send_status(&status_progress(self.last_phase, self.last_percent, msg));
                 // update-service owns reboot coordination from here.
                 self.finish_install(host);
             }
@@ -1185,7 +1173,6 @@ fn rfc3339_now() -> String {
         rem % 60
     )
 }
-
 
 // ------------------------------------------------------------ status output
 //

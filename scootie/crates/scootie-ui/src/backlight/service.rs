@@ -1,40 +1,67 @@
-//! The poll loop: illuminance source, overrides, mode and publishing, ported
-//! from `dbc-backlight-service/internal/service/service.go`. Folded into the UI
-//! process (task-21).
+//! The backlight poll loop: illuminance source, overrides, mode, and bus
+//! publishing, driven in-process by `scootie-ui`.
 //!
 //! The sensor's one-shot conversion takes 1.3–2.1 s on the DBC, so it is read
 //! by a dedicated sampler thread (`start_sensor_sampler`) and the 50 ms loop
 //! only ever consults the cached sample — the event loop must never block on
 //! i2c.
 
+use parking_lot::Mutex;
 use scootie_bus::state_keys_capnp::StateKey;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::backlight::bus::{
     Bus, F_BACKLIGHT, F_BACKLIGHT_ENABLED, F_BRIGHTNESS, S_BACKLIGHT_MODE,
 };
-use crate::backlight::manager::{Point, Device, Manager, SysfsBacklight};
+use crate::backlight::manager::{Device, Manager, Point, SysfsBacklight};
 
 pub const DEFAULT_CURVE: &[Point] = &[
-    Point { lux: 0.0, brightness: 400 },
-    Point { lux: 0.5, brightness: 1300 },
-    Point { lux: 1.0, brightness: 2200 },
-    Point { lux: 2.0, brightness: 2900 },
-    Point { lux: 5.0, brightness: 4000 },
-    Point { lux: 10.0, brightness: 5200 },
-    Point { lux: 20.0, brightness: 7000 },
-    Point { lux: 35.0, brightness: 8600 },
-    Point { lux: 50.0, brightness: 9600 },
-    Point { lux: 80.0, brightness: 10240 },
+    Point {
+        lux: 0.0,
+        brightness: 400,
+    },
+    Point {
+        lux: 0.5,
+        brightness: 1300,
+    },
+    Point {
+        lux: 1.0,
+        brightness: 2200,
+    },
+    Point {
+        lux: 2.0,
+        brightness: 2900,
+    },
+    Point {
+        lux: 5.0,
+        brightness: 4000,
+    },
+    Point {
+        lux: 10.0,
+        brightness: 5200,
+    },
+    Point {
+        lux: 20.0,
+        brightness: 7000,
+    },
+    Point {
+        lux: 35.0,
+        brightness: 8600,
+    },
+    Point {
+        lux: 50.0,
+        brightness: 9600,
+    },
+    Point {
+        lux: 80.0,
+        brightness: 10240,
+    },
 ];
 pub const DEFAULT_BACKLIGHT_PATH: &str = "/sys/class/backlight/backlight/brightness";
-/// The DBC's IIO illuminance input; the deleted unit's `--sensor-path`. The
-/// folded UI uses it only when the node exists (the old unit was gated on
-/// `ConditionPathExists`).
-pub const DEFAULT_SENSOR_PATH: &str =
-    "/sys/bus/iio/devices/iio:device0/in_illuminance_input";
+/// The DBC's IIO illuminance input path, used whenever the sysfs node exists.
+pub const DEFAULT_SENSOR_PATH: &str = "/sys/bus/iio/devices/iio:device0/in_illuminance_input";
 pub const DEFAULT_POLL_MS: u64 = 50;
 /// How often the sampler thread refreshes the cached illuminance. One one-shot
 /// read takes ~0.17 s at the shortened integration time, so this keeps the
@@ -84,12 +111,10 @@ fn read_sensor(path: &Path) -> Result<f64, String> {
 }
 
 fn store_sample(slot: &SampleSlot, lux: f64) {
-    if let Ok(mut slot) = slot.lock() {
-        *slot = Some(Sample {
-            lux,
-            at: Instant::now(),
-        });
-    }
+    *slot.lock() = Some(Sample {
+        lux,
+        at: Instant::now(),
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -352,7 +377,7 @@ impl Service {
     /// pre-existing `dashboard.brightness` path.
     fn read_lux(&self, bus: &mut dyn Bus) -> Result<Lux, String> {
         if self.config.sensor_path.is_some() {
-            let sample = self.sample.lock().ok().and_then(|slot| *slot);
+            let sample = *self.sample.lock();
             if let Some(sample) = sample.filter(|s| s.at.elapsed() < SENSOR_STALE_AFTER) {
                 return Ok(Lux {
                     value: sample.lux,

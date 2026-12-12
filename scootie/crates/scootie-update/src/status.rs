@@ -6,9 +6,10 @@
 //! Terminal transitions also append a `reset` event and failures append an
 //! `error` event to the bounded `ota:errors` stream.
 
-use scootie_bus::state_keys_capnp::StateKey;
+use crate::bus::Bus;
 use scootie_bus::broker::Val;
-use scootie_bus::client::{Client, Op};
+use scootie_bus::client::Op;
+use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::*;
 use crate::config::Component;
@@ -85,8 +86,14 @@ impl TransferStats {
             (field(F_REUSED, component), t(self.reused.to_string())),
             (field(F_FETCHED, component), t(self.fetched.to_string())),
             (field(F_TOTAL, component), t(self.total.to_string())),
-            (field(F_SOURCE, component), t(self.source.wire().to_string())),
-            (field(F_UPDATE_METHOD, component), t(self.method.wire().to_string())),
+            (
+                field(F_SOURCE, component),
+                t(self.source.wire().to_string()),
+            ),
+            (
+                field(F_UPDATE_METHOD, component),
+                t(self.method.wire().to_string()),
+            ),
         ]
     }
 }
@@ -106,20 +113,28 @@ impl Reporter {
         field(name, self.component)
     }
 
-    fn push(&self, bus: &mut Client, fields: Vec<(String, Val)>) -> Result<(), String> {
-        let phase = fields.iter().find(|(key, _)| key == &self.field(F_STATUS))
-            .and_then(|(_, value)| match value { Val::Text(s) => Status::parse(s), _ => None });
+    fn push(&self, bus: &mut dyn Bus, fields: Vec<(String, Val)>) -> Result<(), String> {
+        let phase = fields
+            .iter()
+            .find(|(key, _)| key == &self.field(F_STATUS))
+            .and_then(|(_, value)| match value {
+                Val::Text(s) => Status::parse(s),
+                _ => None,
+            });
         let result = bus.state_push(StateKey::Ota, &fields).map(|_| ());
         if let Some(phase) = phase {
-            if result.is_ok() { log::info!("OTA {} phase={}", self.component.wire(), phase.wire()); }
-            else { log::warn!("OTA {} phase publication failed", self.component.wire()); }
+            if result.is_ok() {
+                log::info!("OTA {} phase={}", self.component.wire(), phase.wire());
+            } else {
+                log::warn!("OTA {} phase publication failed", self.component.wire());
+            }
         }
         result
     }
 
     /// A terminal transition: set the status and clear everything else, with a
     /// `reset` stream event in the same batch.
-    fn terminal(&self, bus: &mut Client, st: Status) -> Result<(), String> {
+    fn terminal(&self, bus: &mut dyn Bus, st: Status) -> Result<(), String> {
         log::info!("OTA {} terminal phase={}", self.component.wire(), st.wire());
         let mut fields = self.cleared_fields();
         fields[0] = (self.field(F_STATUS), Val::Text(st.wire().to_string()));
@@ -157,23 +172,31 @@ impl Reporter {
     }
 
     /// Startup: `status=idle` and the plan default method (`Initialize`).
-    pub fn initialize(&self, bus: &mut Client, method: &str) -> Result<(), String> {
+    pub fn initialize(&self, bus: &mut dyn Bus, method: &str) -> Result<(), String> {
         let mut fields = self.cleared_fields();
-        fields[0] = (self.field(F_STATUS), Val::Text(Status::Idle.wire().to_string()));
+        fields[0] = (
+            self.field(F_STATUS),
+            Val::Text(Status::Idle.wire().to_string()),
+        );
         fields[2] = (self.field(F_UPDATE_METHOD), Val::Text(method.to_string()));
         self.push(bus, fields)
     }
 
-    pub fn set_idle(&self, bus: &mut Client) -> Result<(), String> {
+    pub fn set_idle(&self, bus: &mut dyn Bus) -> Result<(), String> {
         self.terminal(bus, Status::Idle)
     }
 
-    pub fn set_staged_noop(&self, bus: &mut Client) -> Result<(), String> {
+    pub fn set_staged_noop(&self, bus: &mut dyn Bus) -> Result<(), String> {
         self.terminal(bus, Status::StagedNoop)
     }
 
     /// `SetDownloading(version, method)`.
-    pub fn set_downloading(&self, bus: &mut Client, version: &str, method: &str) -> Result<(), String> {
+    pub fn set_downloading(
+        &self,
+        bus: &mut dyn Bus,
+        version: &str,
+        method: &str,
+    ) -> Result<(), String> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -191,7 +214,7 @@ impl Reporter {
         )
     }
 
-    pub fn set_preparing(&self, bus: &mut Client) -> Result<(), String> {
+    pub fn set_preparing(&self, bus: &mut dyn Bus) -> Result<(), String> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -205,7 +228,7 @@ impl Reporter {
         )
     }
 
-    pub fn set_installing(&self, bus: &mut Client) -> Result<(), String> {
+    pub fn set_installing(&self, bus: &mut dyn Bus) -> Result<(), String> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -220,7 +243,11 @@ impl Reporter {
     }
 
     /// `SetPendingReboot` / `SetPendingRebootForVersion`.
-    pub fn set_pending_reboot(&self, bus: &mut Client, target: Option<&str>) -> Result<(), String> {
+    pub fn set_pending_reboot(
+        &self,
+        bus: &mut dyn Bus,
+        target: Option<&str>,
+    ) -> Result<(), String> {
         let t = |s: &str| Val::Text(s.to_string());
         let mut fields = vec![
             (self.field(F_STATUS), t(Status::PendingReboot.wire())),
@@ -242,7 +269,7 @@ impl Reporter {
     /// `deadline_ms` is `None` for a settled verdict, which clears the field.
     pub fn set_commit_gate(
         &self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         state: &str,
         reason: &str,
         deadline_ms: Option<u64>,
@@ -265,7 +292,7 @@ impl Reporter {
     /// `SetPreviewChecking`: a preview of `channel` is in flight. The previous
     /// answer's fields are cleared in the same batch, so a consumer cannot read
     /// a stale result for another channel as if it answered this one.
-    pub fn set_preview_checking(&self, bus: &mut Client, channel: &str) -> Result<(), String> {
+    pub fn set_preview_checking(&self, bus: &mut dyn Bus, channel: &str) -> Result<(), String> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -287,9 +314,10 @@ impl Reporter {
     ///
     /// `preview-result` holds the compact summary
     /// (`available` / `up-to-date` / `unavailable` / `error`).
+    #[allow(clippy::too_many_arguments)]
     pub fn set_preview_result(
         &self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         channel: &str,
         status: &str,
         version: &str,
@@ -305,7 +333,11 @@ impl Reporter {
         };
         // A zero size is omitted, and a download size is only emitted once a
         // method names a plan.
-        let size = if size > 0 { size.to_string() } else { String::new() };
+        let size = if size > 0 {
+            size.to_string()
+        } else {
+            String::new()
+        };
         let download = match (method.is_empty(), download_size) {
             (true, _) | (false, None) => String::new(),
             (false, Some(n)) => n.to_string(),
@@ -325,7 +357,7 @@ impl Reporter {
     }
 
     /// Failure: the error fields and the `ota:errors` entry in one batch.
-    pub fn set_error(&self, bus: &mut Client, code: &str, message: &str) -> Result<(), String> {
+    pub fn set_error(&self, bus: &mut dyn Bus, code: &str, message: &str) -> Result<(), String> {
         // Transport errors may contain signed URLs or credentials. The stable
         // error code identifies the failed operation without exposing payloads.
         log::error!("OTA {} failed code={code}", self.component.wire());
@@ -363,8 +395,13 @@ impl Reporter {
     }
 
     /// Partial progress update: `status` is untouched.
-    pub fn set_download_progress(&self, bus: &mut Client, done: u64, total: u64) -> Result<(), String> {
-        let pct = if total > 0 { done * 100 / total } else { 0 };
+    pub fn set_download_progress(
+        &self,
+        bus: &mut dyn Bus,
+        done: u64,
+        total: u64,
+    ) -> Result<(), String> {
+        let pct = (done * 100).checked_div(total).unwrap_or(0);
         self.push(
             bus,
             vec![
@@ -376,7 +413,7 @@ impl Reporter {
     }
 
     /// Partial install progress update (`0..=100`): `status` is untouched.
-    pub fn set_install_progress(&self, bus: &mut Client, pct: u8) -> Result<(), String> {
+    pub fn set_install_progress(&self, bus: &mut dyn Bus, pct: u8) -> Result<(), String> {
         let pct = pct.min(100);
         self.push(
             bus,
@@ -386,12 +423,19 @@ impl Reporter {
 
     /// Publish the transfer accounting of the current plan. The
     /// range server's [`TransferStats`] is the only source of these numbers.
-    pub fn set_transfer_stats(&self, bus: &mut Client, stats: &TransferStats) -> Result<(), String> {
+    pub fn set_transfer_stats(
+        &self,
+        bus: &mut dyn Bus,
+        stats: &TransferStats,
+    ) -> Result<(), String> {
         self.push(bus, stats.fields(self.component))
     }
 
-    pub fn set_heartbeat(&self, bus: &mut Client, at_ms: u64) -> Result<(), String> {
-        self.push(bus, vec![(self.field(F_HEARTBEAT), Val::Text(at_ms.to_string()))])
+    pub fn set_heartbeat(&self, bus: &mut dyn Bus, at_ms: u64) -> Result<(), String> {
+        self.push(
+            bus,
+            vec![(self.field(F_HEARTBEAT), Val::Text(at_ms.to_string()))],
+        )
     }
 }
 
@@ -399,7 +443,10 @@ impl Reporter {
 pub fn json_obj(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut map = serde_json::Map::with_capacity(pairs.len());
     for (k, v) in pairs {
-        map.insert((*k).to_string(), serde_json::Value::String((*v).to_string()));
+        map.insert(
+            (*k).to_string(),
+            serde_json::Value::String((*v).to_string()),
+        );
     }
     serde_json::to_vec(&serde_json::Value::Object(map))
         .expect("serializing string map to JSON cannot fail")

@@ -69,7 +69,11 @@ impl Inhibitor {
         if who.is_empty() {
             return None;
         }
-        Some(Inhibitor { member: member.to_string(), who: who.to_string(), kind })
+        Some(Inhibitor {
+            member: member.to_string(),
+            who: who.to_string(),
+            kind,
+        })
     }
 }
 

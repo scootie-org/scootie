@@ -155,7 +155,10 @@ pub fn cmp_version(a: &str, b: &str) -> i64 {
     };
     let (pa, pb) = (numbers(a), numbers(b));
     for i in 0..pa.len().max(pb.len()) {
-        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
         if x != y {
             return if x > y { 1 } else { -1 };
         }

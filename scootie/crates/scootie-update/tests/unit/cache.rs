@@ -56,7 +56,13 @@ fn every_staged_artifact_from_a_previous_boot_is_reclaimed() {
 
     assert_eq!(
         tmp.names(),
-        ["attempts", "notes.txt", "ranges", "ranges.log", "source.zhr"]
+        [
+            "attempts",
+            "notes.txt",
+            "ranges",
+            "ranges.log",
+            "source.zhr"
+        ]
     );
 }
 
@@ -70,10 +76,7 @@ fn a_directory_named_like_an_artifact_is_never_removed() {
 
 #[test]
 fn a_missing_dir_is_not_an_error() {
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-cache-absent-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("scootie-cache-absent-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     cleanup_at(&dir).unwrap();
 }

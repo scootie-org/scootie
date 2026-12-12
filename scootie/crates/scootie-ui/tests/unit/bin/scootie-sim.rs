@@ -1,6 +1,5 @@
 use super::*;
 
-
 #[test]
 fn menu_hazards_roundtrip_through_the_private_vehicle_command_queue() {
     use scootie_bus::client::{Inbound, Notification};
@@ -74,7 +73,8 @@ fn menu_hazards_roundtrip_through_the_private_vehicle_command_queue() {
 
 #[test]
 fn attached_controls_leave_vehicle_command_queues_to_the_owner() {
-    let directory = std::env::temp_dir().join(format!("scootie-sim-attached-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("scootie-sim-attached-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let socket = directory.join("bus.sock");
     let broker = Arc::new(Broker::new(Schema::load(), directory.join("settings.toml")));
@@ -96,7 +96,10 @@ fn attached_controls_leave_vehicle_command_queues_to_the_owner() {
         Some(b"both".to_vec())
     );
     assert_eq!(
-        field_text(&controls.bus.state_get(StateKey::Vehicle).unwrap(), "blinker:state"),
+        field_text(
+            &controls.bus.state_get(StateKey::Vehicle).unwrap(),
+            "blinker:state"
+        ),
         None
     );
     drop(controls);
@@ -143,7 +146,10 @@ fn route_controls_pause_resume_and_rewind_the_broker_position() {
     std::thread::sleep(Duration::from_millis(350));
     assert_eq!(position(&mut controls), paused);
     assert_eq!(
-        field_int(&controls.bus.state_get(StateKey::EngineEcu).unwrap(), "speed"),
+        field_int(
+            &controls.bus.state_get(StateKey::EngineEcu).unwrap(),
+            "speed"
+        ),
         Some(0)
     );
     controls.run("resume").unwrap();
@@ -182,7 +188,10 @@ fn private_broker_seeds_controls_and_cleans_up_without_an_external_process() {
     controls.run("preset parked").unwrap();
     assert!(controls.drive.is_none());
     assert_eq!(
-        field_int(&controls.bus.state_get(StateKey::EngineEcu).unwrap(), "speed"),
+        field_int(
+            &controls.bus.state_get(StateKey::EngineEcu).unwrap(),
+            "speed"
+        ),
         Some(0)
     );
     assert_eq!(
@@ -192,12 +201,18 @@ fn private_broker_seeds_controls_and_cleans_up_without_an_external_process() {
     controls.run("roadmode overspeed").unwrap();
     controls.run("preset charging").unwrap();
     assert_eq!(
-        scootie_ui::viewmodel::field_bool(&controls.bus.state_get(StateKey::Battery0).unwrap(), "charging"),
+        scootie_ui::viewmodel::field_bool(
+            &controls.bus.state_get(StateKey::Battery0).unwrap(),
+            "charging"
+        ),
         Some(true)
     );
     controls.run("preset ready").unwrap();
     assert_eq!(
-        scootie_ui::viewmodel::field_bool(&controls.bus.state_get(StateKey::Battery0).unwrap(), "charging"),
+        scootie_ui::viewmodel::field_bool(
+            &controls.bus.state_get(StateKey::Battery0).unwrap(),
+            "charging"
+        ),
         Some(false)
     );
     drop(controls);

@@ -48,7 +48,6 @@ pub struct Def {
     pub kind: Kind,
     pub default: String,
     pub has_default: bool,
-    pub user_visible: bool,
     /// Never read from or written to TOML.
     pub transient: bool,
     pub read_only: bool,
@@ -77,9 +76,16 @@ impl Schema {
     pub fn load() -> Schema {
         let mut defs = BTreeMap::new();
         let mut sections = BTreeSet::new();
-        let list = settings_capnp::DEFAULTS.get().expect("settings schema const");
+        let list = settings_capnp::DEFAULTS
+            .get()
+            .expect("settings schema const");
         for d in list.iter() {
-            let key = d.get_key().expect("key").to_str().expect("utf8").to_string();
+            let key = d
+                .get_key()
+                .expect("key")
+                .to_str()
+                .expect("utf8")
+                .to_string();
             let kind = match d.get_kind().expect("kind") {
                 ScalarKind::Str => Kind::Str,
                 ScalarKind::Integer => Kind::Int,
@@ -106,7 +112,6 @@ impl Schema {
                         .expect("utf8")
                         .to_string(),
                     has_default: d.get_has_default(),
-                    user_visible: d.get_user_visible(),
                     transient: d.get_transient(),
                     read_only: d.get_read_only(),
                     values,
@@ -241,7 +246,6 @@ fn indexed_record_def(key: &str) -> Option<Def> {
         kind: *kind,
         default: String::new(),
         has_default: false,
-        user_visible: false,
         transient: false,
         read_only: false,
         values: Vec::new(),
@@ -397,7 +401,10 @@ fn parse_duration_secs(value: &str) -> Option<f64> {
 /// An absolute URI: `scheme ":" rest`, non-empty, no whitespace or control
 /// bytes.
 fn is_absolute_url(value: &str) -> bool {
-    if value.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return false;
     }
     let Some((scheme, rest)) = value.split_once(':') else {
@@ -451,14 +458,18 @@ fn shortcut_item_identity(item: &str) -> Result<String, String> {
         return Err("empty shortcut item".to_string());
     }
     if let Some(rest) = item.strip_prefix("destination:") {
-        let (uuid, icon) = rest
-            .split_once(':')
-            .ok_or_else(|| format!("destination shortcut {item:?} must be destination:<uuid>:<icon>"))?;
+        let (uuid, icon) = rest.split_once(':').ok_or_else(|| {
+            format!("destination shortcut {item:?} must be destination:<uuid>:<icon>")
+        })?;
         if icon.is_empty() || icon.contains(':') {
-            return Err(format!("destination shortcut {item:?} must be destination:<uuid>:<icon>"));
+            return Err(format!(
+                "destination shortcut {item:?} must be destination:<uuid>:<icon>"
+            ));
         }
         if !is_canonical_uuid(uuid) {
-            return Err(format!("destination shortcut {item:?} has a malformed uuid"));
+            return Err(format!(
+                "destination shortcut {item:?} has a malformed uuid"
+            ));
         }
         if !matches!(icon, "home" | "work" | "favorite" | "place") {
             return Err(format!("unknown destination icon {icon:?}"));
@@ -495,8 +506,8 @@ pub fn load_overrides(path: &Path, schema: &Schema) -> Result<BTreeMap<String, S
     if text.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let root: toml::map::Map<String, toml::Value> = toml::from_str(&text)
-        .map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    let root: toml::map::Map<String, toml::Value> =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
     let mut out = BTreeMap::new();
     for (section, val) in &root {
         if !schema.sections().contains(section) {
@@ -584,14 +595,21 @@ pub fn save(state: &BTreeMap<String, String>, schema: &Schema, path: &Path) -> R
         .and_then(|file| file.sync_all())
         .map_err(|e| format!("syncing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("renaming into {}: {e}", path.display()))?;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::File::open(dir)
         .and_then(|file| file.sync_all())
         .map_err(|e| format!("syncing {}: {e}", dir.display()))?;
     Ok(())
 }
 
-fn insert_nested(root: &mut toml::map::Map<String, toml::Value>, segs: &[&str], value: toml::Value) {
+fn insert_nested(
+    root: &mut toml::map::Map<String, toml::Value>,
+    segs: &[&str],
+    value: toml::Value,
+) {
     if segs.len() == 1 {
         root.insert(segs[0].to_string(), value);
         return;

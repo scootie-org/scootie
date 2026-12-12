@@ -4,8 +4,10 @@
 // there is no boot surface.
 //
 // `screen` is the service's Screen: 1 cluster, 2 menu, 3 lock, 4 shutdown,
-// 5 about, 6 system-info, 7 debug, 8 map, plus the state-driven surfaces
-// 9 maintenance, 10 version, 11 hibernation, 12 auto-lock.
+// 5 about, 6 system-info, 8 map, plus the state-driven surfaces
+// 9 maintenance, 10 version, 11 hibernation, 12 auto-lock, 13 faults,
+// 15 address-selection, 18 keycard-enroll, 19 hop-on-info, 20 hop-on-learn,
+// 24 bluetooth-pin, 28 onboarding (and 27 capture design-state).
 
 // Bundled dashboard typefaces, embedded so rendering does not depend on system
 // font installation.
@@ -21,7 +23,6 @@ import { Menu, MenuScreen } from "menu.slint";
 import { LockScreen } from "lock.slint";
 import { AboutScreen } from "about.slint";
 import { SystemInfoScreen } from "system_info.slint";
-import { DebugScreen } from "debug.slint";
 import { ShortcutMenuOverlay } from "shortcut_menu.slint";
 import { NotificationDock } from "notification.slint";
 import { MapScreen } from "map.slint";
@@ -30,10 +31,8 @@ import {
     HibernationOverlay, MessageOverlay, MessageOverlayScreen, OnboardingScreen,
 } from "overlays.slint";
 import {
-    FaultsScreen, NavSetupScreen, AddressSelectionScreen, UpdateChannelScreen,
-    KeycardEnrollScreen, HopOnInfoScreen, HopOnLearnOverlay,
-    ServiceModeOverlay, BlinkerOverlay, BluetoothPinOverlay, DebugOverlay,
-    MotionDebugScreen,
+    FaultsScreen, AddressSelectionScreen, KeycardEnrollScreen,
+    HopOnInfoScreen, HopOnLearnOverlay, BluetoothPinOverlay,
 } from "screens4.slint";
 
 // Re-exported so the globals are part of the compiled API and reachable from
@@ -44,7 +43,6 @@ export { Cluster } from "cluster.slint";
 export { Menu, MenuItem } from "menu.slint";
 export { About } from "about.slint";
 export { SystemInfo } from "system_info.slint";
-export { DebugInfo } from "debug.slint";
 export { ShortcutMenu } from "shortcut_menu.slint";
 export { Map } from "map.slint";
 export { Maintenance, VersionInfo, AutoLock, Hibernation, MessageOverlay } from "overlays.slint";
@@ -52,17 +50,15 @@ export { S4, AddressItem } from "screens4.slint";
 
 export component Dashboard inherits Window {
     title: "Scootie dashboard";
-    callback telemetry-ready();
     callback input-ready();
 
     width: 480px;
     height: 480px;
     background: Theme.bg;
 
-    // `main.cpp` sets the application default font to Roboto; without this the
-    // software renderer's font fallback picked a different face for texts that
-    // name no family (the 700-weight hibernation title ended up taking its
-    // *space* glyph from the 1 em-wide Material Symbols space).
+    // Default font family for the window; without this the software renderer's
+    // font fallback can pick a different face for texts that name no family
+    // (e.g. taking spaces from Material Symbols instead of Roboto).
     default-font-family: "Roboto";
 
     in property <int> screen: 1;
@@ -71,9 +67,9 @@ export component Dashboard inherits Window {
     // driver raises it and picks the highlighted action.
     in property <bool> shortcut-visible: false;
 
-    // The attention/notification dock (`UnifiedAttentionDock.qml`): one card at
-    // the top of the cluster screen, seeded here so the parity harness can
-    // render the simulated severities (`NotificationService::simulate*`).
+    // The attention/notification dock: one card at the top of the cluster
+    // screen, exposed here so both live notices and offscreen captures can
+    // render each severity level.
     in property <bool> notification-visible: false;
     in property <string> notification-title: "";
     in property <string> notification-body: "";
@@ -92,14 +88,13 @@ export component Dashboard inherits Window {
 
     LockScreen { visible: root.screen == 3; }
 
-    // Shutdown (BOT-04): the panel is blacked out; this is what stays on screen
-    // until the vehicle cuts the rail.
+    // Shutdown blackout: the panel is blacked out and stays black until the
+    // vehicle cuts the display rail.
     Rectangle { visible: root.screen == 4; background: #000000; }
 
     // The read-only screens reached from the menu / gestures.
     AboutScreen { visible: root.screen == 5; }
     SystemInfoScreen { visible: root.screen == 6; }
-    DebugScreen { visible: root.screen == 7; }
 
     // The map screen. Its surface is a MapLibre frame handed in through the
     // `Map` global (see `mapstate.rs` / `scootie-map`).
@@ -117,20 +112,13 @@ export component Dashboard inherits Window {
 
     // Secondary content screens, reached from the menu and handlebar gestures.
     FaultsScreen { visible: root.screen == 13; }
-    NavSetupScreen { visible: root.screen == 14; }
     AddressSelectionScreen { visible: root.screen == 15; }
-    UpdateChannelScreen { visible: root.screen == 16; }
     KeycardEnrollScreen { visible: root.screen == 18; }
     HopOnInfoScreen { visible: root.screen == 19; }
 
-    // Batch-4 overlays. Each draws the cluster behind it (Main.qml stacks them
-    // over whichever screen is showing) and the overlay chrome on top.
+    // State/modal overlays over the cluster.
     HopOnLearnOverlay { visible: root.screen == 20; }
-    ServiceModeOverlay { visible: root.screen == 21; }
-    BlinkerOverlay { visible: root.screen == 22; }
     BluetoothPinOverlay { visible: root.screen == 24; }
-    DebugOverlay { visible: root.screen == 26; }
-    MotionDebugScreen { visible: root.screen == 23; }
     OnboardingScreen { visible: root.screen == 28; }
 
     MenuScreen {
@@ -156,8 +144,8 @@ export component Dashboard inherits Window {
         view-is-cluster: root.screen != 8;
     }
 
-    // The attention dock sits on the cluster screen at y=40 (`ClusterScreen.qml:81`,
-    // `z: 20`), above the dial and below the top status bar.
+    // The attention dock sits on the cluster screen at y=40, above the dial
+    // and below the top status bar.
     NotificationDock {
         visible: root.screen == 1 && root.notification-visible;
         x: 0;

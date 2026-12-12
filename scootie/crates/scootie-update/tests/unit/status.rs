@@ -17,7 +17,13 @@ fn transfer_stats_publish_reuse_fetch_total_source_and_method() {
     let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         names,
-        vec!["reused:mdb", "fetched:mdb", "total:mdb", "source:mdb", "update-method:mdb"]
+        vec![
+            "reused:mdb",
+            "fetched:mdb",
+            "total:mdb",
+            "source:mdb",
+            "update-method:mdb"
+        ]
     );
     let value = |name: &str| -> String {
         match fields.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
@@ -47,11 +53,17 @@ fn the_status_shape_has_no_chain_or_hop_accounting() {
             assert!(!lower.contains("hop"), "hop field survived: {name}");
             assert!(!lower.contains("chain"), "chain field survived: {name}");
             for excluded in ["delta-chain", "hops", "chain-length"] {
-                assert!(!lower.contains(excluded), "excluded field {excluded}: {name}");
+                assert!(
+                    !lower.contains(excluded),
+                    "excluded field {excluded}: {name}"
+                );
             }
             if let Val::Text(text) = value {
                 let text = text.to_ascii_lowercase();
-                assert!(!text.contains("chain"), "{name} carries a chain value: {text}");
+                assert!(
+                    !text.contains("chain"),
+                    "{name} carries a chain value: {text}"
+                );
             }
         }
     }
@@ -63,7 +75,9 @@ fn a_terminal_transition_clears_the_transfer_accounting() {
     let cleared = reporter.cleared_fields();
     for field in [F_REUSED, F_FETCHED, F_TOTAL, F_SOURCE] {
         assert!(
-            cleared.iter().any(|(key, _)| key == &crate::bus::field(field, Component::Dbc)),
+            cleared
+                .iter()
+                .any(|(key, _)| key == &crate::bus::field(field, Component::Dbc)),
             "{field} is not cleared by a terminal transition"
         );
     }

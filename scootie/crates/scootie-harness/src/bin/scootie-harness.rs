@@ -1,35 +1,32 @@
-//! `scootie-harness` CLI — the behaviour-scenario runner.
+//! `scootie-harness` CLI — the integration behaviour-scenario runner.
 //!
 //! ```text
-//! scootie-harness [--oracle-free|--oracle] [--list] [--record PATH]
-//!               [--base-dir DIR] [--broker-bin PATH] [<scenario-id>...]
+//! scootie-harness [--list] [--record PATH] [--base-dir DIR]
+//!                 [--broker-bin PATH] [--self-test] [<scenario-id>...]
 //! ```
 //!
-//! Default: run every **corpus** scenario (self-tests excluded) in
-//! `--oracle-free` mode, which is the standalone acceptance mode.
+//! Default: run every **corpus** scenario (self-tests excluded).
 //! Exit codes: 0 all passed, 1 a scenario failed, 2 usage error, 3 blocked
-//! (environment/oracle/hardware absent — never a pass).
+//! (environment/hardware prerequisite absent — never a pass).
 
 use std::path::PathBuf;
 use std::process::exit;
 
-use scootie_harness::oracle::OracleEnv;
-use scootie_harness::run::{record_text, run_scenario, write_records, Mode, Outcome, RunOpts, RunRecord};
+use scootie_harness::run::{record_text, run_scenario, write_records, Outcome, RunOpts, RunRecord};
 use scootie_harness::{default_base_dir, find, scenarios, unique_run_dir};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: scootie-harness [--oracle-free|--oracle] [--list] [--record PATH]\n\
+        "usage: scootie-harness [--list] [--record PATH]\n\
          \x20                  [--base-dir DIR] [--broker-bin PATH] [--self-test] [<scenario-id>...]\n\
          \n\
-         default: every corpus scenario, --oracle-free.\n\
-         exit: 0 passed, 1 failed, 2 usage, 3 blocked (oracle/environment absent)"
+         default: every corpus scenario.\n\
+         exit: 0 passed, 1 failed, 2 usage, 3 blocked (environment absent)"
     );
     exit(2);
 }
 
 fn main() {
-    let mut mode: Option<Mode> = None;
     let mut list = false;
     let mut self_test = false;
     let mut record: Option<PathBuf> = None;
@@ -41,8 +38,6 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--oracle-free" => mode = Some(Mode::OracleFree),
-            "--oracle" => mode = Some(Mode::Oracle),
             "--list" => list = true,
             "--self-test" => self_test = true,
             "--record" if i + 1 < args.len() => {
@@ -70,7 +65,7 @@ fn main() {
     if list {
         for s in scenarios() {
             println!(
-                "{:<14} {:<3} {:<2} {:<8} {}",
+                "{:<26} {:<3} {:<2} {:<9} {}",
                 s.id,
                 s.layer.as_str(),
                 s.hw.as_str(),
@@ -82,13 +77,10 @@ fn main() {
     }
 
     let opts = RunOpts {
-        // --oracle-free is the default: the acceptance mode needs no oracle.
-        mode: mode.unwrap_or(Mode::OracleFree),
         // One scratch root per invocation: two harness processes MUST NOT share a
         // per-scenario `bus.sock` (the start-up race that made the corpus flaky).
         base_dir: unique_run_dir(&base_dir),
         broker_bin,
-        oracle: OracleEnv::detect(),
     };
 
     let selected: Vec<&'static scootie_harness::Scenario> = if !ids.is_empty() {
@@ -123,8 +115,12 @@ fn main() {
         eprintln!("record written to {}", path.display());
     }
 
-    let failed = records.iter().any(|r| matches!(r.result, Outcome::Failed(_)));
-    let blocked = records.iter().any(|r| matches!(r.result, Outcome::Blocked(_)));
+    let failed = records
+        .iter()
+        .any(|r| matches!(r.result, Outcome::Failed(_)));
+    let blocked = records
+        .iter()
+        .any(|r| matches!(r.result, Outcome::Blocked(_)));
     records.clear();
     if failed {
         exit(1);

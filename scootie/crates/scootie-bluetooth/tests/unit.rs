@@ -238,7 +238,7 @@ fn decoder_drops_a_corrupt_payload_and_counts_garbage() {
 #[test]
 fn cbor_round_trips_every_value_shape() {
     // (encoded value, decoded value): a non-negative integer is carried on the
-    // unsigned major type, as Go's cbor.Marshal does for int32.
+    // unsigned major type (CBOR major type 0).
     for (ty, sub, value, want) in [
         (
             T_DATA_STREAM,
@@ -312,7 +312,9 @@ fn firmware_version_parses_compares_and_gates() {
     assert!(FirmwareVersion::parse("v1.12.1").unwrap().is_newer_than(&b));
     assert!(b.is_compatible());
     // The baseline: v1.0.0-sct is accepted; anything older is not.
-    assert!(FirmwareVersion::parse("v1.0.0-sct").unwrap().is_compatible());
+    assert!(FirmwareVersion::parse("v1.0.0-sct")
+        .unwrap()
+        .is_compatible());
     assert!(!FirmwareVersion::parse("v0.9.0").unwrap().is_compatible());
 
     // Scootie (`-sct`) always migrates unsuffixed stock and `-ls` firmwares
@@ -424,7 +426,11 @@ fn the_binary_exits_fatal_when_the_bus_is_unreachable() {
         .output()
         .expect("spawn scootie-bluetooth");
     // Fatal startup failure exits 1, not 2.
-    assert_eq!(out.status.code(), Some(1), "unreachable bus requires a FATAL exit");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unreachable bus requires a FATAL exit"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("FATAL"), "stderr was {stderr:?}");
 }
@@ -443,20 +449,20 @@ fn the_binary_accepts_the_cli_surface() {
         .arg("--no-such-flag")
         .output()
         .unwrap();
-    assert_eq!(
-        unknown.status.code(),
-        Some(2),
-        "unknown flag exits 2"
-    );
+    assert_eq!(unknown.status.code(), Some(2), "unknown flag exits 2");
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("not defined"));
 
-    // Removed no-op flags are rejected as unknown.
-    for removed in ["--redis-addr", "--enable-data-browser"] {
+    // Undefined flags are rejected with exit code 2.
+    for unknown_flag in ["--unknown-flag", "--another-unknown-flag"] {
         let out = std::process::Command::new(bin)
-            .arg(removed)
+            .arg(unknown_flag)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{removed} must be rejected");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{unknown_flag} must be rejected"
+        );
     }
 
     // Active flags (--log-level is handled by scootie_log::init_cli) are
@@ -1046,7 +1052,7 @@ fn cmd_firmware_update_needs_no_reported_version() {
 
     assert!(link.written.is_empty());
     let ble = bus.state_get(StateKey::Ble).unwrap();
-    assert_eq!(ble.get("firmware-update-status").map(|v| v.clone()), None);
+    assert_eq!(ble.get("firmware-update-status").cloned(), None);
     assert_eq!(bus.queue_receive(Q_BLUETOOTH, 1).unwrap(), None);
 }
 
@@ -1080,7 +1086,7 @@ fn cmd_firmware_update_forces_the_update_with_no_bundle() {
     assert!(link.written.is_empty());
     svc.advance_to(1_000, &mut bus, &mut link);
     let ble = bus.state_get(StateKey::Ble).unwrap();
-    assert_eq!(ble.get("firmware-update-status").map(|v| v.clone()), None);
+    assert_eq!(ble.get("firmware-update-status").cloned(), None);
     assert!(link.written.is_empty());
     assert_eq!(bus.queue_receive(Q_BLUETOOTH, 1).unwrap(), None);
 }

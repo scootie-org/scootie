@@ -63,7 +63,7 @@ fn target_probe_gate_reports_every_probe_honestly() {
     // An unreadable uptime is a failed probe with its reason, not a seam
     // error.
     assert!(read_uptime_ms("/definitely/missing/uptime").is_err());
-    assert_eq!(read_uptime_ms("/proc/uptime").unwrap() > 0, true);
+    assert!(read_uptime_ms("/proc/uptime").unwrap() > 0);
 }
 
 /// The bus half of the probe set against a real broker: every probe answers
@@ -166,7 +166,10 @@ fn target_probe_gate_reads_a_live_bus() {
             .state_push(StateKey::PowerManager, &[("state".into(), text(ok_state))])
             .unwrap();
         let probes = dev.probe_gate(&cfg).expect("probe set");
-        let pm = probes.iter().find(|p| p.name == PROBE_POWER_MANAGER).unwrap();
+        let pm = probes
+            .iter()
+            .find(|p| p.name == PROBE_POWER_MANAGER)
+            .unwrap();
         assert!(pm.ok, "expected {ok_state} to pass PM probe: {pm:?}");
     }
     for bad_state in ["suspending", "hibernating-imminent", "reboot"] {
@@ -174,7 +177,10 @@ fn target_probe_gate_reads_a_live_bus() {
             .state_push(StateKey::PowerManager, &[("state".into(), text(bad_state))])
             .unwrap();
         let probes = dev.probe_gate(&cfg).expect("probe set");
-        let pm = probes.iter().find(|p| p.name == PROBE_POWER_MANAGER).unwrap();
+        let pm = probes
+            .iter()
+            .find(|p| p.name == PROBE_POWER_MANAGER)
+            .unwrap();
         assert!(!pm.ok, "expected {bad_state} to fail PM probe: {pm:?}");
     }
 
@@ -542,8 +548,8 @@ fn minimal_imx() -> Vec<u8> {
     data[44..60].copy_from_slice(&[
         0xd2, 0, 16, 0x40, 0xcc, 0, 12, 4, 0x02, 0x0e, 0, 0, 0, 0, 0, 1,
     ]);
-    for i in 0xc00..data.len() {
-        data[i] = (i % 251 + 1) as u8;
+    for (i, byte) in data.iter_mut().enumerate().skip(0xc00) {
+        *byte = (i % 251 + 1) as u8;
     }
     data
 }
@@ -681,7 +687,10 @@ fn install_with_first_ota_and_flip_failure_aborts_cleanly() {
     .expect_err("flip failure must fail install");
     assert!(matches!(err, DeviceError::InstallFailed(_)), "{err:?}");
     let rec = store.load().unwrap().expect("record");
-    assert!(!rec.armed && rec.pending_artifact.is_empty(), "must abort: {rec:?}");
+    assert!(
+        !rec.armed && rec.pending_artifact.is_empty(),
+        "must abort: {rec:?}"
+    );
     assert_eq!(
         installstate::observation(Some(&rec)).phase,
         UpdatePhase::NoUpdate
@@ -701,10 +710,24 @@ fn install_with_first_ota_and_flip_failure_aborts_cleanly() {
         "v1.0.0",
     )
     .expect("install succeeds");
-    assert_eq!(env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("3"));
-    assert_eq!(env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("3"));
-    assert_eq!(env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str), Some("0"));
-    assert_eq!(env.vars.get(boot::UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("1"));
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        env.vars
+            .get(boot::UPGRADE_AVAILABLE_ENV)
+            .map(String::as_str),
+        Some("1")
+    );
     let rec = store.load().unwrap().expect("record");
     assert!(!rec.armed);
     assert_eq!(rec.committed_version, "v1.0.0");
@@ -714,10 +737,24 @@ fn install_with_first_ota_and_flip_failure_aborts_cleanly() {
     // C2: commit_with pins the booted slot, clears upgrade_available=0 and
     // bootcount=0 in U-Boot, and promotes pending -> committed in install-state.
     commit_with(&mut env, &store, "v2.0.0", Some("root=/dev/mmcblk1p3 ro")).expect("commit");
-    assert_eq!(env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("3"));
-    assert_eq!(env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("3"));
-    assert_eq!(env.vars.get(boot::UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("0"));
-    assert_eq!(env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str), Some("0"));
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        env.vars
+            .get(boot::UPGRADE_AVAILABLE_ENV)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str),
+        Some("0")
+    );
     let rec = store.load().unwrap().expect("committed");
     assert_eq!(rec.committed_version, "v2.0.0");
     assert!(rec.pending_artifact.is_empty());
@@ -748,10 +785,24 @@ fn rollback_initiate_preserves_pending_and_finalize_never_flips_back() {
     )
     .expect("initiate rollback");
     // U-Boot points back to slot A (2), upgrade_available=0, bootcount=0.
-    assert_eq!(env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("2"));
-    assert_eq!(env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("2"));
-    assert_eq!(env.vars.get(boot::UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("0"));
-    assert_eq!(env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str), Some("0"));
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env.vars
+            .get(boot::UPGRADE_AVAILABLE_ENV)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOTCOUNT_ENV).map(String::as_str),
+        Some("0")
+    );
     // Pending artifact MUST remain intact before reboot so post-reboot
     // reconcile_pending_update reaches finalize_reverted_gate / finalize_stuck_gate.
     let rec = store.load().unwrap().expect("pending preserved");
@@ -760,11 +811,27 @@ fn rollback_initiate_preserves_pending_and_finalize_never_flips_back() {
     // After reboot back onto the good committed slot (p2, running v1.0.0):
     // finalize_rollback_with locks U-Boot to p2 (NEVER flipping back to p3!)
     // and clears pending_artifact.
-    finalize_rollback_with(&mut env, &store, Some("root=/dev/mmcblk1p2 ro"), Some("v1.0.0"))
-        .expect("finalize rollback");
-    assert_eq!(env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("2"));
-    assert_eq!(env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("2"));
-    assert_eq!(env.vars.get(boot::UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("0"));
+    finalize_rollback_with(
+        &mut env,
+        &store,
+        Some("root=/dev/mmcblk1p2 ro"),
+        Some("v1.0.0"),
+    )
+    .expect("finalize rollback");
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env.vars
+            .get(boot::UPGRADE_AVAILABLE_ENV)
+            .map(String::as_str),
+        Some("0")
+    );
     let rec = store.load().unwrap().expect("settled");
     assert!(rec.pending_artifact.is_empty());
     assert_eq!(rec.committed_version, "v1.0.0");
@@ -787,9 +854,24 @@ fn rollback_initiate_preserves_pending_and_finalize_never_flips_back() {
         Some("v2.0.0"),
     )
     .expect("finalize rollback while holding on rejected trial slot");
-    assert_eq!(trial_env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("2"));
-    assert_eq!(trial_env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("2"));
-    assert_eq!(trial_env.vars.get(boot::UPGRADE_AVAILABLE_ENV).map(String::as_str), Some("0"));
+    assert_eq!(
+        trial_env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        trial_env
+            .vars
+            .get(boot::BOOT_PART_HEX_ENV)
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        trial_env
+            .vars
+            .get(boot::UPGRADE_AVAILABLE_ENV)
+            .map(String::as_str),
+        Some("0")
+    );
     let rec = store.load().unwrap().expect("aborted");
     assert!(rec.pending_artifact.is_empty());
 
@@ -806,17 +888,21 @@ fn rollback_initiate_preserves_pending_and_finalize_never_flips_back() {
         Some("v1.0.0"),
     )
     .expect("initiate rollback when already on committed slot");
-    assert_eq!(env.vars.get(boot::BOOT_PART_ENV).map(String::as_str), Some("2"));
-    assert_eq!(env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str), Some("2"));
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_ENV).map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env.vars.get(boot::BOOT_PART_HEX_ENV).map(String::as_str),
+        Some("2")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn cli_args_parse_commit_gate_and_reject_invalid_flags() {
-    let argv = |items: &[&str]| -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
-    };
+    let argv = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
 
     let parsed = parse_args(&argv(&[
         "scootie-update",
@@ -842,7 +928,12 @@ fn cli_args_parse_commit_gate_and_reject_invalid_flags() {
         "invalid --commit-gate value must be rejected"
     );
     assert!(
-        parse_args(&argv(&["scootie-update", "--unknown-flag", "/tmp/not-a-socket"])).is_err(),
+        parse_args(&argv(&[
+            "scootie-update",
+            "--unknown-flag",
+            "/tmp/not-a-socket"
+        ]))
+        .is_err(),
         "unknown flag must be rejected rather than letting its argument clobber socket"
     );
     assert!(

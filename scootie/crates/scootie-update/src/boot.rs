@@ -132,8 +132,8 @@ pub fn manifest_hash(manifest: &[u8]) -> Result<[u8; 32], String> {
     if manifest.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("boot manifest too large".to_string());
     }
-    let text = std::str::from_utf8(manifest)
-        .map_err(|_| "boot manifest is not UTF-8".to_string())?;
+    let text =
+        std::str::from_utf8(manifest).map_err(|_| "boot manifest is not UTF-8".to_string())?;
     let mut expected: Option<[u8; 32]> = None;
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -180,9 +180,8 @@ pub fn write_offset(
         return Err("U-Boot extent overflows the write offset".to_string());
     }
     if kind == TargetKind::UserArea {
-        let start = first_partition_start.ok_or_else(|| {
-            "no partition layout available for the eMMC user area".to_string()
-        })?;
+        let start = first_partition_start
+            .ok_or_else(|| "no partition layout available for the eMMC user area".to_string())?;
         if offset > start || extent > start - offset {
             return Err(format!(
                 "U-Boot would reach into the first partition at byte {start}"
@@ -234,8 +233,7 @@ pub fn first_partition_start_in(sysfs_block: &Path, device: &str) -> Result<u64,
         .strip_prefix("/dev/")
         .ok_or_else(|| format!("not a device path: {device}"))?;
     let base = sysfs_block.join(name);
-    let entries =
-        fs::read_dir(&base).map_err(|e| format!("read {}: {e}", base.display()))?;
+    let entries = fs::read_dir(&base).map_err(|e| format!("read {}: {e}", base.display()))?;
     let prefix = format!("{name}p");
     let mut earliest: Option<u64> = None;
     for entry in entries {
@@ -289,7 +287,10 @@ pub fn ivt_extent(data: &[u8]) -> Result<u64, String> {
     let len = data.len() as u64;
     // All pointers are load addresses relative to self, not device offsets.
     let span = |addr: u64, size: u64| -> bool {
-        addr >= self_addr && addr.is_multiple_of(4) && addr - self_addr <= len && size <= len - (addr - self_addr)
+        addr >= self_addr
+            && addr.is_multiple_of(4)
+            && addr - self_addr <= len
+            && size <= len - (addr - self_addr)
     };
     if boot < self_addr + 32 || !span(boot, 12) {
         return bad("boot data pointer outside image");
@@ -493,8 +494,8 @@ impl Store {
         if attempt.boot_id.trim().is_empty() {
             return Err("refusing to save an attempt without a boot ID".to_string());
         }
-        let bytes = serde_json::to_vec_pretty(attempt)
-            .map_err(|e| format!("encode boot attempt: {e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(attempt).map_err(|e| format!("encode boot attempt: {e}"))?;
         crate::atomic_file::write(&self.path, &bytes)
             .map_err(|e| format!("write {}: {e}", self.path.display()))?;
         Ok(())
@@ -735,11 +736,11 @@ pub fn booted_collection_from_cmdline() -> Option<Collection> {
 /// slots is refused: the update must never guess which slot is running.
 pub fn active_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
     let raw = env.get(BOOT_PART_ENV)?;
-    let part: u32 = raw.trim().parse().map_err(|_| {
-        format!("{BOOT_PART_ENV}={raw:?} is not an A/B slot number")
-    })?;
-    Collection::from_part(part)
-        .ok_or_else(|| format!("{BOOT_PART_ENV}={part} is not an A/B slot"))
+    let part: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{BOOT_PART_ENV}={raw:?} is not an A/B slot number"))?;
+    Collection::from_part(part).ok_or_else(|| format!("{BOOT_PART_ENV}={part} is not an A/B slot"))
 }
 
 /// The currently running A/B collection: prefers `/proc/cmdline` `root=` so

@@ -47,27 +47,20 @@ SRC_URI:append:scootie-mdb = " file://scootie-mdb.dts"
 #         (The parallel-display bridge `fsl,imx-parallel-display` is upstream
 #         and already `=y` in imx_v6_v7_defconfig, as are DRM_PANEL, SPI and
 #         BACKLIGHT_CLASS_DEVICE.)
-#   0003  logo: compiles alternative logos in and selects one with
-#         `logo.name=<slot>` on the kernel command line; the slot names come
-#         from Kconfig. Without it config-logos.cfg's CONFIG_LOGO_ALT<N>_CLUT224
-#         symbols do not exist.
 #
 # Fragments (merged by kernel-yocto via `find_sccs()`):
 #   config-video       DRM (imx/ipuv3/etnaviv) + fbdev console: the panel's path.
 #   config-panel-a045  CONFIG_DRM_PANEL_AUO_A045FTN01=y — the driver itself.
-#   config-logo        the base CLUT224 logo; config-logos the three alt slots
-#                      and their logo.name= names (each slot needs its PPM).
+#   config-logo        the base CLUT224 boot logo (uses logo_linux_clut224.ppm).
 #   config-opt3001     ambient light sensor; config-tas5720 speaker amp;
-#                      config-cmdline/iotop/ppp/sdma/panic/namespaces console,
+#                      config-cmdline/iotop/ppp/sdma/panic console,
 #                      monitoring, link, DMA and resilience settings.
 SRC_URI:append:scootie-dbc = " \
     file://0001-fbcon-show-boot-logo-regardless-of-loglevel.patch \
     file://0002-drm-panel-add-AUO-A045FTN01-SPI-RGB-panel-driver.patch \
-    file://0003-logo-select-alternative-bootup-logo-from-cmdline.patch \
     file://config-video.cfg \
     file://config-panel-a045.cfg \
     file://config-logo.cfg \
-    file://config-logos.cfg \
     file://config-opt3001.cfg \
     file://config-tas5720.cfg \
     file://config-cmdline.cfg \
@@ -75,11 +68,7 @@ SRC_URI:append:scootie-dbc = " \
     file://config-ppp.cfg \
     file://config-sdma.cfg \
     file://config-panic.cfg \
-    file://config-namespaces.cfg \
     file://logo/logo_linux_clut224.ppm \
-    file://logo/logo_alt1_clut224.ppm \
-    file://logo/logo_alt2_clut224.ppm \
-    file://logo/logo_alt3_clut224.ppm \
 "
 
 # --- MDB kernel patches and config fragments ---
@@ -153,15 +142,9 @@ SRC_URI:append:scootie-mdb = " \
 # full `kernel-modules` meta package.
 
 do_configure:prepend:scootie-dbc() {
-    # config-logos.cfg enables the CONFIG_LOGO_ALT<N>_CLUT224 slots, and kbuild
-    # builds each of those into logo_alt<N>_clut224.o from a PPM in this
-    # directory (`$(obj)/%_clut224.o: $(src)/%.ppm`). Copy the PPMs from
-    # SRC_URI so kbuild finds them.
+    # Replace the default kernel boot logo with the scootie CLUT224 PPM.
     install -d ${S}/drivers/video/logo
-    for ppm in ${UNPACKDIR}/logo/*.ppm; do
-        [ -e "$ppm" ] || continue
-        install -m 0644 "$ppm" ${S}/drivers/video/logo/
-    done
+    install -m 0644 ${UNPACKDIR}/logo/logo_linux_clut224.ppm ${S}/drivers/video/logo/logo_linux_clut224.ppm
 }
 
 do_compile:prepend() {

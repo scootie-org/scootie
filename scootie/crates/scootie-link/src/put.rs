@@ -31,7 +31,9 @@ impl Put {
     /// Exit status: 0 when the file is in place, 1 when every attempt failed.
     pub fn run(&self, tools: &Tools, quiet: bool) -> i32 {
         if check_remote_path(&self.dst).is_err() {
-            log::warn!("file transfer refused: remote path is empty or contains forbidden characters");
+            log::warn!(
+                "file transfer refused: remote path is empty or contains forbidden characters"
+            );
             return 2;
         }
         let size = match std::fs::metadata(&self.src) {
@@ -64,8 +66,11 @@ impl Put {
                 return false;
             }
         };
-        let sent = self
-            .ssh_with_stdin(tools, &format!("cat > '{}'", part(&self.dst)), Stdio::from(stream));
+        let sent = self.ssh_with_stdin(
+            tools,
+            &format!("cat > '{}'", part(&self.dst)),
+            Stdio::from(stream),
+        );
         sent && self.ssh(tools, &verify_and_move(&self.dst, size))
     }
 
@@ -118,7 +123,9 @@ fn check_remote_path(path: &str) -> Result<(), String> {
         return Err("an empty remote path".into());
     }
     if path.contains('\'') || path.contains('\n') || path.contains('\r') {
-        return Err(format!("remote path {path:?}: quotes and newlines are not allowed"));
+        return Err(format!(
+            "remote path {path:?}: quotes and newlines are not allowed"
+        ));
     }
     Ok(())
 }

@@ -19,9 +19,9 @@ const SYN_DROPPED: u16 = 3;
 /// `EVIOCGKEY(128)` = `_IOC(_IOC_READ, 'E', 0x18, 128)`.
 const EVIOCGKEY_128: libc::c_ulong = 0x8080_4518;
 
-/// `keycodeToChannel` (`io.go:51`), with whether the service registers it.
-/// The three `false` channels stay in the cache but never produce an edge
-/// (`system.go:584-590` registers eleven callbacks).
+/// Mapping from evdev keycode to `(channel_name, delivered)`. The three `false`
+/// channels stay readable via `EVIOCGKEY` but never emit input edges; the
+/// remaining eleven channels deliver edges to [`crate::Service::input`].
 pub const KEY_MAP: [(u16, &str, bool); 14] = [
     (30, "brake_right", true),
     (48, "brake_left", true),
@@ -54,7 +54,7 @@ pub const DELIVERED_CHANNELS: [&str; 11] = [
     "48v_detect",
 ];
 
-/// Per-channel debounce, `system.go:526-530`.
+/// Per-channel debounce intervals in milliseconds.
 const HANDLEBAR_POSITION_DEBOUNCE_MS: u64 = 250;
 const BRAKE_DEBOUNCE_MS: u64 = 20;
 const RESUME_SETTLE_DEBOUNCE_MS: u64 = 50;
@@ -68,7 +68,9 @@ pub trait KeySource {
     fn read_event(&mut self) -> Result<Option<[u8; 16]>, HwError>;
     /// `EVIOCGKEY(128)`.
     fn key_state(&mut self) -> Result<[u8; KEY_STATE_LEN], HwError>;
-    fn raw_fd(&self) -> Option<libc::c_int> { None }
+    fn raw_fd(&self) -> Option<libc::c_int> {
+        None
+    }
 }
 
 /// Production source over the gpio-keys evdev node.
@@ -112,7 +114,12 @@ impl KeySource for FileSource {
     fn read_event(&mut self) -> Result<Option<[u8; 16]>, HwError> {
         // timeval is native-width (24-byte events on 64-bit, 16 on ARM32).
         #[repr(C)]
-        struct KernelEvent { time: libc::timeval, kind: u16, code: u16, value: i32 }
+        struct KernelEvent {
+            time: libc::timeval,
+            kind: u16,
+            code: u16,
+            value: i32,
+        }
         let mut raw: KernelEvent = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<KernelEvent>();
         let n = unsafe { libc::read(self.file.as_raw_fd(), &mut raw as *mut _ as *mut _, size) };
@@ -136,7 +143,9 @@ impl KeySource for FileSource {
         Ok(None)
     }
 
-    fn raw_fd(&self) -> Option<libc::c_int> { Some(self.file.as_raw_fd()) }
+    fn raw_fd(&self) -> Option<libc::c_int> {
+        Some(self.file.as_raw_fd())
+    }
 
     fn key_state(&mut self) -> Result<[u8; KEY_STATE_LEN], HwError> {
         let mut buf = [0u8; KEY_STATE_LEN];
@@ -219,8 +228,8 @@ impl InputReader {
         reader
     }
 
-    /// `readInitialState`: seed the cache and the last-delivered map so a
-    /// resume that reports unchanged state cannot re-fire.
+    /// Seed the initial last-reported map from `EVIOCGKEY` so a resume that
+    /// reports unchanged state cannot re-fire.
     fn seed(&mut self) {
         let buf = match self.source.key_state() {
             Ok(buf) => buf,
@@ -245,8 +254,12 @@ impl InputReader {
         self.poll_at(self.now_ms)
     }
 
-    pub fn raw_fd(&self) -> Option<libc::c_int> { self.source.raw_fd() }
-    pub fn healthy(&self) -> bool { self.healthy }
+    pub fn raw_fd(&self) -> Option<libc::c_int> {
+        self.source.raw_fd()
+    }
+    pub fn healthy(&self) -> bool {
+        self.healthy
+    }
     pub fn next_deadline(&self) -> Option<u64> {
         self.pending.values().map(|p| p.deadline_ms).min()
     }
@@ -267,7 +280,7 @@ impl InputReader {
                     let at = seconds * 1000 + micros / 1000;
                     edges.extend(self.advance_to(if at == 0 { now_ms } else { at.min(now_ms) }));
                     self.handle_event(&event, &mut edges);
-                },
+                }
                 Ok(None) => break,
                 Err(e) => {
                     log::warn!("error reading input: {e:?}");
@@ -305,8 +318,8 @@ impl InputReader {
         }
     }
 
-    /// `debounceInput`: schedule a settled edge, cancelling any older one for
-    /// the same channel.
+    /// Schedule a settled edge, cancelling any older pending one for the same
+    /// channel.
     fn schedule(
         &mut self,
         channel: &'static str,
@@ -336,7 +349,7 @@ impl InputReader {
         }
     }
 
-    /// `deliver`: dedupe against the last delivered value.
+    /// Deduplicate an edge against the last delivered value for `channel`.
     fn deliver(&mut self, channel: &'static str, value: bool) -> Option<(&'static str, bool)> {
         if self.last_reported_set.get(channel) == Some(&true)
             && self.last_reported.get(channel) == Some(&value)
@@ -349,14 +362,18 @@ impl InputReader {
         Some((channel, value))
     }
 
-    /// A fresh kernel read (`ReadDigitalInputDirect`).
+    /// Perform a fresh direct kernel read for `line` via `EVIOCGKEY`.
     pub fn read(&mut self, line: &str) -> Result<bool, HwError> {
         let code = channel_keycode(line).ok_or(HwError::UnknownChannel)?;
-        let buf = self.source.key_state().map_err(|_| { self.healthy = false; HwError::LineFailed })?;
+        let buf = self.source.key_state().map_err(|_| {
+            self.healthy = false;
+            HwError::LineFailed
+        })?;
         Ok(bit_set(&buf, code))
     }
 
-    /// `ResyncInputs`: re-read `EVIOCGKEY` and emit only differences.
+    /// Re-read `EVIOCGKEY` and emit only differences from the last delivered
+    /// state.
     pub fn resync(&mut self) -> Vec<(&'static str, bool)> {
         let buf = match self.source.key_state() {
             Ok(buf) => buf,

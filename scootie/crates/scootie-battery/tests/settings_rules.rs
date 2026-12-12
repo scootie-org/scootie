@@ -253,10 +253,7 @@ impl Rig {
                 StateKey::Vehicle,
                 &[
                     ("state".to_string(), Val::Text(state.to_string())),
-                    (
-                        "seatbox:lock".to_string(),
-                        Val::Text(seatbox.to_string()),
-                    ),
+                    ("seatbox:lock".to_string(), Val::Text(seatbox.to_string())),
                 ],
             )
             .unwrap();
@@ -517,7 +514,10 @@ fn an_unavailable_dual_battery_setting_leaves_slot_one_untouched() {
     r.svc.pump(&mut offline, &mut r.dev);
     assert!(r.svc.live.dual_battery);
     assert_eq!(
-        r.client.state_get(StateKey::Settings).unwrap().get("scooter.dual-battery"),
+        r.client
+            .state_get(StateKey::Settings)
+            .unwrap()
+            .get("scooter.dual-battery"),
         Some(&Val::Text("true".into())),
         "the connection outage must not erase the persisted preference"
     );
@@ -576,10 +576,10 @@ fn aux_latch_restarts_active_readers_only_on_a_flip() {
 fn the_input_mirror_follows_only_the_watched_fields() {
     let bus = start_bus();
     let mut client = bus.connect();
-    let mut subscriber = bus.connect();
-    let mirror = scootie_battery::mirror::BusMirror::new();
-    mirror.subscribe(&mut subscriber).expect("subscribe");
-    let seen = mirror.generation();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mirror = scootie_battery::mirror::BusMirror::start(&bus.socket, stop);
+    let seen = mirror.wait(0, Duration::from_secs(5));
+    assert_ne!(seen, 0, "the mirror never completed its initial seed");
 
     // Seed values are already present in the snapshot.
     client
@@ -591,8 +591,6 @@ fn the_input_mirror_follows_only_the_watched_fields() {
             ],
         )
         .unwrap();
-    let follower = mirror.clone();
-    std::thread::spawn(move || follower.run(subscriber));
 
     // The change may arrive as more than one delta; wait for it to be visible,
     // then take a quiet baseline.

@@ -182,14 +182,15 @@ impl Default for ServiceConfig {
 
 impl ServiceConfig {
     pub fn new(component: Component) -> ServiceConfig {
-        let mut cfg = ServiceConfig::default();
-        cfg.component = component;
-        cfg.commit_gate_floor_ms = match component {
-            Component::Dbc => COMMIT_GATE_FLOOR_DBC_MS,
-            Component::Mdb => COMMIT_GATE_FLOOR_MDB_MS,
-        };
-        cfg.download_dir = format!("/data/ota/{}", component.wire());
-        cfg
+        ServiceConfig {
+            component,
+            commit_gate_floor_ms: match component {
+                Component::Dbc => COMMIT_GATE_FLOOR_DBC_MS,
+                Component::Mdb => COMMIT_GATE_FLOOR_MDB_MS,
+            },
+            download_dir: format!("/data/ota/{}", component.wire()),
+            ..ServiceConfig::default()
+        }
     }
 
     /// The active slot's source-index path, defaulted from the component.
@@ -222,7 +223,10 @@ pub struct LiveSettings {
 
 impl LiveSettings {
     /// What the service observes from the settings hash for `component`.
-    pub fn from_fields(component: Component, fields: &std::collections::BTreeMap<String, scootie_bus::broker::Val>) -> LiveSettings {
+    pub fn from_fields(
+        component: Component,
+        fields: &std::collections::BTreeMap<String, scootie_bus::broker::Val>,
+    ) -> LiveSettings {
         use scootie_bus::broker::Val;
         let p = format!("updates.{}.", component.wire());
         let text = |name: &str| -> Option<String> {
@@ -233,7 +237,9 @@ impl LiveSettings {
                 _ => None,
             }
         };
-        let dry_run = text("dry-run").as_deref().and_then(|v| v.parse::<bool>().ok());
+        let dry_run = text("dry-run")
+            .as_deref()
+            .and_then(|v| v.parse::<bool>().ok());
         let releases_url = text("releases-url").filter(|v| !v.is_empty());
         let check_interval_ms = text("check-interval")
             .as_deref()
@@ -260,7 +266,9 @@ pub fn effective_channel(
     cfg_channel: Option<Channel>,
     installed: &str,
 ) -> Option<Channel> {
-    live.channel.or(cfg_channel).or_else(|| infer_channel_from_version(installed))
+    live.channel
+        .or(cfg_channel)
+        .or_else(|| infer_channel_from_version(installed))
 }
 
 /// The effective check interval: live settings over the CLI value.
@@ -270,7 +278,9 @@ pub fn effective_check_interval(live: &LiveSettings, cfg: &ServiceConfig) -> u64
 
 /// The effective release-index base URL: live settings over the CLI value.
 pub fn effective_releases_url(live: &LiveSettings, cfg: &ServiceConfig) -> String {
-    live.releases_url.clone().unwrap_or_else(|| cfg.releases_url.clone())
+    live.releases_url
+        .clone()
+        .unwrap_or_else(|| cfg.releases_url.clone())
 }
 
 /// The effective dry-run flag: live settings over the CLI value.
@@ -281,19 +291,14 @@ pub fn effective_dry_run(live: &LiveSettings, cfg: &ServiceConfig) -> bool {
 /// Whether the commit gate owns a pending commit: the CLI pin, then the
 /// channel default (nightly MDB on, DBC off). `channel` is the service's
 /// resolved channel, never the installed version.
-pub fn effective_commit_gate(
-    cfg: &ServiceConfig,
-    channel: Option<Channel>,
-) -> bool {
+pub fn effective_commit_gate(cfg: &ServiceConfig, channel: Option<Channel>) -> bool {
     cfg.commit_gate
         .unwrap_or_else(|| default_commit_gate(cfg.component, channel))
 }
 
 /// The effective CDN download budgets from `ServiceConfig`.
 /// A zero field disables that limit.
-pub fn effective_download_budget(
-    cfg: &ServiceConfig,
-) -> crate::range::backends::cdn::Budget {
+pub fn effective_download_budget(cfg: &ServiceConfig) -> crate::range::backends::cdn::Budget {
     crate::range::backends::cdn::Budget {
         max_duration_ms: cfg.download_max_duration_ms,
         stall_window_ms: cfg.download_stall_window_ms,

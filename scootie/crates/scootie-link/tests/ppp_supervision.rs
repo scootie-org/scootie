@@ -11,9 +11,14 @@ use scootie_bus::state_keys_capnp::StateKey;
 use scootie_link::link::PppService;
 use scootie_link::tools::Paths;
 
-const PPP_RUN: &str = include_str!("../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-ppp/run");
-const PPP_FINISH: &str = include_str!("../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-ppp/finish");
-const LINK_FINISH: &str = include_str!("../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-link/finish");
+const PPP_RUN: &str =
+    include_str!("../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-ppp/run");
+const PPP_FINISH: &str = include_str!(
+    "../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-ppp/finish"
+);
+const LINK_FINISH: &str = include_str!(
+    "../../../../meta-scootie/recipes-core/scootie-link/files/s6-rc/scootie-link/finish"
+);
 
 fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -27,18 +32,33 @@ fn until(mut predicate: impl FnMut() -> bool, seconds: u64) {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
-struct Supervised { child: Child, path: PathBuf }
+struct Supervised {
+    child: Child,
+    path: PathBuf,
+}
 impl Supervised {
     fn start(path: PathBuf, tools: &Path) -> Self {
-        let child = Command::new("s6-supervise").arg(&path)
-            .env("PATH", format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().expect("s6-supervise must be on the build host PATH");
+        let child = Command::new("s6-supervise")
+            .arg(&path)
+            .env(
+                "PATH",
+                format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("s6-supervise must be on the build host PATH");
         until(|| path.join("supervise/control").exists(), 3);
         Self { child, path }
     }
     fn control(&self, flags: &str) {
-        assert!(Command::new("s6-svc").arg(flags).arg(&self.path).status().unwrap().success());
+        assert!(Command::new("s6-svc")
+            .arg(flags)
+            .arg(&self.path)
+            .status()
+            .unwrap()
+            .success());
     }
 }
 impl Drop for Supervised {
@@ -47,10 +67,15 @@ impl Drop for Supervised {
         let _ = self.child.wait();
     }
 }
-struct Rig { root: PathBuf, ppp: PppService, supervisor: Supervised }
+struct Rig {
+    root: PathBuf,
+    ppp: PppService,
+    supervisor: Supervised,
+}
 impl Rig {
     fn new(tag: &str, pppd: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("scootie-s6-ppp-{}-{tag}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("scootie-s6-ppp-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let tools = root.join("tools");
         let service = root.join("run/service/scootie-ppp");
@@ -59,17 +84,27 @@ impl Rig {
         script(&tools.join("pppd"), pppd);
         for name in ["s6-svc", "s6-svstat"] {
             let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(name)).find(|p| p.is_file()).expect("s6 tools on PATH");
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file())
+                .expect("s6 tools on PATH");
             std::os::unix::fs::symlink(binary, tools.join(name)).unwrap();
         }
         script(&service.join("run"), PPP_RUN);
         script(&service.join("finish"), PPP_FINISH);
-        for (name, value) in [("down", ""), ("timeout-kill", "5000"), ("timeout-finish", "6000")] {
+        for (name, value) in [
+            ("down", ""),
+            ("timeout-kill", "5000"),
+            ("timeout-finish", "6000"),
+        ] {
             std::fs::write(service.join(name), value).unwrap();
         }
         let supervisor = Supervised::start(service, &tools);
         let ppp = PppService::new(&Paths::new(Some(tools), root.clone()));
-        Self { root, ppp, supervisor }
+        Self {
+            root,
+            ppp,
+            supervisor,
+        }
     }
     fn manager(&self, socket: &Path, mode: &str) -> Supervised {
         let service = self.root.join("run/service/scootie-link");
@@ -77,9 +112,15 @@ impl Rig {
         script(&service.join("run"), &format!(
             "#!/bin/sh\nexec '{}' manage --role mdb --pppd {mode} --socket '{}' --sysroot '{}' --tools '{}' --interval-ms 100\n",
             env!("CARGO_BIN_EXE_scootie-link"), socket.display(), self.root.display(), self.root.join("tools").display()));
-        script(&service.join("finish"), &LINK_FINISH
-            .replace("/run/service/scootie-ppp", self.root.join("run/service/scootie-ppp").to_str().unwrap())
-            .replace("exec /usr/bin/scootie-restart-delay \"$@\"", "exit 0"));
+        script(
+            &service.join("finish"),
+            &LINK_FINISH
+                .replace(
+                    "/run/service/scootie-ppp",
+                    self.root.join("run/service/scootie-ppp").to_str().unwrap(),
+                )
+                .replace("exec /usr/bin/scootie-restart-delay \"$@\"", "exit 0"),
+        );
         std::fs::write(service.join("timeout-finish"), "12000").unwrap();
         Supervised::start(service, &self.root.join("tools"))
     }
@@ -88,10 +129,8 @@ const LIVE_PPP: &str = "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; d
 
 #[test]
 fn native_supervisor_keeps_five_second_holdoff_and_respects_power_off() {
-    let log = std::env::temp_dir().join(format!(
-        "scootie-s6-ppp-{}-respawn.log",
-        std::process::id()
-    ));
+    let log =
+        std::env::temp_dir().join(format!("scootie-s6-ppp-{}-respawn.log", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let rig = Rig::new(
         "respawn",
@@ -127,7 +166,10 @@ fn failed_exec_is_observed_stopped() {
     let rig = Rig::new("failed", LIVE_PPP);
     std::fs::remove_file(rig.root.join("tools/pppd")).unwrap();
     // Ensure the fixture never falls through to a host pppd executable.
-    script(&rig.supervisor.path.join("run"), "#!/bin/sh\nexec /nonexistent/scootie-test-pppd\n");
+    script(
+        &rig.supervisor.path.join("run"),
+        "#!/bin/sh\nexec /nonexistent/scootie-test-pppd\n",
+    );
     assert!(rig.ppp.set_desired(true));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(rig.ppp.observed(), "stopped");
@@ -152,16 +194,29 @@ fn mdb_power_gates_ppp_and_bus_status_reports_actual_state() {
     let broker = Arc::new(Broker::new(Schema::load(), rig.root.join("settings.toml")));
     broker.seed_settings().unwrap();
     let listener = broker::bind(&socket).unwrap();
-    std::thread::spawn(move || { let _ = broker::serve(broker, listener); });
+    std::thread::spawn(move || {
+        let _ = broker::serve(broker, listener);
+    });
     let mut bus = Client::connect(&socket).unwrap();
     let _manager = rig.manager(&socket, "gated");
-    let status = |bus: &mut Client| bus.state_get(StateKey::System).ok()
-        .and_then(|h| h.get("ppp-link").cloned());
+    let status = |bus: &mut Client| {
+        bus.state_get(StateKey::System)
+            .ok()
+            .and_then(|h| h.get("ppp-link").cloned())
+    };
     until(|| status(&mut bus) == Some(Val::Text("stopped".into())), 3);
     assert_eq!(rig.ppp.observed(), "stopped");
-    bus.state_push(StateKey::System, &[("dashboard-power".into(), Val::Text("on".into()))]).unwrap();
+    bus.state_push(
+        StateKey::System,
+        &[("dashboard-power".into(), Val::Text("on".into()))],
+    )
+    .unwrap();
     until(|| status(&mut bus) == Some(Val::Text("started".into())), 4);
-    bus.state_push(StateKey::System, &[("dashboard-power".into(), Val::Text("off".into()))]).unwrap();
+    bus.state_push(
+        StateKey::System,
+        &[("dashboard-power".into(), Val::Text("off".into()))],
+    )
+    .unwrap();
     until(|| status(&mut bus) == Some(Val::Text("stopped".into())), 4);
     assert_eq!(rig.ppp.observed(), "stopped");
 }

@@ -1,9 +1,8 @@
 //! The comm-lost watchdog: decides whether a powered, booted ECU that has gone
 //! silent is in trouble, and publishes synthetic fault E20 for it.
 //!
-//! Ported from `ecu-service/watchdog.go`. The Go struct owns one goroutine, a
-//! mutex and a clock; here it is a pure, clock-injected state machine: the owner
-//! reports the ECU's liveness snapshot with [`CommLostWatcher::observe`], calls
+//! Implemented as a pure, clock-injected state machine: the owner reports the
+//! ECU's liveness snapshot with [`CommLostWatcher::observe`], calls
 //! [`CommLostWatcher::evaluate_at`] on the 500 ms tick, sends the probe when
 //! [`CommLostWatcher::take_probe_request`] says one is due, and is told whether
 //! E20 should be active from the return value.
@@ -13,19 +12,19 @@
 //! a missing receive socket) is attributed directly and skips the probes,
 //! because no reply can arrive over a link that is down.
 
-/// The check runs at 2 Hz (`watchdog.go:11`).
+/// The check runs at 2 Hz.
 pub const COMM_LOST_TICK_MS: u64 = 500;
-/// Silence longer than this makes the ECU a candidate (`watchdog.go:12`).
+/// Silence longer than this makes the ECU a candidate.
 pub const COMM_LOST_RAISE_AFTER_MS: u64 = 3_000;
-/// The first status request waits for this much silence (`watchdog.go:13`).
+/// The first status request waits for this much silence.
 pub const COMM_LOST_PROBE_AFTER_MS: u64 = 1_000;
-/// How long a status request has to be answered (`watchdog.go:14`).
+/// How long a status request has to be answered.
 pub const COMM_LOST_PROBE_WAIT_MS: u64 = 1_500;
-/// Cooldown between status requests (`watchdog.go:15`).
+/// Cooldown between status requests.
 pub const COMM_LOST_PROBE_INTERVAL_MS: u64 = 3_000;
-/// Sustained traffic that counts as recovery (`watchdog.go:16`).
+/// Sustained traffic that counts as recovery.
 pub const COMM_LOST_RECOVERY_MS: u64 = 1_000;
-/// Suppresses E20 while the controller boots (`watchdog.go:43`).
+/// Suppresses E20 while the controller boots.
 pub const COMM_LOST_POWER_ON_GRACE_MS: u64 = 8_000;
 
 /// Bound on the log buffer: a transition storm is bounded, newest wins.
@@ -36,19 +35,30 @@ const EVENT_CAP: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchdogEvent {
     /// Powered, silent past the raise threshold, and stationary. Diagnostic
-    /// only: the fault is still raised (`watchdog.go:241-251`).
-    SilentAtRest { frame_age_ms: u64 },
+    /// only: the fault is still raised.
+    SilentAtRest {
+        frame_age_ms: u64,
+    },
     SilentAtRestEnded,
     /// A status request is being sent (`attempt` of at most two).
-    Probe { attempt: u8, frame_age_ms: u64 },
+    Probe {
+        attempt: u8,
+        frame_age_ms: u64,
+    },
     /// Traffic resumed inside the recovery window; confirm it with a probe.
     RecoveryProbe,
     /// The ECU is unreachable for a transport reason, or stopped answering.
-    Unavailable { cause: String },
-    Raised { cause: String },
+    Unavailable {
+        cause: String,
+    },
+    Raised {
+        cause: String,
+    },
     /// Cleared because the ECU was powered off, which is not a recovery.
     ClearedPowerOff,
-    Cleared { frame_age_ms: u64 },
+    Cleared {
+        frame_age_ms: u64,
+    },
 }
 
 /// The comm-lost state machine (`CommLostWatcher`).
@@ -145,7 +155,14 @@ impl CommLostWatcher {
         raised
     }
 
-    fn decide(&mut self, now: u64, powered: bool, in_grace: bool, frame_age: u64, silent: bool) -> bool {
+    fn decide(
+        &mut self,
+        now: u64,
+        powered: bool,
+        in_grace: bool,
+        frame_age: u64,
+        silent: bool,
+    ) -> bool {
         if !powered || in_grace {
             return false;
         }
@@ -159,7 +176,7 @@ impl CommLostWatcher {
         }
         if self.failed {
             // Confirm recovery with sustained traffic or a reply to a separate
-            // probe (`watchdog.go:184-208`).
+            // probe.
             if self.recovery_probe_at.is_some() && self.last_frame_ms > self.recovery_probe_at {
                 self.reset_episode();
                 return false;
@@ -172,7 +189,8 @@ impl CommLostWatcher {
                 };
                 if self.recovery_since.is_none() || gap > COMM_LOST_RECOVERY_MS {
                     self.recovery_since = self.last_frame_ms;
-                } else if let (Some(since), Some(last)) = (self.recovery_since, self.last_frame_ms) {
+                } else if let (Some(since), Some(last)) = (self.recovery_since, self.last_frame_ms)
+                {
                     if last.saturating_sub(since) >= COMM_LOST_RECOVERY_MS {
                         self.reset_episode();
                         return false;
@@ -181,8 +199,7 @@ impl CommLostWatcher {
             }
             self.recovery_last_frame = self.last_frame_ms;
             if let Some(since) = self.recovery_since {
-                if now.saturating_sub(since)
-                    > COMM_LOST_PROBE_INTERVAL_MS + COMM_LOST_PROBE_WAIT_MS
+                if now.saturating_sub(since) > COMM_LOST_PROBE_INTERVAL_MS + COMM_LOST_PROBE_WAIT_MS
                 {
                     // The confirmation window lapsed: give up on this attempt.
                     self.recovery_since = None;
@@ -231,8 +248,7 @@ impl CommLostWatcher {
     }
 
     /// Edge the raise/clear log line. A clear on the power-off edge is not a
-    /// recovery; calling it one understates how long an episode lasted
-    /// (`watchdog.go:119-131`).
+    /// recovery; calling it one understates how long an episode lasted.
     fn settle(&mut self, raised: bool, powered: bool, frame_age: u64) {
         match (raised, self.published) {
             (true, false) => {
@@ -245,7 +261,9 @@ impl CommLostWatcher {
                 if !powered {
                     self.push_event(WatchdogEvent::ClearedPowerOff);
                 } else {
-                    self.push_event(WatchdogEvent::Cleared { frame_age_ms: frame_age });
+                    self.push_event(WatchdogEvent::Cleared {
+                        frame_age_ms: frame_age,
+                    });
                 }
             }
             _ => {}
@@ -267,13 +285,15 @@ impl CommLostWatcher {
         }
     }
 
-    // noteSilentAtRest records stationary silence independently of probe
-    // results. The condition persists, so the line edges rather than repeating.
+    // Record stationary silence independently of probe results. The condition
+    // persists, so the line edges rather than repeating.
     fn note_silent_at_rest(&mut self, silent: bool, frame_age: u64) {
         match (silent, self.silent_at_rest) {
             (true, false) => {
                 self.silent_at_rest = true;
-                self.push_event(WatchdogEvent::SilentAtRest { frame_age_ms: frame_age });
+                self.push_event(WatchdogEvent::SilentAtRest {
+                    frame_age_ms: frame_age,
+                });
             }
             (false, true) => {
                 self.silent_at_rest = false;

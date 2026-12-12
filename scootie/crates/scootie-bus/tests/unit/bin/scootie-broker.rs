@@ -43,7 +43,8 @@ fn a_quarantined_file_lets_the_broker_seed_defaults() {
 
     quarantine_malformed_settings(&path).expect("quarantine succeeds");
     // The exact call the binary makes next: no file means schema defaults.
-    let broker = scootie_bus::broker::Broker::new(scootie_bus::settings::Schema::load(), path.clone());
+    let broker =
+        scootie_bus::broker::Broker::new(scootie_bus::settings::Schema::load(), path.clone());
     let seeded = broker
         .seed_settings()
         .expect("a quarantined file must not be FATAL");

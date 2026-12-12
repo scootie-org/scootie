@@ -2,8 +2,8 @@
 
 // --------------------------------------------------------------------- states
 
-/// The published `vehicle.state` strings (`types/state.go`). One variant per
-/// leaf the FSM can rest in; the `at-rest` parent is never published.
+/// The published `vehicle.state` strings. One variant per leaf the FSM can rest
+/// in; the `at-rest` parent is never published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VehicleState {
     Standby,
@@ -13,16 +13,15 @@ pub enum VehicleState {
     ReadyToDrive,
     WaitingSeatbox,
     ShuttingDown,
-    /// `StateHibernationInitialHold` — the silent brake-hold wait. Its
-    /// published `vehicle.state` is **`parked`** (`stateIDToSystemState` "Keep
-    /// parked state during silent 15s wait"), which is why it is a distinct
-    /// FSM leaf with the same wire string as [`VehicleState::Parked`].
+    /// Silent brake-hold wait. Its published `vehicle.state` stays **`parked`**
+    /// during the silent 15 s wait, which is why it is a distinct FSM leaf with
+    /// the same wire string as [`VehicleState::Parked`].
     HibernationInitialHold,
-    /// `StateHibernationAwaitingConfirm` — publishes `waiting-hibernation`.
+    /// Publishes `waiting-hibernation`.
     HibernationAwaitingConfirm,
-    /// `StateHibernationSeatbox` — publishes `waiting-hibernation-seatbox`.
+    /// Publishes `waiting-hibernation-seatbox`.
     HibernationSeatbox,
-    /// `StateHibernationConfirm` — publishes `waiting-hibernation-confirm`.
+    /// Publishes `waiting-hibernation-confirm`.
     HibernationConfirm,
 }
 
@@ -100,7 +99,7 @@ impl VehicleState {
 
 // -------------------------------------------------------------- digital lines
 
-/// Digital input channel names (`core/system.go` `handleInputChange`).
+/// Digital input channel names.
 pub const IN_KICKSTAND: &str = "kickstand";
 pub const IN_SEATBOX_BUTTON: &str = "seatbox_button";
 pub const IN_SEATBOX_LOCK_SENSOR: &str = "seatbox_lock_sensor";
@@ -110,15 +109,15 @@ pub const IN_BLINKER_LEFT: &str = "blinker_left";
 pub const IN_BLINKER_RIGHT: &str = "blinker_right";
 pub const IN_HORN_BUTTON: &str = "horn_button";
 pub const IN_HANDLEBAR_LOCK_SENSOR: &str = "handlebar_lock_sensor";
-/// `handlebar_position` — the steering lock's detent sensor (`system.go:585`).
-/// In position = the bars can be locked; also published as
-/// `vehicle.handlebar:position` for alarm-service (AL-11).
+/// `handlebar_position` — the steering lock's detent sensor. In position means
+/// the bars can be locked; also published as `vehicle.handlebar:position` for
+/// `scootie-alarm`.
 pub const IN_HANDLEBAR_POSITION: &str = "handlebar_position";
-/// `48v_detect` — the 48 V rail sensor (`system.go:586`), published as
-/// `vehicle.main-power`; ecu-service gates the ECU on it.
+/// `48v_detect` — the 48 V rail sensor, published as `vehicle.main-power`;
+/// `scootie-ecu` gates the ECU on it.
 pub const IN_48V_DETECT: &str = "48v_detect";
 
-/// Digital output channel names (`hardware.DoMappings`).
+/// Digital output channel names.
 pub const OUT_SEATBOX_LOCK: &str = "seatbox_lock";
 pub const OUT_HORN: &str = "horn";
 pub const OUT_ENGINE_BRAKE: &str = "engine_brake";
@@ -129,7 +128,7 @@ pub const OUT_ENGINE_POWER: &str = "engine_power";
 
 // ------------------------------------------------------------------- led cues
 
-/// LED cue indices (`vehicle.md` "Blinker Control", `fsm_actions.go`).
+/// LED cue indices for state transitions, brake light, and blinkers.
 pub const CUE_ALL_OFF: u8 = 0;
 pub const CUE_STANDBY_TO_PARKED_BRAKE_OFF: u8 = 1;
 pub const CUE_STANDBY_TO_PARKED_BRAKE_ON: u8 = 2;
@@ -146,40 +145,36 @@ pub const CUE_BLINK_BOTH: u8 = 12;
 
 // ---------------------------------------------------------------- timings (ms)
 
-/// 1 s park-debounce window (`parkDebounceTime`, `core/system.go`).
+/// 1 s park-debounce window.
 pub const T_PARK_DEBOUNCE: u64 = 1_000;
-/// Shutdown dwell before standby (`fsm/definition.go` `ShutdownTimeout`).
+/// Shutdown dwell before standby.
 pub const T_SHUTDOWN_TIMEOUT: u64 = 5_000;
-/// Seatbox-close window after a keycard lock (`WaitingSeatboxTimeout`).
+/// Seatbox-close window after a keycard lock.
 pub const T_WAITING_SEATBOX: u64 = 30_000;
-/// The silent brake-hold before hibernation is announced
-/// (`fsm/definition.go` `HibernationInitialTimeout`).
+/// The silent brake-hold before hibernation is announced.
 pub const T_HIBERNATION_INITIAL: u64 = 15_000;
 /// The `waiting-hibernation` window to confirm (keycard / seatbox close /
-/// force), after which the request is abandoned back to `parked`
-/// (`HibernationConfirmTimeout`).
+/// force), after which the request is abandoned back to `parked`.
 pub const T_HIBERNATION_CONFIRM: u64 = 30_000;
 /// The force window while **both** levers stay held in awaiting-confirm: the
 /// levers being held at expiry advances straight to the final confirm. Wired
-/// into the timer, so changing it changes rider-visible behaviour
-/// (`HibernationForceTimeout`).
+/// into the timer, so changing it changes rider-visible behaviour.
 pub const T_HIBERNATION_FORCE: u64 = 15_000;
-/// The final confirmation dwell before the vehicle shuts down to hibernate
-/// (`HibernationFinalTimeout`).
+/// The final confirmation dwell before the vehicle shuts down to hibernate.
 pub const T_HIBERNATION_FINAL: u64 = 3_000;
-/// Seatbox solenoid pulse (`seatboxLockDuration`).
+/// Seatbox solenoid pulse duration.
 pub const T_SEATBOX_PULSE: u64 = 200;
-/// Blinker cycle (`blinkerInterval`).
+/// Blinker cycle duration.
 pub const T_BLINKER_CYCLE: u64 = 800;
-/// DBC LED mirror sampling period (`dbcLedSampleInterval`, 30 Hz).
+/// DBC LED mirror sampling period (30 Hz).
 pub const T_DBC_LED_SAMPLE: u64 = 33;
-/// Keycard-tap sequence window (`keycardTapMaxInterval`).
+/// Keycard-tap sequence window.
 pub const T_KEYCARD_TAP_WINDOW: u64 = 3_000;
-/// Taps needed for the force-standby gesture (`keycardForceStandbyTaps`).
+/// Taps needed for the force-standby gesture.
 pub const KEYCARD_FORCE_STANDBY_TAPS: u32 = 3;
-/// How long the usb0 gate waits for the keycard pairing counts (`usb0GateWait`).
+/// How long the usb0 gate waits for the keycard pairing counts.
 pub const T_USB0_GATE_WAIT: u64 = 30_000;
-/// How often that wait re-reads the counts (`usb0GatePollInterval`).
+/// How often that wait re-reads the counts.
 pub const T_USB0_GATE_POLL: u64 = 500;
 /// Boot failsafe for the `usb0` gate: if `system.usb0-gate` is still absent
 /// this long after `start()`, the recovery link is raised regardless of the
@@ -187,41 +182,37 @@ pub const T_USB0_GATE_POLL: u64 = 500;
 pub const T_USB0_FAILSAFE: u64 = 120_000;
 /// Default auto-standby seconds (`settings.capnp` `scooter.auto-standby-seconds`).
 pub const AUTO_STANDBY_DEFAULT_S: u32 = 900;
-/// DBC update watchdog, fallback timeout (`dbcUpdateWatchdogTimeout`,
-/// `core/system.go:56-68`): used for a DBC whose update-service is too old to
-/// publish a heartbeat, because cutting its power early could interrupt an
+/// DBC update watchdog fallback timeout: used when no DBC updater heartbeat
+/// has been observed yet, because cutting power early could interrupt an
 /// install.
 pub const T_DBC_WATCHDOG: u64 = 15 * 60 * 1_000;
-/// The same watchdog once a DBC OTA heartbeat has been seen
-/// (`dbcUpdateHeartbeatTimeout`): a silent update really is wedged, so three
-/// minutes is plenty.
+/// DBC update watchdog timeout once a DBC OTA heartbeat has been seen: a
+/// silent update really is wedged, so three minutes is plenty.
 pub const T_DBC_HEARTBEAT: u64 = 3 * 60 * 1_000;
-/// How long the watchdog's dashboard cut is deferred (`redis_handlers.go:856`
-/// `time.AfterFunc(5*time.Second, …)`): scheduled, not synchronous, so the
-/// wedged DBC still gets the same five seconds a clean shutdown gives it.
+/// How long the watchdog's dashboard cut is deferred: scheduled rather than
+/// synchronous, so a wedged DBC still gets the same five seconds a clean
+/// shutdown gives it.
 pub const T_DASHBOARD_CUT_DELAY: u64 = 5_000;
 
-/// `handlebarLockDuration` (`system.go:47`) — the lock solenoid pulse dwell.
+/// Handlebar lock solenoid pulse dwell.
 pub const T_HANDLEBAR_PULSE: u64 = 1_100;
-/// `handlebarLockWindow` (`system.go:48`) — how long the rider has to move the
-/// bars into the lock detent before the attempt is abandoned.
+/// How long the rider has to move the bars into the lock detent before the
+/// attempt is abandoned.
 pub const T_HANDLEBAR_LOCK_WINDOW: u64 = 60_000;
-/// `handlebarLockRetries` (`system.go:49`) and `handlebarLockRetryDelay`
-/// (`system.go:50`) — sensor-verified actuation attempts.
+/// Sensor-verified handlebar lock actuation retries and retry delay.
 pub const HANDLEBAR_LOCK_RETRIES: u32 = 3;
 pub const T_HANDLEBAR_RETRY_DELAY: u64 = 500;
-/// `handlebarUnlockRetries` (`system.go:51`): retries before the backoff grows.
+/// Handlebar unlock retries before the backoff grows.
 pub const HANDLEBAR_UNLOCK_RETRIES: u32 = 3;
-/// `handlebarUnlockRetryDelay` (`system.go:52`).
+/// Initial delay between handlebar unlock retries.
 pub const T_HANDLEBAR_UNLOCK_DELAY: u64 = 500;
 
-/// Gesture thresholds (`core/input_gestures.go:9-11`).
+/// Gesture thresholds for long-tap, hold, and double-tap detection.
 pub const T_GESTURE_LONG_TAP: u64 = 800;
 pub const T_GESTURE_HOLD: u64 = 3_000;
 pub const T_GESTURE_DOUBLE_TAP: u64 = 800;
 
-/// Floor for `scooter.lock-on-bluetooth-disconnect-seconds`
-/// (`minLockOnDisconnectSeconds`, `system.go:80`).
+/// Minimum non-zero value for `scooter.lock-on-bluetooth-disconnect-seconds`.
 pub const LOCK_ON_DISCONNECT_MIN_S: u32 = 5;
 
 /// How long a **non-force** `dashboard:off` waits after requesting the DBC halt
@@ -242,7 +233,7 @@ pub const S_HORN_ENABLE: &str = "scooter.enable-horn";
 pub const S_HORN_SEATBOX_OPEN: &str = "scooter.horn-when-seatbox-open";
 pub const S_HANDLEBAR_UNLOCKED: &str = "scooter.handlebar-unlocked";
 /// `scooter.dbc-blinker-led` = `enabled` mirrors the blinker fade on the DBC's
-/// LP5562 (`dbcBlinkerLedSetting`, `core/system.go:366`).
+/// LP5562.
 pub const S_DBC_BLINKER_LED: &str = "scooter.dbc-blinker-led";
 
 // ------------------------------------------------------------------- bus names
@@ -255,14 +246,12 @@ pub const Q_HOP_ON: &str = "scooter:hop-on";
 pub const Q_HORN: &str = "scooter:horn";
 pub const Q_HARDWARE: &str = "scooter:hardware";
 pub const Q_GOVERNOR: &str = "scooter:governor";
-/// `scooter:led:cue` / `scooter:led:fade` — the diagnostic LED playback
-/// commands (`messaging/redis.go:238-239`), used by `lsc`.
+/// `scooter:led:cue` / `scooter:led:fade` — diagnostic LED playback commands.
 pub const Q_LED_CUE: &str = "scooter:led:cue";
 pub const Q_LED_FADE: &str = "scooter:led:fade";
-/// The DBC OTA lifecycle queue (`scooter:update`). The DBC's update-service
-/// announces `start-dbc` / `complete-dbc` here (OTA-10;
-/// `update_service .../scootie-update/src/bus.rs` `Q_UPDATE`), and the MDB's
-/// vehicle-service holds dashboard power for the duration.
+/// The DBC OTA lifecycle queue (`scooter:update`). The DBC's `scootie-update`
+/// announces `start-dbc` / `complete-dbc` here (`scootie-update/src/bus.rs`
+/// `Q_UPDATE`), and `scootie-vehicle` holds dashboard power for the duration.
 pub const Q_UPDATE: &str = "scooter:update";
 
 /// `scooter:power` — the power command queue (`scootie-pm/src/bus.rs` `Q_POWER`).
@@ -270,7 +259,7 @@ pub const Q_UPDATE: &str = "scooter:update";
 /// `hibernate-cancel` (a cancel while a request is armed) here.
 pub const Q_POWER: &str = "scooter:power";
 /// The `power-manager` hash field carrying the request id a `prepare-hibernate`
-/// must still match (`fsm_actions.go` `IsHibernatePreparationCurrent`).
+/// must still match.
 pub const F_HIBERNATE_REQUEST_ID: &str = "hibernate-request-id";
 
 /// The lifecycle payloads the DBC's updater emits (`scootie-update` `install_artifact`).
@@ -295,14 +284,14 @@ pub const ORIGIN_ROLE_GUEST: u8 = 2;
 /// **local-only**: `Origin::Local` may run it, a remote tag is refused. That is
 /// the deny-by-default rule for verbs the tunnel has no method for.
 pub const COMMAND_METHODS: &[(&str, Option<&str>, u16)] = &[
-    (Q_STATE, Some("unlock"), 0x0201),        // vehicle.unlock (RIDE)
-    (Q_STATE, Some("lock"), 0x0200),          // vehicle.lock (RIDE)
-    (Q_STATE, Some("force-lock"), 0x0200),    // vehicle.lock (RIDE)
-    (Q_STATE, Some("lock-hibernate"), 0x0205),// vehicle.hibernate (CONTROL)
-    (Q_SEATBOX, Some("open"), 0x0202),        // vehicle.seatbox_open (RIDE)
-    (Q_BLINKER, None, 0x0203),                // vehicle.blinker (RIDE)
-    (Q_HORN, None, 0x0204),                   // vehicle.alarm (RIDE)
-    (Q_HARDWARE, None, 0x0807),               // system.dbc_power (CONTROL)
+    (Q_STATE, Some("unlock"), 0x0201),         // vehicle.unlock (RIDE)
+    (Q_STATE, Some("lock"), 0x0200),           // vehicle.lock (RIDE)
+    (Q_STATE, Some("force-lock"), 0x0200),     // vehicle.lock (RIDE)
+    (Q_STATE, Some("lock-hibernate"), 0x0205), // vehicle.hibernate (CONTROL)
+    (Q_SEATBOX, Some("open"), 0x0202),         // vehicle.seatbox_open (RIDE)
+    (Q_BLINKER, None, 0x0203),                 // vehicle.blinker (RIDE)
+    (Q_HORN, None, 0x0204),                    // vehicle.alarm (RIDE)
+    (Q_HARDWARE, None, 0x0807),                // system.dbc_power (CONTROL)
 ];
 
 /// The method a queue command requires, or `None` when it is local-only.
@@ -313,17 +302,17 @@ pub fn command_method(queue: &str, payload: &str) -> Option<u16> {
         .map(|(_, _, id)| *id)
 }
 
-/// The queue the DBC halt request rides (`core/fsm_actions.go` `EnterShuttingDown`).
+/// The queue the DBC halt request rides.
 /// The consumer is the DBC's `scootie-update`: it stops taking work and `sync`s
 /// the persistent store before the rail cut (the display stops with the rail;
 /// the DBC's OS root is a read-only squashfs).
 pub const Q_DBC_COMMAND: &str = "dbc:command";
-/// The topic a button edge is published on (`redis.go` `PublishButtonEvent`).
+/// The topic a button edge is published on.
 pub const TOPIC_BUTTONS: &str = "buttons";
-/// The topic the synthesized gestures ride (`redis.go` `PublishInputEvent`,
-/// `input-events`): `source:press|release|tap|long-tap|hold|double-tap`.
+/// The topic the synthesized gestures ride (`input-events`):
+/// `source:press|release|tap|long-tap|hold|double-tap`.
 pub const TOPIC_INPUT_EVENTS: &str = "input-events";
-/// The topic the `seatbox:opened` event rides (`redis.go` `PublishSeatboxOpened`).
+/// The topic the `seatbox:opened` event rides.
 pub const TOPIC_VEHICLE: &str = "vehicle";
 
 /// Topic retention bound; these are edge notifications, not a log.
@@ -332,8 +321,7 @@ pub const TOPIC_MAX_LEN: u32 = 32;
 // ------------------------------------------------------------------- OTA seam
 
 /// The `vehicle` hash field the DBC's boot guard reads to defer a boot-region
-/// write while an update is in progress (`SetDbcUpdating`, `redis.go:653`;
-/// OTA-10 reads `vehicle.dbc-updating`).
+/// write while an update is in progress (`vehicle.dbc-updating`).
 pub const F_DBC_UPDATING: &str = "dbc-updating";
 /// The `vehicle` hash field naming the state a restore is about to enter.
 /// Folded into the service's own hash as a free-form field so no separate
@@ -346,10 +334,9 @@ pub const SET_POWER_INHIBITS: &str = "power:inhibits";
 /// reboot/hibernate, but it does keep the MDB awake.
 pub const INHIBIT_DBC_UPDATE: &str = "dbc-update:suspend-only";
 /// The install-time reboot block in `power:inhibits` (`install:dbc`). The
-/// installer owns it — vehicle-service never sets it — but it is removed at
+/// installer owns it — `scootie-vehicle` never sets it — but it is removed at
 /// three points so a finished, failed or wedged install cannot leave the MDB
-/// unable to reboot: `complete-dbc` (`redis_handlers.go:231`), watchdog expiry
-/// (`:838`) and a non-restore boot (`system.go:442`).
+/// unable to reboot: `complete-dbc`, watchdog expiry, and a non-restore boot.
 ///
 /// This is the **`who`** of the member, not the whole member: the shared
 /// grammar is `who[:type]` with the type omitted for `block`, so
@@ -376,23 +363,20 @@ pub fn holds_dbc_install(members: &[String]) -> bool {
         .iter()
         .any(|m| inhibitor_who(m) == INHIBIT_DBC_INSTALL)
 }
-/// The `ota` hash field carrying the DBC install status the boot restore reads
-/// (`GetOtaStatus("dbc")`, `core/system.go:399`).
+/// The `ota` hash field carrying the DBC install status read at boot restore.
 pub const OTA_STATUS_DBC: &str = "status:dbc";
 /// The `ota` hash field that marks a DBC OTA heartbeat: once it has ever been
-/// seen, the update watchdog drops to [`T_DBC_HEARTBEAT`]
-/// (`GetOtaHeartbeat("dbc")`, `core/system.go:417`).
+/// seen, the update watchdog drops to [`T_DBC_HEARTBEAT`].
 pub const OTA_HEARTBEAT_DBC: &str = "heartbeat:dbc";
 /// The suffix every `ota` field the DBC owns carries; the watchdog resets on any
-/// of their changes (`core/system.go:2070-2074`).
+/// of their changes.
 pub const OTA_DBC_SUFFIX: &str = ":dbc";
-/// The DBC install statuses that mean an update was in flight at boot
-/// (`core/system.go:403`).
+/// The DBC install statuses that mean an update was in flight at boot.
 pub const OTA_STATUS_IN_FLIGHT: &[&str] = &["downloading", "preparing", "installing"];
 
 // ------------------------------------------------------------------- fault codes
 
-/// `core/faults.go`.
+/// Vehicle fault codes published under [`FAULT_GROUP`].
 pub const FAULT_STEERING_LOCK_NOT_CONFIRMED: u8 = 1;
 pub const FAULT_STEERING_UNLOCK_FAILED: u8 = 2;
 pub const FAULT_ENGINE_POWER_OUTPUT: u8 = 3;
@@ -401,7 +385,7 @@ pub const FAULT_ENGINE_BRAKE_OUTPUT: u8 = 5;
 pub const FAULT_SEATBOX_LOCK_OUTPUT: u8 = 6;
 pub const FAULT_ECU_HELD_UNPOWERED: u8 = 7;
 pub const FAULT_STATE_RESTORE_REFUSED: u8 = 20;
-/// The fault group code owners map to (`NewFaultReporter("vehicle")`).
+/// Fault group name for vehicle faults on the bus.
 pub const FAULT_GROUP: &str = "vehicle";
 
 #[cfg(test)]

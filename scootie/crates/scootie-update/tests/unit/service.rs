@@ -1,6 +1,7 @@
 use super::*;
 use crate::device::{DeviceError, ReleaseIndex, UpdateState};
 use crate::swupdate::SourceKind;
+use scootie_bus::client::Client;
 
 #[test]
 fn channel_inference() {

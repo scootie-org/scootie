@@ -38,7 +38,7 @@ SRC_URI += "file://nrfupdate.py \
             file://mdb-nrf52-app-v1.0.5-sct.zip;unpack=0"
 
 # scootie-supervisor provides the limiter/run wrapper (scootie-run-limits); the
-# broker it must reach before it opens the UART is scootie-bus (BLE-02).
+# broker it must reach before it opens the UART is scootie-bus.
 # nrfupdate.py imports crccheck and pyserial (files/nrfupdate.py:5-6).
 # python3-nrfutil provides the `nordicsemi` package the flash step runs; the
 # rest are that package's serial-DFU imports (no pc_ble_driver_py: the recipe

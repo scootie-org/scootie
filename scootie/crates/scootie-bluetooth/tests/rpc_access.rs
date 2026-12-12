@@ -14,7 +14,11 @@ use scootie_bluetooth::ble_cbor::{self, Value};
 use scootie_bluetooth::consts::*;
 use scootie_bluetooth::shares::proof;
 
-fn owner_session(svc: &mut scootie_bluetooth::Service, bus: &mut scootie_bus::client::Client, link: &mut WireLink) {
+fn owner_session(
+    svc: &mut scootie_bluetooth::Service,
+    bus: &mut scootie_bus::client::Client,
+    link: &mut WireLink,
+) {
     link_event(svc, bus, link, &connected(247));
     // A new connection restarts the peer's msg_id sequence too.
     link.next_msg.clear();
@@ -128,7 +132,15 @@ fn access_redeem_through_dispatch_grants_view_plus_its_scope() {
     let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
 
     let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
-    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        3,
+        &hello,
+        &id,
+        &secret,
+    );
     assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
     assert_eq!(payload(&redeemed).text_field("role"), Some("guest"));
     assert_eq!(
@@ -169,7 +181,15 @@ fn a_revoked_grant_denies_the_call_and_revokes_view_too() {
     owner_session(&mut svc, &mut bus.client, &mut link);
     let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
     let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
-    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        3,
+        &hello,
+        &id,
+        &secret,
+    );
     assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
 
     // The owner's store revokes it while the guest session lives.
@@ -230,7 +250,15 @@ fn an_expired_grant_answers_expired_and_demotes() {
     let secret = p.bytes_field("secret").unwrap().to_vec();
 
     let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
-    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 3, &hello, &id, &secret);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        3,
+        &hello,
+        &id,
+        &secret,
+    );
     assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
 
     epoch.store(1_010, Ordering::Relaxed);
@@ -243,7 +271,11 @@ fn an_expired_grant_answers_expired_and_demotes() {
         4,
         ble_cbor::map([]),
     );
-    assert_eq!(expired.u64_field("e"), Some(E_EXPIRED as u64), "{expired:?}");
+    assert_eq!(
+        expired.u64_field("e"),
+        Some(E_EXPIRED as u64),
+        "{expired:?}"
+    );
     assert!(events(&link).iter().any(|e| e == "session.revoked"));
 }
 
@@ -256,7 +288,12 @@ fn five_failed_redeems_end_the_session() {
     let p = payload(&hello);
     let challenge = p.bytes_field("challenge").unwrap();
     let scooter = p.text_field("scooter").unwrap();
-    let wrong = proof(b"not-the-secret-not-the-secret-32!", scooter, &id, challenge);
+    let wrong = proof(
+        b"not-the-secret-not-the-secret-32!",
+        scooter,
+        &id,
+        challenge,
+    );
 
     let mut last = Value::Null;
     for attempt in 0..5u32 {
@@ -343,7 +380,11 @@ fn pairing_open_is_manage() {
 fn anonymous_is_denied_view_and_intercepted_control_methods() {
     let (mut bus, mut svc, mut link) = start_service("access-intercepted");
     share_session(&mut svc, &mut bus.client, &mut link, 247);
-    assert_eq!(svc.session().scopes, 0, "an unredeemed share session has zero scopes");
+    assert_eq!(
+        svc.session().scopes,
+        0,
+        "an unredeemed share session has zero scopes"
+    );
 
     // VIEW methods (telemetry, settings, saved places) must be denied before redemption.
     for (req_id, method) in [
@@ -363,7 +404,11 @@ fn anonymous_is_denied_view_and_intercepted_control_methods() {
             req_id,
             ble_cbor::map([]),
         );
-        assert_eq!(resp.u64_field("e"), Some(E_DENIED as u64), "method {method:#06x}: {resp:?}");
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_DENIED as u64),
+            "method {method:#06x}: {resp:?}"
+        );
     }
 
     let dbc = rpc(
@@ -406,7 +451,10 @@ fn anonymous_is_denied_view_and_intercepted_control_methods() {
         "an LTC frame was written"
     );
     assert!(
-        bus.client.queue_receive("scooter:hardware", 50).unwrap().is_none(),
+        bus.client
+            .queue_receive("scooter:hardware", 50)
+            .unwrap()
+            .is_none(),
         "a hardware command was queued"
     );
 }
@@ -535,20 +583,38 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
                 ("value", Value::Text(val.into())),
             ]),
         );
-        assert_eq!(resp.bool_field("o"), Some(true), "owner set {key}: {resp:?}");
+        assert_eq!(
+            resp.bool_field("o"),
+            Some(true),
+            "owner set {key}: {resp:?}"
+        );
         peer_ack(&mut svc, &mut bus.client, &mut link);
     }
 
     // Disconnect owner and connect guest on share path.
-    link_event(&mut svc, &mut bus.client, &mut link, &[LINK_EV_DISCONNECTED]);
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
     link.parts.clear();
     link.last_idx.clear();
     let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
-    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 20, &hello, &id, &secret);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        20,
+        &hello,
+        &id,
+        &secret,
+    );
     assert_eq!(redeemed.bool_field("o"), Some(true), "redeem: {redeemed:?}");
     peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
 
-    // CONTROL-scoped guest MUST be denied writing any MANAGE setting.
+    // CONTROL-scoped guest MUST be denied writing any MANAGE setting (including
+    // vehicle/power/ECU/battery/USB safety keys outside the narrow CONTROL allowlist).
     for (idx, (key, val)) in [
         ("keycard.masters", "DEADBEEF"),
         ("keycard.authorized", "DEADBEEF"),
@@ -560,6 +626,12 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         ("cellular.password", "pw"),
         ("dashboard.hop-on-combo", "RRRR"),
         ("internal.trip-counter", "0"),
+        ("alarm.enabled", "false"),
+        ("scooter.usb0-policy", "always-on"),
+        ("pm.hibernation-timer", "0"),
+        ("scooter.max-voltage-delta", "5000"),
+        ("engine-ecu.boost", "true"),
+        ("dashboard.saved-locations.0.label", "hacked"),
     ]
     .iter()
     .enumerate()
@@ -584,14 +656,19 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
     }
 
-    // Sensitive credential keys must also be denied on settings.get for guests.
+    // Non-allowlisted keys (credentials, saved locations, cellular, ECU, etc.)
+    // must also be denied on settings.get for guests.
     for (idx, key) in [
         "keycard.masters",
         "keycard.authorized",
         "keycard.phone-keys",
         "cellular.sim-pin",
         "cellular.password",
+        "cellular.apn",
         "dashboard.hop-on-combo",
+        "dashboard.saved-locations.0.label",
+        "engine-ecu.boost",
+        "scooter.usb0-policy",
     ]
     .iter()
     .enumerate()
@@ -602,7 +679,7 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
             &mut link,
             PATH_SHARE,
             M_SETTINGS_GET,
-            50 + idx as u32,
+            60 + idx as u32,
             ble_cbor::map([("keys", Value::Array(vec![Value::Text((*key).into())]))]),
         );
         assert_eq!(
@@ -613,6 +690,64 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
     }
 
+    // Saved-location RPCs require MANAGE so guests cannot read or mutate saved places.
+    for (req_id, method, body) in [
+        (80u32, M_NAV_SAVED_LIST, ble_cbor::map([])),
+        (
+            81,
+            M_NAV_SAVED_SAVE,
+            ble_cbor::map([
+                ("lat", Value::Float(52.52)),
+                ("lon", Value::Float(13.405)),
+                ("label", Value::Text("Home".into())),
+            ]),
+        ),
+        (
+            82,
+            M_NAV_SAVED_DELETE,
+            ble_cbor::map([(
+                "id",
+                Value::Text("00000000-0000-0000-0000-000000000000".into()),
+            )]),
+        ),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_SHARE,
+            method,
+            req_id,
+            body,
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_DENIED as u64),
+            "guest must be denied saved-locations method {method:#06x}: {resp:?}"
+        );
+        peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+    }
+
+    // Allowlisted VIEW-only read (e.g. alarm.enabled) succeeds even though writing it is denied.
+    let alarm_get = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SETTINGS_GET,
+        85,
+        ble_cbor::map([(
+            "keys",
+            Value::Array(vec![Value::Text("alarm.enabled".into())]),
+        )]),
+    );
+    assert_eq!(
+        alarm_get.bool_field("o"),
+        Some(true),
+        "guest get alarm.enabled: {alarm_get:?}"
+    );
+    peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+
     // Non-privileged CONTROL settings remain writable and readable by the guest.
     let ok_set = rpc(
         &mut svc,
@@ -620,13 +755,17 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         &mut link,
         PATH_SHARE,
         M_SETTINGS_SET,
-        70,
+        90,
         ble_cbor::map([
             ("key", Value::Text("dashboard.theme".into())),
             ("value", Value::Text("dark".into())),
         ]),
     );
-    assert_eq!(ok_set.bool_field("o"), Some(true), "guest set theme: {ok_set:?}");
+    assert_eq!(
+        ok_set.bool_field("o"),
+        Some(true),
+        "guest set theme: {ok_set:?}"
+    );
 
     let ok_get = rpc(
         &mut svc,
@@ -634,9 +773,157 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         &mut link,
         PATH_SHARE,
         M_SETTINGS_GET,
-        71,
-        ble_cbor::map([("keys", Value::Array(vec![Value::Text("dashboard.theme".into())]))]),
+        91,
+        ble_cbor::map([(
+            "keys",
+            Value::Array(vec![Value::Text("dashboard.theme".into())]),
+        )]),
     );
-    assert_eq!(ok_get.bool_field("o"), Some(true), "guest get theme: {ok_get:?}");
+    assert_eq!(
+        ok_get.bool_field("o"),
+        Some(true),
+        "guest get theme: {ok_get:?}"
+    );
     assert_eq!(payload(&ok_get).text_field("dashboard.theme"), Some("dark"));
+}
+
+#[test]
+fn root_password_set_rpc_enforces_owner_path_validation_and_preserves_shadow_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (mut bus, mut svc, mut link) = start_service("root-password-rpc");
+    let hash_path = bus.dir.join("root-password.hash");
+    let tpl_path = bus.dir.join("shadow.default");
+    let rt_path = bus.dir.join("shadow");
+    std::fs::write(&tpl_path, "root::0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n").unwrap();
+    std::fs::write(&rt_path, "root::0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n").unwrap();
+    let original_ino = std::fs::metadata(&rt_path).unwrap().ino();
+
+    // Owner creates a guest grant (RIDE|CONTROL) to test guest rejection first.
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let created = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        2,
+        ble_cbor::map([
+            ("scope", Value::U64((SCOPE_RIDE | SCOPE_CONTROL) as u64)),
+            ("ttl_s", Value::U64(600)),
+            ("label", Value::Text("guest".into())),
+        ]),
+    );
+    assert_eq!(created.bool_field("o"), Some(true), "{created:?}");
+    let p = payload(&created);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    // Owner rejects short, control-char, and missing passwords with E_INVALID.
+    for (req_id, body) in [
+        (
+            3u32,
+            ble_cbor::map([("password", Value::Text("abc".into()))]),
+        ),
+        (
+            4,
+            ble_cbor::map([("password", Value::Text("good\npass".into()))]),
+        ),
+        (
+            5,
+            ble_cbor::map([("password", Value::Text("good\0pass".into()))]),
+        ),
+        (6, ble_cbor::map([])),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_SYSTEM_ROOT_PASSWORD_SET,
+            req_id,
+            body,
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_INVALID as u64),
+            "invalid password req {req_id}: {resp:?}"
+        );
+    }
+    assert!(!hash_path.exists(), "invalid password must not write hash");
+
+    // Owner succeeds with a valid password, persisting the hash and updating
+    // the runtime shadow in-place while preserving its inode.
+    let ok = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SYSTEM_ROOT_PASSWORD_SET,
+        7,
+        ble_cbor::map([("password", Value::Text("s3cur3-scootie".into()))]),
+    );
+    assert_eq!(
+        ok.bool_field("o"),
+        Some(true),
+        "owner root_password_set: {ok:?}"
+    );
+
+    let saved_hash = std::fs::read_to_string(&hash_path).unwrap();
+    let saved_hash = saved_hash.trim();
+    assert!(
+        saved_hash.starts_with("$6$"),
+        "expected SHA-512 crypt hash: {saved_hash}"
+    );
+    let rt_meta = std::fs::metadata(&rt_path).unwrap();
+    assert_eq!(
+        rt_meta.ino(),
+        original_ino,
+        "runtime shadow inode must be preserved"
+    );
+    assert_eq!(rt_meta.mode() & 0o777, 0o600);
+    let rt_body = std::fs::read_to_string(&rt_path).unwrap();
+    assert!(rt_body.contains(&format!("root:{saved_hash}:0:0:99999:7:::")));
+    assert!(rt_body.contains("daemon:!:0:0:99999:7:::"));
+
+    // Disconnect owner, connect guest on share path, and verify guest is rejected with E_DENIED.
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
+    link.parts.clear();
+    link.last_idx.clear();
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        20,
+        &hello,
+        &id,
+        &secret,
+    );
+    assert_eq!(redeemed.bool_field("o"), Some(true), "redeem: {redeemed:?}");
+
+    let denied = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SYSTEM_ROOT_PASSWORD_SET,
+        21,
+        ble_cbor::map([("password", Value::Text("guest-takeover".into()))]),
+    );
+    assert_eq!(
+        denied.u64_field("e"),
+        Some(E_DENIED as u64),
+        "guest must be rejected: {denied:?}"
+    );
+    // Persisted hash must be unchanged after guest rejection.
+    assert_eq!(
+        std::fs::read_to_string(&hash_path).unwrap().trim(),
+        saved_hash
+    );
 }

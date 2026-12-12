@@ -40,7 +40,11 @@ impl TestBus {
             let _ = broker::serve(serving, listener);
         });
         let client = Client::connect(&dir.join("bus.sock")).unwrap();
-        TestBus { dir, broker, client }
+        TestBus {
+            dir,
+            broker,
+            client,
+        }
     }
 
     /// The active members of the `ble` fault set (`ble:fault`).
@@ -117,13 +121,21 @@ struct Pty {
 impl Pty {
     fn open() -> Pty {
         let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-        assert!(master >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        assert!(
+            master >= 0,
+            "posix_openpt: {}",
+            std::io::Error::last_os_error()
+        );
         assert_eq!(unsafe { libc::grantpt(master) }, 0);
         assert_eq!(unsafe { libc::unlockpt(master) }, 0);
         let name = unsafe { libc::ptsname(master) };
         assert!(!name.is_null(), "ptsname failed");
         let slave = unsafe { libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK) };
-        assert!(slave >= 0, "open pty slave: {}", std::io::Error::last_os_error());
+        assert!(
+            slave >= 0,
+            "open pty slave: {}",
+            std::io::Error::last_os_error()
+        );
         Pty { master, slave }
     }
 
@@ -179,11 +191,7 @@ fn hup_is_a_link_failure_and_raises_ble_serial_fault() {
 
     pty.hang_up();
     let err = link.read().expect_err("HUP must be a link failure");
-    assert!(
-        err.0.contains("hung up"),
-        "unexpected HUP error: {}",
-        err.0
-    );
+    assert!(err.0.contains("hung up"), "unexpected HUP error: {}", err.0);
 
     let mut bus = TestBus::new("hup");
     let mut service = Service::new(Config::default());
@@ -207,7 +215,7 @@ struct ChoppyWriter {
 impl scootie_bluetooth::usock::RawWriter for ChoppyWriter {
     fn write_some(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.calls += 1;
-        if self.calls % 3 == 0 {
+        if self.calls.is_multiple_of(3) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "tx buffer full",
@@ -229,8 +237,8 @@ impl scootie_bluetooth::usock::RawWriter for ChoppyWriter {
 /// a "successful" partial frame.
 #[test]
 fn write_timeout_retries_the_remainder_instead_of_truncating() {
-    let frame = scootie_bluetooth::usock::try_encode_frame(0x20, b"hello street")
-        .expect("frame fits");
+    let frame =
+        scootie_bluetooth::usock::try_encode_frame(0x20, b"hello street").expect("frame fits");
     let mut writer = ChoppyWriter {
         written: Vec::new(),
         calls: 0,
@@ -259,4 +267,3 @@ fn oversized_payload_is_rejected_before_encoding() {
         .expect_err("oversized payload must be rejected");
     assert_eq!(err, PayloadTooLarge(MAX_PAYLOAD + 1));
 }
-

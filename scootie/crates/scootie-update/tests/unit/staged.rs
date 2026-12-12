@@ -4,10 +4,8 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!(
-            "scootie-staged-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("scootie-staged-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch dir");
         Scratch(dir)
@@ -50,15 +48,15 @@ fn listing_keeps_installable_swus_only() {
         ])
     );
     // A dir that does not exist yet is empty, never an error.
-    assert_eq!(list("/nonexistent/scootie-ota").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        list("/nonexistent/scootie-ota").unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
 fn nothing_newer_is_a_noop() {
-    let staged = swus(&[
-        "/ota/scootie-mdb-v1.2.3.swu",
-        "/ota/scootie-mdb-v1.2.2.swu",
-    ]);
+    let staged = swus(&["/ota/scootie-mdb-v1.2.3.swu", "/ota/scootie-mdb-v1.2.2.swu"]);
     assert_eq!(plan("v1.2.3", &staged).unwrap(), StagedPlan::Noop);
     // A running version alone (nothing staged) is the same Noop.
     assert_eq!(plan("v1.2.3", &[]).unwrap(), StagedPlan::Noop);
@@ -114,7 +112,11 @@ fn other_channels_and_unparsable_names_are_ignored() {
     );
     // A foreign image can never be the only thing installed.
     assert_eq!(
-        plan("v1.2.3", &swus(&["/ota/scootie-mdb-nightly-20260101-a.swu"])).unwrap(),
+        plan(
+            "v1.2.3",
+            &swus(&["/ota/scootie-mdb-nightly-20260101-a.swu"])
+        )
+        .unwrap(),
         StagedPlan::Noop
     );
 }
@@ -123,8 +125,5 @@ fn other_channels_and_unparsable_names_are_ignored() {
 fn an_unknown_running_version_refuses() {
     let err = plan("  ", &swus(&["/ota/scootie-mdb-v1.2.4.swu"])).unwrap_err();
     assert_eq!(err.code(), "no-running-version");
-    assert_eq!(
-        plan("", &[]).unwrap_err().code(),
-        "no-running-version"
-    );
+    assert_eq!(plan("", &[]).unwrap_err().code(), "no-running-version");
 }

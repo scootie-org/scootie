@@ -91,12 +91,15 @@ fn serve(stream: &mut TcpStream, data: &[u8], mode: Mode) {
     let body_len = data.len() as u64;
     let (status, start, end) = match (mode, range) {
         (Mode::Whole, _) | (_, None) => (200u16, 0u64, body_len.saturating_sub(1)),
-        (Mode::Ranges | Mode::Trickle { .. }, Some((s, e))) => {
-            (206u16, s.min(body_len.saturating_sub(1)), e.min(body_len.saturating_sub(1)))
-        }
+        (Mode::Ranges | Mode::Trickle { .. }, Some((s, e))) => (
+            206u16,
+            s.min(body_len.saturating_sub(1)),
+            e.min(body_len.saturating_sub(1)),
+        ),
     };
     let len = if body_len == 0 { 0 } else { end - start + 1 };
-    let mut response = format!("HTTP/1.1 {status} OK\r\nContent-Length: {len}\r\nConnection: close\r\n");
+    let mut response =
+        format!("HTTP/1.1 {status} OK\r\nContent-Length: {len}\r\nConnection: close\r\n");
     if status == 206 {
         response.push_str(&format!(
             "Content-Range: bytes {start}-{end}/{body_len}\r\nAccept-Ranges: bytes\r\n"
@@ -106,10 +109,7 @@ fn serve(stream: &mut TcpStream, data: &[u8], mode: Mode) {
     let _ = stream.write_all(response.as_bytes());
     let body = &data[start as usize..(start + len) as usize];
     match mode {
-        Mode::Trickle {
-            burst,
-            interval_ms,
-        } => {
+        Mode::Trickle { burst, interval_ms } => {
             for chunk in body.chunks(burst.max(1)) {
                 if stream.write_all(chunk).is_err() {
                     return;
@@ -225,7 +225,11 @@ fn cdn_probe_distinguishes_206_from_200() {
     let (support, len) = probe(&ranged.url("/x.zck"), &budget).expect("probe ranged");
     assert_eq!(support, RangeSupport::Ranges);
     assert_eq!(len, 4096);
-    assert_eq!(ranged.requests.load(Ordering::SeqCst), 1, "one probe request");
+    assert_eq!(
+        ranged.requests.load(Ordering::SeqCst),
+        1,
+        "one probe request"
+    );
 
     let whole = fixture(payload(4096), Mode::Whole);
     let (support, len) = probe(&whole.url("/x.zck"), &budget).expect("probe whole");
@@ -249,10 +253,7 @@ fn cdn_without_ranges_fails_the_delta_and_never_installs() {
         Ok(())
     });
     let failure = outcome.expect_err("a whole-only CDN must not install");
-    assert_eq!(
-        failure.trigger,
-        Some(backends::Trigger::CdnWithoutRange)
-    );
+    assert_eq!(failure.trigger, Some(backends::Trigger::CdnWithoutRange));
     assert_eq!(installed.load(Ordering::SeqCst), 0);
 }
 
@@ -264,7 +265,6 @@ fn the_plan_is_delta_only_and_refuses_instead_of_falling_back() {
 
     let inputs = || Inputs {
         delta_published: true,
-        retry_budget_exhausted: false,
         availability: Availability {
             ble: None,
             cdn: true,
@@ -283,13 +283,9 @@ fn the_plan_is_delta_only_and_refuses_instead_of_falling_back() {
 
     let mut no_range = inputs();
     no_range.availability = Availability::default();
-    assert_eq!(plan(&no_range), Err(Unplannable(Trigger::NoRangeCapability)));
-
-    let mut exhausted = inputs();
-    exhausted.retry_budget_exhausted = true;
     assert_eq!(
-        plan(&exhausted),
-        Err(Unplannable(Trigger::RetryBudgetExhausted))
+        plan(&no_range),
+        Err(Unplannable(Trigger::NoRangeCapability))
     );
 }
 
@@ -331,7 +327,10 @@ fn stall_window_budget_is_enforced() {
         .expect("classified source error")
         .clone();
     assert_eq!(carried, SourceError::Stalled);
-    assert!(started.elapsed() < Duration::from_secs(5), "bounded by the window");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bounded by the window"
+    );
 }
 
 /// Regression: idle time between `CdnSource::open` and the first `read_at`
@@ -375,7 +374,9 @@ fn max_duration_budget_is_enforced() {
     };
     let source = CdnSource::open(trickle.url("/x.zck"), budget).expect("open");
     let mut buf = vec![0u8; 400_000];
-    let err = source.read_at(0, &mut buf).expect_err("must exceed the budget");
+    let err = source
+        .read_at(0, &mut buf)
+        .expect_err("must exceed the budget");
     assert_eq!(
         scootie_update::range::backends::cdn::classify(&err).expect("classified"),
         &SourceError::BudgetExceeded
@@ -455,10 +456,12 @@ fn loopback_server_fetches_from_cdn_and_counts_bytes() {
 fn tampered_cached_range_is_dropped_not_served() {
     let data = payload(256 * 1024);
     let cache = scratch("tampered").join("cache");
-    let log = scootie_update::range::cache::component_dir(&cache, Component::Mdb).join("ranges.log");
+    let log =
+        scootie_update::range::cache::component_dir(&cache, Component::Mdb).join("ranges.log");
     let missing = scootie_update::range::RangeSet::full(data.len() as u64);
-    let mut primed = scootie_update::range::cache::RangeCache::open(&cache, Component::Mdb, missing.clone())
-        .expect("open cache");
+    let mut primed =
+        scootie_update::range::cache::RangeCache::open(&cache, Component::Mdb, missing.clone())
+            .expect("open cache");
     primed.record(0, &data[..1024]).expect("record");
     assert_eq!(primed.get(0, 1024).as_deref(), Some(&data[..1024]));
     drop(primed);
@@ -527,10 +530,7 @@ fn ble_source_requests_a_range_and_assembles_frames() {
     let n = source.read_at(0, &mut buf).expect("read");
     assert_eq!(n, 4096);
     assert_eq!(buf, data[..4096]);
-    assert_eq!(
-        feed.requests.lock().expect("lock").as_slice(),
-        &[(0, 4096)]
-    );
+    assert_eq!(feed.requests.lock().expect("lock").as_slice(), &[(0, 4096)]);
     // The frame for the later offset was kept, not thrown away.
     let mut later = vec![0u8; 4096];
     let n = source.read_at(4096, &mut later).expect("read later");
@@ -747,12 +747,8 @@ fn link_listener_accepts_only_the_dbc_and_only_while_requested() {
     let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve");
     let port = probe.local_addr().expect("addr");
     drop(probe);
-    let server = RangeServer::bind_link(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        None,
-        plan(),
-    )
-    .expect("bind without link");
+    let server = RangeServer::bind_link(SocketAddr::from(([127, 0, 0, 1], 0)), None, plan())
+        .expect("bind without link");
     assert_eq!(server.link_addr(), None);
     assert!(
         TcpStream::connect(port).is_err(),
@@ -814,7 +810,9 @@ fn production_applet_composes_the_service_with_a_range_backend() {
         "exactly one real construction site in the applet (the doc example does not count)"
     );
     assert!(
-        source.contains(".with_range_backend(crate::service::RangeBackend::on_target(socket.clone()))"),
+        source.contains(
+            ".with_range_backend(crate::service::RangeBackend::on_target(socket.clone()))"
+        ),
         "the one construction site wires the on-target range backend"
     );
 }
@@ -835,10 +833,7 @@ fn on_target_backend_binds_the_fixed_loopback_port() {
     let service = Service::new(ServiceConfig::new(Component::Mdb));
     assert!(service.range.is_none(), "tests keep the direct install");
     assert!(
-        service
-            .with_range_backend(backend)
-            .range
-            .is_some(),
+        service.with_range_backend(backend).range.is_some(),
         "the on-target composition carries the backend"
     );
 }
@@ -863,7 +858,11 @@ fn busy_loopback_port_fails_closed_before_installing() {
     })
     .expect_err("a busy port must refuse the plan");
     assert_eq!(failure.trigger, None, "not a full-image fallback");
-    assert!(failure.message.contains("bind range server"), "{}", failure.message);
+    assert!(
+        failure.message.contains("bind range server"),
+        "{}",
+        failure.message
+    );
     assert_eq!(installed.load(Ordering::SeqCst), 0);
 }
 
@@ -920,16 +919,14 @@ fn free_port() -> u16 {
 /// A real `.zck` written by the zchunk tool (never a hand-rolled header), with
 /// a 300 KiB image behind it.
 fn real_zck(dir: &std::path::Path) -> PathBuf {
-    let binary = std::env::var("ZCK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let candidate = PathBuf::from("/tmp/zchunk-build/prefix/bin/zck");
-            if candidate.is_file() {
-                candidate
-            } else {
-                PathBuf::from("zck")
-            }
-        });
+    let binary = std::env::var("ZCK").map(PathBuf::from).unwrap_or_else(|_| {
+        let candidate = PathBuf::from("/tmp/zchunk-build/prefix/bin/zck");
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from("zck")
+        }
+    });
     let source = dir.join("slot.img");
     let mut image = Vec::with_capacity(300_000);
     let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -943,7 +940,11 @@ fn real_zck(dir: &std::path::Path) -> PathBuf {
     std::fs::write(&source, &image).expect("write image");
     let zck = dir.join("current.zck");
     let mut cmd = std::process::Command::new(&binary);
-    if let Some(lib) = binary.parent().and_then(|p| p.parent()).map(|p| p.join("lib")) {
+    if let Some(lib) = binary
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("lib"))
+    {
         if lib.is_dir() {
             let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             let val = if existing.is_empty() {
@@ -959,9 +960,7 @@ fn real_zck(dir: &std::path::Path) -> PathBuf {
         .arg(&zck)
         .arg(&source)
         .output()
-        .unwrap_or_else(|e| {
-            panic!("SKIP-REASON: cannot run {} ({e})", binary.display())
-        });
+        .unwrap_or_else(|e| panic!("SKIP-REASON: cannot run {} ({e})", binary.display()));
     assert!(
         output.status.success(),
         "zck failed: {}",
@@ -989,11 +988,8 @@ fn cdn_delta_logs_the_estimate_before_and_the_actual_after() {
 
     let port = free_port();
     let bind = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut request = DeltaInstall::new(
-        Component::Mdb,
-        cdn.url("/current.zck"),
-        root.join("cache"),
-    );
+    let mut request =
+        DeltaInstall::new(Component::Mdb, cdn.url("/current.zck"), root.join("cache"));
     request.bind = bind;
     request.budget = Budget::unlimited();
 
@@ -1019,7 +1015,11 @@ fn cdn_delta_logs_the_estimate_before_and_the_actual_after() {
     let estimate = &log[estimate_at];
     assert!(estimate.contains("source=cdn"), "{estimate}");
     assert!(estimate.contains("method=delta"), "{estimate}");
-    assert_eq!(value(estimate, "total"), plan.total, "the plan's body bytes");
+    assert_eq!(
+        value(estimate, "total"),
+        plan.total,
+        "the plan's body bytes"
+    );
     assert_eq!(value(estimate, "reused"), 0);
     assert_eq!(value(estimate, "fetch"), plan.total);
     let mark = mark.expect("the install ran");
@@ -1052,28 +1052,52 @@ fn serve_and_install_resets_exhausted_range_cache_instead_of_bricking_ota() {
     let data = payload(64 * 1024);
     let cdn = fixture(data.clone(), Mode::Ranges);
     let root = scratch("reset-budget");
+    let cache_dir = scootie_update::range::cache::component_dir(&root, Component::Mdb);
 
-    // Exhaust all MAX_FETCH_ATTEMPTS with failing installs.
-    for _ in 0..scootie_update::range::cache::MAX_FETCH_ATTEMPTS {
+    // Exhaust all MAX_FETCH_ATTEMPTS with failing installs, populating the
+    // range cache on the first attempt so we also prove stale cached blocks
+    // are dropped on auto-clear.
+    for attempt in 0..scootie_update::range::cache::MAX_FETCH_ATTEMPTS {
+        let bind = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let mut req = DeltaInstall::new(Component::Mdb, cdn.url("/x.zck"), &root);
-        req.bind = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        req.bind = bind;
         req.budget = Budget::unlimited();
         let err = backends::serve_and_install(req, &mut |_| {
+            if attempt == 0 {
+                let (status, body) = http_get(bind, "0-4095");
+                assert_eq!(status, 206);
+                assert_eq!(body, &data[..4096]);
+            }
             Err(scootie_update::device::DeviceError::InstallFailed(
                 "simulated transient failure".into(),
             ))
         })
         .expect_err("simulated failure");
-        assert_eq!(err.trigger, Some(backends::Trigger::NonTransportDeltaFailure));
+        assert_eq!(
+            err.trigger,
+            Some(backends::Trigger::NonTransportDeltaFailure)
+        );
     }
+    assert!(
+        cache_dir.join("ranges.log").is_file(),
+        "failed attempt left cached bytes on disk"
+    );
 
-    // The next attempt must clear the exhausted cache and succeed cleanly
+    // The next attempt must auto-clear the exhausted cache (resetting the
+    // attempt counter to 1 and dropping cached bytes) and succeed cleanly
     // without requiring SSH intervention.
     let bind = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let mut req = DeltaInstall::new(Component::Mdb, cdn.url("/x.zck"), &root);
     req.bind = bind;
     req.budget = Budget::unlimited();
     let stats = backends::serve_and_install(req, &mut |_| {
+        let attempts = std::fs::read_to_string(cache_dir.join("attempts"))
+            .expect("fresh attempt counter persisted");
+        assert_eq!(
+            attempts.trim(),
+            "1",
+            "exhausted cache must reset to attempt 1 before serving"
+        );
         let (status, body) = http_get(bind, "0-4095");
         assert_eq!(status, 206);
         assert_eq!(body, &data[..4096]);
@@ -1081,4 +1105,9 @@ fn serve_and_install_resets_exhausted_range_cache_instead_of_bricking_ota() {
     })
     .expect("exhausted cache should auto-clear and allow install");
     assert_eq!(stats.fetched, 4096);
+    assert_eq!(
+        stats.reused, 0,
+        "stale cached blocks from the exhausted cache must have been cleared"
+    );
+    assert!(!cache_dir.exists(), "range cache removed on success");
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
 # scootie-early — the first thing that runs, before anything needs state.
 #
-# It exists to make the one ordering guarantee §7.3 names: the small early
-# persistence store (§7.5) is mounted before the services that need it. On the
+# Ensures the early persistence store (`/data`) is mounted before any service
+# that needs it starts. On the
 # ramdisk boards the initramfs has already mounted it; on the eMMC boards this
 # is the mount that does it. Both paths converge here, so the services never
 # have to know which rootfs form they are on.
@@ -125,10 +125,10 @@ mkdir -p /run /tmp /var/volatile /var/log /var/volatile/chrony /var/volatile/mis
 chmod 1777 /tmp 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
-# 2. The machine identity (§7.5). u-boot reads the SoC fuse (OCOTP_CFG1) and puts
-# U-Boot passes the SoC-fuse-derived hostname on the kernel command line via
-# `scootie.hostname=<name>` (MENDER_UBOOT_PRE_SETUP_COMMANDS in the machine
-# conf). This runs before the bus because the cloud/uplink identity uses it. A board that carries no such
+# 2. The machine identity. U-Boot reads the SoC fuse (OCOTP_CFG1) and passes
+# the derived hostname on the kernel command line via `scootie.hostname=<name>`
+# (MENDER_UBOOT_PRE_SETUP_COMMANDS in the machine conf). This runs before the
+# bus because the cloud/uplink identity uses it. A board that carries no such
 # argument keeps the kernel's default hostname.
 #
 # Reading the command line needs /proc, hence step 1 above. Note that a write
@@ -173,23 +173,10 @@ fi
 # scootie-supervisor.bb into /etc/default/scootie-grow-data, the same file the grow
 # reads — rather than from fstab.
 #
-# What this replaces, and why the old form was a trap: it used to be
-#
-#     if ! grep -qs ' /data ' /proc/mounts; then mount -a; fi
-#
-# — the whole stock fstab mounted *whenever /data was not already mounted*. Two
-# things were wrong with that. First, the condition is not the thing being
-# guaranteed: on the ramdisk boards the initramfs mounts /data, so the fstab was
-# never read there at all, and the pseudo-filesystems above — which no fstab
-# line names, in either image — were left to nothing. Second, on the eMMC boards
-# where it did run, the stock fstab carries `tmpfs /var/volatile`, which mounts
-# over the image's directory for it and hides the /var/volatile/log that
-# /var/log is a symlink to. (Both forms were checked host-side, on the
-# assembled fstab: /var/log dangles after that mount, and busybox's mount -a
-# skips a directory that already has a mount on it, so the fstab's `tmpfs /run`
-# line was harmless — that one was assumed to be a hazard and is not.) Mounting
-# the one thing this step is for, by name, is smaller than the list and correct
-# on both forms.
+# Mount `/data` explicitly by device rather than running `mount -a` against
+# `/etc/fstab` (which would overlay `/var/volatile` and hide `/var/log` on
+# eMMC boots). Mounting only the persistence partition by name works identically
+# on both ramdisk and eMMC images.
 mkdir -p /data 2>/dev/null || true
 if ! grep -qs ' /data ' /proc/mounts; then
     if [ -r /etc/default/scootie-grow-data ]; then

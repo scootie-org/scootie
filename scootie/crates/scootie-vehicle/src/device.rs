@@ -17,7 +17,9 @@ pub enum HwError {
 /// Digital + PWM + link surface.
 pub trait VehicleHardware {
     /// Mandatory inputs, lights and drive outputs are available.
-    fn ready(&self) -> bool { true }
+    fn ready(&self) -> bool {
+        true
+    }
     /// Read a physical input (`IN_*`); `true` = pressed/closed/down.
     fn read_input(&mut self, line: &str) -> Result<bool, HwError>;
     /// Write a digital output (`OUT_*`).

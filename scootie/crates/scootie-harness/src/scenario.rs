@@ -94,7 +94,7 @@ pub struct Ctx {
     pub clock: Clock,
     /// The scripted hardware stub.
     pub devices: Devices,
-    /// Events the scenario observed, for the run record and the oracle diff.
+    /// Events the scenario observed, for the run record.
     pub trace: Trace,
     /// Human-readable step log for the record.
     pub steps: Vec<String>,
@@ -119,21 +119,21 @@ impl Ctx {
 
     /// One settings field as text.
     pub fn setting(&mut self, field: &str) -> Result<Option<String>, Fail> {
-        Ok(self
-            .settings()?
-            .get(field)
-            .map(|v| v.to_string()))
+        Ok(self.settings()?.get(field).map(|v| v.to_string()))
     }
 
-    /// The settings write of SET-02 (`HSET`+`PUBLISH` → `State.push`); returns
-    /// the fields the broker reports as changed.
+    /// Write a settings field through `State.push`; returns the fields the
+    /// broker reports as changed.
     pub fn write_setting(&mut self, field: &str, value: &str) -> Result<Vec<String>, Fail> {
         self.client
-            .state_push(StateKey::Settings, &[(field.to_string(), Val::Text(value.to_string()))])
+            .state_push(
+                StateKey::Settings,
+                &[(field.to_string(), Val::Text(value.to_string()))],
+            )
             .map_err(|e| Fail::new(format!("settings write {field}={value}: {e}")))
     }
 
-    /// The settings write of SET-03, which must be *rejected*.
+    /// Write a settings field that must be *rejected* at the broker boundary.
     pub fn write_setting_err(&mut self, field: &str, value: &str) -> Result<String, Fail> {
         match self.client.state_push(
             StateKey::Settings,
@@ -141,9 +141,9 @@ impl Ctx {
         ) {
             Ok(changed) => Err(Fail::new(format!(
                 "settings write {field}={value} was accepted (changed={changed:?}); \
-                 SET-03 requires rejection at the boundary"
+                 expected rejection at the boundary"
             ))),
-            Err(e) => Ok(e),
+            Err(e) => Ok(e.to_string()),
         }
     }
 }

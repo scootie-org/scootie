@@ -83,12 +83,20 @@ impl ApnManager {
     }
 
     /// Last successfully read/applied modem profile, excluding credentials.
-    pub fn effective_apn(&self) -> Option<&str> { self.effective_apn.as_deref() }
+    pub fn effective_apn(&self) -> Option<&str> {
+        self.effective_apn.as_deref()
+    }
 
     fn read_profile(&mut self, dev: &mut dyn ModemDevice) -> BearerProfile {
         match dev.get_bearer_profile() {
-            Ok(profile) => { self.effective_apn = Some(profile.apn.clone()); profile }
-            Err(_) => { self.effective_apn = None; BearerProfile::default() }
+            Ok(profile) => {
+                self.effective_apn = Some(profile.apn.clone());
+                profile
+            }
+            Err(_) => {
+                self.effective_apn = None;
+                BearerProfile::default()
+            }
         }
     }
 
@@ -173,7 +181,9 @@ pub struct ProviderDb {
 impl ProviderDb {
     /// Read and parse the installed database; `None` when it is absent.
     pub fn load(path: &str) -> Option<ProviderDb> {
-        std::fs::read_to_string(path).ok().map(|t| Self::from_xml(&t))
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| Self::from_xml(&t))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -190,16 +200,22 @@ impl ProviderDb {
         let bytes = text.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            let Some(open) = text[i..].find('<') else { break };
+            let Some(open) = text[i..].find('<') else {
+                break;
+            };
             let start = i + open;
             // Consume the whole comment from its opening, not from after its
             // first '>' (which otherwise skips the following provider block).
             if text[start..].starts_with("<!--") {
-                let Some(end) = text[start + 4..].find("-->") else { break };
+                let Some(end) = text[start + 4..].find("-->") else {
+                    break;
+                };
                 i = start + 4 + end + 3;
                 continue;
             }
-            let Some(close) = text[start..].find('>') else { break };
+            let Some(close) = text[start..].find('>') else {
+                break;
+            };
             let tag = &text[start + 1..start + close];
             i = start + close + 1;
 
@@ -218,9 +234,12 @@ impl ProviderDb {
                 }
                 "network-id" if in_gsm => {
                     if let (Some(mcc), Some(mnc)) = (attr(rest, "mcc"), attr(rest, "mnc")) {
-                        if mcc.len() == 3 && (mnc.len() == 2 || mnc.len() == 3)
+                        if mcc.len() == 3
+                            && (mnc.len() == 2 || mnc.len() == 3)
                             && mcc.bytes().chain(mnc.bytes()).all(|c| c.is_ascii_digit())
-                            && !networks.iter().any(|(country, network)| country == &mcc && network == &mnc)
+                            && !networks
+                                .iter()
+                                .any(|(country, network)| country == &mcc && network == &mnc)
                         {
                             networks.push((mcc, mnc));
                         }
@@ -264,15 +283,16 @@ impl ProviderDb {
             _ => return None,
         };
         for &width in widths {
-            if let Some(entry) = self.entries.iter().find(|entry| {
-                entry.mcc == digits[..3] && entry.mnc == digits[3..3 + width]
-            }) {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.mcc == digits[..3] && entry.mnc == digits[3..3 + width])
+            {
                 return Some(entry.cfg.clone());
             }
         }
         None
     }
-
 }
 
 /// The APN to apply: explicit settings win, otherwise the provider database

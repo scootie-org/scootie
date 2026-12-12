@@ -1,5 +1,4 @@
-//! `BRG-01`/`BRG-02` — the cross-board bus bridge (UDS-to-TCP relay and
-//! DBC bridge reconnection).
+//! Cross-board bus bridge scenarios (`bridge-relay` and `bridge-reconnect`).
 //!
 //! The bridge lives in `scootie-bus` using the same wire envelope over TCP.
 //! These two scenarios exercise **two real `scootie-broker` processes bridged
@@ -34,7 +33,10 @@ use crate::check;
 use crate::scenario::{Ctx, Fail, Hw, Layer, Scenario};
 
 fn fields(pairs: &[(&str, Val)]) -> Vec<(String, Val)> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 fn connect(socket: &Path) -> Result<Client, Fail> {
@@ -114,7 +116,10 @@ fn spawn_owner(dir: &Path, settings: &str) -> Result<(Proc, SocketAddr), Fail> {
     let stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
             if tx.send(line).is_err() {
                 break;
             }
@@ -124,7 +129,9 @@ fn spawn_owner(dir: &Path, settings: &str) -> Result<(Proc, SocketAddr), Fail> {
     let mut addr = None;
     while Instant::now() < deadline {
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let Some(rest) = line.strip_prefix("INFO scootie_broker: scootie-broker: bridge listening on ") {
+            if let Some(rest) =
+                line.strip_prefix("INFO scootie_broker: scootie-broker: bridge listening on ")
+            {
                 addr = rest.trim().parse().ok();
                 break;
             }
@@ -169,7 +176,9 @@ impl Link {
     fn start(target: SocketAddr) -> Result<Link, Fail> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| Fail::new(format!("binding the link relay: {e}")))?;
-        let addr = listener.local_addr().map_err(|e| Fail::new(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| Fail::new(e.to_string()))?;
         let mut link = Link {
             addr,
             target,
@@ -233,9 +242,9 @@ impl Link {
     }
 }
 
-/// BRG-01 — state push/subscribe, a queue send/receive and an RPC all cross the
-/// TCP bridge between two real broker processes.
-fn brg_01(ctx: &mut Ctx) -> Result<(), Fail> {
+/// State push/subscribe, queue send/receive, and RPC all cross the TCP bridge
+/// between two real broker processes.
+fn bridge_relay(ctx: &mut Ctx) -> Result<(), Fail> {
     let dir = ctx.dir.clone();
     let (mdb, bridge_addr) = spawn_owner(&dir, "")?;
     let link = Link::start(bridge_addr)?;
@@ -283,7 +292,11 @@ fn brg_01(ctx: &mut Ctx) -> Result<(), Fail> {
                 "the subscription behind the bridge did not see the owner's delta: {key:?} {changed:?}"
             );
         }
-        other => return Err(Fail::new(format!("expected a state delta over the bridge, got {other:?}"))),
+        other => {
+            return Err(Fail::new(format!(
+                "expected a state delta over the bridge, got {other:?}"
+            )))
+        }
     }
     ctx.observe_state("version:dbc", "version_id", "mdb-v2");
 
@@ -293,7 +306,8 @@ fn brg_01(ctx: &mut Ctx) -> Result<(), Fail> {
         .queue_send("scooter:power", b"on")
         .map_err(|e| Fail::new(format!("queue send behind: {e}")))?;
     check!(
-        owner.queue_receive("scooter:power", 2000)
+        owner
+            .queue_receive("scooter:power", 2000)
             .map_err(|e| Fail::new(format!("owner queue receive: {e}")))?
             == Some(b"on".to_vec()),
         "the queue item sent behind the bridge never reached the owner"
@@ -317,11 +331,13 @@ fn brg_01(ctx: &mut Ctx) -> Result<(), Fail> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let h = std::thread::spawn(move || -> Result<(), String> {
             let mut c = Client::connect(&socket).map_err(|e| e.to_string())?;
-            c.rpc_register("motion.getCalibration").map_err(|e| e.to_string())?;
+            c.rpc_register("motion.getCalibration")
+                .map_err(|e| e.to_string())?;
             ready_tx.send(()).map_err(|e| e.to_string())?;
-            match c.read()? {
+            match c.read().map_err(|e| e.to_string())? {
                 Inbound::Invoke(i) => {
-                    c.rpc_reply(i.call_id, b"cal:42", "").map_err(|e| e.to_string())?;
+                    c.rpc_reply(i.call_id, b"cal:42", "")
+                        .map_err(|e| e.to_string())?;
                 }
                 other => return Err(format!("expected an rpcInvoke, got {other:?}")),
             }
@@ -348,9 +364,9 @@ fn brg_01(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// BRG-02 — §3.3 "DBC bridge reconnecting": the link is killed and restarted;
-/// the bridge re-dials on its own and neither broker restarts.
-fn brg_02(ctx: &mut Ctx) -> Result<(), Fail> {
+/// DBC bridge reconnection: the link is killed and restarted; the bridge
+/// re-dials on its own and neither broker restarts.
+fn bridge_reconnect(ctx: &mut Ctx) -> Result<(), Fail> {
     let dir = ctx.dir.clone();
     let (mut mdb, bridge_addr) = spawn_owner(&dir, "")?;
     let mut link = Link::start(bridge_addr)?;
@@ -395,28 +411,32 @@ fn brg_02(ctx: &mut Ctx) -> Result<(), Fail> {
         (mdb.pid(), dbc.pid()) == (mdb_pid, dbc_pid) && mdb.alive() && dbc.alive(),
         "recovery restarted a broker (pids changed), which §3.3 forbids"
     );
-    ctx.observe_state("link", "bridge", "killed + restarted; re-dialled, brokers untouched");
+    ctx.observe_state(
+        "link",
+        "bridge",
+        "killed + restarted; re-dialled, brokers untouched",
+    );
 
     Ok(())
 }
 
 pub static SCENARIOS: &[Scenario] = &[
     Scenario {
-        id: "BRG-01",
+        id: "bridge-relay",
         title: "cross-board bridge: state push/subscribe, a queue send/receive and an RPC cross TCP between two real brokers",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: || String::new(),
-        run: brg_01,
+        run: bridge_relay,
     },
     Scenario {
-        id: "BRG-02",
+        id: "bridge-reconnect",
         title: "cross-board bridge reconnect: the link is killed and restarted, the bridge re-dials, neither broker restarts",
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
         settings_toml: || String::new(),
-        run: brg_02,
+        run: bridge_reconnect,
     },
 ];

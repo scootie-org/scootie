@@ -3,7 +3,7 @@ LICENSE = "CC-BY-NC-SA-4.0"
 
 inherit core-image
 
-# Passwordless root and ssh, as the old line had: the boards are bench devices
+# Passwordless root and ssh: the boards are bench devices
 # reached over the USB link, and the installer needs the same access.
 IMAGE_FEATURES = " \
     allow-empty-password \
@@ -13,8 +13,7 @@ IMAGE_FEATURES = " \
     ssh-server-dropbear \
 "
 
-# The gate-0 set: the supervisor, the bus, and the infrastructure §7.3/§7.4
-# mandate.
+# Base services: supervisor, bus, and shared board infrastructure.
 IMAGE_INSTALL = "packagegroup-scootie-base"
 
 # MDB-only service set, placed here (not in the shared packagegroup) because
@@ -35,7 +34,7 @@ IMAGE_INSTALL:append = " \
     scootie-bluetooth \
 "
 
-# gpsd is the GPS transport `scootie-modem`'s GpsService reads (MDM-06/07): the
+# gpsd is the GPS transport that `scootie-modem`'s GpsService reads: the
 # upstream daemon plus this layer's s6 unit (`scootie-gpsd`) and the SIM7100E
 # device symlink. MDB-only — the DBC has neither a modem nor a GPS receiver.
 IMAGE_INSTALL:append = " gpsd scootie-gpsd"

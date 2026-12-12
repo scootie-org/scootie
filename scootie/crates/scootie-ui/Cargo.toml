@@ -38,9 +38,11 @@ scootie-log = { workspace = true }
 # maplibre-native-slint tree, so it is pulled in by the `map` feature
 # explicitly; the desktop launcher enables it for the live navigation map.
 scootie-map = { path = "../scootie-map", optional = true }
-# `libc` for the SIGTERM handler the s6 supervisor's stop sends (BOT-04).
+# `libc` for the SIGTERM handler used when the s6 supervisor stops the UI.
 libc.workspace = true
+parking_lot = { workspace = true }
 serde_json = { workspace = true }
+ureq = { version = "2.12", default-features = false }
 # Slint is pulled here with NO renderer: the renderer is a feature choice, and
 # the device must not be able to fall back to the software renderer. The base
 # carries only what both paths need — `compat-1-2` is also what brings the
@@ -91,7 +93,7 @@ map = ["dep:scootie-map"]
 # Never enabled in the device build.
 software = ["slint/renderer-software"]
 # The DBC target: Slint's linuxkms (DRM/KMS) backend AND the femtovg renderer —
-# GLES2 over EGL/etnaviv, the only GL renderer the GC880 can actually run (P0c).
+# GLES2 over EGL/etnaviv, the GL renderer supported by the GC880.
 # femtovg is mandatory here: with no GL renderer the device would be
 # software-only, which is the requirement this feature split exists to prevent.
 # Off by default so a host build needs no DRM/GLES dev files; the recipe builds
@@ -104,3 +106,6 @@ linuxkms = ["slint/backend-linuxkms", "slint/renderer-femtovg"]
 # Run WITHOUT sudo, or the windowing environment (DISPLAY/WAYLAND_DISPLAY) is
 # stripped and Slint reports "No default Slint platform was selected".
 desktop = ["slint/backend-winit", "slint/renderer-femtovg"]
+
+[lints]
+workspace = true

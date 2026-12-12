@@ -673,9 +673,18 @@ fn http_index_parses_release_publish_schema_with_relative_urls() {
             }
         }
     }"#;
-    routes.insert("/ota/mdb/latest.json".to_string(), testing.as_bytes().to_vec());
-    routes.insert("/ota/mdb/testing.json".to_string(), testing.as_bytes().to_vec());
-    routes.insert("/ota/mdb/nightly.json".to_string(), nightly.as_bytes().to_vec());
+    routes.insert(
+        "/ota/mdb/latest.json".to_string(),
+        testing.as_bytes().to_vec(),
+    );
+    routes.insert(
+        "/ota/mdb/testing.json".to_string(),
+        testing.as_bytes().to_vec(),
+    );
+    routes.insert(
+        "/ota/mdb/nightly.json".to_string(),
+        nightly.as_bytes().to_vec(),
+    );
     let server = TestServer::start(routes);
 
     // Start with a wrong URL, then update via set_base_url (C7b).
@@ -700,7 +709,10 @@ fn http_index_parses_release_publish_schema_with_relative_urls() {
     assert_eq!(nrel.tag, "nightly-20261130-abc");
     assert_eq!(
         nrel.asset_url,
-        format!("{}/ota/mdb/scootie-mdb-nightly-20261130-abc.swu", server.base())
+        format!(
+            "{}/ota/mdb/scootie-mdb-nightly-20261130-abc.swu",
+            server.base()
+        )
     );
 
     // Wrong board must not match.

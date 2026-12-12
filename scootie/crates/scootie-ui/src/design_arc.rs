@@ -79,8 +79,8 @@ pub fn point(radius: f32, a: f32) -> (f32, f32) {
 
 /// Measured arc endpoints, one per 2-frame sample (`f28, f30, … f60`).
 pub const BOOT_SWEEP_DEG: [f32; 17] = [
-    103.5, 128.0, 164.0, 206.5, 248.0, 282.5, 307.0, 317.0, 286.0, 222.0, 179.0,
-    151.5, 132.5, 119.0, 110.0, 104.5, 100.5,
+    103.5, 128.0, 164.0, 206.5, 248.0, 282.5, 307.0, 317.0, 286.0, 222.0, 179.0, 151.5, 132.5,
+    119.0, 110.0, 104.5, 100.5,
 ];
 /// Time between two samples at the measured 25 fps (2 frames).
 pub const BOOT_SWEEP_STEP_MS: f32 = 80.0;

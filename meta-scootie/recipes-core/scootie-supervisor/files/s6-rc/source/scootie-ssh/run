@@ -1,7 +1,6 @@
 #!/bin/sh
-# dropbear is a long-running service under s6-supervise. It replaces the one
-# .socket unit the old line had (§7.3): ssh is wanted anyway, so there is
-# nothing to activate on demand.
+# dropbear runs as a long-running service under s6-supervise rather than being
+# socket-activated: SSH is always wanted on the board.
 #
 # The host keys live on the persistence store. This is the fix for the boot that
 # ended here: the script used to `mkdir -p /etc/dropbear`, and on the DBC /etc is
@@ -16,7 +15,7 @@
 #   * it must be writable, so it is not under /etc at all. /run and /var/volatile
 #     would be writable and are the wrong answer: they are tmpfs, wiped every
 #     boot, so the host key would be regenerated every boot and every client's
-#     known_hosts would break with it. /data survives reboot and OTA (§7.5), and
+#     known_hosts would break with it. /data survives reboot and OTA, and
 #     scootie-early has mounted it before this service starts (scootie-ssh ->
 #     scootie-netcfg -> scootie-early), so /data/dropbear is the one home that is both
 #     writable and stable.
@@ -42,4 +41,20 @@ set -e
 /usr/bin/mkdir -p /data/dropbear
 [ -s /data/dropbear/dropbear_ed25519_host_key ] \
     || /usr/sbin/dropbearkey -t ed25519 -f /data/dropbear/dropbear_ed25519_host_key
-exec /usr/sbin/dropbear -F -E -B -r /data/dropbear/dropbear_ed25519_host_key
+
+SCOOTIE_ROLE=""
+if [ -r /etc/scootie/netcfg ]; then
+    . /etc/scootie/netcfg
+fi
+
+# DBC stays passwordless over the internal link (-B). On the MDB, allow blank
+# root passwords only while root has an empty shadow hash; once a password hash
+# is configured, drop -B so Dropbear enforces password authentication.
+if [ "$SCOOTIE_ROLE" = dbc ]; then
+    exec /usr/sbin/dropbear -F -E -B -r /data/dropbear/dropbear_ed25519_host_key
+fi
+ROOT_HASH=$(awk -F: '$1 == "root" { print $2; exit }' /etc/shadow 2>/dev/null || true)
+if [ -z "$ROOT_HASH" ]; then
+    exec /usr/sbin/dropbear -F -E -B -r /data/dropbear/dropbear_ed25519_host_key
+fi
+exec /usr/sbin/dropbear -F -E -r /data/dropbear/dropbear_ed25519_host_key

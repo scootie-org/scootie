@@ -1,4 +1,4 @@
-SUMMARY = "scootie-pm — suspend/hibernate guards and the power:inhibits set protocol (PW-01…PW-18)"
+SUMMARY = "scootie-pm — suspend/hibernate guards and the power:inhibits set protocol"
 DESCRIPTION = "Scootie power-management service: power-management FSM \
 (suspend/hibernate/reboot with priority rules), the power:inhibits \
 suspend-inhibitor set, the wake-timer arm-and-ACK handshake, the idle \

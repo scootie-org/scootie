@@ -16,8 +16,7 @@ fn repo_root() -> PathBuf {
 
 fn read(rel: &str) -> String {
     let path = repo_root().join(rel);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
 /// The lines udev actually parses: comments and blank lines dropped.
@@ -48,7 +47,7 @@ fn branch_of<'a>(lines: &[&'a str], idx: usize) -> &'a str {
 }
 
 /// One `FILES:${PN}…` variable's value, joined across its continuation lines.
-fn files_value<'a>(lines: &[&'a str], start: usize) -> String {
+fn files_value(lines: &[&str], start: usize) -> String {
     let mut out = String::new();
     for l in &lines[start..] {
         out.push_str(l);

@@ -2,9 +2,12 @@
 //!
 //! Messages are one map of one map: `{messageType: {absoluteSubtype: value}}`
 //! where `absoluteSubtype = messageType + relativeSubtype` and the value is an
-//! integer, a string, or a small integer array. That is the whole vocabulary the
-//! nRF firmware and this service exchange, so the codec is a byte-exact
-//! encoder/decoder for exactly that shape — not a general CBOR library.
+//! integer, a string, or a small integer array. Wire encoding reuses
+//! [`crate::ble_cbor`]'s primitive writers, and decoding delegates directly to
+//! [`crate::ble_cbor::decode`] so depth limits, checked length arithmetic,
+//! bounded preallocation, and negative-integer bounds are enforced in one place.
+
+use crate::ble_cbor;
 
 /// A decoded CBOR value from the nRF.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,70 +79,24 @@ pub fn encode(msg_type: u16, subtype: u16, value: &Value) -> Vec<u8> {
 /// one outer map, which is what the host-session request frame carries.
 pub fn encode_entries(msg_type: u16, entries: &[(u16, Value)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + entries.len() * 8);
-    out.push(0xA1); // map(1)
-    put_uint(&mut out, msg_type as u64);
-    put_head(&mut out, 0xA0, entries.len() as u64);
+    ble_cbor::put_head(&mut out, 0xA0, 1); // map(1)
+    ble_cbor::put_uint(&mut out, 0x00, msg_type as u64);
+    ble_cbor::put_head(&mut out, 0xA0, entries.len() as u64);
     for (subtype, value) in entries {
-        put_uint(&mut out, msg_type.wrapping_add(*subtype) as u64);
+        ble_cbor::put_uint(&mut out, 0x00, msg_type.wrapping_add(*subtype) as u64);
         put_value(&mut out, value);
     }
     out
 }
 
-fn put_uint(out: &mut Vec<u8>, v: u64) {
-    if v < 24 {
-        out.push(v as u8);
-    } else if v <= u8::MAX as u64 {
-        out.push(0x18);
-        out.push(v as u8);
-    } else if v <= u16::MAX as u64 {
-        out.push(0x19);
-        out.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u32::MAX as u64 {
-        out.push(0x1A);
-        out.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        out.push(0x1B);
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
 fn put_value(out: &mut Vec<u8>, value: &Value) {
     match value {
-        Value::U64(v) => put_uint(out, *v),
-        Value::I64(v) => {
-            if *v >= 0 {
-                put_uint(out, *v as u64);
-                return;
-            }
-            let n = (-1 - *v) as u64;
-            let major = 0x20u8;
-            if n < 24 {
-                out.push(major | n as u8);
-            } else if n <= u8::MAX as u64 {
-                out.push(major | 24);
-                out.push(n as u8);
-            } else if n <= u16::MAX as u64 {
-                out.push(major | 25);
-                out.extend_from_slice(&(n as u16).to_be_bytes());
-            } else if n <= u32::MAX as u64 {
-                out.push(major | 26);
-                out.extend_from_slice(&(n as u32).to_be_bytes());
-            } else {
-                out.push(major | 27);
-                out.extend_from_slice(&n.to_be_bytes());
-            }
-        }
-        Value::Bytes(b) => {
-            put_head(out, 0x40, b.len() as u64);
-            out.extend_from_slice(b);
-        }
-        Value::Text(t) => {
-            put_head(out, 0x60, t.len() as u64);
-            out.extend_from_slice(t.as_bytes());
-        }
+        Value::U64(v) => ble_cbor::put_uint(out, 0x00, *v),
+        Value::I64(v) => ble_cbor::put_i64(out, *v),
+        Value::Bytes(b) => ble_cbor::put_bytes(out, b),
+        Value::Text(t) => ble_cbor::put_text(out, t),
         Value::Array(items) => {
-            put_head(out, 0x80, items.len() as u64);
+            ble_cbor::put_head(out, 0x80, items.len() as u64);
             for i in items {
                 put_value(out, i);
             }
@@ -148,153 +105,167 @@ fn put_value(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
-fn put_head(out: &mut Vec<u8>, major: u8, n: u64) {
-    if n < 24 {
-        out.push(major | n as u8);
-    } else if n <= u8::MAX as u64 {
-        out.push(major | 24);
-        out.push(n as u8);
-    } else if n <= u16::MAX as u64 {
-        out.push(major | 25);
-        out.extend_from_slice(&(n as u16).to_be_bytes());
-    } else {
-        out.push(major | 26);
-        out.extend_from_slice(&(n as u32).to_be_bytes());
-    }
-}
-
 /// Decode the outer map into its entries. Tolerant of the two shapes the
 /// firmware emits: the usual `{type: {abs: value}}` and the accelerometer
 /// quirk where outer and inner keys collapse to `0x0200`.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Entry>, CborError> {
-    let mut r = Reader { buf: bytes, at: 0 };
-    let outer_len = r.map_len()?;
+    let root = ble_cbor::decode(bytes).map_err(|e| CborError(e.0))?;
+    let ble_cbor::Value::Map(outer) = root else {
+        return Err(CborError("expected map at root".into()));
+    };
     // Exactly one top-level key is required; any other count is an "unexpected
     // top-level structure" warning that dispatches nothing, as does the empty
     // map (ACK). Decoding only serves that path, so mirror its outcome here.
-    if outer_len != 1 {
+    if outer.len() != 1 {
         return Ok(Vec::new());
     }
-    let (key_major, key) = r.head()?;
-    if key_major != 0 {
-        return Err(CborError(format!(
-            "top-level key must be an unsigned integer, major {key_major}"
-        )));
-    }
-    if key > u16::MAX as u64 {
-        // Unmarshalling into map[uint16]… fails for an out-of-range key.
-        return Err(CborError(format!("top-level key {key} overflows uint16")));
-    }
-    let msg_type = key as u16;
+    let (outer_key, outer_val) = outer.into_iter().next().unwrap();
+    let ble_cbor::Value::U64(key) = outer_key else {
+        return Err(CborError(
+            "top-level key must be an unsigned integer".into(),
+        ));
+    };
+    let msg_type = u16::try_from(key)
+        .map_err(|_| CborError(format!("top-level key {key} overflows uint16")))?;
 
-    let inner_len = r.map_len()?;
-    let mut out = Vec::new();
-    for _ in 0..inner_len {
-        let (sub_major, subtype) = r.head()?;
-        if sub_major != 0 {
+    let ble_cbor::Value::Map(inner) = outer_val else {
+        return Err(CborError("expected inner map".into()));
+    };
+    let mut out = Vec::with_capacity(inner.len());
+    for (sub_key, sub_val) in inner {
+        let ble_cbor::Value::U64(subtype) = sub_key else {
             // Inner keys must be unsigned; a non-integer key is skipped.
-            r.value()?;
             continue;
-        }
-        let value = r.value()?;
-        if subtype > u16::MAX as u64 {
+        };
+        let Ok(subtype) = u16::try_from(subtype) else {
             // Out-of-range sub-type: skipped with a warning.
             continue;
-        }
+        };
+        let value = convert_value(sub_val)?;
         out.push(Entry {
             msg_type,
-            subtype: subtype as u16,
+            subtype,
             value,
         });
-    }
-    if r.at != bytes.len() {
-        return Err(CborError(format!(
-            "{} bytes of extraneous data",
-            bytes.len() - r.at
-        )));
     }
     Ok(out)
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    at: usize,
+fn convert_value(value: ble_cbor::Value) -> Result<Value, CborError> {
+    match value {
+        ble_cbor::Value::U64(n) => Ok(Value::U64(n)),
+        ble_cbor::Value::I64(n) => Ok(Value::I64(n)),
+        ble_cbor::Value::Bytes(b) => Ok(Value::Bytes(b)),
+        ble_cbor::Value::Text(t) => Ok(Value::Text(t)),
+        ble_cbor::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_value(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        ble_cbor::Value::Null => Ok(Value::Null),
+        ble_cbor::Value::Bool(_) => Err(CborError("unsupported boolean value".into())),
+        ble_cbor::Value::Float(_) => Err(CborError("unsupported float value".into())),
+        ble_cbor::Value::Map(_) => Err(CborError("unsupported nested map value".into())),
+    }
 }
 
-impl Reader<'_> {
-    fn head(&mut self) -> Result<(u8, u64), CborError> {
-        let b = *self
-            .buf
-            .get(self.at)
-            .ok_or_else(|| CborError("truncated".into()))?;
-        self.at += 1;
-        let major = b >> 5;
-        let info = b & 0x1F;
-        let n = match info {
-            0..=23 => info as u64,
-            24 => self.take_n::<1>()?,
-            25 => self.take_n::<2>()?,
-            26 => self.take_n::<4>()?,
-            27 => self.take_n::<8>()?,
-            _ => return Err(CborError(format!("reserved additional info {info}"))),
-        };
-        Ok((major, n))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wrap an adversarial value payload inside `{0x0020: {0x0021: <raw>}}`.
+    fn wrap_inner(raw_value: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xA1, 0x18, 0x20, 0xA1, 0x18, 0x21];
+        frame.extend_from_slice(raw_value);
+        frame
     }
 
-    fn take_n<const N: usize>(&mut self) -> Result<u64, CborError> {
-        let end = self.at + N;
-        if end > self.buf.len() {
-            return Err(CborError("truncated".into()));
-        }
-        let mut v = 0u64;
-        for &b in &self.buf[self.at..end] {
-            v = (v << 8) | b as u64;
-        }
-        self.at = end;
-        Ok(v)
+    #[test]
+    fn rejects_deep_array_nesting() {
+        let mut nested = vec![0x81u8; 64];
+        nested.push(0x00);
+        assert!(
+            decode(&nested).is_err(),
+            "bare deeply nested array must fail"
+        );
+        assert!(
+            decode(&wrap_inner(&nested)).is_err(),
+            "deeply nested array inside USOCK envelope must fail"
+        );
     }
 
-    fn map_len(&mut self) -> Result<u64, CborError> {
-        let (major, n) = self.head()?;
-        if major != 5 {
-            return Err(CborError(format!("expected map, major {major}")));
-        }
-        Ok(n)
+    #[test]
+    fn rejects_huge_array_length_without_oom() {
+        let huge_array = [0x9A, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_array)).is_err());
+
+        let huge_array_64 = [0x9B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_array_64)).is_err());
     }
 
-    fn value(&mut self) -> Result<Value, CborError> {
-        let (major, n) = self.head()?;
-        match major {
-            0 => Ok(Value::U64(n)),
-            1 => Ok(Value::I64(-1 - n as i64)),
-            2 => Ok(Value::Bytes(self.take(n as usize)?.to_vec())),
-            3 => {
-                let raw = self.take(n as usize)?.to_vec();
-                // fxamacker's default decoder rejects invalid UTF-8 text.
-                String::from_utf8(raw)
-                    .map(Value::Text)
-                    .map_err(|_| CborError("invalid UTF-8 string".into()))
-            }
-            4 => {
-                let mut items = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    items.push(self.value()?);
-                }
-                Ok(Value::Array(items))
-            }
-            // simple(22) = null; other simple values stay unsupported.
-            7 if n == 22 => Ok(Value::Null),
-            _ => Err(CborError(format!("unsupported value major {major}"))),
+    #[test]
+    fn rejects_huge_bytes_and_text_lengths() {
+        let huge_bytes_32 = [0x5A, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_bytes_32)).is_err());
+
+        let huge_bytes_64 = [0x5B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_bytes_64)).is_err());
+
+        let huge_text_32 = [0x7A, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_text_32)).is_err());
+
+        let huge_text_64 = [0x7B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&huge_text_64)).is_err());
+    }
+
+    #[test]
+    fn rejects_negative_int_below_i64_min_and_accepts_i64_min() {
+        // -1 - 0x8000_0000_0000_0000 = -2^63 - 1 < i64::MIN
+        let underflow_one = [0x3B, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(decode(&wrap_inner(&underflow_one)).is_err());
+
+        // -1 - u64::MAX
+        let underflow_max = [0x3B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(decode(&wrap_inner(&underflow_max)).is_err());
+
+        // Exactly i64::MIN (-1 - i64::MAX) round-trips cleanly.
+        let encoded_min = encode(0x0020, 1, &Value::I64(i64::MIN));
+        let entries = decode(&encoded_min).expect("i64::MIN must decode");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, Value::I64(i64::MIN));
+    }
+
+    #[test]
+    fn rejects_truncated_and_indefinite_frames() {
+        for bad in [
+            &[][..],
+            &[0xA1],
+            &[0xA1, 0x19, 0xA0],
+            &[0xA1, 0x18, 0x20],
+            &[0xA1, 0x18, 0x20, 0xA1, 0x18, 0x21],
+            &[0xA1, 0x18, 0x20, 0xA1, 0x18, 0x21, 0x45, 0x01, 0x02],
+            &[0xA1, 0x18, 0x20, 0xA1, 0x18, 0x21, 0x65, b'a', b'b'],
+            &[0xBF, 0xFF],
+            &[0xA1, 0x18, 0x20, 0xBF, 0xFF],
+            &[0xA1, 0x18, 0x20, 0xA1, 0x18, 0x21, 0x9F, 0xFF],
+        ] {
+            assert!(decode(bad).is_err(), "must reject {bad:02x?}");
         }
     }
 
-    fn take(&mut self, n: usize) -> Result<&[u8], CborError> {
-        let end = self.at + n;
-        if end > self.buf.len() {
-            return Err(CborError("truncated".into()));
-        }
-        let s = &self.buf[self.at..end];
-        self.at = end;
-        Ok(s)
+    #[test]
+    fn preserves_usock_ack_and_bytes_text_coercion() {
+        // Bare empty map ACK `{}`.
+        assert_eq!(decode(&[0xA0]).unwrap(), vec![]);
+        // Empty inner map ACK `{0x00C0: {}}`.
+        assert_eq!(decode(&[0xA1, 0x18, 0xC0, 0xA0]).unwrap(), vec![]);
+        // Value::as_text coerces valid UTF-8 byte strings.
+        assert_eq!(
+            Value::Bytes(b"v2.14.0".to_vec()).as_text().as_deref(),
+            Some("v2.14.0")
+        );
+        assert_eq!(Value::Bytes(vec![0xFF, 0xFE]).as_text(), None);
     }
 }

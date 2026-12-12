@@ -6,22 +6,22 @@
 //! triggers bounded off-route reroutes, and degrades cleanly when Valhalla or
 //! `/data/valhalla/tiles.tar` is absent.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{mpsc, Arc, Mutex};
+use std::io::Read;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 /// Default on-device Valhalla HTTP route endpoint.
 pub const DEFAULT_VALHALLA_URL: &str = "http://127.0.0.1:8002/route";
 /// Mounted `.scootiemap` Valhalla `tile_dir` (level 2 local tiles).
 pub const VALHALLA_TILE_DIR: &str = "/run/maps/valhalla/2";
-/// Legacy on-device Valhalla tile archive fallback.
+/// Fallback on-device Valhalla tile archive path.
 pub const VALHALLA_TILES_PATH: &str = "/data/valhalla/tiles.tar";
 
-/// True when either the mounted `.scootiemap` `tile_dir` or legacy `tiles.tar` is present.
+/// True when either the mounted `.scootiemap` `tile_dir` or fallback `tiles.tar` is present.
 pub fn valhalla_tiles_present() -> bool {
     std::fs::metadata(VALHALLA_TILE_DIR)
         .map(|m| m.is_dir())
@@ -78,8 +78,7 @@ impl LatLng {
         let lat2 = other.lat.to_radians();
         let d_lat = (other.lat - self.lat).to_radians();
         let d_lon = (other.lon - self.lon).to_radians();
-        let a = (d_lat / 2.0).sin().powi(2)
-            + lat1.cos() * lat2.cos() * (d_lon / 2.0).sin().powi(2);
+        let a = (d_lat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (d_lon / 2.0).sin().powi(2);
         let c = 2.0 * a.max(0.0).sqrt().atan2((1.0 - a).max(0.0).sqrt());
         EARTH_RADIUS_M * c
     }
@@ -477,12 +476,7 @@ pub fn evaluate_progress(route: &Route, pos: LatLng) -> RouteProgress {
             } else {
                 along_route_distance(snapped, &route.waypoints, segment_idx, m.begin_shape_index)
             };
-            (
-                m.kind,
-                dist,
-                m.instruction.clone(),
-                m.street_name.clone(),
-            )
+            (m.kind, dist, m.instruction.clone(), m.street_name.clone())
         }
         None => ("straight", remaining_m, String::new(), String::new()),
     };
@@ -533,203 +527,16 @@ pub fn format_duration_s(seconds: i64) -> String {
     }
 }
 
-/// Parse an `http://host[:port][/path]` URL into `(host_port, host_header, path)`.
-fn parse_http_url(url: &str) -> Result<(String, String, String), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported Valhalla URL scheme (expected http://): {url}"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/route"),
-    };
-    if authority.is_empty() {
-        return Err("empty Valhalla host".to_string());
-    }
-    let host_port = if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
-    let path = if path.is_empty() { "/route" } else { path };
-    Ok((host_port, authority.to_string(), path.to_string()))
-}
-
-/// Upper bounds on Valhalla HTTP response sizes to prevent runaway allocations.
-const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
+/// Upper bound on Valhalla HTTP response body size to prevent runaway allocations.
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-fn trim_crlf(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-/// Read one `\n`-terminated line from `reader`, bounded to `max_len` bytes.
-fn read_http_line(reader: &mut impl BufRead, max_len: usize) -> Result<Option<Vec<u8>>, String> {
-    let mut line = Vec::new();
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read response: {e}")),
-        };
-        if available.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(line))
-            };
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if line.len() + take > max_len {
-                return Err("HTTP header line too long".to_string());
-            }
-            line.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            return Ok(Some(line));
-        }
-        let take = available.len();
-        if line.len() + take > max_len {
-            return Err("HTTP header line too long".to_string());
-        }
-        line.extend_from_slice(available);
-        reader.consume(take);
-    }
-}
-
-/// Read an HTTP/1.1 `Transfer-Encoding: chunked` body without waiting for EOF.
-fn read_chunked_body(reader: &mut impl BufRead, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(size_bytes) = read_http_line(reader, 4096)? else {
-            return Err("truncated chunked response".to_string());
-        };
-        if !size_bytes.ends_with(b"\n") {
-            return Err("truncated chunked response".to_string());
-        }
-        let size_line = std::str::from_utf8(trim_crlf(&size_bytes))
-            .map_err(|_| "invalid chunk size encoding".to_string())?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_line, 16)
-            .map_err(|_| format!("invalid chunk size: {size_line}"))?;
-        if size == 0 {
-            // Consume optional trailer headers and terminating blank line.
-            loop {
-                match read_http_line(reader, 8192)? {
-                    None => break,
-                    Some(trailer) if trim_crlf(&trailer).is_empty() => break,
-                    Some(_) => {}
-                }
-            }
-            break;
-        }
-        if out.len().saturating_add(size) > max_bytes {
-            return Err("Valhalla response too large".to_string());
-        }
-        let start = out.len();
-        out.resize(start + size, 0);
-        reader
-            .read_exact(&mut out[start..start + size])
-            .map_err(|_| "truncated chunk payload".to_string())?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|_| "truncated chunk payload".to_string())?;
-        if crlf != *b"\r\n" {
-            return Err("malformed chunk terminator".to_string());
-        }
-    }
-    Ok(out)
-}
-
-/// Read a single HTTP/1.1 response honoring `Content-Length` and chunked framing
-/// so keep-alive servers (such as Valhalla's `prime_server`) do not stall until
-/// `SO_RCVTIMEO` waiting for EOF.
-fn read_http_response(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
-    let Some(status_bytes) = read_http_line(reader, MAX_RESPONSE_HEADERS_BYTES)? else {
-        return Err("malformed HTTP response (missing headers)".to_string());
-    };
-    if !status_bytes.ends_with(b"\n") {
-        return Err("malformed HTTP response (missing headers)".to_string());
-    }
-    let mut header_bytes = status_bytes.len();
-    let status_line = String::from_utf8_lossy(trim_crlf(&status_bytes));
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
-
-    loop {
-        let remaining = MAX_RESPONSE_HEADERS_BYTES.saturating_sub(header_bytes);
-        if remaining == 0 {
-            return Err("HTTP response headers too large".to_string());
-        }
-        let Some(line) = read_http_line(reader, remaining)? else {
-            return Err("malformed HTTP response (missing headers)".to_string());
-        };
-        if !line.ends_with(b"\n") {
-            return Err("malformed HTTP response (missing headers)".to_string());
-        }
-        header_bytes += line.len();
-        let trimmed = trim_crlf(&line);
-        if trimmed.is_empty() {
-            break;
-        }
-        let header_line = String::from_utf8_lossy(trimmed);
-        if let Some((name, value)) = header_line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid Content-Length: {value}"))?;
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err("conflicting Content-Length headers".to_string());
-                    }
-                }
-                content_length = Some(parsed);
-            }
-        }
-    }
-
-    if status_code != 200 {
-        return Err(format!("Valhalla HTTP {status_code}"));
-    }
-
-    if chunked {
-        read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES)
-    } else if let Some(len) = content_length {
-        if len > MAX_RESPONSE_BODY_BYTES {
-            return Err("Valhalla response too large".to_string());
-        }
-        let mut body = vec![0u8; len];
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| format!("read response: {e}"))?;
-        Ok(body)
-    } else {
-        let mut body = Vec::new();
-        reader
-            .take((MAX_RESPONSE_BODY_BYTES as u64) + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("read response: {e}"))?;
-        if body.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err("Valhalla response too large".to_string());
-        }
-        Ok(body)
-    }
+/// Build a keep-alive HTTP/1.1 client with strict connect, read, and write timeouts.
+fn build_agent(connect_timeout: Duration, io_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .timeout_read(io_timeout)
+        .timeout_write(io_timeout)
+        .build()
 }
 
 /// Derive Valhalla's `/locate` URL from a `/route` endpoint URL.
@@ -766,7 +573,11 @@ pub fn parse_locate_response(data: &[u8]) -> Result<RoadContext, String> {
         .as_array()
         .and_then(|arr| arr.first())
         .ok_or_else(|| "missing locate result array".to_string())?;
-    let edge_entry = match first.get("edges").and_then(Value::as_array).and_then(|a| a.first()) {
+    let edge_entry = match first
+        .get("edges")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
         Some(e) => e,
         None => return Ok(RoadContext::default()),
     };
@@ -801,34 +612,69 @@ pub fn parse_locate_response(data: &[u8]) -> Result<RoadContext, String> {
 }
 
 fn post_valhalla_json(
+    agent: &ureq::Agent,
     endpoint_url: &str,
     payload: &str,
-    connect_timeout: Duration,
-    io_timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let (host_port, host_header, path) = parse_http_url(endpoint_url)?;
-    let addr = host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host_port}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {host_port}"))?;
+    if !endpoint_url.starts_with("http://") {
+        return Err(format!(
+            "unsupported Valhalla URL scheme (expected http://): {endpoint_url}"
+        ));
+    }
+    let response = match agent
+        .post(endpoint_url)
+        .set("Content-Type", "application/json")
+        .send_string(payload)
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("Valhalla HTTP {code}")),
+        Err(ureq::Error::Transport(e)) => return Err(format!("request {endpoint_url}: {e}")),
+    };
 
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
-        .map_err(|e| format!("connect {host_port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
+    if response.status() != 200 {
+        return Err(format!("Valhalla HTTP {}", response.status()));
+    }
+    if response
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES)
+    {
+        return Err("Valhalla response too large".to_string());
+    }
 
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("write request: {e}"))?;
-    let _ = stream.flush();
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take((MAX_RESPONSE_BODY_BYTES as u64) + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("read response: {e}"))?;
+    if body.len() > MAX_RESPONSE_BODY_BYTES {
+        return Err("Valhalla response too large".to_string());
+    }
+    Ok(body)
+}
 
-    let mut reader = BufReader::new(stream);
-    read_http_response(&mut reader)
+fn query_valhalla_with(
+    agent: &ureq::Agent,
+    endpoint_url: &str,
+    from: LatLng,
+    to: LatLng,
+    heading: Option<f64>,
+) -> Result<Route, String> {
+    let payload = build_route_request(from, to, heading).to_string();
+    let body = post_valhalla_json(agent, endpoint_url, &payload)?;
+    parse_route_response(&body)
+}
+
+fn query_valhalla_locate_with(
+    agent: &ureq::Agent,
+    locate_url: &str,
+    pos: LatLng,
+    heading: Option<f64>,
+) -> Result<RoadContext, String> {
+    let payload = build_locate_request(pos, heading).to_string();
+    let body = post_valhalla_json(agent, locate_url, &payload)?;
+    parse_locate_response(&body)
 }
 
 /// Query Valhalla `/route` over local HTTP/1.1 with strict connect & I/O timeouts.
@@ -840,9 +686,8 @@ pub fn query_valhalla(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<Route, String> {
-    let payload = build_route_request(from, to, heading).to_string();
-    let body = post_valhalla_json(endpoint_url, &payload, connect_timeout, io_timeout)?;
-    parse_route_response(&body)
+    let agent = build_agent(connect_timeout, io_timeout);
+    query_valhalla_with(&agent, endpoint_url, from, to, heading)
 }
 
 /// Query Valhalla `/locate` over local HTTP/1.1 for current road name & speed limit.
@@ -853,9 +698,8 @@ pub fn query_valhalla_locate(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<RoadContext, String> {
-    let payload = build_locate_request(pos, heading).to_string();
-    let body = post_valhalla_json(locate_url, &payload, connect_timeout, io_timeout)?;
-    parse_locate_response(&body)
+    let agent = build_agent(connect_timeout, io_timeout);
+    query_valhalla_locate_with(&agent, locate_url, pos, heading)
 }
 
 /// Non-blocking background Valhalla routing worker.
@@ -896,17 +740,12 @@ impl RoutingWorker {
     }
 
     pub fn submit(&self, input: RoutingInput) {
-        if let Ok(mut slot) = self.pending.lock() {
-            *slot = Some(input);
-        }
+        *self.pending.lock() = Some(input);
         let _ = self.wake.try_send(());
     }
 
     pub fn latest(&self) -> NavState {
-        self.state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.state.lock().clone()
     }
 }
 
@@ -917,6 +756,7 @@ fn routing_loop(
     shared_state: Arc<Mutex<NavState>>,
     on_update: impl Fn(NavState) + Send + 'static,
 ) {
+    let agent = build_agent(CONNECT_TIMEOUT, IO_TIMEOUT);
     let locate_url = locate_url_from_route_url(&endpoint_url);
     let mut current_dest: Option<(LatLng, String)> = None;
     let mut active_route: Option<Route> = None;
@@ -931,7 +771,7 @@ fn routing_loop(
 
     let publish = |next: NavState| {
         let changed = {
-            let mut guard = shared_state.lock().unwrap();
+            let mut guard = shared_state.lock();
             if *guard == next {
                 false
             } else {
@@ -959,7 +799,7 @@ fn routing_loop(
         }
         while rx.try_recv().is_ok() {}
 
-        if let Some(incoming) = pending.lock().unwrap().take() {
+        if let Some(incoming) = pending.lock().take() {
             last_input = Some(incoming);
         }
         let Some(input) = last_input.clone() else {
@@ -970,21 +810,13 @@ fn routing_loop(
         // has a recent fix (works both while free-riding and while navigating).
         // Degrades silently with 30 s backoff when Valhalla is gated down (no maps).
         if let Some(pos) = input.position.filter(|p| p.is_valid() && input.has_fix) {
-            let moved_enough = last_locate_pos
-                .is_none_or(|prev| prev.distance_m(pos) >= LOCATE_MIN_MOVE_M);
-            let interval_ok =
-                last_locate_at.is_none_or(|t| t.elapsed() >= LOCATE_MIN_INTERVAL);
-            let not_backed_off =
-                locate_backoff_until.is_none_or(|until| Instant::now() >= until);
+            let moved_enough =
+                last_locate_pos.is_none_or(|prev| prev.distance_m(pos) >= LOCATE_MIN_MOVE_M);
+            let interval_ok = last_locate_at.is_none_or(|t| t.elapsed() >= LOCATE_MIN_INTERVAL);
+            let not_backed_off = locate_backoff_until.is_none_or(|until| Instant::now() >= until);
             if moved_enough && interval_ok && not_backed_off {
                 last_locate_at = Some(Instant::now());
-                match query_valhalla_locate(
-                    &locate_url,
-                    pos,
-                    input.heading,
-                    CONNECT_TIMEOUT,
-                    IO_TIMEOUT,
-                ) {
+                match query_valhalla_locate_with(&agent, &locate_url, pos, input.heading) {
                     Ok(ctx) => {
                         road_ctx = ctx;
                         last_locate_pos = Some(pos);
@@ -1048,22 +880,13 @@ fn routing_loop(
         let mut need_query = active_route.is_none();
         if let Some(ref route) = active_route {
             let prog = evaluate_progress(route, pos);
-            if prog.off_route
-                && last_reroute_at.is_none_or(|t| t.elapsed() >= REROUTE_COOLDOWN)
-            {
+            if prog.off_route && last_reroute_at.is_none_or(|t| t.elapsed() >= REROUTE_COOLDOWN) {
                 need_query = true;
             }
         }
 
         if need_query && next_retry_at.is_none_or(|deadline| Instant::now() >= deadline) {
-            match query_valhalla(
-                &endpoint_url,
-                pos,
-                dest_pos,
-                input.heading,
-                CONNECT_TIMEOUT,
-                IO_TIMEOUT,
-            ) {
+            match query_valhalla_with(&agent, &endpoint_url, pos, dest_pos, input.heading) {
                 Ok(route) => {
                     active_route = Some(route);
                     last_reroute_at = Some(Instant::now());

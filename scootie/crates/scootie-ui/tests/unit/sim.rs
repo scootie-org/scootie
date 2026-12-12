@@ -1,5 +1,5 @@
-use scootie_bus::state_keys_capnp::StateKey;
 use super::*;
+use scootie_bus::state_keys_capnp::StateKey;
 
 fn pushed(sim: &Sim, key: StateKey) -> Vec<(String, Val)> {
     let mut out = Vec::new();
@@ -112,11 +112,20 @@ fn presets_compose_from_parked() {
         Some(&t("up"))
     );
     // ready still carries parked's battery state.
-    assert_eq!(field(&pushed(&ready, StateKey::Battery0), "charge"), Some(&i(80)));
+    assert_eq!(
+        field(&pushed(&ready, StateKey::Battery0), "charge"),
+        Some(&i(80))
+    );
 
     let low = Sim::new().preset("low-battery");
-    assert_eq!(field(&pushed(&low, StateKey::Battery0), "charge"), Some(&i(8)));
-    assert_eq!(field(&pushed(&low, StateKey::Battery1), "charge"), Some(&i(5)));
+    assert_eq!(
+        field(&pushed(&low, StateKey::Battery0), "charge"),
+        Some(&i(8))
+    );
+    assert_eq!(
+        field(&pushed(&low, StateKey::Battery1), "charge"),
+        Some(&i(5))
+    );
 
     let single = Sim::new().preset("single-battery");
     assert_eq!(

@@ -36,3 +36,6 @@ rustix = { version = "0.38", features = ["fs"] }
 [dev-dependencies]
 # Test fixtures block a fake transport between threads.
 parking_lot = { workspace = true }
+
+[lints]
+workspace = true

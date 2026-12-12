@@ -11,10 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-link-usb0-{}-{tag}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("scootie-link-usb0-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -33,7 +30,11 @@ fn stub(dir: &Path, name: &str, body: &str) {
 fn sysroot(dir: &Path, role: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = dir.join("sysroot");
     std::fs::create_dir_all(root.join("etc/scootie")).unwrap();
-    std::fs::write(root.join("etc/scootie/netcfg"), format!("SCOOTIE_ROLE={role}\n")).unwrap();
+    std::fs::write(
+        root.join("etc/scootie/netcfg"),
+        format!("SCOOTIE_ROLE={role}\n"),
+    )
+    .unwrap();
     let tools = dir.join("tools");
     let log = dir.join("ip.log");
     stub(
@@ -83,7 +84,10 @@ fn an_mdb_reissues_exactly_the_two_addresses_and_is_idempotent() {
     // replace` makes it a no-op at the kernel, and the call log must stay the
     // same two commands.
     let second = run(&root, &tools);
-    assert!(second.status.success(), "second usb0-mdb failed: {second:?}");
+    assert!(
+        second.status.success(),
+        "second usb0-mdb failed: {second:?}"
+    );
     let lines = log_lines(&log);
     assert_eq!(lines.len(), 4, "unexpected calls: {lines:?}");
     assert_eq!(&lines[..2], &MDB_CALLS);
@@ -97,9 +101,21 @@ fn a_dbc_is_a_silent_no_op() {
 
     let out = run(&root, &tools);
     assert!(out.status.success(), "usb0-mdb failed: {out:?}");
-    assert!(log_lines(&log).is_empty(), "the DBC issued ip calls: {:?}", log_lines(&log));
-    assert!(out.stdout.is_empty(), "no output expected: {:?}", out.stdout);
-    assert!(out.stderr.is_empty(), "no output expected: {:?}", out.stderr);
+    assert!(
+        log_lines(&log).is_empty(),
+        "the DBC issued ip calls: {:?}",
+        log_lines(&log)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "no output expected: {:?}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "no output expected: {:?}",
+        out.stderr
+    );
 }
 
 #[test]

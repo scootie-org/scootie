@@ -119,9 +119,19 @@ pub fn command_response(
 /// A parsed server→client frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inbound {
-    AuthResponse { status: String, error: String },
-    Command { request_id: String, command: String, params: Json },
-    ConfigUpdate { deltas: Vec<(String, String)>, restart: bool },
+    AuthResponse {
+        status: String,
+        error: String,
+    },
+    Command {
+        request_id: String,
+        command: String,
+        params: Json,
+    },
+    ConfigUpdate {
+        deltas: Vec<(String, String)>,
+        restart: bool,
+    },
     Keepalive,
     Unknown(String),
 }
@@ -135,12 +145,28 @@ pub fn parse_inbound(frame: &str) -> Result<Inbound, String> {
         .ok_or_else(|| "frame has no string `type`".to_string())?;
     Ok(match ty {
         "auth_response" => Inbound::AuthResponse {
-            status: v.get("status").and_then(Json::as_str).unwrap_or("").to_string(),
-            error: v.get("error").and_then(Json::as_str).unwrap_or("").to_string(),
+            status: v
+                .get("status")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            error: v
+                .get("error")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
         "command" => Inbound::Command {
-            request_id: v.get("request_id").and_then(Json::as_str).unwrap_or("").to_string(),
-            command: v.get("command").and_then(Json::as_str).unwrap_or("").to_string(),
+            request_id: v
+                .get("request_id")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            command: v
+                .get("command")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
             params: v.get("params").cloned().unwrap_or(Json::obj()),
         },
         "config_update" => {

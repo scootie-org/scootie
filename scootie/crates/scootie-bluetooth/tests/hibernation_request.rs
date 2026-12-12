@@ -19,7 +19,10 @@ fn outer_hibernation_request_flags_match_the_firmware() {
 fn hibernation_request_encodes_outer_and_inner_key_0x0803() {
     // Firmware wire shape `{0x0803: {0x0803: v}}`: outer map (A1), uint key
     // 0x0803 (19 08 03), one-entry inner map (A1), the same key, then v.
-    for (kind, value) in [(HIBERNATION_AUTOMATIC, 0x00u8), (HIBERNATION_MANUAL, 0x01u8)] {
+    for (kind, value) in [
+        (HIBERNATION_AUTOMATIC, 0x00u8),
+        (HIBERNATION_MANUAL, 0x01u8),
+    ] {
         let encoded = cbor::encode(T_PM_HIBERNATION_REQUEST, 0, &Value::U64(kind as u64));
         assert_eq!(
             encoded,

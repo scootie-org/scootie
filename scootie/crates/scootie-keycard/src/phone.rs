@@ -170,7 +170,10 @@ impl PhoneStore {
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Self {
-        Self { keys: BTreeMap::new(), fault: Some(reason.into()) }
+        Self {
+            keys: BTreeMap::new(),
+            fault: Some(reason.into()),
+        }
     }
 
     /// Enrol in a staged cache. The service commits it only after a broker ACK.
@@ -227,7 +230,10 @@ pub fn random_challenge() -> Result<[u8; 32], PhoneError> {
 
 /// Verify a phone's `01 <91-byte SPKI> <DER ECDSA signature> 90 00` response
 /// over the per-tap challenge, returning the authenticated key.
-pub fn verify_phone_response(resp: &[u8], challenge: &[u8]) -> Result<[u8; PHONE_SPKI_LEN], PhoneError> {
+pub fn verify_phone_response(
+    resp: &[u8],
+    challenge: &[u8],
+) -> Result<[u8; PHONE_SPKI_LEN], PhoneError> {
     if challenge.len() != 32 {
         return Err(PhoneError::InvalidResponse);
     }

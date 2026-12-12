@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use scootie_bus::broker::{field_text, Val};
-use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::apn::{
@@ -322,11 +321,7 @@ impl Service {
     /// the first `State.get(settings)` is only attempted once the broker
     /// reports the settings capability seeded, so the service can never observe
     /// an unseeded settings state. Returns the seeded-field count.
-    pub fn start(
-        &mut self,
-        bus: &mut Client,
-        dev: &mut dyn ModemDevice,
-    ) -> Result<u32, String> {
+    pub fn start(&mut self, bus: &mut dyn Bus, dev: &mut dyn ModemDevice) -> Result<u32, String> {
         log::info!("modem service starting");
         let (ready, seeded) = bus.status()?;
         if !ready {
@@ -354,7 +349,7 @@ impl Service {
         self.next_tick_at = Some(self.now + self.cfg.monitor_ms);
     }
 
-    fn load_settings(&mut self, bus: &mut Client) {
+    fn load_settings(&mut self, bus: &mut dyn Bus) {
         let Ok(s) = bus.state_get(StateKey::Settings) else {
             return;
         };
@@ -381,7 +376,7 @@ impl Service {
     /// The hash-watcher + queue reader. Non-blocking: never sleeps.
     pub fn pump(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         _probe: &mut dyn NetProbe,
@@ -423,7 +418,7 @@ impl Service {
     /// Handle one command from `scooter:modem` (`enable` or `disable`).
     pub fn handle_modem_command(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         cmd: &str,
@@ -440,50 +435,40 @@ impl Service {
 
     fn drain_commands(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
     ) {
         const NONBLOCKING_MS: u64 = 1;
         if !self.external_modem_commands {
-            loop {
-                match bus.queue_receive(Q_MODEM, NONBLOCKING_MS) {
-                    Ok(Some(payload)) => {
-                        let cmd = String::from_utf8_lossy(&payload).into_owned();
-                        self.handle_modem_command(bus, dev, link, &cmd);
-                    }
-                    _ => break,
-                }
+            while let Ok(Some(payload)) = bus.queue_receive(Q_MODEM, NONBLOCKING_MS) {
+                let cmd = String::from_utf8_lossy(&payload).into_owned();
+                self.handle_modem_command(bus, dev, link, &cmd);
             }
         }
-        loop {
-            match bus.queue_receive(Q_SMS, NONBLOCKING_MS) {
-                Ok(Some(payload)) => {
-                    let text = String::from_utf8_lossy(&payload).into_owned();
-                    note!(self, "command:sms-send");
-                    self.handle_sms_command(bus, dev, &text);
-                }
-                _ => break,
-            }
+        while let Ok(Some(payload)) = bus.queue_receive(Q_SMS, NONBLOCKING_MS) {
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            note!(self, "command:sms-send");
+            self.handle_sms_command(bus, dev, &text);
         }
     }
 
     /// Acquire the power inhibitor in the `power:inhibits` set so power-manager
     /// does not suspend while the modem is active.
-    fn hold_inhibitor(&mut self, bus: &mut Client) {
+    fn hold_inhibitor(&mut self, bus: &mut dyn Bus) {
         if bus.set_add(SET_POWER_INHIBITS, INHIBIT_MODEM).is_ok() {
             note!(self, "inhibit:modem-held");
         }
     }
 
-    fn release_inhibitor(&mut self, bus: &mut Client) {
+    fn release_inhibitor(&mut self, bus: &mut dyn Bus) {
         if bus.set_remove(SET_POWER_INHIBITS, INHIBIT_MODEM).is_ok() {
             note!(self, "inhibit:modem-released");
         }
     }
 
     /// `enable` / the vehicle-online path / `scooter:modem enable`.
-    pub fn set_enabled(&mut self, bus: &mut Client, dev: &mut dyn ModemDevice, on: bool) {
+    pub fn set_enabled(&mut self, bus: &mut dyn Bus, dev: &mut dyn ModemDevice, on: bool) {
         if self.modem_enabled == on {
             return;
         }
@@ -517,7 +502,7 @@ impl Service {
     /// inhibitor.
     pub fn disable_modem(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
     ) {
@@ -594,7 +579,7 @@ impl Service {
     /// suspend inhibitor last so power-manager cannot suspend before the flush.
     /// The runner calls this only after its physical power-off sequence
     /// succeeds. Idempotent; the process exits afterwards.
-    pub fn shutdown(&mut self, bus: &mut Client) {
+    pub fn shutdown(&mut self, bus: &mut dyn Bus) {
         note!(self, "shutdown");
         self.prepare_shutdown(bus);
         self.release_inhibitor(bus);
@@ -603,7 +588,7 @@ impl Service {
 
     /// Stop optional work before the runner disables MM and pulses GPIO off.
     /// The suspend inhibitor remains held until that hardware work completes.
-    pub(crate) fn prepare_shutdown(&mut self, bus: &mut Client) {
+    pub(crate) fn prepare_shutdown(&mut self, bus: &mut dyn Bus) {
         self.close_gps(bus);
         let _ = self.usage.flush(self.now);
         self.modem_enabled = false;
@@ -612,7 +597,7 @@ impl Service {
 
     // --------------------------------------------------------------------- SMS
 
-    fn handle_sms_command(&mut self, bus: &mut Client, dev: &mut dyn ModemDevice, payload: &str) {
+    fn handle_sms_command(&mut self, bus: &mut dyn Bus, dev: &mut dyn ModemDevice, payload: &str) {
         let Some(req) = sms::parse_send_request(payload) else {
             note!(self, "sms:invalid-command");
             // Nothing to correlate a stream entry with; flag it on the hash.
@@ -636,7 +621,7 @@ impl Service {
 
     fn publish_sms_sent(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         req: &SendRequest,
         outcome: SmsOutcome,
         err: &str,
@@ -655,7 +640,7 @@ impl Service {
 
     /// Publish one inbound message and only then commit it: a failed publish
     /// leaves the module copy as the retry buffer.
-    fn deliver_pending(&mut self, bus: &mut Client, dev: &mut dyn ModemDevice, p: &Pending) {
+    fn deliver_pending(&mut self, bus: &mut dyn Bus, dev: &mut dyn ModemDevice, p: &Pending) {
         let m = &p.message;
         let payload = format!(
             "{{\"from\":\"{}\",\"text\":\"{}\",\"timestamp\":\"{}\"}}",
@@ -686,7 +671,7 @@ impl Service {
     pub fn advance_to(
         &mut self,
         now: u64,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         probe: &mut dyn NetProbe,
@@ -694,8 +679,7 @@ impl Service {
         if self.next_tick_at.is_none() && (self.modem_enabled || self.disable_pending) {
             self.arm_tick();
         }
-        loop {
-            let Some(due) = self.next_tick_at else { break };
+        while let Some(due) = self.next_tick_at {
             if due > now {
                 break;
             }
@@ -715,7 +699,7 @@ impl Service {
     pub fn advance_runtime_to(
         &mut self,
         now: u64,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         probe: &mut dyn NetProbe,
@@ -737,7 +721,7 @@ impl Service {
     /// One `checkAndPublishModemStatus` pass.
     pub fn tick(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         probe: &mut dyn NetProbe,
@@ -758,7 +742,7 @@ impl Service {
 
     /// Drive GPS and publish its view every tick. Absent an attachment there is
     /// no GPS transport, so nothing is published.
-    fn tick_gps(&mut self, bus: &mut Client) {
+    fn tick_gps(&mut self, bus: &mut dyn Bus) {
         let now = self.now;
         let Some(g) = self.gps.as_mut() else { return };
         let GpsRuntime {
@@ -797,7 +781,7 @@ impl Service {
 
     fn check_and_publish(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         probe: &mut dyn NetProbe,
@@ -915,12 +899,11 @@ impl Service {
             snap.bearer_ip.clear();
         }
         note!(self, "apn-action={}", apn_out.wire());
-        let effective_apn =
-            if !snap.iccid.is_empty() && snap.sim_allows_data() {
-                self.apn.effective_apn().map(str::to_string)
-            } else {
-                None
-            };
+        let effective_apn = if !snap.iccid.is_empty() && snap.sim_allows_data() {
+            self.apn.effective_apn().map(str::to_string)
+        } else {
+            None
+        };
         self.publish_if_changed(
             bus,
             StateKey::Modem,
@@ -931,7 +914,12 @@ impl Service {
                 "false"
             },
         );
-        self.publish_if_changed(bus, StateKey::Modem, F_APN, effective_apn.as_deref().unwrap_or(""));
+        self.publish_if_changed(
+            bus,
+            StateKey::Modem,
+            F_APN,
+            effective_apn.as_deref().unwrap_or(""),
+        );
 
         // Registration/profile changes alone do not establish a data bearer.
         // Keep one owned session; reconnect after link loss and after wake.
@@ -1066,7 +1054,7 @@ impl Service {
     /// a recovered modem clears `internet/1` and `internet/2` (and signals the
     /// GPS side through the ladder callback), exhaustion raises `internet/1`,
     /// and a deferred round leaves both to the next tick.
-    fn recover(&mut self, bus: &mut Client) {
+    fn recover(&mut self, bus: &mut dyn Bus) {
         if !self.modem_enabled || self.health.is_terminal() || self.is_cancelled() {
             return;
         }
@@ -1141,7 +1129,7 @@ impl Service {
     }
 
     /// Disable GPS and publish the closed view.
-    fn close_gps(&mut self, bus: &mut Client) {
+    fn close_gps(&mut self, bus: &mut dyn Bus) {
         let now = self.now;
         let Some(g) = self.gps.as_mut() else { return };
         {
@@ -1159,7 +1147,7 @@ impl Service {
         note!(self, "gps:closed");
     }
 
-    fn raise_modem_fault(&mut self, bus: &mut Client, reason: &str) {
+    fn raise_modem_fault(&mut self, bus: &mut dyn Bus, reason: &str) {
         if self.modem_fault {
             return;
         }
@@ -1172,7 +1160,7 @@ impl Service {
         note!(self, "fault:modem-unavailable");
     }
 
-    fn clear_modem_fault(&mut self, bus: &mut Client) {
+    fn clear_modem_fault(&mut self, bus: &mut dyn Bus) {
         if !self.modem_fault {
             return;
         }
@@ -1181,7 +1169,7 @@ impl Service {
         note!(self, "fault:modem-unavailable-cleared");
     }
 
-    fn publish_health(&mut self, bus: &mut Client) {
+    fn publish_health(&mut self, bus: &mut dyn Bus) {
         let state = self.health.state.clone();
         self.publish_if_changed(bus, StateKey::Internet, F_MODEM_HEALTH, &state);
     }
@@ -1243,7 +1231,7 @@ impl Service {
     ///
     fn ensure_link(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         snap: &Snapshot,
         link: &mut dyn LinkDevice,
     ) -> bool {
@@ -1329,7 +1317,7 @@ impl Service {
 
     fn handle_assessment(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         a: &Assessment,
@@ -1372,7 +1360,7 @@ impl Service {
 
     fn apply_remedy(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
         r: Remedy,
@@ -1397,7 +1385,7 @@ impl Service {
     // ----------------------------------------------------------------- publish
 
     /// The identity/modem fields common to the healthy and unavailable paths.
-    fn publish_modem_fields(&mut self, bus: &mut Client, snap: &Snapshot, err: &str) {
+    fn publish_modem_fields(&mut self, bus: &mut dyn Bus, snap: &Snapshot, err: &str) {
         if !snap.present || snap.power != "on" || snap.iccid.is_empty() {
             self.publish_if_changed(bus, StateKey::Modem, F_APN, "");
             self.publish_if_changed(bus, StateKey::Modem, F_APN_KNOWN, "false");
@@ -1437,13 +1425,18 @@ impl Service {
         self.publish_if_changed(bus, StateKey::Modem, "operator-name", &operator);
         self.publish_if_changed(bus, StateKey::Modem, "operator-code", &operator_code);
         self.publish_if_changed(bus, StateKey::Modem, "is-roaming", roaming);
-        self.publish_if_changed(bus, StateKey::Modem, "registration-fail", &registration_fail);
+        self.publish_if_changed(
+            bus,
+            StateKey::Modem,
+            "registration-fail",
+            &registration_fail,
+        );
         self.publish_if_changed(bus, StateKey::Modem, F_ERROR_STATE, err);
     }
 
     fn publish_state(
         &mut self,
-        bus: &mut Client,
+        bus: &mut dyn Bus,
         snap: &Snapshot,
         internet_status: &str,
         sim_out: SimOutcome,
@@ -1462,7 +1455,7 @@ impl Service {
     /// early returns — so a modem that never answers still moves the dashboard
     /// icon off its startup value. The `last_conn` gate suppresses a write when
     /// the value did not move.
-    fn publish_connectivity(&mut self, bus: &mut Client, snap: &Snapshot) {
+    fn publish_connectivity(&mut self, bus: &mut dyn Bus, snap: &Snapshot) {
         let conn = self.classifier.classify(
             &ConnInputs {
                 modem_status: snap.status().to_string(),
@@ -1481,7 +1474,7 @@ impl Service {
     }
 
     /// Change-gated write: a value that did not move does not wake subscribers.
-    fn publish_if_changed(&mut self, bus: &mut Client, key: StateKey, field: &str, value: &str) {
+    fn publish_if_changed(&mut self, bus: &mut dyn Bus, key: StateKey, field: &str, value: &str) {
         if self.published.get(field).map(String::as_str) == Some(value) {
             return;
         }
@@ -1530,7 +1523,7 @@ const WATCHED_SETTINGS: [(&str, SettingSlot); 5] = [
     (S_SIM_PIN, SettingSlot::SimPin),
 ];
 
-fn push(bus: &mut Client, key: StateKey, fields: &[(&str, &str)]) -> bool {
+fn push(bus: &mut dyn Bus, key: StateKey, fields: &[(&str, &str)]) -> bool {
     let owned: Vec<(String, Val)> = fields
         .iter()
         .map(|(k, v)| (k.to_string(), Val::Text(v.to_string())))

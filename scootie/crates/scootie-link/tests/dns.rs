@@ -51,7 +51,12 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     // The MDB step also reaches for these; stubbing them keeps the test off the
     // host's firewall and DHCP. The two `*-restore` tools read a ruleset on
     // stdin, so they are stubbed as well.
-    for name in ["iptables", "ip6tables", "iptables-restore", "ip6tables-restore"] {
+    for name in [
+        "iptables",
+        "ip6tables",
+        "iptables-restore",
+        "ip6tables-restore",
+    ] {
         stub(&tools, name, "#!/bin/sh\nexit 0\n");
     }
     stub(&tools, "udhcpd", "#!/bin/sh\nexit 0\n");
@@ -200,14 +205,15 @@ fn the_recipe_symlinks_resolv_conf_on_both_boards() {
         }
     }
     assert_eq!(
-        depth, 0,
+        depth,
+        0,
         "the symlink install must be unconditional, not inside a machine case:\n{}",
         lines[link.saturating_sub(6)..=link].join("\n")
     );
 
     // Base-package ownership, and no machine-scoped append left over from the
     // old DBC-only convention.
-    fn files_value<'a>(lines: &[&'a str], start: usize) -> String {
+    fn files_value(lines: &[&str], start: usize) -> String {
         let mut out = String::new();
         for l in &lines[start..] {
             out.push_str(l);
@@ -237,18 +243,26 @@ fn the_recipe_symlinks_resolv_conf_on_both_boards() {
     }
 }
 
-
 #[test]
 fn production_default_installs_cellular_nat_and_keeps_wired_uplinks() {
     let dir = temp_dir("cellular-nat");
     let (root, tools, _) = fixture(&dir);
     let rules = dir.join("ipv4.rules");
-    stub(&tools, "iptables-restore", &format!("#!/bin/sh\ncat > '{}'\n", rules.display()));
+    stub(
+        &tools,
+        "iptables-restore",
+        &format!("#!/bin/sh\ncat > '{}'\n", rules.display()),
+    );
     let out = run(&root, &tools, "netcfg", "mdb");
     assert!(out.status.success(), "{out:?}");
     let policy = std::fs::read_to_string(rules).unwrap();
     for iface in ["wwan0", "eth0", "end0"] {
-        assert_eq!(policy.matches(&format!("-A POSTROUTING -o {iface} -j MASQUERADE")).count(), 1);
+        assert_eq!(
+            policy
+                .matches(&format!("-A POSTROUTING -o {iface} -j MASQUERADE"))
+                .count(),
+            1
+        );
     }
     assert!(policy.contains(":INPUT DROP"));
     assert!(policy.contains(":FORWARD DROP"));
@@ -259,7 +273,9 @@ fn production_default_installs_cellular_nat_and_keeps_wired_uplinks() {
 fn logging_flags_control_diagnostics_without_becoming_link_arguments() {
     for (flag, level, expected) in [("--log-level", "warn", true), ("-l", "off", false)] {
         let out = Command::new(env!("CARGO_BIN_EXE_scootie-link"))
-            .args([flag, level, "netcfg-iface", "--role", "mdb"]).output().unwrap();
+            .args([flag, level, "netcfg-iface", "--role", "mdb"])
+            .output()
+            .unwrap();
         assert!(out.status.success());
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(stderr.contains("WARN"), expected, "{stderr}");

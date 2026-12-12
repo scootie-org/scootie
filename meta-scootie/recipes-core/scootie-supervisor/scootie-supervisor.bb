@@ -117,7 +117,7 @@ do_install() {
         -f ${WORKDIR}/skel \
         ${D}${sysconfdir}/s6-linux-init/current
 
-    # The catch-all logger's ring (§7.3). The maker writes
+    # The catch-all logger's ring. The maker writes
     # `s6-log -bpd3 -- 1 t /run/uncaught-logs`; a logdir with no expiry does not
     # grow forever (s6-log rotates on size and deletes the oldest by default), but
     # the defaults are implicit and tiny, so the ring is sized here explicitly:
@@ -168,7 +168,7 @@ do_install() {
             # cold boot). Network-bound services (`scootie-ecu`, `scootie-link`,
             # `scootie-modem`, `scootie-uplink`, `scootie-ssh`) declare
             # `scootie-netcfg` directly. DBC keeps `scootie-netcfg` on
-            # `scootie-bus` for LNK-04 (usb0 up before bridge-connect + UI).
+            # `scootie-bus` so usb0 is up before bridge-connect + UI start.
             sed -i '/^scootie-netcfg$/d' \
                 ${D}${sysconfdir}/s6-rc/source/scootie-bus/dependencies
             ;;
@@ -189,7 +189,7 @@ do_install() {
     # Shared run helpers: limits wrapper, early mount, network step, clock
     # stamp, data-partition growth (`scootie-grow-data`, called by
     # `scootie-early`), and the shared s6
-    # `finish` every bare longrun execs so its restart is paced (P0-7), and the
+    # `finish` every bare longrun execs so its restart is paced, and the
     # bus readiness probe. The probe is a shell script *installed here* because
     # an s6-rc `up` fragment is compiled as execline; the fragment is a
     # two-line wrapper around this file.

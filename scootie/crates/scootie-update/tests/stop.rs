@@ -11,7 +11,9 @@ use scootie_bus::state_keys_capnp::StateKey;
 use scootie_harness::broker_proc::{broker_binary, BrokerProc};
 use scootie_harness::{default_base_dir, unique_run_dir};
 use scootie_update::config::{Component, ServiceConfig};
-use scootie_update::device::{DeviceError, ReleaseIndex, UpdateObservation, UpdateState, UpdateTransport};
+use scootie_update::device::{
+    DeviceError, ReleaseIndex, UpdateObservation, UpdateState, UpdateTransport,
+};
 use scootie_update::swupdate::SourceKind;
 use scootie_update::Service;
 
@@ -39,7 +41,9 @@ impl UpdateTransport for Scripted {
         unreachable!("a stop test never installs")
     }
     fn update_state(&mut self) -> Result<UpdateState, DeviceError> {
-        Err(DeviceError::Missing("no install record on this host".into()))
+        Err(DeviceError::Missing(
+            "no install record on this host".into(),
+        ))
     }
     fn commit(&mut self, _v: &str) -> Result<(), DeviceError> {
         unreachable!("a stop test never commits")
@@ -48,7 +52,9 @@ impl UpdateTransport for Scripted {
         unreachable!("a stop test never rolls back")
     }
     fn observe_install(&mut self) -> Result<UpdateObservation, DeviceError> {
-        Err(DeviceError::Missing("no install record on this host".into()))
+        Err(DeviceError::Missing(
+            "no install record on this host".into(),
+        ))
     }
     fn boot_up_to_date(&mut self) -> Result<bool, DeviceError> {
         Ok(true)
@@ -85,16 +91,15 @@ impl Rig {
 
     fn ota(&mut self, name: &str) -> Option<String> {
         let key = format!("{name}:mdb");
-        self.client
-            .state_get(StateKey::Ota)
-            .ok()
-            .and_then(|h| h.get(&key).map(|v| match v {
+        self.client.state_get(StateKey::Ota).ok().and_then(|h| {
+            h.get(&key).map(|v| match v {
                 Val::Text(t) => t.clone(),
                 Val::Int(i) => i.to_string(),
                 Val::Bool(b) => b.to_string(),
                 Val::Absent => String::new(),
                 Val::Float(f) => f.to_string(),
-            }))
+            })
+        })
     }
 }
 

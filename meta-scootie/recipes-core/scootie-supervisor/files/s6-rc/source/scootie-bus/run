@@ -1,6 +1,6 @@
 #!/usr/bin/execlineb -P
 # The bus broker — one process per board, the one everything waits on. Its
-# stdout+stderr go to a bounded s6-log ring on the /run tmpfs (§7.3);
+# stdout+stderr go to a bounded s6-log ring on the /run tmpfs;
 # limits are applied by the shared run-wrapper, not by the supervisor.
 foreground { mkdir -p /run/scootie /run/log/scootie-bus }
 # `t`: TAI64N per line, converted with `s6-tai64nlocal`. Applies to the broker

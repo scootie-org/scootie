@@ -402,12 +402,7 @@ fn nrfupdate_argv_and_stage_timeouts_match_the_tools() {
     assert_eq!(flash.args[5], "/dev/ttymxc1");
     assert_eq!(
         &flash.args[6..],
-        &[
-            "-pkg",
-            pair.app_path.to_str().unwrap(),
-            "-cd",
-            "5"
-        ]
+        &["-pkg", pair.app_path.to_str().unwrap(), "-cd", "5"]
     );
     assert_eq!(*flash_timeout, DFU_FLASH_TIMEOUT_MS);
 }
@@ -457,14 +452,7 @@ fn exhausted_flash_attempts_map_to_failed_dfu() {
     let dir = TempDir::new("flash");
     write_pair(dir.path(), "v2.1.0", 4, 2);
     let updater = FirmwareUpdater::new(config(dir.path()));
-    let mut runner = FakeRunner::scripted(vec![
-        ok(),
-        failed(),
-        ok(),
-        failed(),
-        ok(),
-        failed(),
-    ]);
+    let mut runner = FakeRunner::scripted(vec![ok(), failed(), ok(), failed(), ok(), failed()]);
     let mut clock = FakeClock::new();
     let mut link = FakeLink::new(Ok(4));
     let mut bus = FakeBus::new();
@@ -526,12 +514,12 @@ fn unreadable_manifest_fails_before_the_link_is_touched() {
         .unwrap_err();
 
     assert_eq!(err.status, STATUS_FAILED_MANIFEST);
-    assert_eq!(
-        bus.statuses,
-        vec![STATUS_UPDATING, STATUS_FAILED_MANIFEST]
-    );
+    assert_eq!(bus.statuses, vec![STATUS_UPDATING, STATUS_FAILED_MANIFEST]);
     assert!(err.message.contains("parsing"), "{}", err.message);
-    assert!(runner.calls.is_empty(), "no tool runs before the manifest parses");
+    assert!(
+        runner.calls.is_empty(),
+        "no tool runs before the manifest parses"
+    );
     assert!(link.events.is_empty(), "the UART is untouched");
     assert!(clock.sleeps.is_empty());
     // Manifest parse failure only sets the status here: no fault is raised.
@@ -1154,10 +1142,7 @@ fn single_zip_entry_failure_maps_to_failed_nrfupdate_and_reconnects() {
         .unwrap_err();
 
     assert_eq!(err.status, STATUS_FAILED_NRFUPDATE);
-    assert_eq!(
-        bus.statuses,
-        vec![STATUS_UPDATING, STATUS_FAILED_NRFUPDATE]
-    );
+    assert_eq!(bus.statuses, vec![STATUS_UPDATING, STATUS_FAILED_NRFUPDATE]);
     assert_eq!(bus.faults.len(), 1);
     assert!(bus.faults[0].contains("timed out after 180s"));
     assert_eq!(bus.clears, 0);
@@ -1238,7 +1223,13 @@ fn check_and_update_migrates_ls_firmware_and_updates_bootloader_only_if_needed()
     let mut bus2 = FakeBus::new();
 
     let outcome2 = updater2
-        .check_and_update("v2.0.0-1-ls", &mut runner2, &mut clock2, &mut link2, &mut bus2)
+        .check_and_update(
+            "v2.0.0-1-ls",
+            &mut runner2,
+            &mut clock2,
+            &mut link2,
+            &mut bus2,
+        )
         .unwrap();
 
     assert_eq!(outcome2, CheckOutcome::Updated);

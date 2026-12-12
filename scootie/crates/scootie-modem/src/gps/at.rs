@@ -70,7 +70,9 @@ impl<C: ModemCommands> AtChannel for MmAtChannel<C> {
     fn command(&mut self, command: &str) -> Result<String, String> {
         // Ten-second AT command timeout; object rediscovery and D-Bus
         // reconnection belong to the shared MM adapter.
-        self.control.borrow_mut().command(command, Duration::from_secs(10))
+        self.control
+            .borrow_mut()
+            .command(command, Duration::from_secs(10))
             .map_err(|error| format!("ModemManager GPS command {command:?}: {error}"))
     }
 }
@@ -133,7 +135,9 @@ pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64,
     // SIM7X00 Series GPIO Application Note V1.00, section 2.1/2.2.
     for command in ["AT+CGDRT=41,1", "AT+CGSETV=41,1"] {
         if let Err(error) = ch.command(command) {
-            log::warn!("optional GPS GPIO setup {command} failed: {error}; continuing antenna setup");
+            log::warn!(
+                "optional GPS GPIO setup {command} failed: {error}; continuing antenna setup"
+            );
         }
     }
     sync_modem_clock(ch, cfg.clock_ms)?;
@@ -149,7 +153,10 @@ pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64,
         .map_err(|e| format!("failed to set antenna voltage: {e}"))?;
     ch.command("AT+CVAUXS=1")
         .map_err(|e| format!("failed to enable antenna power: {e}"))?;
-    log::info!("GPS antenna power enabled at requested {} mV", cfg.antenna_mv);
+    log::info!(
+        "GPS antenna power enabled at requested {} mV",
+        cfg.antenna_mv
+    );
     sync_modem_clock(ch, cfg.clock_ms)?;
 
     Ok(cfg.now_ms + RESTART_MIN_INTERVAL_MS)

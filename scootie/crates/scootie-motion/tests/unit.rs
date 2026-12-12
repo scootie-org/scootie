@@ -64,11 +64,7 @@ fn is_hibernation_imminent_covers_all_pm_sleep_labels() {
     ] {
         assert!(is_hibernation_imminent(s), "{s}");
     }
-    for s in [
-        "",
-        "running",
-        "hibernating-x",
-    ] {
+    for s in ["", "running", "hibernating-x"] {
         assert!(!is_hibernation_imminent(s), "{s}");
     }
 }
@@ -355,7 +351,9 @@ impl Imu for FakeImu {
     }
     fn soft_reset(&mut self) -> Result<(), ImuError> {
         self.rec("reset");
-        if self.fail_op == Some("reset") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("reset") {
+            return Err(ImuError::Hal);
+        }
         Ok(())
     }
     fn configure_gyro(&mut self) -> Result<(), ImuError> {
@@ -367,12 +365,16 @@ impl Imu for FakeImu {
     }
     fn suspend_aux_sensors(&mut self) -> Result<(), ImuError> {
         self.rec("suspend-aux");
-        if self.fail_op == Some("suspend-aux") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("suspend-aux") {
+            return Err(ImuError::Hal);
+        }
         Ok(())
     }
     fn resume_aux_sensors(&mut self) -> Result<(), ImuError> {
         self.rec("resume-aux");
-        if self.fail_op == Some("resume-aux") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("resume-aux") {
+            return Err(ImuError::Hal);
+        }
         Ok(())
     }
     fn set_bandwidth(&mut self, _bw: u8) -> Result<(), ImuError> {
@@ -402,17 +404,23 @@ impl Imu for FakeImu {
     }
     fn map_any_motion_to_pins(&mut self, _p: InterruptPin) -> Result<(), ImuError> {
         self.rec("map");
-        if self.fail_op == Some("map") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("map") {
+            return Err(ImuError::Hal);
+        }
         Ok(())
     }
     fn map_slow_motion_to_pins(&mut self, _p: InterruptPin) -> Result<(), ImuError> {
         self.rec("map");
-        if self.fail_op == Some("map") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("map") {
+            return Err(ImuError::Hal);
+        }
         Ok(())
     }
     fn clear_latched_interrupt(&mut self) -> Result<(), ImuError> {
         self.rec("clear");
-        if self.fail_op == Some("clear") { return Err(ImuError::Hal); }
+        if self.fail_op == Some("clear") {
+            return Err(ImuError::Hal);
+        }
         self.int_status = 0;
         Ok(())
     }
@@ -578,7 +586,10 @@ fn failed_settle_never_confirms_wake_configuration() {
 
 #[test]
 fn reactive_cancellation_refuses_every_pending_prepare() {
-    let mut bus = FakeBus { pm: "running".into(), ..Default::default() };
+    let mut bus = FakeBus {
+        pm: "running".into(),
+        ..Default::default()
+    };
     let mut dev = FakeImu::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus, &mut dev);
@@ -587,7 +598,10 @@ fn reactive_cancellation_refuses_every_pending_prepare() {
     assert!(!prepare(&mut svc, &mut bus, &mut dev, 2));
     svc.pump(&mut bus, &mut dev); // disarmed/running cancels the wake profile
     assert_eq!(bus.replies.len(), 2);
-    assert!(bus.replies.iter().all(|(_, body)| body.contains("\"programmed\":false")));
+    assert!(bus
+        .replies
+        .iter()
+        .all(|(_, body)| body.contains("\"programmed\":false")));
     svc.advance_to(200, &mut bus, &mut dev);
     assert_eq!(svc.current_profile(), Some(Profile::Idle));
     assert_eq!(bus.replies.len(), 2);
@@ -603,7 +617,9 @@ fn overlapping_prepare_calls_share_one_settle_without_overwriting_callers() {
     assert!(!prepare(&mut svc, &mut bus, &mut dev, 1));
     let resets = dev.ops.iter().filter(|op| **op == "reset").count();
     svc.advance_to(150, &mut bus, &mut dev);
-    for id in 2..=16 { assert!(!prepare(&mut svc, &mut bus, &mut dev, id)); }
+    for id in 2..=16 {
+        assert!(!prepare(&mut svc, &mut bus, &mut dev, id));
+    }
     assert!(prepare(&mut svc, &mut bus, &mut dev, 17));
     assert_eq!(bus.replies[0].0, 17);
     assert!(bus.replies[0].1.contains("\"programmed\":false"));
@@ -618,8 +634,17 @@ fn overlapping_prepare_calls_share_one_settle_without_overwriting_callers() {
 
 #[test]
 fn all_actual_pm_sleep_labels_keep_a_prepared_wake_profile() {
-    for label in ["suspending-imminent", "suspending", "hibernating-for-imminent", "hibernating-for"] {
-        let mut bus = FakeBus { alarm: "armed".into(), pm: label.into(), ..Default::default() };
+    for label in [
+        "suspending-imminent",
+        "suspending",
+        "hibernating-for-imminent",
+        "hibernating-for",
+    ] {
+        let mut bus = FakeBus {
+            alarm: "armed".into(),
+            pm: label.into(),
+            ..Default::default()
+        };
         let mut dev = FakeImu::default();
         let mut svc = Service::new(ServiceConfig::default());
         svc.start(&mut bus, &mut dev);
@@ -627,7 +652,11 @@ fn all_actual_pm_sleep_labels_keep_a_prepared_wake_profile() {
         assert!(!prepare(&mut svc, &mut bus, &mut dev, 1));
         svc.pump(&mut bus, &mut dev);
         svc.advance_to(200, &mut bus, &mut dev);
-        assert_eq!(svc.current_profile(), Some(Profile::ArmedHibernation), "{label}");
+        assert_eq!(
+            svc.current_profile(),
+            Some(Profile::ArmedHibernation),
+            "{label}"
+        );
         assert!(bus.replies[0].1.contains("\"programmed\":true"), "{label}");
     }
 }
@@ -638,7 +667,9 @@ fn failed_reconfiguration_cannot_leave_an_old_profile_proof() {
     let mut bus = FakeBus::default();
     let mut dev = FakeImu::default();
     let mut control = Controller::new();
-    control.begin_apply(Profile::ArmedHibernation, &mut dev, 0).unwrap();
+    control
+        .begin_apply(Profile::ArmedHibernation, &mut dev, 0)
+        .unwrap();
     control.advance(&mut bus, &mut dev, 100).unwrap();
     dev.fail_op = Some("reset");
     assert!(control.begin_apply(Profile::Idle, &mut dev, 100).is_err());
@@ -646,12 +677,21 @@ fn failed_reconfiguration_cannot_leave_an_old_profile_proof() {
     assert_eq!(control.pending_profile(), None);
     assert!(!control.interrupt_enabled());
     dev.fail_op = None;
-    assert_eq!(control.begin_apply(Profile::ArmedHibernation, &mut dev, 100).unwrap(), scootie_motion::controller::Apply::Started);
+    assert_eq!(
+        control
+            .begin_apply(Profile::ArmedHibernation, &mut dev, 100)
+            .unwrap(),
+        scootie_motion::controller::Apply::Started
+    );
 }
 
 #[test]
 fn acknowledged_wake_profile_survives_alarm_changes_until_pm_returns_running() {
-    let mut bus = FakeBus { alarm: "armed".into(), pm: "suspending-imminent".into(), ..Default::default() };
+    let mut bus = FakeBus {
+        alarm: "armed".into(),
+        pm: "suspending-imminent".into(),
+        ..Default::default()
+    };
     let mut dev = FakeImu::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus, &mut dev);
@@ -660,7 +700,11 @@ fn acknowledged_wake_profile_survives_alarm_changes_until_pm_returns_running() {
     svc.advance_to(200, &mut bus, &mut dev);
     assert!(bus.replies[0].1.contains("\"programmed\":true"));
     let resets = dev.ops.iter().filter(|op| **op == "reset").count();
-    for (alarm, pm) in [("disarmed", "suspending"), ("level-1-triggered", "suspending"), ("disabled", "")] {
+    for (alarm, pm) in [
+        ("disarmed", "suspending"),
+        ("level-1-triggered", "suspending"),
+        ("disabled", ""),
+    ] {
         bus.alarm = alarm.into();
         bus.pm = pm.into();
         svc.pump(&mut bus, &mut dev);
@@ -677,7 +721,11 @@ fn acknowledged_wake_profile_survives_alarm_changes_until_pm_returns_running() {
 
 #[test]
 fn disabled_alarm_without_prepare_rpc_does_not_force_wake_profile() {
-    let mut bus = FakeBus { alarm: "disabled".into(), pm: "suspending".into(), ..Default::default() };
+    let mut bus = FakeBus {
+        alarm: "disabled".into(),
+        pm: "suspending".into(),
+        ..Default::default()
+    };
     let mut dev = FakeImu::default();
     let mut svc = Service::new(ServiceConfig::default());
     svc.start(&mut bus, &mut dev);

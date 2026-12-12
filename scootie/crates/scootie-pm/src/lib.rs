@@ -41,9 +41,9 @@ pub(crate) static TEST_SCRIPT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 // [`platform::Platform`]. A failed power call is logged and the FSM returns to
 // `running` instead of pretending the scooter powered off.
 
+use crate::bus::LiveBus;
 use crate::clock::{boot_elapsed_ms, system_wall_ms};
 use crate::platform::Platform;
-use scootie_bus::client::Client;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -51,8 +51,8 @@ use std::time::Duration;
 /// Set from the handler; the run loop performs the shutdown.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Idle cap: bus settings/inhibitor snapshots are polled at this cadence when
-/// no FSM/timer deadline is nearer (the old loop used 100 ms always).
+/// Idle cap: maximum wait when no FSM/timer deadline is nearer; state and
+/// inhibitor updates wake earlier via [`scootie_bus::StateMirror::wait_change`].
 const IDLE_CAP_MS: u64 = 500;
 
 /// Sleep before the next pass: to the earliest armed deadline, capped.
@@ -83,10 +83,6 @@ impl BoottimeClock {
             _ => self.fallback.elapsed().as_millis() as u64,
         }
     }
-}
-
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
 /// `--socket <path>` (the run script's argument), else `$SCOOTIE_BUS_SOCKET`, else
@@ -141,8 +137,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("starting power manager");
     let socket = socket_path(args);
     let mut bus = loop {
-        match Client::connect(&socket) {
-            Ok(c) => break c,
+        match LiveBus::connect(&socket) {
+            Ok(b) => break b,
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
     };
@@ -153,22 +149,24 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     sync_wall(&mut svc);
     if let Err(e) = svc.start(&mut bus, &mut dev) {
         log::error!("scootie-pm: start failed: {e}");
+        bus.stop();
         std::process::exit(1);
     }
     // s6 stops the service with SIGTERM. Without a handler the default action
     // kills the process while it may be holding the modem disabled, so the
     // queued `disable` outlives the process and nothing re-enables the uplink.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+        log::error!("scootie-pm: could not install SIGTERM/SIGINT handlers");
     }
     let boot_clock = BoottimeClock::start();
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             svc.stop(&mut bus);
+            bus.stop();
             log::info!("scootie-pm: stopped");
             return 0;
         }
+        let mirror_gen = bus.generation();
         let now_ms = boot_clock.elapsed_ms();
         svc.pump(&mut bus, &mut dev);
         if let Some(wall_ms) = system_wall_ms() {
@@ -177,7 +175,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             svc.advance_to(now_ms, &mut bus, &mut dev);
         }
         let sleep = sleep_budget(svc.next_deadline(), boot_clock.elapsed_ms());
-        std::thread::sleep(Duration::from_millis(sleep));
+        bus.wait_change(mirror_gen, Duration::from_millis(sleep));
     }
 }
 

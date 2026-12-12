@@ -81,7 +81,10 @@ fn netcfg(args: &Args) -> i32 {
     let paths = args.paths();
     let role = match args.role(&paths) {
         Some(r) => r,
-        None => return args.usage("netcfg needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)"),
+        None => {
+            return args
+                .usage("netcfg needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)")
+        }
     };
     let tools = Tools::new(args.opt("tools").map(PathBuf::from));
     let step = Netcfg {
@@ -93,7 +96,9 @@ fn netcfg(args: &Args) -> i32 {
             "auto" => None,
             "vehicle" => Some(true),
             "netcfg" => Some(false),
-            other => return args.usage(&format!("--usb0-gate {other:?} (want auto|vehicle|netcfg)")),
+            other => {
+                return args.usage(&format!("--usb0-gate {other:?} (want auto|vehicle|netcfg)"))
+            }
         },
     };
     step.run()
@@ -113,9 +118,7 @@ fn netcfg_iface(args: &Args) -> i32 {
     match args.role(&paths) {
         Some(Role::Dbc) => {}
         other => {
-            log::warn!(
-                "scootie-link: netcfg-iface: role {other:?}, not dbc; leaving usb0 alone"
-            );
+            log::warn!("scootie-link: netcfg-iface: role {other:?}, not dbc; leaving usb0 alone");
             return 0;
         }
     }
@@ -139,7 +142,8 @@ fn usb0_mdb(args: &Args) -> i32 {
 fn manage(args: &Args) -> i32 {
     let paths = args.paths();
     let Some(role) = args.role(&paths) else {
-        return args.usage("manage needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)");
+        return args
+            .usage("manage needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)");
     };
     let Some(socket) = args.opt("socket").map(PathBuf::from) else {
         return args.usage("manage needs --socket PATH");
@@ -170,7 +174,9 @@ fn manage(args: &Args) -> i32 {
 fn route_monitor(args: &Args) -> i32 {
     let paths = args.paths();
     let Some(role) = args.role(&paths) else {
-        return args.usage("route-monitor needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)");
+        return args.usage(
+            "route-monitor needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)",
+        );
     };
     let tools = Tools::new(args.opt("tools").map(PathBuf::from));
     let monitor = Monitor {
@@ -194,7 +200,8 @@ fn link_route(args: &Args) -> i32 {
 }
 
 fn put(args: &Args) -> i32 {
-    let (Some(host), Some(src), Some(dst)) = (args.opt("host"), args.opt("src"), args.opt("dst")) else {
+    let (Some(host), Some(src), Some(dst)) = (args.opt("host"), args.opt("src"), args.opt("dst"))
+    else {
         return args.usage("put needs --host H --src FILE --dst PATH");
     };
     let tools = Tools::new(args.opt("tools").map(PathBuf::from));
@@ -210,12 +217,18 @@ fn put(args: &Args) -> i32 {
 fn version(args: &Args) -> i32 {
     let paths = args.paths();
     let Some(role) = args.role(&paths) else {
-        return args.usage("version needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)");
+        return args
+            .usage("version needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)");
     };
     let Some(socket) = args.opt("socket").map(PathBuf::from) else {
         return args.usage("version needs --socket PATH");
     };
-    Version { role, socket, paths }.run()
+    Version {
+        role,
+        socket,
+        paths,
+    }
+    .run()
 }
 
 /// A hand-rolled `--key value` / `--flag` parser using only `std` for the small
@@ -280,7 +293,9 @@ impl Args {
     fn paths(&self) -> Paths {
         Paths::new(
             self.opt("tools").map(PathBuf::from),
-            self.opt("sysroot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")),
+            self.opt("sysroot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/")),
         )
     }
 

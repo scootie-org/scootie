@@ -13,32 +13,110 @@ pub struct Src {
 
 /// The state hashes collected for the cloud in wire order.
 pub const COLLECTED: &[Src] = &[
-    Src { key: StateKey::Vehicle, wire: "vehicle" },
-    Src { key: StateKey::Battery0, wire: "battery:0" },
-    Src { key: StateKey::Battery1, wire: "battery:1" },
-    Src { key: StateKey::AuxBattery, wire: "aux-battery" },
-    Src { key: StateKey::CbBattery, wire: "cb-battery" },
-    Src { key: StateKey::EngineEcu, wire: "engine-ecu" },
-    Src { key: StateKey::PowerManager, wire: "power-manager" },
-    Src { key: StateKey::PowerManagerBusy, wire: "power-manager:busy-services" },
-    Src { key: StateKey::PowerMux, wire: "power-mux" },
-    Src { key: StateKey::Internet, wire: "internet" },
-    Src { key: StateKey::Modem, wire: "modem" },
-    Src { key: StateKey::Gps, wire: "gps" },
-    Src { key: StateKey::Keycard, wire: "keycard" },
-    Src { key: StateKey::Ble, wire: "ble" },
-    Src { key: StateKey::Dashboard, wire: "dashboard" },
-    Src { key: StateKey::System, wire: "system" },
-    Src { key: StateKey::VersionMdb, wire: "version:mdb" },
-    Src { key: StateKey::VersionDbc, wire: "version:dbc" },
-    Src { key: StateKey::Ota, wire: "ota" },
-    Src { key: StateKey::Alarm, wire: "alarm" },
-    Src { key: StateKey::Navigation, wire: "navigation" },
-    Src { key: StateKey::Scooter, wire: "scooter" },
-    Src { key: StateKey::Trip, wire: "trip" },
-    Src { key: StateKey::TripCounter, wire: "trip:counter" },
-    Src { key: StateKey::RemoteAccess, wire: "remote-access" },
-    Src { key: StateKey::Settings, wire: "settings" },
+    Src {
+        key: StateKey::Vehicle,
+        wire: "vehicle",
+    },
+    Src {
+        key: StateKey::Battery0,
+        wire: "battery:0",
+    },
+    Src {
+        key: StateKey::Battery1,
+        wire: "battery:1",
+    },
+    Src {
+        key: StateKey::AuxBattery,
+        wire: "aux-battery",
+    },
+    Src {
+        key: StateKey::CbBattery,
+        wire: "cb-battery",
+    },
+    Src {
+        key: StateKey::EngineEcu,
+        wire: "engine-ecu",
+    },
+    Src {
+        key: StateKey::PowerManager,
+        wire: "power-manager",
+    },
+    Src {
+        key: StateKey::PowerManagerBusy,
+        wire: "power-manager:busy-services",
+    },
+    Src {
+        key: StateKey::PowerMux,
+        wire: "power-mux",
+    },
+    Src {
+        key: StateKey::Internet,
+        wire: "internet",
+    },
+    Src {
+        key: StateKey::Modem,
+        wire: "modem",
+    },
+    Src {
+        key: StateKey::Gps,
+        wire: "gps",
+    },
+    Src {
+        key: StateKey::Keycard,
+        wire: "keycard",
+    },
+    Src {
+        key: StateKey::Ble,
+        wire: "ble",
+    },
+    Src {
+        key: StateKey::Dashboard,
+        wire: "dashboard",
+    },
+    Src {
+        key: StateKey::System,
+        wire: "system",
+    },
+    Src {
+        key: StateKey::VersionMdb,
+        wire: "version:mdb",
+    },
+    Src {
+        key: StateKey::VersionDbc,
+        wire: "version:dbc",
+    },
+    Src {
+        key: StateKey::Ota,
+        wire: "ota",
+    },
+    Src {
+        key: StateKey::Alarm,
+        wire: "alarm",
+    },
+    Src {
+        key: StateKey::Navigation,
+        wire: "navigation",
+    },
+    Src {
+        key: StateKey::Scooter,
+        wire: "scooter",
+    },
+    Src {
+        key: StateKey::Trip,
+        wire: "trip",
+    },
+    Src {
+        key: StateKey::TripCounter,
+        wire: "trip:counter",
+    },
+    Src {
+        key: StateKey::RemoteAccess,
+        wire: "remote-access",
+    },
+    Src {
+        key: StateKey::Settings,
+        wire: "settings",
+    },
 ];
 
 /// Connectivity fields reflected by the cloud bridge:
@@ -126,20 +204,33 @@ impl Priority {
 pub fn priority_for(wire: &str, field: &str) -> Priority {
     let full = format!("{wire}[{field}]");
     match full.as_str() {
-        "vehicle[state]" | "vehicle[seatbox:lock]" | "vehicle[handlebar:lock-sensor]"
-        | "vehicle[blinker:state]" | "vehicle[main-power]" | "vehicle[engine-power]"
-        | "power-manager[state]" | "ota[status]" | "alarm[status]" | "alarm[alarm-active]" => {
-            return Priority::Immediate
-        }
-        "aux-battery[voltage]" | "cb-battery[cell-voltage]" | "cb-battery[current]"
-        | "cb-battery[remaining-capacity]" | "cb-battery[time-to-full]" | "ble[last-update]"
+        "vehicle[state]"
+        | "vehicle[seatbox:lock]"
+        | "vehicle[handlebar:lock-sensor]"
+        | "vehicle[blinker:state]"
+        | "vehicle[main-power]"
+        | "vehicle[engine-power]"
+        | "power-manager[state]"
+        | "ota[status]"
+        | "alarm[status]"
+        | "alarm[alarm-active]" => return Priority::Immediate,
+        "aux-battery[voltage]"
+        | "cb-battery[cell-voltage]"
+        | "cb-battery[current]"
+        | "cb-battery[remaining-capacity]"
+        | "cb-battery[time-to-full]"
+        | "ble[last-update]"
         | "scooter[temperature]" => return Priority::Slow,
         _ => {}
     }
     match wire {
         "gps" | "battery:0" | "battery:1" => Priority::Quick,
-        "navigation" | "remote-access" | "version:mdb" | "version:dbc"
-        | "power-manager:busy-services" | "settings" => Priority::Slow,
+        "navigation"
+        | "remote-access"
+        | "version:mdb"
+        | "version:dbc"
+        | "power-manager:busy-services"
+        | "settings" => Priority::Slow,
         _ => Priority::Medium,
     }
 }

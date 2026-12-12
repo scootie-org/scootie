@@ -82,7 +82,9 @@ fn parse_check(args: &[String]) -> Result<Vec<&'static str>, String> {
         None | Some("all") => Ok(vec!["mdb", "dbc"]),
         Some("mdb") => Ok(vec!["mdb"]),
         Some("dbc") => Ok(vec!["dbc"]),
-        Some(_) => Err(format!("{CHECK_USAGE}\n--component must be mdb, dbc or all")),
+        Some(_) => Err(format!(
+            "{CHECK_USAGE}\n--component must be mdb, dbc or all"
+        )),
     }
 }
 
@@ -99,9 +101,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--component" => {
-                component = Some(it.next().ok_or_else(|| USAGE.to_string())?.clone())
-            }
+            "--component" => component = Some(it.next().ok_or_else(|| USAGE.to_string())?.clone()),
             "--swu" => swu = Some(it.next().ok_or_else(|| USAGE.to_string())?.clone()),
             flag if flag.starts_with("--") => {
                 return Err(format!("{USAGE}\nunknown option: {flag}"))
@@ -246,7 +246,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
         }
     } else if let Some(explicit) = &swu {
         if Path::new(explicit) != file {
-            return Err(format!("{USAGE}\n--swu is only used to pair a .zck with its .swu"));
+            return Err(format!(
+                "{USAGE}\n--swu is only used to pair a .zck with its .swu"
+            ));
         }
     }
 
@@ -275,10 +277,7 @@ fn split_digest(source: &str) -> (String, Option<String>) {
     for marker in ["#sha256=", ":sha256:"] {
         if let Some(at) = source.find(marker) {
             let digest = &source[at + marker.len()..];
-            return (
-                source[..at].to_string(),
-                Some(format!("sha256:{digest}")),
-            );
+            return (source[..at].to_string(), Some(format!("sha256:{digest}")));
         }
     }
     (source.to_string(), None)

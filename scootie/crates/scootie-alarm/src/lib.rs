@@ -36,8 +36,9 @@ pub use service::{is_hibernating_imminent, Service, ServiceConfig};
 // watched-hash diff, the command queue and every timer — runs in the main loop,
 // so the horn pattern keeps its cadence while no bus message is in flight.
 
+use crate::bus::LiveBus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,23 +46,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// notices at its next pass and runs `Service::stop` in normal context.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Async-signal-safe: one `SeqCst` atomic store, nothing else.
-extern "C" fn on_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGTERM/SIGINT handlers; `false` if the kernel refused.
-fn install_signal_handlers() -> bool {
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe.
-    unsafe {
-        let handler = on_signal as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR
-            && libc::signal(libc::SIGINT, handler) != libc::SIG_ERR
-    }
-}
-
-/// Idle cap: the reader thread's messages and the watched-hash diff are polled
-/// at this cadence when no timer is nearer.
+/// Idle cap: maximum wait when no timer is nearer; watched state changes and
+/// inbound topic notifications wake earlier.
 const IDLE_CAP_MS: u64 = 500;
 
 /// Sleep before the next pass: to the earliest armed deadline, capped.
@@ -106,9 +92,19 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("starting alarm service");
     let socket = parse_socket(&args);
 
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_for_mirror = Arc::clone(&wake);
+    let mirror_wake = Arc::new(move || {
+        let (lock, cvar) = &*wake_for_mirror;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    });
+
     let path = std::path::PathBuf::from(&socket);
-    let mut bus = match scootie_bus::client::Client::connect(&path) {
-        Ok(c) => c,
+    let mut bus = match LiveBus::connect_with_wake(&path, mirror_wake) {
+        Ok(b) => b,
         Err(e) => {
             log::error!("scootie-alarm: cannot connect to {socket}: {e}");
             std::process::exit(1);
@@ -118,6 +114,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         Ok(c) => c,
         Err(e) => {
             log::error!("scootie-alarm: cannot open the reader connection to {socket}: {e}");
+            bus.stop();
             std::process::exit(1);
         }
     };
@@ -130,33 +127,48 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     let mut service = Service::new(ServiceConfig::default());
     if let Err(e) = service.start(&mut bus, 0, wall_now) {
         log::error!("scootie-alarm: startup failed: {e}");
+        bus.stop();
         std::process::exit(1);
     }
     // The reader connection is the one that must carry the subscriptions.
     if let Err(e) = service.subscribe(&mut reader) {
         log::error!("scootie-alarm: subscribe failed: {e}");
+        bus.stop();
         std::process::exit(1);
     }
 
     let (tx, rx) = mpsc::channel();
+    let wake_for_reader = Arc::clone(&wake);
     thread::spawn(move || loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
         match reader.read() {
             Ok(m) => {
                 if tx.send(m).is_err() {
                     break;
                 }
+                let (lock, cvar) = &*wake_for_reader;
+                if let Ok(mut seq) = lock.lock() {
+                    *seq = seq.wrapping_add(1);
+                    cvar.notify_all();
+                }
             }
-            Err(_) => {
+            Err(scootie_bus::BusError::Idle | scootie_bus::BusError::WorkBudgetExhausted) => {
+                continue;
+            }
+            Err(err) => {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
                 }
+                log::warn!("scootie-alarm: reader error: {err}");
                 thread::sleep(Duration::from_millis(100));
             }
         }
     });
 
     log::info!("scootie-alarm: running");
-    if !install_signal_handlers() {
+    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
         log::error!("scootie-alarm: could not install SIGTERM/SIGINT handlers");
     }
 
@@ -165,18 +177,40 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("scootie-alarm: shutting down");
             service.stop(&mut bus);
+            bus.stop();
             break;
         }
+        let wake_seq = wake.0.lock().map(|g| *g).unwrap_or(0);
         while let Ok(m) = rx.try_recv() {
             service.handle_inbound(&mut bus, m);
         }
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus);
         service.pump(&mut bus);
-        let sleep = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        thread::sleep(Duration::from_millis(sleep));
+        let wait_ms = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
+        wait_wake(&wake, wake_seq, Duration::from_millis(wait_ms));
     }
     0
+}
+
+fn wait_wake(wake: &(Mutex<u64>, Condvar), since_seq: u64, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let Ok(mut seq) = wake.0.lock() else {
+        return;
+    };
+    while *seq == since_seq && !SHUTDOWN.load(Ordering::SeqCst) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((guard, res)) = wake.1.wait_timeout(seq, remaining) else {
+            break;
+        };
+        seq = guard;
+        if res.timed_out() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

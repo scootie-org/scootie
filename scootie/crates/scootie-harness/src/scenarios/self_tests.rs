@@ -9,8 +9,8 @@
 use crate::check;
 use crate::scenario::{Ctx, Fail, Hw, Layer, Scenario};
 
-/// SELFTEST-01 — the scripted device stub plus the virtual clock, end to end
-/// through the runner: injected inputs are readable, hardware actions are
+/// Harness self-test: the scripted device stub plus the virtual clock, end to
+/// end through the runner: injected inputs are readable, hardware actions are
 /// recorded at *virtual* timestamps, expectations are satisfied, and no wall
 /// time was spent.
 fn devices_and_clock(ctx: &mut Ctx) -> Result<(), Fail> {
@@ -28,11 +28,17 @@ fn devices_and_clock(ctx: &mut Ctx) -> Result<(), Fail> {
 
     ctx.step("advance the virtual clock by 1500 ms — instantly, no sleep");
     ctx.clock.advance(1500);
-    check!(ctx.clock.now_ms() == 1500, "virtual clock did not advance exactly");
+    check!(
+        ctx.clock.now_ms() == 1500,
+        "virtual clock did not advance exactly"
+    );
 
     ctx.step("the service drives the hardware (recorded at the virtual timestamp)");
     let at = ctx.devices.record("gpio:engine_power", "on");
-    check!(at == 1500, "hardware action stamped {at}ms, expected the virtual 1500ms");
+    check!(
+        at == 1500,
+        "hardware action stamped {at}ms, expected the virtual 1500ms"
+    );
 
     ctx.clock.advance(200);
     ctx.devices.record("gpio:handlebar_lock", "pulse");
@@ -46,10 +52,9 @@ fn devices_and_clock(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// SELFTEST-FAIL — the **deliberately-failing** scenario (acceptance): it
-/// drives the real broker through a genuine stimulus and then asserts an
-/// impossible outcome, so the runner's failure path (and the run record) can be
-/// inspected. It is never part of the pass set.
+/// Deliberately-failing self-test: drives the real broker through a genuine
+/// stimulus and then asserts an impossible outcome, so the runner's failure
+/// path (and the run record) can be inspected. Never part of the pass set.
 fn deliberately_fails(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("real stimulus: write scooter.auto-standby-seconds = 450");
     let changed = ctx.write_setting("scooter.auto-standby-seconds", "450")?;
@@ -67,7 +72,7 @@ fn deliberately_fails(ctx: &mut Ctx) -> Result<(), Fail> {
 
 pub static SCENARIOS: &[Scenario] = &[
     Scenario {
-        id: "SELFTEST-01",
+        id: "selftest-devices-clock",
         title: "Devices scripted stub + virtual clock are deterministic (no wall-clock sleep)",
         layer: Layer::H1,
         hw: Hw::N,
@@ -76,7 +81,7 @@ pub static SCENARIOS: &[Scenario] = &[
         run: devices_and_clock,
     },
     Scenario {
-        id: "SELFTEST-FAIL",
+        id: "selftest-deliberate-fail",
         title: "deliberately-failing scenario: a violated expectation is reported, not passed",
         layer: Layer::H1,
         hw: Hw::N,

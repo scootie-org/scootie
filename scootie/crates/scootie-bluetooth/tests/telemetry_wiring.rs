@@ -41,7 +41,12 @@ fn a_state_delta_on_engine_ecu_emits_only_the_changed_ids() {
         .unwrap();
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
     link_event(&mut svc, &mut bus.client, &mut link, &sec_changed(1, 3, 1));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_OWNER, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_OWNER, 247),
+    );
     let hello = rpc(
         &mut svc,
         &mut bus.client,
@@ -61,10 +66,7 @@ fn a_state_delta_on_engine_ecu_emits_only_the_changed_ids() {
 
     // Only rpm changes; the service must learn it from the notification.
     bus.client
-        .state_push(
-            StateKey::EngineEcu,
-            &[("rpm".to_string(), Val::Int(1100))],
-        )
+        .state_push(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(1100))])
         .unwrap();
     svc.advance_to(600, &mut bus.client, &mut link);
 
@@ -95,7 +97,12 @@ fn unauthenticated_share_session_receives_zero_telemetry() {
         )
         .unwrap();
     link_event(&mut svc, &mut bus.client, &mut link, &connected(247));
-    link_event(&mut svc, &mut bus.client, &mut link, &tx_ready(PATH_SHARE, 247));
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &tx_ready(PATH_SHARE, 247),
+    );
     let hello = rpc(
         &mut svc,
         &mut bus.client,
@@ -108,10 +115,7 @@ fn unauthenticated_share_session_receives_zero_telemetry() {
     assert_eq!(hello.bool_field("o"), Some(true), "{hello:?}");
     svc.advance_to(50, &mut bus.client, &mut link);
     bus.client
-        .state_push(
-            StateKey::EngineEcu,
-            &[("rpm".to_string(), Val::Int(1200))],
-        )
+        .state_push(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(1200))])
         .unwrap();
     svc.advance_to(600, &mut bus.client, &mut link);
     assert!(

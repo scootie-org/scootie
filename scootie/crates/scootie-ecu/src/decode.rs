@@ -1,4 +1,4 @@
-//! Bosch/Votol controller frame decoding, ported from `ecu-service/bosch.go`.
+//! Bosch/Votol controller CAN frame decoder.
 //!
 //! One stateful decoder for the 0x7E0-range status frames plus the 0x7E9–0x7EF
 //! configuration burst. Pure apart from the commanded KERS/boost state it holds
@@ -39,7 +39,7 @@ pub struct ConfigReport {
     pub startup_phase_current_ma: u32,
 }
 
-/// Fixed window moving average for the reported speed (`bosch.go:61-84`).
+/// Fixed-window moving average for the reported speed.
 #[derive(Clone, Copy, Debug, Default)]
 struct SpeedBuffer {
     data: [u16; SPEED_WINDOW],
@@ -81,16 +81,14 @@ pub enum PowerState {
 }
 
 /// How old the last recognised frame may be before it stops counting as
-/// evidence that the controller is listening (`bosch.go:276`,
-/// `ecuSilenceLogAfter`). Also the gap worth a log line.
+/// evidence that the controller is listening. Also the gap worth a log line.
 pub const ECU_SILENCE_MS: u64 = 2_000;
 
-/// Deferral of the first blind state assertion past the controller's boot
-/// (`bosch.go:289`, `ecuAssertHoldAfterPowerOn`).
+/// Deferral of the first blind state assertion while the controller boots.
 pub const ASSERT_HOLD_AFTER_POWER_ON_MS: u64 = 1_500;
 
-/// The post-power-on grace after which a silent controller is the watchdog's
-/// to report, and the blind assertion gives up (`watchdog.go:43`).
+/// Post-power-on grace after which a silent controller is the watchdog's
+/// to report and the blind assertion gives up.
 pub const POWER_ON_GRACE_MS: u64 = 8_000;
 
 /// The decoder plus the commanded state it puts back on the wire.
@@ -152,15 +150,15 @@ pub struct Ecu {
     energy_recovered_frac: f64,
     last_power_ms: Option<u64>,
 
-    /// Controller liveness: set only by a recognised, well-formed frame
-    /// (`bosch.go:291-316`). Short or unknown frames never touch it.
+    /// Controller liveness: set only by a recognised, well-formed frame.
+    /// Short or unknown frames never touch it.
     saw_frame: bool,
     last_frame_ms: Option<u64>,
     power: PowerState,
     /// When the current `On` episode began; `None` while the gate is not `On`.
     power_on_ms: Option<u64>,
     /// The controller has answered since the last power cycle, so the commanded
-    /// state needs no further assertion (`bosch.go:756-799`).
+    /// state needs no further assertion.
     state_acked: bool,
 
     speed_buf: SpeedBuffer,
@@ -251,7 +249,7 @@ impl Ecu {
         self.saw_frame = true;
         self.last_frame_ms = Some(now);
         // Frame arrival is the one thing that proves the controller is
-        // listening, so it acknowledges and re-asserts (`bosch.go:299-302`).
+        // listening, so it acknowledges and re-asserts commanded state.
         self.apply_commanded_state(true, now, dev);
         (spec.decode)(self, frame, now, dev);
         true
@@ -259,15 +257,14 @@ impl Ecu {
 
     // ------------------------------------------------------------ power gate
 
-    /// The last thing vehicle-service said about the ECU's supply.
+    /// The last power state `scootie-vehicle` reported for the ECU's supply.
     pub fn power_state(&self) -> PowerState {
         self.power
     }
 
-    /// `SetPowered`: the only writer of the power command. `Unknown` is the
-    /// pre-observation state only — once a read has landed it is unreachable, so
-    /// a caller passing it back is ignored rather than reopening the frame
-    /// window (`bosch.go:722-754`).
+    /// Update the power-rail gate. `Unknown` is the pre-observation state
+    /// only — once a read has landed it is unreachable, so passing `Unknown`
+    /// back is ignored rather than reopening the frame window.
     pub fn set_powered(&mut self, state: PowerState, now: u64) {
         if state == PowerState::Unknown || state == self.power {
             return;
@@ -283,14 +280,14 @@ impl Ecu {
         } else {
             // The power edge itself asserts nothing: the controller needs a beat
             // to boot and the watchdog tick comes back to make the attempt once
-            // the hold has passed (`bosch.go:754`).
+            // the hold has passed.
             self.power_on_ms = Some(now);
         }
     }
 
-    /// Whether it is safe to put a frame on the bus (`bosch.go:689-697`): a
-    /// commanded-off rail is never transmitted to, whatever arrives on the wire;
-    /// an unknown command defers to a fresh frame.
+    /// Whether it is safe to put a frame on the bus: a commanded-off rail is
+    /// never transmitted to, whatever arrives on the wire; an unknown command
+    /// defers to a fresh frame.
     fn may_transmit(&self, now: u64) -> bool {
         match self.power {
             PowerState::On => true,
@@ -302,9 +299,9 @@ impl Ecu {
         }
     }
 
-    /// The one transmit funnel: every control frame passes the gate here
-    /// (`bosch.go:699-707`). An unacknowledged frame to an unpowered controller
-    /// can walk the TX error counter into ERROR-PASSIVE.
+    /// The one transmit funnel: every control frame passes the gate here. An
+    /// unacknowledged frame to an unpowered controller can walk the TX error
+    /// counter into ERROR-PASSIVE.
     fn transmit(&mut self, frame: &Frame, now: u64, dev: &mut dyn CanDevice) {
         if !self.may_transmit(now) {
             return;
@@ -312,9 +309,9 @@ impl Ecu {
         dev.send(frame);
     }
 
-    /// `RequestStatus`: send `0x4EF`, which asks the controller to emit all
-    /// status frames (`bosch.go:910-920`). It goes through the same gate as
-    /// every other transmit; a dropped probe is still an attempt to the caller.
+    /// Send `0x4EF`, which asks the controller to emit all status frames. It
+    /// goes through the same gate as every other transmit; a dropped probe is
+    /// still an attempt to the caller.
     pub fn request_status(&mut self, now: u64, dev: &mut dyn CanDevice) {
         self.transmit(&Frame::new(TX_STATUS_REQUEST, &[]), now, dev);
     }
@@ -331,8 +328,8 @@ impl Ecu {
         self.update_power(now);
 
         // Send the configured gear ratios once per power-up, detected by the
-        // first Status1 frame (`bosch.go:382-397`). The configured list is kept:
-        // a later power cycle re-sends it.
+        // first Status1 frame. The configured list is kept so a later power
+        // cycle re-sends it.
         if !self.gears_sent_on_power && !self.gear_ratios_configured.is_empty() {
             self.gears_sent_on_power = true;
             for i in 0..self.gear_ratios_configured.len() {
@@ -347,7 +344,7 @@ impl Ecu {
         let mut code = frame.u32_be(2);
         // Code 15 is the controller reporting the engine-brake line asserted;
         // the vehicle asserts it itself while parked, so it is not a defect and
-        // must not reach fault:code (`bosch.go:409-426`).
+        // must not reach fault:code.
         if code == FAULT_CODE_BRAKE_APPLIED {
             code = 0;
         }
@@ -476,12 +473,12 @@ impl Ecu {
 
     // ------------------------------------------------------------ commanded state
 
-    /// `SetParked`: changes only the effective KERS bit sent to the ECU.
+    /// Update parked state, which masks the effective KERS bit sent to the ECU.
     pub fn set_parked(&mut self, parked: bool) {
         self.parked = parked;
     }
 
-    /// `SetKersEnabled`: remembers the policy and asserts it on the wire.
+    /// Record the KERS policy state and assert it on the wire.
     pub fn set_kers_enabled(&mut self, enabled: bool, now: u64, dev: &mut dyn CanDevice) {
         self.kers_active = enabled;
         self.send_kers_state(now, dev);
@@ -492,12 +489,12 @@ impl Ecu {
         self.send_kers_state(now, dev);
     }
 
-    /// `SetKersCurrent`: used in the EBS Set frame on the next assertion.
+    /// Set the KERS current cap used in the EBS Set frame on the next assertion.
     pub fn set_kers_current(&mut self, ma: u16) {
         self.kers_current_ma = ma;
     }
 
-    /// `SetKersVoltage`: clamped to the safe range.
+    /// Set the KERS voltage cap, clamped to the safe range.
     pub fn set_kers_voltage(&mut self, mv: u16) {
         if !(MIN_KERS_VOLTAGE_MV..=MAX_KERS_VOLTAGE_MV).contains(&mv) {
             return;
@@ -505,8 +502,8 @@ impl Ecu {
         self.kers_voltage_mv = mv;
     }
 
-    /// `ApplyCommandedState`: puts the commanded KERS and boost state back on
-    /// the wire if the controller has not acknowledged it (`bosch.go:756-799`).
+    /// Put the commanded KERS and boost state back on the wire if the
+    /// controller has not acknowledged it since the last power cycle.
     ///
     /// `heard` says the caller knows the controller is listening because it just
     /// sent a frame. Without it the assertion is a blind probe: it waits out the
@@ -575,8 +572,8 @@ impl Ecu {
     pub fn fault_code(&self) -> u32 {
         self.fault_code
     }
-    /// `InvalidateFault`: forget the last CAN-reported code, so a later clear
-    /// cannot republish a value from before an episode (`bosch.go:1003-1007`).
+    /// Forget the last CAN-reported code so a later clear cannot republish a
+    /// value from before an episode.
     pub fn invalidate_fault(&mut self) {
         self.fault_code = 0;
     }
@@ -684,22 +681,70 @@ struct FrameSpec {
     decode: fn(&mut Ecu, &Frame, u64, &mut dyn CanDevice),
 }
 
-/// Every frame this service consumes (`bosch.go:15-27`). Walking this one table
+/// Every frame this service consumes. Walking this one table
 /// is the whole dispatch; a frame shorter than its `min_len` is dropped before
 /// the decode runs.
 static FRAME_SPECS: [FrameSpec; 13] = [
-    FrameSpec { id: ID_STATUS1, min_len: 8, decode: Ecu::handle_status1 },
-    FrameSpec { id: ID_STATUS2, min_len: 6, decode: Ecu::handle_status2 },
-    FrameSpec { id: ID_STATUS3, min_len: 4, decode: Ecu::handle_status3 },
-    FrameSpec { id: ID_STATUS4, min_len: 1, decode: Ecu::handle_status4 },
-    FrameSpec { id: ID_GEAR, min_len: 1, decode: Ecu::handle_gear },
-    FrameSpec { id: ID_EBS_STATUS, min_len: 4, decode: Ecu::handle_ebs_status },
-    FrameSpec { id: ID_STATUS5, min_len: 8, decode: Ecu::handle_status5 },
-    FrameSpec { id: ID_MAX_VOLTAGE, min_len: 2, decode: Ecu::handle_max_voltage },
-    FrameSpec { id: ID_MIN_VOLTAGE, min_len: 2, decode: Ecu::handle_min_voltage },
-    FrameSpec { id: ID_SPEED_LIMIT, min_len: 1, decode: Ecu::handle_speed_limit },
-    FrameSpec { id: ID_WHEEL_CIRCUMFERENCE, min_len: 1, decode: Ecu::handle_wheel_circumference },
-    FrameSpec { id: ID_MAX_PHASE_CURRENT, min_len: 2, decode: Ecu::handle_max_phase_current },
+    FrameSpec {
+        id: ID_STATUS1,
+        min_len: 8,
+        decode: Ecu::handle_status1,
+    },
+    FrameSpec {
+        id: ID_STATUS2,
+        min_len: 6,
+        decode: Ecu::handle_status2,
+    },
+    FrameSpec {
+        id: ID_STATUS3,
+        min_len: 4,
+        decode: Ecu::handle_status3,
+    },
+    FrameSpec {
+        id: ID_STATUS4,
+        min_len: 1,
+        decode: Ecu::handle_status4,
+    },
+    FrameSpec {
+        id: ID_GEAR,
+        min_len: 1,
+        decode: Ecu::handle_gear,
+    },
+    FrameSpec {
+        id: ID_EBS_STATUS,
+        min_len: 4,
+        decode: Ecu::handle_ebs_status,
+    },
+    FrameSpec {
+        id: ID_STATUS5,
+        min_len: 8,
+        decode: Ecu::handle_status5,
+    },
+    FrameSpec {
+        id: ID_MAX_VOLTAGE,
+        min_len: 2,
+        decode: Ecu::handle_max_voltage,
+    },
+    FrameSpec {
+        id: ID_MIN_VOLTAGE,
+        min_len: 2,
+        decode: Ecu::handle_min_voltage,
+    },
+    FrameSpec {
+        id: ID_SPEED_LIMIT,
+        min_len: 1,
+        decode: Ecu::handle_speed_limit,
+    },
+    FrameSpec {
+        id: ID_WHEEL_CIRCUMFERENCE,
+        min_len: 1,
+        decode: Ecu::handle_wheel_circumference,
+    },
+    FrameSpec {
+        id: ID_MAX_PHASE_CURRENT,
+        min_len: 2,
+        decode: Ecu::handle_max_phase_current,
+    },
     FrameSpec {
         id: ID_STARTUP_PHASE_CURRENT,
         min_len: 2,
@@ -707,7 +752,7 @@ static FRAME_SPECS: [FrameSpec; 13] = [
     },
 ];
 
-/// `raw * CalibrationFactor * SpeedToleranceFactor`, rounded to nearest.
+/// `raw * CALIBRATION_FACTOR * SPEED_TOLERANCE_FACTOR`, rounded to nearest.
 pub fn corrected_speed(raw: f64) -> u16 {
     (raw * CALIBRATION_FACTOR * SPEED_TOLERANCE_FACTOR).round() as u16
 }

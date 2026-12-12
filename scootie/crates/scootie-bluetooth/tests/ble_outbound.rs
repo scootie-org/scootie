@@ -67,10 +67,7 @@ impl BusFixture {
             let _ = scootie_bus::broker::serve(broker, listener);
         });
         let client = Client::connect(&socket).expect("connect broker");
-        BusFixture {
-            client,
-            _dir: dir,
-        }
+        BusFixture { client, _dir: dir }
     }
 }
 
@@ -189,7 +186,10 @@ fn alarm_status_and_trigger_are_forwarded_to_nrf() {
     let armed = link.frames(T_ALARM, T_ALARM + S_ALARM_MOTION_ARMED);
     assert_eq!(armed.len(), 2, "{:#?}", link.written);
     assert_eq!(armed[1].value.as_u64(), Some(0));
-    assert_eq!(link.frames(T_ALARM, T_ALARM + S_ALARM_LAST_TRIGGER).len(), 1);
+    assert_eq!(
+        link.frames(T_ALARM, T_ALARM + S_ALARM_LAST_TRIGGER).len(),
+        1
+    );
 }
 
 #[test]
@@ -260,15 +260,21 @@ fn clearing_ble_pin_code_sends_remove_frame() {
     .unwrap();
     svc.pump(&mut bus, &mut link).unwrap();
     assert!(
-        link.frames(T_BLE_PARAM + S_BLE_PIN_REMOVE, T_BLE_PARAM + S_BLE_PIN_REMOVE)
-            .is_empty(),
+        link.frames(
+            T_BLE_PARAM + S_BLE_PIN_REMOVE,
+            T_BLE_PARAM + S_BLE_PIN_REMOVE
+        )
+        .is_empty(),
         "{:#?}",
         link.written
     );
 
     // Clearing it asks the nRF to drop the pairing PIN.
-    bus.state_push(StateKey::Ble, &[("pin-code".into(), Val::Text(String::new()))])
-        .unwrap();
+    bus.state_push(
+        StateKey::Ble,
+        &[("pin-code".into(), Val::Text(String::new()))],
+    )
+    .unwrap();
     svc.pump(&mut bus, &mut link).unwrap();
 
     let abs = T_BLE_PARAM + S_BLE_PIN_REMOVE;
@@ -299,7 +305,7 @@ fn deprecated_capability_registry_is_not_published() {
 
     let system = bus.state_get(StateKey::System).unwrap();
     assert!(
-        system.get("capabilities").is_none(),
+        !system.contains_key("capabilities"),
         "the extended capability string is gone: {:?}",
         system.get("capabilities")
     );

@@ -30,23 +30,22 @@ pub struct TestBus {
 impl TestBus {
     pub fn new(tag: &str) -> TestBus {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "scootie-tunnel-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("scootie-tunnel-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("bus.sock");
         let listener = UnixListener::bind(&socket).expect("bind bus socket");
-        let broker = Arc::new(Broker::new(
-            Schema::load(),
-            dir.join("settings.toml"),
-        ));
+        let broker = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
         let served = Arc::clone(&broker);
         std::thread::spawn(move || {
             let _ = scootie_bus::broker::serve(served, listener);
         });
         let client = Client::connect(&socket).expect("connect broker");
-        TestBus { client, dir, broker }
+        TestBus {
+            client,
+            dir,
+            broker,
+        }
     }
 }
 
@@ -123,6 +122,12 @@ pub fn start_service(tag: &str) -> (TestBus, Service, WireLink) {
         log_bundles_dir: dir.join("logs"),
         ble_inbox_dir: dir.join("inbox"),
         data_dir: dir.join("ble"),
+        root_password: scootie_bluetooth::root_password::RootPasswordPaths {
+            hash_path: dir.join("root-password.hash"),
+            shadow_template: dir.join("shadow.default"),
+            runtime_shadow: dir.join("shadow"),
+            restart_ssh: false,
+        },
         ..Config::default()
     });
     std::fs::create_dir_all(dir.join("logs")).unwrap();
@@ -307,7 +312,7 @@ pub fn ctrl_fragment_lengths(link: &WireLink) -> Vec<usize> {
         .filter_map(|payload| {
             let (_, fragment) = payload.split_first()?;
             let fragment = Fragment::decode(fragment).ok()?;
-            (fragment.channel == CH_CTRL).then(|| fragment.payload.len())
+            (fragment.channel == CH_CTRL).then_some(fragment.payload.len())
         })
         .collect()
 }

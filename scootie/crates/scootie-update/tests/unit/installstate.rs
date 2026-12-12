@@ -39,7 +39,9 @@ fn a_missing_record_is_the_empty_state() {
 fn an_armed_install_is_inconsistent_until_it_completes() {
     let dir = Scratch::new("armed");
     let store = dir.store("state.json");
-    store.arm("scootie-mdb-v1.2.3.swu", "v1.2.3", "v1.0.0").unwrap();
+    store
+        .arm("scootie-mdb-v1.2.3.swu", "v1.2.3", "v1.0.0")
+        .unwrap();
     let record = store.load().unwrap().expect("record");
     assert!(record.armed);
     assert_eq!(record.pending_artifact, "scootie-mdb-v1.2.3.swu");
@@ -86,7 +88,10 @@ fn aborting_forgets_only_the_pending_install() {
     assert!(!record.armed);
     // Aborting the empty state is not an error.
     store.abort().unwrap();
-    assert_eq!(observation(store.load().unwrap().as_ref()).phase, UpdatePhase::NoUpdate);
+    assert_eq!(
+        observation(store.load().unwrap().as_ref()).phase,
+        UpdatePhase::NoUpdate
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@ use super::*;
 fn suspend_time_expires_pre_sleep_admission_evidence() {
     let clock = PhysicalClock::BootTime(1_000);
     let shared = Admission::new();
-    let mut admission = shared.lock().unwrap();
+    let mut admission = shared.lock();
     admission.configure(0, true);
     admission.absent(0, clock.elapsed_at(1_100));
     admission.vehicle(VehicleState::Parked, clock.elapsed_at(1_100));

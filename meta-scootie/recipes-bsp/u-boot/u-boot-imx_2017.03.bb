@@ -45,7 +45,6 @@ SRC_URI:append:mender-uboot = " file://common/0004-mender-malloc.patch"
 SRC_URI:append:mender-uboot = " file://common/0005-add-ramdisk-load-to-mender-bootcmd.patch"
 
 SRC_URI:append = " file://common/0001-helloworld.patch"
-SRC_URI:append = " file://common/0003-sanity-check.patch"
 SRC_URI:append = " file://common/0006-fastboot-support-raw-mmc-and-non-fsl-build.patch"
 SRC_URI:append = " file://common/0007-usb-gadget-add-ms-os-1.0-winusb-descriptors-for-fastboot.patch"
 
@@ -118,6 +117,15 @@ do_compile:prepend() {
     cp ${S}/include/fdt.h ${S}/lib/libfdt/
     cp ${S}/include/libfdt.h ${S}/lib/libfdt/
     cp ${S}/include/libfdt_env.h ${S}/lib/libfdt/
+}
+
+# Ensure the source tree is clean before out-of-tree configuration (rebuilds
+# with a leftover .config or include/config otherwise fail U-Boot's prepare3
+# sanity check).
+do_configure:prepend() {
+    if [ -f ${S}/.config ] || [ -d ${S}/include/config ]; then
+        oe_runmake -C ${S} mrproper
+    fi
 }
 
 # u-boot's check-config.sh rejects these header-defined CONFIGs as "ad-hoc".

@@ -41,9 +41,9 @@ pub enum Event {
     HopOnLearningEngage,
     HopOnRelease,
     // hibernation family
-    /// `EvLockHibernate` — a `prepare-hibernate:<id>` from pm-service. The id
-    /// rides as the dispatch payload, not in this enum (the guard compares it
-    /// against `power-manager.hibernate-request-id`).
+    /// A `prepare-hibernate:<id>` request from `scootie-pm`. The id rides as
+    /// the dispatch payload, not in this enum (the guard compares it against
+    /// `power-manager.hibernate-request-id`).
     LockHibernate,
     // timers
     ShutdownTimeout,
@@ -95,32 +95,31 @@ pub enum Guard {
     BrakesBoth,
     DashboardReady,
     HandlebarUnlocked,
-    /// `CanEnterReadyToDrive`: kickstand up AND dashboard ready AND unlocked.
+    /// Kickstand up AND dashboard ready AND handlebar unlocked.
     CanEnterReadyToDrive,
-    /// `CanAbortShutdown`: false once the DBC has been told to halt.
+    /// False once the DBC has been told to halt.
     CanAbortShutdown,
-    /// `IsBrakeHibernationEnabled`: the `scooter.brake-hibernation` setting.
+    /// Controlled by the `scooter.brake-hibernation` setting.
     BrakeHibernationEnabled,
-    /// `IsHibernatePreparationCurrent`: the `prepare-hibernate:<id>` payload
-    /// still matches `power-manager.hibernate-request-id`.
+    /// The `prepare-hibernate:<id>` payload still matches
+    /// `power-manager.hibernate-request-id`.
     HibernatePreparationCurrent,
 }
 
-/// A transition action (`fsm/actions.go`), run before the target state's entry
-/// action.
+/// A transition action, run before the target state's entry action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `OnUnlock` — open the seatbox when the advanced setting is on.
+    /// Open the seatbox when the unlock-opens-seatbox setting is on.
     OnUnlock,
-    /// `OnForceLock` — graceful shutdown, no handlebar lock.
+    /// Graceful shutdown without locking the handlebar.
     OnForceLock,
-    /// `OnSeatboxButton` — open the seatbox.
+    /// Open the seatbox.
     OnSeatboxButton,
-    /// `OnLockHibernate` — arm the PM-originated preparation (no physical
-    /// confirm at standby; pm-service owns the poweroff).
+    /// Arm the PM-originated hibernation preparation (no physical confirm at
+    /// standby; `scootie-pm` owns the poweroff).
     OnLockHibernate,
-    /// `OnHibernationComplete` — arm the physical confirm: at standby the
-    /// vehicle submits its one `hibernate-manual` request.
+    /// Arm the physical confirm: at standby the vehicle submits its one
+    /// `hibernate-manual` request.
     OnHibernationComplete,
 }
 
@@ -265,7 +264,7 @@ static HOP_ON_LEARNING_RULES: &[Rule] = &[
     ra(Event::Unlock, VehicleState::Parked, Action::OnUnlock),
 ];
 
-// --- hibernation family (`fsm/definition.go` "Hibernation flow") ------------
+// --- hibernation family -----------------------------------------------------
 
 static HIBERNATION_INITIAL_HOLD_RULES: &[Rule] = &[
     // Manual ready-to-drive: seatbox button with the kickstand up and both
@@ -383,8 +382,8 @@ fn at_rest_rules() -> &'static [Rule] {
     AT_REST_RULES
 }
 
-/// `WithBlockedEvents` on the hop-on states: these inputs never reach the FSM
-/// while the scooter is in the locked family.
+/// Inputs blocked on the hop-on states: these never reach the FSM while the
+/// scooter is in the locked hop-on family.
 fn blocked(state: VehicleState, event: Event) -> bool {
     if !matches!(state, VehicleState::HopOn | VehicleState::HopOnLearning) {
         return false;
@@ -406,7 +405,7 @@ fn blocked(state: VehicleState, event: Event) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GuardCtx {
     pub kickstand_up: bool,
-    /// Read separately: `IsKickstandUp` and `IsKickstandDown` fail in opposite
+    /// Read separately: kickstand-up and kickstand-down guards fail in opposite
     /// directions on a sensor error, so one boolean cannot stand for both.
     pub kickstand_down: bool,
     pub seatbox_closed: bool,

@@ -131,7 +131,11 @@ fn retry_budget_is_exhausted_and_persists() {
     assert_eq!(cache.attempts(), MAX_FETCH_ATTEMPTS + 1);
 
     let mut reopened = RangeCache::open(dir.path(), Component::Mdb, missing()).expect("reopen");
-    assert_eq!(reopened.attempts(), MAX_FETCH_ATTEMPTS + 1, "budget survives a restart");
+    assert_eq!(
+        reopened.attempts(),
+        MAX_FETCH_ATTEMPTS + 1,
+        "budget survives a restart"
+    );
     assert!(matches!(
         reopened.begin_attempt(),
         Err(CacheError::BudgetExhausted { .. })
@@ -170,12 +174,14 @@ fn data_ceiling_counts_frames_so_the_disk_size_is_bounded() {
     let log = cache.dir().join(LOG_NAME);
     assert!(cache.record(0, &[1u8; 32]).expect("record")); // 48 bytes on disk
     assert!(
-        !cache.record(64, &[2u8; 32]).expect("record past the ceiling"),
+        !cache
+            .record(64, &[2u8; 32])
+            .expect("record past the ceiling"),
         "the /data ceiling counts the whole frame, so 96 > 60 is refused"
     );
     assert_eq!(cache.bytes(), FRAME + 32);
     assert_eq!(fs::metadata(&log).expect("log").len(), FRAME + 32);
-    assert!(MAX_CACHE_BYTES >= 60, "the default ceiling is a real bound");
+    const { assert!(MAX_CACHE_BYTES >= 60, "the default ceiling is a real bound") };
 }
 
 #[test]
@@ -271,13 +277,9 @@ fn stale_log_is_compacted_so_the_ceiling_is_not_doubled() {
         let log = dir.path().join("mdb").join("ranges").join(LOG_NAME);
 
         // Generation 1 fills the cache to its ceiling.
-        let mut first = RangeCache::open_with_limit(
-            dir.path(),
-            Component::Mdb,
-            RangeSet::full(1 << 20),
-            limit,
-        )
-        .expect("open");
+        let mut first =
+            RangeCache::open_with_limit(dir.path(), Component::Mdb, RangeSet::full(1 << 20), limit)
+                .expect("open");
         for offset in 0..frames {
             assert!(first.record(offset, &[1u8]).expect("record"));
         }
@@ -393,7 +395,12 @@ fn every_path_stays_inside_the_component_dir() {
         );
     }
     assert!(
-        !dir.path().join("mdb").join("ranges").join("..").join("..").exists()
+        !dir.path()
+            .join("mdb")
+            .join("ranges")
+            .join("..")
+            .join("..")
+            .exists()
             || mdb_dir.exists(),
         "no traversal above the root"
     );
@@ -417,14 +424,16 @@ fn disk_backed_cache_serves_multi_megabyte_data_and_compacts_streaming() {
     let block_size = 64 * 1024usize;
     let blocks = 64u64; // 4 MiB total payload
     let total = blocks * block_size as u64;
-    let mut cache = RangeCache::open(dir.path(), Component::Mdb, RangeSet::full(total))
-        .expect("open");
+    let mut cache =
+        RangeCache::open(dir.path(), Component::Mdb, RangeSet::full(total)).expect("open");
 
     for i in 0..blocks {
         let mut payload = vec![(i as u8).wrapping_mul(37).wrapping_add(11); block_size];
         payload[0] = i as u8;
         payload[block_size - 1] = !i as u8;
-        assert!(cache.record(i * block_size as u64, &payload).expect("record"));
+        assert!(cache
+            .record(i * block_size as u64, &payload)
+            .expect("record"));
     }
     assert_eq!(cache.entry_count(), blocks as usize);
     assert_eq!(cache.bytes(), blocks * (FRAME + block_size as u64));

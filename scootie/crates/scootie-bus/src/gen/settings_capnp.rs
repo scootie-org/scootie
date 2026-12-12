@@ -89,7 +89,7 @@ pub mod setting_def {
       self.reader.get_bool_field(16)
     }
     #[inline]
-    pub fn get_user_visible(self) -> bool {
+    pub fn get_reserved4(self) -> bool {
       self.reader.get_bool_field(17)
     }
     #[inline]
@@ -251,11 +251,11 @@ pub mod setting_def {
       self.builder.set_bool_field(16, value);
     }
     #[inline]
-    pub fn get_user_visible(self) -> bool {
+    pub fn get_reserved4(self) -> bool {
       self.builder.get_bool_field(17)
     }
     #[inline]
-    pub fn set_user_visible(&mut self, value: bool)  {
+    pub fn set_reserved4(&mut self, value: bool)  {
       self.builder.set_bool_field(17, value);
     }
     #[inline]
@@ -388,7 +388,7 @@ pub mod setting_def {
       ::capnp::word(18, 1, 240, 233, 216, 199, 182, 165),
       ::capnp::word(5, 0, 7, 0, 0, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
-      ::capnp::word(200, 4, 0, 0, 68, 8, 0, 0),
+      ::capnp::word(200, 4, 0, 0, 106, 8, 0, 0),
       ::capnp::word(21, 0, 0, 0, 210, 0, 0, 0),
       ::capnp::word(33, 0, 0, 0, 7, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
@@ -432,7 +432,7 @@ pub mod setting_def {
       ::capnp::word(4, 0, 0, 0, 17, 0, 0, 0),
       ::capnp::word(0, 0, 1, 0, 4, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
-      ::capnp::word(201, 1, 0, 0, 98, 0, 0, 0),
+      ::capnp::word(201, 1, 0, 0, 82, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(200, 1, 0, 0, 3, 0, 1, 0),
       ::capnp::word(212, 1, 0, 0, 2, 0, 1, 0),
@@ -547,8 +547,8 @@ pub mod setting_def {
       ::capnp::word(1, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
-      ::capnp::word(117, 115, 101, 114, 86, 105, 115, 105),
-      ::capnp::word(98, 108, 101, 0, 0, 0, 0, 0),
+      ::capnp::word(114, 101, 115, 101, 114, 118, 101, 100),
+      ::capnp::word(52, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(1, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
       ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
@@ -684,7 +684,7 @@ pub mod setting_def {
     };
     pub static NONUNION_MEMBERS : &[u16] = &[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
     pub static MEMBERS_BY_DISCRIMINANT : &[u16] = &[];
-    pub static MEMBERS_BY_NAME : &[u16] = &[2,14,15,3,11,9,0,1,12,10,5,7,6,13,4,8];
+    pub static MEMBERS_BY_NAME : &[u16] = &[2,14,15,3,11,9,0,1,12,10,5,7,4,6,13,8];
     pub const TYPE_ID: u64 = 0x9593_c9c1_7c31_5eef;
   }
 }
@@ -731,7 +731,7 @@ pub static ENCODED_NODE: [::capnp::Word; 36] = [
   ::capnp::word(18, 1, 240, 233, 216, 199, 182, 165),
   ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
   ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
-  ::capnp::word(70, 8, 0, 0, 149, 8, 0, 0),
+  ::capnp::word(108, 8, 0, 0, 187, 8, 0, 0),
   ::capnp::word(21, 0, 0, 0, 210, 0, 0, 0),
   ::capnp::word(33, 0, 0, 0, 7, 0, 0, 0),
   ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
@@ -787,7 +787,7 @@ pub static DEFAULTS: ::capnp::constant::Reader<::capnp::struct_list::Owned<crate
     ::capnp::word(209, 8, 0, 0, 114, 0, 0, 0),
     ::capnp::word(213, 8, 0, 0, 6, 0, 0, 0),
     ::capnp::word(209, 8, 0, 0, 10, 0, 0, 0),
-    ::capnp::word(2, 0, 3, 0, 0, 0, 0, 0),
+    ::capnp::word(2, 0, 1, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(197, 8, 0, 0, 114, 0, 0, 0),
@@ -891,7 +891,7 @@ pub static DEFAULTS: ::capnp::constant::Reader<::capnp::struct_list::Owned<crate
     ::capnp::word(145, 8, 0, 0, 114, 0, 0, 0),
     ::capnp::word(149, 8, 0, 0, 6, 0, 0, 0),
     ::capnp::word(145, 8, 0, 0, 10, 0, 0, 0),
-    ::capnp::word(0, 0, 3, 0, 0, 0, 0, 0),
+    ::capnp::word(0, 0, 1, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(133, 8, 0, 0, 202, 0, 0, 0),
@@ -979,7 +979,7 @@ pub static DEFAULTS: ::capnp::constant::Reader<::capnp::struct_list::Owned<crate
     ::capnp::word(209, 8, 0, 0, 66, 0, 0, 0),
     ::capnp::word(209, 8, 0, 0, 6, 0, 0, 0),
     ::capnp::word(205, 8, 0, 0, 122, 0, 0, 0),
-    ::capnp::word(0, 0, 3, 0, 0, 0, 0, 0),
+    ::capnp::word(0, 0, 1, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(0, 0, 0, 0, 0, 0, 0, 0),
     ::capnp::word(197, 8, 0, 0, 130, 0, 0, 0),

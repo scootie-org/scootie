@@ -130,7 +130,10 @@ impl TriggerSource {
     }
 
     pub fn is_handlebar(self) -> bool {
-        matches!(self, TriggerSource::HandlebarLock | TriggerSource::HandlebarPosition)
+        matches!(
+            self,
+            TriggerSource::HandlebarLock | TriggerSource::HandlebarPosition
+        )
     }
 }
 
@@ -315,7 +318,10 @@ impl Default for Flags {
 
 /// Whether the event is a tamper trigger (`isTamperTrigger`).
 pub fn is_tamper(ev: &Event) -> bool {
-    matches!(ev, Event::MotionInterrupt { .. } | Event::InputTrigger { .. })
+    matches!(
+        ev,
+        Event::MotionInterrupt { .. } | Event::InputTrigger { .. }
+    )
 }
 
 /// The trigger source an event publishes, if any (`triggerSourceOf`).
@@ -401,9 +407,10 @@ pub fn transition(state: State, ev: &Event, f: &mut Flags) -> State {
                 }
             }
             Event::HibernationImminent { imminent: true }
-                if f.alarm_enabled && f.vehicle_standby => {
-                    return State::Armed;
-                }
+                if f.alarm_enabled && f.vehicle_standby =>
+            {
+                return State::Armed;
+            }
             _ => {}
         },
 
@@ -578,6 +585,10 @@ impl EventQueue {
 
     pub fn len(&self) -> usize {
         self.q.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
     }
 }
 

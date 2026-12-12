@@ -4,7 +4,10 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     // Random, exclusively created siblings survive PID reuse without adopting
     // stale files. The guard removes its temporary file on every error path.

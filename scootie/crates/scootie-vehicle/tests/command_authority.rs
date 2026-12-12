@@ -205,11 +205,20 @@ fn a_local_seatbox_open_is_accepted_and_a_remote_view_copy_is_not() {
     );
 
     let mut view = Rig::new();
-    let before = view.dev.recorded().iter().filter(|a| a.line == pulse).count();
+    let before = view
+        .dev
+        .recorded()
+        .iter()
+        .filter(|a| a.line == pulse)
+        .count();
     view.send(Q_SEATBOX, remote(GUEST, SCOPE_VIEW), "open");
     assert!(view.journaled("command refused (scope)"));
     assert_eq!(
-        view.dev.recorded().iter().filter(|a| a.line == pulse).count(),
+        view.dev
+            .recorded()
+            .iter()
+            .filter(|a| a.line == pulse)
+            .count(),
         before,
         "a refused remote open must not pulse"
     );
@@ -236,5 +245,8 @@ fn a_local_horn_and_lock_hibernate_still_reach_their_handlers() {
         .queue_receive(Q_POWER, 1)
         .expect("queue_receive scooter:power");
     assert_eq!(relayed.as_deref(), Some(b"hibernate-manual".as_slice()));
-    assert!(!r.journaled("command refused"), "local commands are never refused");
+    assert!(
+        !r.journaled("command refused"),
+        "local commands are never refused"
+    );
 }

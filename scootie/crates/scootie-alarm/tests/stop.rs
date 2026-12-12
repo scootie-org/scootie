@@ -33,10 +33,8 @@ impl Rig {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "scootie-alarm-stop-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("scootie-alarm-stop-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("bus.sock");
         let broker = Broker::new(Schema::load(), dir.join("settings.toml"));
@@ -72,7 +70,12 @@ impl Rig {
                 _ => None,
             });
         assert_eq!(status.as_deref(), Some("delay-armed"));
-        Rig { dir, bus, peer, svc }
+        Rig {
+            dir,
+            bus,
+            peer,
+            svc,
+        }
     }
 
     /// Pop the next payload from a vehicle queue (non-blocking).

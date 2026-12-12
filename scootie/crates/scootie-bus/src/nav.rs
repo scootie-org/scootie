@@ -1,11 +1,11 @@
 //! Single-destination navigation and persistent saved locations.
 //! Navigation lives in the broker's state hash and resets on broker restart.
 
+use crate::broker::{Hash, Val};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
-use serde::{Deserialize, Serialize};
-use crate::broker::{Hash, Val};
 
 pub const NAV_CHANNEL: &str = "navigation";
 pub const DEST_CHANNEL: &str = "settings:destinations";
@@ -13,7 +13,9 @@ const MAX_LOCATIONS: i64 = 30;
 const SETTINGS_SHORTCUT_ITEMS: &str = "dashboard.shortcut-menu.items";
 const RECORD_PREFIX: &str = "dashboard.saved-locations";
 
-pub fn method(channel: &str, name: &str) -> String { format!("{channel}.{name}") }
+pub fn method(channel: &str, name: &str) -> String {
+    format!("{channel}.{name}")
+}
 fn channel_method<'a>(method: &'a str, channel: &str) -> Option<&'a str> {
     method.strip_prefix(channel)?.strip_prefix('.')
 }
@@ -38,13 +40,19 @@ pub fn navigation_call(method: &str, payload: &[u8]) -> Result<Vec<(String, Val)
     let destination = match channel_method(method, NAV_CHANNEL) {
         Some("destination.set") => {
             let d: Destination = decode(payload)?;
-            if !d.lat.is_finite() || !d.lon.is_finite()
-                || !(-90.0..=90.0).contains(&d.lat) || !(-180.0..=180.0).contains(&d.lon) {
+            if !d.lat.is_finite()
+                || !d.lon.is_finite()
+                || !(-90.0..=90.0).contains(&d.lat)
+                || !(-180.0..=180.0).contains(&d.lon)
+            {
                 return Err("invalid destination coordinates".into());
             }
             Some(d)
         }
-        Some("destination.clear") => { let _: EmptyResponse = decode(payload)?; None }
+        Some("destination.clear") => {
+            let _: EmptyResponse = decode(payload)?;
+            None
+        }
         _ => return Err(format!("unknown method: {method}")),
     };
     Ok(projection(destination.as_ref()))
@@ -52,12 +60,26 @@ pub fn navigation_call(method: &str, payload: &[u8]) -> Result<Vec<(String, Val)
 
 pub fn projection(destination: Option<&Destination>) -> Vec<(String, Val)> {
     let values = match destination {
-        Some(d) => [format!("{:.6},{:.6}", d.lat, d.lon), format!("{:.6}", d.lat),
-            format!("{:.6}", d.lon), d.label.clone(), timestamp()],
+        Some(d) => [
+            format!("{:.6},{:.6}", d.lat, d.lon),
+            format!("{:.6}", d.lat),
+            format!("{:.6}", d.lon),
+            d.label.clone(),
+            timestamp(),
+        ],
         None => Default::default(),
     };
-    ["destination", "latitude", "longitude", "address", "timestamp"]
-        .into_iter().zip(values).map(|(k,v)| (k.into(), Val::Text(v))).collect()
+    [
+        "destination",
+        "latitude",
+        "longitude",
+        "address",
+        "timestamp",
+    ]
+    .into_iter()
+    .zip(values)
+    .map(|(k, v)| (k.into(), Val::Text(v)))
+    .collect()
 }
 
 // ------------------------------------------------------------ destinations --

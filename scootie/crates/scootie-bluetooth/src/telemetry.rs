@@ -429,7 +429,8 @@ mod tests {
             .flat_map(|m| match m.get("v") {
                 Some(Value::Map(entries)) => entries
                     .iter()
-                    .filter_map(|(k, v)| (k.as_u64() == Some(0x0302)).then(|| v.clone()))
+                    .filter(|(k, _)| k.as_u64() == Some(0x0302))
+                    .map(|(_, v)| v.clone())
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             })
@@ -441,10 +442,7 @@ mod tests {
     fn subscribe_rpm_ten_hz_gives_one_snapshot_then_rate_limited_deltas() {
         let mut t = telem();
         // Prime the cache as `prime(bus)` would.
-        t.on_state_delta(
-            StateKey::EngineEcu,
-            &[("rpm".to_string(), Val::Int(1200))],
-        );
+        t.on_state_delta(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(1200))]);
         let request = Value::Map(vec![(
             Value::Text("signals".into()),
             Value::Map(vec![(Value::U64(0x0203), Value::U64(10))]),
@@ -458,14 +456,20 @@ mod tests {
         // The map key is a uint, so look it up structurally.
         let v = msg.get("v").unwrap();
         let rpm = match v {
-            Value::Map(e) => e.iter().find(|(k, _)| k.as_u64() == Some(0x0203)).map(|(_, v)| v.clone()),
+            Value::Map(e) => e
+                .iter()
+                .find(|(k, _)| k.as_u64() == Some(0x0203))
+                .map(|(_, v)| v.clone()),
             _ => None,
         };
         assert_eq!(rpm, Some(Value::U64(1200)));
 
         // Changes at 10 ms intervals may only emit once per 100 ms.
         for at in (10u64..100).step_by(10) {
-            t.on_state_delta(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(at as i64))]);
+            t.on_state_delta(
+                StateKey::EngineEcu,
+                &[("rpm".to_string(), Val::Int(at as i64))],
+            );
             assert!(t.tick(at, 244).is_empty(), "too soon at {at} ms");
         }
         t.on_state_delta(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(1300))]);
@@ -511,10 +515,7 @@ mod tests {
     fn no_telemetry_below_mtu_99() {
         let mut t = telem();
         t.install_defaults();
-        t.on_state_delta(
-            StateKey::EngineEcu,
-            &[("rpm".to_string(), Val::Int(1))],
-        );
+        t.on_state_delta(StateKey::EngineEcu, &[("rpm".to_string(), Val::Int(1))]);
         assert!(t.tick(0, 20).is_empty(), "max_fragment 20 < 96");
         let mut session = crate::mux::Session::new(PATH_OWNER, "id", 23);
         assert!(!session.telemetry_enabled());
@@ -564,7 +565,11 @@ mod tests {
         )]);
         t.subscribe(&request).unwrap();
         assert_eq!(t.subscription().get(&0x0101), Some(&1), "clamped to max_hz");
-        assert_eq!(t.subscription().get(&0x0203), Some(&7), "below max is unchanged");
+        assert_eq!(
+            t.subscription().get(&0x0203),
+            Some(&7),
+            "below max is unchanged"
+        );
     }
 
     #[test]
@@ -622,9 +627,15 @@ mod tests {
     fn text_float_and_bool_adapt() {
         let t = telem();
         let hdop = t.registry().get(0x0708).unwrap();
-        assert_eq!(adapt(hdop, &Val::Text("1.5".into())), Some(Value::Float(1.5)));
+        assert_eq!(
+            adapt(hdop, &Val::Text("1.5".into())),
+            Some(Value::Float(1.5))
+        );
         let present = t.registry().get(0x0303).unwrap();
-        assert_eq!(adapt(present, &Val::Text("true".into())), Some(Value::Bool(true)));
+        assert_eq!(
+            adapt(present, &Val::Text("true".into())),
+            Some(Value::Bool(true))
+        );
         let state = t.registry().get(0x0101).unwrap();
         assert_eq!(adapt(state, &Val::Int(7)), Some(Value::Text("7".into())));
     }

@@ -180,19 +180,17 @@ fn real_zck_plan_agrees_with_the_tools_that_write_and_read_it() {
     );
 
     // 2. The same numbers from the publisher's parser, chunk starts included.
-    let script = format!(
-        "import importlib.util, json, sys\n\
+    let script = "import importlib.util, json, sys\n\
          spec = importlib.util.spec_from_file_location('rp', sys.argv[1])\n\
          rp = importlib.util.module_from_spec(spec); spec.loader.exec_module(rp)\n\
          h = rp.parse_zck_header(open(sys.argv[2], 'rb').read())\n\
-         print(json.dumps({{'header_length': h['header_length'], 'body_size': h['body_size'],\n\
+         print(json.dumps({'header_length': h['header_length'], 'body_size': h['body_size'],\n\
          'starts': [c['start'] for c in h['chunks']],\n\
          'comps': [c['comp_size'] for c in h['chunks']],\n\
-         'flags': h['flags'], 'chunk_hash_type': h['chunk_hash_type']}}))\n"
-    );
+         'flags': h['flags'], 'chunk_hash_type': h['chunk_hash_type']}))\n";
     let reference = Command::new("python3")
         .arg("-c")
-        .arg(&script)
+        .arg(script)
         .arg(reference_parser())
         .arg(&fixture.zck)
         .output()
@@ -255,16 +253,23 @@ fn real_zck_plan_body_reads_the_whole_body_and_the_estimate_matches_it() {
     let mut expected = plan.header_len;
     for chunk in &plan.chunks {
         assert_eq!(chunk.start, expected, "chunk bodies are contiguous");
-        assert!(chunk.start + chunk.len <= fixture.len, "chunk inside the file");
+        assert!(
+            chunk.start + chunk.len <= fixture.len,
+            "chunk inside the file"
+        );
         expected += chunk.len;
     }
-    assert_eq!(expected, fixture.len, "the bodies reach the end of the file");
+    assert_eq!(
+        expected, fixture.len,
+        "the bodies reach the end of the file"
+    );
 
     // Read the plan's body ranges straight from the file.
     let mut read = 0u64;
     for range in plan.body().ranges() {
         let mut buf = vec![0u8; range.len() as usize];
-        file.read_exact_at(&mut buf, range.start).expect("read body");
+        file.read_exact_at(&mut buf, range.start)
+            .expect("read body");
         assert_eq!(buf.len() as u64, range.len());
         read += buf.len() as u64;
     }
@@ -280,7 +285,14 @@ fn real_zck_plan_body_reads_the_whole_body_and_the_estimate_matches_it() {
     let body = plan.body();
     let mut cache = RangeCache::open(&cache_root, Component::Mdb, body.clone()).expect("cache");
     let fresh = plan.estimate(&cache);
-    assert_eq!(fresh, zckplan::Estimate { total: plan.total, reused: 0, fetch: plan.total });
+    assert_eq!(
+        fresh,
+        zckplan::Estimate {
+            total: plan.total,
+            reused: 0,
+            fetch: plan.total
+        }
+    );
     // Prime one full chunk, exactly as a previous attempt would have.
     let chunk = *plan
         .chunks
@@ -288,7 +300,8 @@ fn real_zck_plan_body_reads_the_whole_body_and_the_estimate_matches_it() {
         .find(|chunk| chunk.len > 0)
         .expect("a data chunk");
     let mut buf = vec![0u8; chunk.len as usize];
-    file.read_exact_at(&mut buf, chunk.start).expect("read chunk");
+    file.read_exact_at(&mut buf, chunk.start)
+        .expect("read chunk");
     assert!(cache.record(chunk.start, &buf).expect("record"));
     let after = plan.estimate(&cache);
     assert_eq!(after.reused, chunk.len);

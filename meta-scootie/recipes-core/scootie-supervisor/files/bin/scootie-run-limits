@@ -1,7 +1,7 @@
 #!/bin/sh
 # scootie-run-limits — apply per-service resource limits and then exec the
 # service. s6 has no native per-service cgroup control, so this one wrapper is
-# used by every service run script (§7.3) rather than assuming the supervisor
+# used by every service run script rather than assuming the supervisor
 # does it.
 #
 # scootie-early mounts cgroup v2 and enables cpu/memory in both ancestors.

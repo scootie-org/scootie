@@ -178,7 +178,10 @@ fn shutdown_disables_stream_then_restores_boot_baud() {
         &link.written[before..]
     );
     let (disable_at, ty, sub, value) = &link.written[before];
-    assert_eq!((*ty, *sub), (T_DATA_STREAM, T_DATA_STREAM + S_DATA_STREAM_ENABLE));
+    assert_eq!(
+        (*ty, *sub),
+        (T_DATA_STREAM, T_DATA_STREAM + S_DATA_STREAM_ENABLE)
+    );
     assert_eq!(value.as_u64(), Some(0), "the data stream must be disabled");
     let (baud_at, ty, sub, value) = &link.written[before + 1];
     assert_eq!((*ty, *sub), (T_LINK, T_LINK + S_LINK_BAUD_SET));
@@ -209,7 +212,11 @@ fn shutdown_disables_stream_then_restores_boot_baud() {
     assert_eq!(&link.reopens[1..], &[LINK_BAUD_DEFAULT]);
     assert_eq!(svc.link_manager().current_baud(), LINK_BAUD_DEFAULT);
     assert!(svc.link_manager().stopped());
-    assert_eq!(link.count(T_LINK, T_LINK + S_LINK_PING), 1, "no shutdown PING");
+    assert_eq!(
+        link.count(T_LINK, T_LINK + S_LINK_PING),
+        1,
+        "no shutdown PING"
+    );
 }
 
 #[test]
@@ -239,12 +246,18 @@ fn shutdown_is_idempotent_and_wire_silent_once_stopped() {
 /// test reads the nRF side from the master.
 fn open_pty() -> (libc::c_int, String) {
     let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-    assert!(master >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+    assert!(
+        master >= 0,
+        "posix_openpt: {}",
+        std::io::Error::last_os_error()
+    );
     assert_eq!(unsafe { libc::grantpt(master) }, 0);
     assert_eq!(unsafe { libc::unlockpt(master) }, 0);
     let name = unsafe { libc::ptsname(master) };
     assert!(!name.is_null(), "ptsname failed");
-    let slave = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    let slave = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
     (master, slave)
 }
 
@@ -295,7 +308,7 @@ fn read_frames(
     frames
 }
 
-fn spawn_shutdown_child(socket: &PathBuf, slave: &str, dir: &PathBuf) -> Child {
+fn spawn_shutdown_child(socket: &std::path::Path, slave: &str, dir: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_scootie-bluetooth"))
         .args([
             "--socket",
@@ -374,6 +387,9 @@ fn sigterm_runs_shutdown_and_exits_zero() {
 
     assert_eq!(after.len(), 1, "post-signal wire traffic: {after:?}");
     let (ty, sub, value) = &after[0];
-    assert_eq!((*ty, *sub), (T_DATA_STREAM, T_DATA_STREAM + S_DATA_STREAM_ENABLE));
+    assert_eq!(
+        (*ty, *sub),
+        (T_DATA_STREAM, T_DATA_STREAM + S_DATA_STREAM_ENABLE)
+    );
     assert_eq!(value.as_u64(), Some(0), "the data stream must be disabled");
 }

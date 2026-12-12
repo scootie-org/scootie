@@ -28,20 +28,25 @@ fn locked_active() -> Inputs {
 // --------------------------------------------------------------- combo grammar
 #[test]
 fn combo_round_trips_and_drops_unknown_tokens() {
-    assert_eq!(parse_combo("LB|RB"), vec![Token::LeftBrake, Token::RightBrake]);
+    assert_eq!(
+        parse_combo("LB|RB"),
+        vec![Token::LeftBrake, Token::RightBrake]
+    );
     assert_eq!(parse_combo(""), Vec::<Token>::new());
     // Empty parts and unknown tokens are ignored.
-    assert_eq!(parse_combo("LB||XX|HORN"), vec![Token::LeftBrake, Token::Horn]);
+    assert_eq!(
+        parse_combo("LB||XX|HORN"),
+        vec![Token::LeftBrake, Token::Horn]
+    );
     assert_eq!(combo_wire(&parse_combo("LB|RB|SBOX")), "LB|RB|SBOX");
 }
 
-// ------------------------------------------------------- bottom-bar units (UI-06)
+// ------------------------------------------------------------- bottom-bar units
 
 #[test]
 fn total_is_metres_over_a_thousand_floored_to_100m() {
-    // `UnifiedBottomStatusBar.qml:138`: `(Math.floor(odometer / 100) / 10)`,
-    // with the ECU reporting metres (`SimulatorService::setOdometer`:
-    // "Store in meters"). 107000 m = 107.0 km, NOT 10700.0.
+    // Odometer is reported in metres by the ECU and displayed in kilometres
+    // floored to the nearest 100 m (`107_000 m = 107.0 km`, not `10700.0`).
     assert_eq!(viewmodel::total_text(107_000), "107.0");
     assert_eq!(viewmodel::total_text(0), "0.0");
     // Flooring to 100 m: 199 m reads 0.1, not 0.2.
@@ -50,7 +55,7 @@ fn total_is_metres_over_a_thousand_floored_to_100m() {
     assert_eq!(viewmodel::total_text(1_234_500), "1234.5");
 }
 
-// ------------------------------------------------------------- learning (UI-01)
+// --------------------------------------------------------------------- learning
 
 #[test]
 fn learning_commits_a_combo_after_idle() {
@@ -74,7 +79,10 @@ fn learning_commits_a_combo_after_idle() {
 
     // 300 + 5 000 is the idle deadline.
     let a = h.tick(5_300, cur);
-    assert!(a.contains(&Action::PersistCombo("LB|RB".to_string())), "{a:?}");
+    assert!(
+        a.contains(&Action::PersistCombo("LB|RB".to_string())),
+        "{a:?}"
+    );
     assert!(a.contains(&Action::HopOn("release")), "{a:?}");
     assert_eq!(h.mode(), HopOnMode::Idle);
     assert_eq!(h.last_result(), HopOnResult::Saved);
@@ -91,7 +99,10 @@ fn learning_aborts_below_two_tokens() {
 
     let a = h.tick(5_200, cur);
     assert!(a.contains(&Action::HopOn("release")), "{a:?}");
-    assert!(!a.iter().any(|x| matches!(x, Action::PersistCombo(_))), "{a:?}");
+    assert!(
+        !a.iter().any(|x| matches!(x, Action::PersistCombo(_))),
+        "{a:?}"
+    );
     assert_eq!(h.last_result(), HopOnResult::Aborted);
     assert!(!h.has_combo());
     assert_eq!(h.mode(), HopOnMode::Idle);
@@ -104,7 +115,7 @@ fn learning_is_refused_unless_at_rest() {
     assert_eq!(h.mode(), HopOnMode::Idle);
 }
 
-// --------------------------------------------------------------- lock (UI-01)
+// ------------------------------------------------------------------------- lock
 
 #[test]
 fn lock_restores_when_the_vehicle_already_holds_hop_on() {
@@ -184,32 +195,32 @@ fn activate_is_refused_without_a_combo_or_at_rest() {
 #[test]
 fn the_cluster_maps_the_bus_fields() {
     let mut c = Cluster::new();
-    assert_eq!(c.battery_charge_pct, None, "a missing battery is not 0 %");
+    assert_eq!(c.packs[0].charge_pct, None, "a missing battery is not 0 %");
 
     let mut v = Hash::new();
     v.insert("state".into(), Val::Text("ready-to-drive".into()));
     v.insert("blinker:state".into(), Val::Text("left".into()));
     assert!(c.apply(StateKey::Vehicle, &v));
-    assert_eq!(c.vehicle_state, "ready-to-drive");
-    assert_eq!(c.blinker, Blinker::Left);
+    assert_eq!(c.vehicle.state, "ready-to-drive");
+    assert_eq!(c.vehicle.blinker, Blinker::Left);
 
-    // Wheel-corrected speed wins (`show-raw-speed` is not ported).
+    // Wheel-corrected speed wins over raw speed.
     let mut e = Hash::new();
     e.insert("speed".into(), Val::Int(37));
     e.insert("corrected-speed".into(), Val::Int(41));
     e.insert("power".into(), Val::Int(1_500_000)); // mW
     e.insert("odometer".into(), Val::Int(1_234_000)); // metres
     assert!(c.apply(StateKey::EngineEcu, &e));
-    assert_eq!(c.speed_kmh, 41);
-    assert_eq!(c.power_w, 1500);
-    assert_eq!(c.odometer_m, 1_234_000);
+    assert_eq!(c.drive.speed_kmh, 41);
+    assert_eq!(c.drive.power_w, 1500);
+    assert_eq!(c.drive.odometer_m, 1_234_000);
 
     let mut b = Hash::new();
     b.insert("charge".into(), Val::Int(72));
     b.insert("low-soc".into(), Val::Bool(true));
     assert!(c.apply(StateKey::Battery0, &b));
-    assert_eq!(c.battery_charge_pct, Some(72));
-    assert!(c.low_battery);
+    assert_eq!(c.packs[0].charge_pct, Some(72));
+    assert!(c.packs[0].low_soc);
 
     assert!(!c.apply(StateKey::Battery0, &b), "no change → no repaint");
 }
@@ -220,50 +231,50 @@ fn the_cluster_maps_the_bus_fields() {
 #[test]
 fn the_cluster_maps_the_status_hud_and_trip_fields() {
     let mut c = Cluster::new();
-    assert_eq!(c.temp_c, None);
-    assert!(!c.cb_present);
+    assert_eq!(c.vehicle.temp_c, None);
+    assert!(!c.low_voltage.cb_present);
 
     let mut s = Hash::new();
     s.insert("temperature".into(), Val::Text("18.5".into()));
     assert!(c.apply(StateKey::Scooter, &s));
-    assert_eq!(c.temp_c, Some(18.5));
+    assert_eq!(c.vehicle.temp_c, Some(18.5));
     // A dropped ambient sensor clears the reading (the glyph hides).
     s.insert("temperature".into(), Val::Text(String::new()));
     assert!(c.apply(StateKey::Scooter, &s));
-    assert_eq!(c.temp_c, None);
+    assert_eq!(c.vehicle.temp_c, None);
 
     let mut b1 = Hash::new();
     b1.insert("charge".into(), Val::Text("75".into()));
     assert!(c.apply(StateKey::Battery1, &b1));
-    assert_eq!(c.battery1_charge_pct, Some(75));
+    assert_eq!(c.packs[1].charge_pct, Some(75));
 
     let mut cb = Hash::new();
     cb.insert("charge".into(), Val::Int(95));
     cb.insert("present".into(), Val::Text("true".into()));
     assert!(c.apply(StateKey::CbBattery, &cb));
-    assert_eq!(c.cb_charge_pct, Some(95));
-    assert!(c.cb_present);
+    assert_eq!(c.low_voltage.cb_charge_pct, Some(95));
+    assert!(c.low_voltage.cb_present);
 
     let mut nav = Hash::new();
     nav.insert("road-name".into(), Val::Text("Alexanderplatz".into()));
     nav.insert("speed-limit".into(), Val::Text("30".into()));
     assert!(c.apply(StateKey::Navigation, &nav));
-    assert_eq!(c.road_name.as_deref(), Some("Alexanderplatz"));
-    assert_eq!(c.speed_limit.as_deref(), Some("30"));
+    assert_eq!(c.nav.road_name.as_deref(), Some("Alexanderplatz"));
+    assert_eq!(c.nav.speed_limit.as_deref(), Some("30"));
     // No match → the HUD row vanishes, it does not render an empty pill.
     nav.insert("road-name".into(), Val::Text(String::new()));
     assert!(c.apply(StateKey::Navigation, &nav));
-    assert_eq!(c.road_name, None);
+    assert_eq!(c.nav.road_name, None);
 
     let mut t = Hash::new();
     t.insert("distance-m".into(), Val::Int(12_300));
     assert!(c.apply(StateKey::Trip, &t));
-    assert_eq!(c.trip_distance_m, Some(12_300));
+    assert_eq!(c.drive.trip_distance_m, Some(12_300));
 }
 
-/// The cluster's telltales (`TelltalePanel.qml`): the parked brake light, and
-/// the engine-warning light from the `<source>:fault` sets (the ECU-fault
-/// branch), the `unable-to-drive` toggle and the main-power-lost branch.
+/// The cluster's telltales: the parked brake light, the engine-warning light
+/// from the `<source>:fault` sets (the ECU-fault branch), the `unable-to-drive`
+/// toggle, and the main-power-lost branch.
 #[test]
 fn the_cluster_maps_the_telltale_inputs() {
     let mut c = Cluster::new();
@@ -294,7 +305,7 @@ fn the_cluster_maps_the_telltale_inputs() {
     assert_eq!(c.ecu_fault_count(), 1);
     assert!(c.engine_fault());
 
-    // `unable-to-drive=on` also lights it (`isUnableToDrive === 0`).
+    // `unable-to-drive=on` also lights the engine fault indicator.
     c.set_faults(&[], &[], &[]);
     v.insert("unable-to-drive".into(), Val::Text("on".into()));
     assert!(c.apply(StateKey::Vehicle, &v));
@@ -312,20 +323,20 @@ fn the_cluster_maps_the_telltale_inputs() {
     assert_eq!(c.battery_fault_count(), 1);
 }
 
-/// `aux-battery` — the 12 V pack the port reads again; no `present` field on
-/// the wire, so any published value means it is there.
+/// `aux-battery` — the 12 V auxiliary pack has no `present` field on the wire,
+/// so any published value indicates it is present.
 #[test]
 fn the_cluster_maps_the_aux_battery() {
     let mut c = Cluster::new();
-    assert_eq!(c.aux_charge_pct, None);
-    assert!(!c.aux_present);
+    assert_eq!(c.low_voltage.aux_charge_pct, None);
+    assert!(!c.low_voltage.aux_present);
 
     let mut a = Hash::new();
     a.insert("charge".into(), Val::Int(100));
     a.insert("voltage".into(), Val::Int(12_500));
     assert!(c.apply(StateKey::AuxBattery, &a));
-    assert_eq!(c.aux_charge_pct, Some(100));
-    assert!(c.aux_present);
+    assert_eq!(c.low_voltage.aux_charge_pct, Some(100));
+    assert!(c.low_voltage.aux_present);
 }
 
 // ------------------------------------------------------------- settings pruning
@@ -359,7 +370,10 @@ fn only_supported_settings_are_consumed() {
 fn nothing_removed_is_consumed() {
     assert!(!settings::REMOVED.is_empty());
     for (key, reason) in settings::REMOVED {
-        assert!(!settings::consumes(key), "{key} is removed ({reason}) but consumed");
+        assert!(
+            !settings::consumes(key),
+            "{key} is removed ({reason}) but consumed"
+        );
     }
 }
 
@@ -370,7 +384,10 @@ fn the_anti_goals_are_gone_and_nothing_reintroduces_them() {
     for key in settings::CONSUMED {
         let k = key.to_ascii_lowercase();
         for needle in ["milestone", "confetti", "streak", "achievement"] {
-            assert!(!k.contains(needle), "{key} re-introduces the anti-goal {needle}");
+            assert!(
+                !k.contains(needle),
+                "{key} re-introduces the anti-goal {needle}"
+            );
         }
     }
     // The removed families (saved destinations / route plans) are recorded too.
@@ -382,10 +399,9 @@ fn the_anti_goals_are_gone_and_nothing_reintroduces_them() {
 /// Runtime text (street names, manoeuvres, notifications) arrives from the bus
 /// as a `String` and is not a `.slint` literal. Since `build.rs` embeds the
 /// fonts as **files** (`EmbedFiles`), every glyph in a bundled face is
-/// available — there is no per-character subsetting any more, so the old
-/// bitmap-font coverage catalog is not what carries the repertoire. What must
-/// hold is (a) the generated module registers the font files from memory, and
-/// (b) the embedded faces really cover the repertoire the dashboard draws.
+/// available with no per-character subsetting. What must hold is (a) the
+/// generated module registers the font files from memory, and (b) the embedded
+/// faces really cover the repertoire the dashboard draws.
 #[test]
 fn embedded_fonts_cover_the_runtime_repertoire() {
     let generated =
@@ -425,7 +441,12 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 fn field(w: u32, h: u32, v: u8) -> SharedPixelBuffer<Rgba8Pixel> {
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
     for px in buf.make_mut_slice() {
-        *px = Rgba8Pixel { r: v, g: v, b: v, a: 255 };
+        *px = Rgba8Pixel {
+            r: v,
+            g: v,
+            b: v,
+            a: 255,
+        };
     }
     buf
 }
@@ -493,11 +514,17 @@ fn blur_turns_a_step_into_a_symmetric_edge() {
     }
     for d in 0..12 {
         let (l, r) = (row[31 - d] as i32, row[32 + d] as i32);
-        assert!((l + r - 255).abs() <= 1, "edge is asymmetric at +-{d}: {l}/{r}");
+        assert!(
+            (l + r - 255).abs() <= 1,
+            "edge is asymmetric at +-{d}: {l}/{r}"
+        );
     }
     let before: i64 = 255 * (w as i64 / 2) * h as i64;
     let after: i64 = out.iter().map(|&p| p as i64).sum();
-    assert!((after - before).abs() * 100 < before, "blur moved the energy: {after} vs {before}");
+    assert!(
+        (after - before).abs() * 100 < before,
+        "blur moved the energy: {after} vs {before}"
+    );
 }
 
 /// The pixel `d` past the transition sits at Phi((d+0.5)/sigma) of the step.
@@ -511,10 +538,11 @@ fn the_edge_profile_has_the_gaussian_width() {
         let mid = w as usize / 2;
         let row = &out[2 * w as usize..3 * w as usize];
         for d in 0..=4u32 {
-            let want = |sign: f32| {
-                (255.0 * phi(sign * (d as f32 + 0.5) / sigma)).round() as i32
-            };
-            let (light, dark) = (row[mid + d as usize] as i32, row[mid - 1 - d as usize] as i32);
+            let want = |sign: f32| (255.0 * phi(sign * (d as f32 + 0.5) / sigma)).round() as i32;
+            let (light, dark) = (
+                row[mid + d as usize] as i32,
+                row[mid - 1 - d as usize] as i32,
+            );
             assert!(
                 (light - want(1.0)).abs() <= 5,
                 "sigma {sigma}, d {d}: bright side reads {light}, want {}",
@@ -543,7 +571,7 @@ fn the_power_and_regen_helpers_track_ecu_power() {
     e.insert("speed".into(), Val::Int(30));
     e.insert("power".into(), Val::Int(3_000_000)); // mW = 3.0 kW
     c.apply(StateKey::EngineEcu, &e);
-    assert_eq!(c.speed_kmh, 30);
+    assert_eq!(c.drive.speed_kmh, 30);
     assert!((c.power_kw() - 3.0).abs() < 1e-6);
     assert!((c.energy_pct() - 100.0).abs() < 1e-6);
     assert!(!c.regenerating());
@@ -559,18 +587,20 @@ fn the_power_and_regen_helpers_track_ecu_power() {
 #[test]
 fn designer_pack_removal_clears_stale_charge_and_dual_mode() {
     let mut c = Cluster::new();
-    let pack = |present, charge| Hash::from([
-        ("present".into(), Val::Bool(present)),
-        ("charge".into(), Val::Int(charge)),
-        ("charging".into(), Val::Bool(true)),
-    ]);
+    let pack = |present, charge| {
+        Hash::from([
+            ("present".into(), Val::Bool(present)),
+            ("charge".into(), Val::Int(charge)),
+            ("charging".into(), Val::Bool(true)),
+        ])
+    };
     c.apply(StateKey::Battery0, &pack(true, 80));
     c.apply(StateKey::Battery1, &pack(true, 60));
     assert!(c.dual_battery());
     assert_eq!(c.range_km(), Some(63));
     c.apply(StateKey::Battery0, &pack(false, 80));
-    assert_eq!(c.battery_charge_pct, None);
-    assert!(!c.battery0_charging);
+    assert_eq!(c.packs[0].charge_pct, None);
+    assert!(!c.packs[0].charging);
     assert!(!c.dual_battery());
     assert_eq!(c.range_km(), Some(27));
     c.apply(StateKey::Battery1, &Hash::new());
@@ -581,49 +611,58 @@ fn designer_pack_removal_clears_stale_charge_and_dual_mode() {
 #[test]
 fn designer_energy_uses_power_not_speed_and_regen_is_separate() {
     let mut c = Cluster::new();
-    c.speed_kmh = 45;
+    c.drive.speed_kmh = 45;
     assert_eq!(c.energy_pct(), 0.0);
-    c.power_w = 1500;
+    c.drive.power_w = 1500;
     assert_eq!(c.energy_pct(), 50.0);
-    c.power_w = -270;
+    c.drive.power_w = -270;
     assert_eq!(c.energy_pct(), 0.0);
     assert_eq!(c.regen_frac(), 0.5);
-    c.battery_charge_pct = Some(80);
-    c.battery1_charge_pct = Some(80);
+    c.packs[0].charge_pct = Some(80);
+    c.packs[1].charge_pct = Some(80);
     assert_eq!(c.regen_frac(), 0.25);
-    c.power_w = 1500;
+    c.drive.power_w = 1500;
     assert_eq!(c.energy_pct(), 50.0); // second pack does not change the dial scale
-    c.power_w = 9000;
+    c.drive.power_w = 9000;
     assert_eq!(c.energy_pct(), 100.0);
 }
 
 #[test]
 fn designer_range_uses_pack_health_and_overspeed_requires_valid_limit() {
     let mut c = Cluster::new();
-    c.battery_charge_pct = Some(100);
-    c.battery0_health_pct = Some(80);
+    c.packs[0].charge_pct = Some(100);
+    c.packs[0].health_pct = Some(80);
     assert_eq!(c.range_km(), Some(36));
-    c.speed_kmh = 31;
+    c.drive.speed_kmh = 31;
     for limit in [None, Some("none"), Some("0")] {
-        c.speed_limit = limit.map(str::to_owned);
+        c.nav.speed_limit = limit.map(str::to_owned);
         assert!(!c.overspeed());
     }
-    c.speed_limit = Some("30".into());
+    c.nav.speed_limit = Some("30".into());
     assert!(c.overspeed());
-    c.speed_kmh = 30;
+    c.drive.speed_kmh = 30;
     assert!(!c.overspeed());
 }
 
 #[test]
 fn designer_status_fields_follow_disconnects_and_invalid_temperature() {
     let mut c = Cluster::new();
-    c.apply(StateKey::Ble, &Hash::from([("status".into(), Val::Text("connected".into()))]));
-    assert_eq!(c.bluetooth_status.as_deref(), Some("connected"));
+    c.apply(
+        StateKey::Ble,
+        &Hash::from([("status".into(), Val::Text("connected".into()))]),
+    );
+    assert_eq!(
+        c.connectivity.bluetooth_status.as_deref(),
+        Some("connected")
+    );
     c.apply(StateKey::Ble, &Hash::new());
-    assert_eq!(c.bluetooth_status, None);
+    assert_eq!(c.connectivity.bluetooth_status, None);
     for value in ["NaN", "inf", ""] {
-        c.apply(StateKey::Scooter, &Hash::from([("temperature".into(), Val::Text(value.into()))]));
-        assert_eq!(c.temp_c, None);
+        c.apply(
+            StateKey::Scooter,
+            &Hash::from([("temperature".into(), Val::Text(value.into()))]),
+        );
+        assert_eq!(c.vehicle.temp_c, None);
     }
 }
 

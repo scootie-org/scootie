@@ -178,8 +178,8 @@ pub fn probe(url: &str, budget: &Budget) -> Result<(RangeSupport, u64), SourceEr
             let header = response
                 .header("Content-Range")
                 .ok_or_else(|| SourceError::BadRange("206 with no Content-Range".into()))?;
-            let (start, _end, total) = content_range(header)
-                .ok_or_else(|| SourceError::BadRange(header.to_string()))?;
+            let (start, _end, total) =
+                content_range(header).ok_or_else(|| SourceError::BadRange(header.to_string()))?;
             if start != 0 {
                 return Err(SourceError::BadRange(header.to_string()));
             }
