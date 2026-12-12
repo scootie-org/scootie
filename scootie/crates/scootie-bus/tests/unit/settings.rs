@@ -365,3 +365,26 @@ fn set06_empty_file_is_factory_reset() {
     assert!(load_overrides(&file, &s).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn non_finite_floats_are_rejected_by_schema_and_client_validation() {
+    let s = Schema::load();
+    let lat_key = "dashboard.saved-locations.0.latitude";
+    let lat_def = s.get(lat_key).expect("latitude schema def");
+    for bad in ["NaN", "nan", "-NaN", "inf", "-inf", "Infinity", "-Infinity"] {
+        assert!(
+            s.validate(lat_key, bad).is_err(),
+            "Schema::validate must reject {bad:?} for {lat_key}"
+        );
+        assert!(
+            s.validate("dashboard.saved-locations.3.longitude", bad).is_err(),
+            "Schema::validate must reject {bad:?} for indexed float key"
+        );
+        assert!(
+            client_value_error(lat_def, bad).is_some(),
+            "client_value_error must reject {bad:?}"
+        );
+    }
+    assert!(s.validate(lat_key, "52.52").is_ok());
+    assert!(client_value_error(lat_def, "52.52").is_none());
+}

@@ -1281,3 +1281,38 @@ fn dead_client_unblocks_infinite_queue_receive_and_rpc_call() {
         .recv_timeout(Duration::from_secs(2))
         .expect("serve_conn leaked threads after client closed socket during infinite QueueReceive");
 }
+
+#[test]
+fn transient_accept_errors_are_distinguished_from_fatal_listener_errors() {
+    for code in [
+        libc::EINTR,
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::EAGAIN,
+        libc::EPROTO,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+    ] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert!(
+            is_transient_accept_error(&err),
+            "errno {code} ({err}) should be treated as transient"
+        );
+    }
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert!(
+            is_accept_resource_exhaustion(&err),
+            "errno {code} ({err}) should trigger resource-exhaustion backoff"
+        );
+    }
+    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert!(
+            !is_transient_accept_error(&err),
+            "errno {code} ({err}) should remain fatal"
+        );
+    }
+}

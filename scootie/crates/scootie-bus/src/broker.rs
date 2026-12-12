@@ -1829,14 +1829,64 @@ fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), Stri
 
 // ------------------------------------------------------------------- server --
 
-/// Serve connections until the listener errors.
+/// Whether an `accept()` error is transient (the listener socket itself is
+/// still healthy and serving should continue) rather than fatal (`EBADF`,
+/// `EINVAL`, etc.).
+pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::Interrupted
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EINTR
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EAGAIN
+                | libc::EPROTO
+                | libc::EPERM
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+        )
+    )
+}
+
+/// Resource-exhaustion `accept()` errors need a short pause so the loop does
+/// not spin at 100% CPU while the FD table or kernel buffers recover.
+pub(crate) fn is_accept_resource_exhaustion(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+/// Serve connections until the listener encounters a fatal error.
 ///
 /// The caller seeds the settings capability *before* this is called and binds
 /// the socket after that, so a client that can connect can never observe an
 /// unseeded settings state (the settings state-ready barrier).
 pub fn serve(broker: Arc<Broker>, listener: UnixListener) -> std::io::Result<()> {
     for stream in listener.incoming() {
-        let s = stream?;
+        let s = match stream {
+            Ok(s) => s,
+            Err(e) if is_transient_accept_error(&e) => {
+                log::warn!("scootie-broker: transient Unix accept error: {e}");
+                if is_accept_resource_exhaustion(&e) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let b = broker.clone();
         std::thread::spawn(move || serve_conn(b, s));
     }
@@ -1850,7 +1900,17 @@ pub fn serve(broker: Arc<Broker>, listener: UnixListener) -> std::io::Result<()>
 /// continue using the Unix socket unchanged.
 pub fn serve_tcp(broker: Arc<Broker>, listener: TcpListener) -> std::io::Result<()> {
     for stream in listener.incoming() {
-        let s = stream?;
+        let s = match stream {
+            Ok(s) => s,
+            Err(e) if is_transient_accept_error(&e) => {
+                log::warn!("scootie-broker: transient TCP accept error: {e}");
+                if is_accept_resource_exhaustion(&e) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let b = broker.clone();
         std::thread::spawn(move || serve_conn(b, s));
     }

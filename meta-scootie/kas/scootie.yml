@@ -89,6 +89,7 @@ repos:
   meta-mender:
     url: https://github.com/mendersoftware/meta-mender
     branch: wrynose
+    commit: f79f982c37f38a1b19e0d1680e42d93ab01da2a6
     path: sources/meta-mender
     layers:
       meta-mender-core:

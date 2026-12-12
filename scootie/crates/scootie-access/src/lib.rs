@@ -213,6 +213,28 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0808, "system.forget_bond", SCOPE_MANAGE),
 ];
 
+/// Keys that carry credentials, OTA trust roots, or service-owned internal
+/// state: writing them over BLE requires `SCOPE_MANAGE` even though
+/// `settings.set` itself is a `CONTROL` method.
+pub fn settings_write_requires_manage(key: &str) -> bool {
+    key.starts_with("keycard.")
+        || key.starts_with("updates.")
+        || key.starts_with("cellular.")
+        || key.starts_with("internal.")
+        || key == "dashboard.hop-on-combo"
+}
+
+/// Credential keys that must not be readable by a `VIEW`-only guest via
+/// `settings.get` (consistent with `keycard.list` / `keycard.phone_list`
+/// requiring `SCOPE_MANAGE`).
+pub fn settings_read_requires_manage(key: &str) -> bool {
+    key.starts_with("keycard.")
+        || matches!(
+            key,
+            "cellular.password" | "cellular.sim-pin" | "dashboard.hop-on-combo"
+        )
+}
+
 /// Round-trip for the CDDL table's scope column.
 #[cfg(test)]
 fn scope_from_cddl(token: &str) -> Option<u16> {

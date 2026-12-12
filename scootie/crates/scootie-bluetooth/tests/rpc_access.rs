@@ -492,3 +492,151 @@ fn link_connected_formats_peer_mac_msb_first_and_tx_disabled_respects_path() {
         "TX_DISABLED on the active path must end the session"
     );
 }
+
+#[test]
+fn control_guest_cannot_write_or_read_manage_settings_keys() {
+    let (mut bus, mut svc, mut link) = start_service("settings-rbac-guest");
+    bus.seed_settings();
+    // Owner creates a guest grant with every non-MANAGE grantable scope.
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let created = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        10,
+        ble_cbor::map([
+            ("scope", Value::U64((SCOPE_RIDE | SCOPE_CONTROL) as u64)),
+            ("ttl_s", Value::U64(600)),
+            ("label", Value::Text("guest".into())),
+        ]),
+    );
+    assert_eq!(created.bool_field("o"), Some(true), "{created:?}");
+    let p = payload(&created);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    // Seed a secret value as owner before switching to the guest session.
+    for (req_id, key, val) in [
+        (11, "keycard.masters", "04A1B2C3"),
+        (12, "cellular.sim-pin", "1234"),
+        (13, "dashboard.hop-on-combo", "LRLR"),
+    ] {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_SETTINGS_SET,
+            req_id,
+            ble_cbor::map([
+                ("key", Value::Text(key.into())),
+                ("value", Value::Text(val.into())),
+            ]),
+        );
+        assert_eq!(resp.bool_field("o"), Some(true), "owner set {key}: {resp:?}");
+        peer_ack(&mut svc, &mut bus.client, &mut link);
+    }
+
+    // Disconnect owner and connect guest on share path.
+    link_event(&mut svc, &mut bus.client, &mut link, &[LINK_EV_DISCONNECTED]);
+    link.parts.clear();
+    link.last_idx.clear();
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(&mut svc, &mut bus.client, &mut link, 20, &hello, &id, &secret);
+    assert_eq!(redeemed.bool_field("o"), Some(true), "redeem: {redeemed:?}");
+    peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+
+    // CONTROL-scoped guest MUST be denied writing any MANAGE setting.
+    for (idx, (key, val)) in [
+        ("keycard.masters", "DEADBEEF"),
+        ("keycard.authorized", "DEADBEEF"),
+        ("keycard.phone-keys", "00"),
+        ("updates.mdb.releases-url", "https://evil.example/releases"),
+        ("updates.dbc.releases-url", "https://evil.example/releases"),
+        ("updates.mdb.channel", "nightly"),
+        ("cellular.sim-pin", "9999"),
+        ("cellular.password", "pw"),
+        ("dashboard.hop-on-combo", "RRRR"),
+        ("internal.trip-counter", "0"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_SHARE,
+            M_SETTINGS_SET,
+            30 + idx as u32,
+            ble_cbor::map([
+                ("key", Value::Text((*key).into())),
+                ("value", Value::Text((*val).into())),
+            ]),
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_DENIED as u64),
+            "guest must not write {key}: {resp:?}"
+        );
+        peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+    }
+
+    // Sensitive credential keys must also be denied on settings.get for guests.
+    for (idx, key) in [
+        "keycard.masters",
+        "keycard.authorized",
+        "keycard.phone-keys",
+        "cellular.sim-pin",
+        "cellular.password",
+        "dashboard.hop-on-combo",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_SHARE,
+            M_SETTINGS_GET,
+            50 + idx as u32,
+            ble_cbor::map([("keys", Value::Array(vec![Value::Text((*key).into())]))]),
+        );
+        assert_eq!(
+            resp.u64_field("e"),
+            Some(E_DENIED as u64),
+            "guest must not read {key}: {resp:?}"
+        );
+        peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+    }
+
+    // Non-privileged CONTROL settings remain writable and readable by the guest.
+    let ok_set = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SETTINGS_SET,
+        70,
+        ble_cbor::map([
+            ("key", Value::Text("dashboard.theme".into())),
+            ("value", Value::Text("dark".into())),
+        ]),
+    );
+    assert_eq!(ok_set.bool_field("o"), Some(true), "guest set theme: {ok_set:?}");
+
+    let ok_get = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_SETTINGS_GET,
+        71,
+        ble_cbor::map([("keys", Value::Array(vec![Value::Text("dashboard.theme".into())]))]),
+    );
+    assert_eq!(ok_get.bool_field("o"), Some(true), "guest get theme: {ok_get:?}");
+    assert_eq!(payload(&ok_get).text_field("dashboard.theme"), Some("dark"));
+}

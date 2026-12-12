@@ -311,9 +311,19 @@ fn f16_to_f64(bits: u16) -> f64 {
 
 // ------------------------------------------------------------------ decoding
 
+/// Maximum CBOR container/tag nesting depth accepted by [`decode`].
+/// Real protocol envelopes nest at most ~5 levels deep; capping recursion
+/// prevents an unauthenticated peer from crashing the service with a stack
+/// overflow via deeply nested arrays, maps, or tags.
+pub const MAX_DECODE_DEPTH: usize = 32;
+
 /// Decode exactly one value; trailing bytes are an error.
 pub fn decode(bytes: &[u8]) -> Result<Value, CborError> {
-    let mut r = Reader { buf: bytes, at: 0 };
+    let mut r = Reader {
+        buf: bytes,
+        at: 0,
+        depth: 0,
+    };
     let value = r.value()?;
     if r.at != bytes.len() {
         return err(format!("{} bytes of trailing data", bytes.len() - r.at));
@@ -324,6 +334,7 @@ pub fn decode(bytes: &[u8]) -> Result<Value, CborError> {
 struct Reader<'a> {
     buf: &'a [u8],
     at: usize,
+    depth: usize,
 }
 
 impl Reader<'_> {
@@ -358,6 +369,16 @@ impl Reader<'_> {
     }
 
     fn value(&mut self) -> Result<Value, CborError> {
+        if self.depth >= MAX_DECODE_DEPTH {
+            return err("CBOR nesting exceeds maximum depth");
+        }
+        self.depth += 1;
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn value_inner(&mut self) -> Result<Value, CborError> {
         let b = self.byte()?;
         let major = b >> 5;
         let info = b & 0x1F;
@@ -536,5 +557,32 @@ mod tests {
         assert!(decode(&[0x01, 0x02]).is_err());
         assert!(decode(&[0x9F]).is_err()); // indefinite array
         assert!(decode(&[0x1C]).is_err()); // reserved info
+    }
+
+    #[test]
+    fn decoding_caps_nesting_depth_for_arrays_maps_and_tags() {
+        // Deeply nested arrays: 64 * 0x81 + 0x00
+        let mut arrays = vec![0x81u8; MAX_DECODE_DEPTH + 1];
+        arrays.push(0x00);
+        assert!(decode(&arrays).is_err(), "deeply nested arrays must fail");
+
+        // Deeply nested maps: 64 * (0xA1, 0x00) + 0x00
+        let mut maps = Vec::new();
+        for _ in 0..=MAX_DECODE_DEPTH {
+            maps.push(0xA1);
+            maps.push(0x00);
+        }
+        maps.push(0x00);
+        assert!(decode(&maps).is_err(), "deeply nested maps must fail");
+
+        // Deeply nested tags: 64 * 0xC0 + 0x00
+        let mut tags = vec![0xC0u8; MAX_DECODE_DEPTH + 1];
+        tags.push(0x00);
+        assert!(decode(&tags).is_err(), "deeply nested tags must fail");
+
+        // Nesting within the cap still decodes cleanly.
+        let mut ok = vec![0x81u8; MAX_DECODE_DEPTH - 1];
+        ok.push(0x00);
+        assert!(decode(&ok).is_ok(), "nesting within cap should decode");
     }
 }

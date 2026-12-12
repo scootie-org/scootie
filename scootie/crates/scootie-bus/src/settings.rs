@@ -184,6 +184,9 @@ impl Schema {
                 let f = value
                     .parse::<f64>()
                     .map_err(|_| format!("{key}: not a float: {value:?}"))?;
+                if !f.is_finite() {
+                    return Err(format!("{key}: not a finite float: {value:?}"));
+                }
                 check_bounds(key, def, f)?;
             }
         }
@@ -274,6 +277,9 @@ pub fn client_value_error(def: &Def, value: &str) -> Option<String> {
             let Ok(n) = value.parse::<f64>() else {
                 return Some("invalid float".to_string());
             };
+            if !n.is_finite() {
+                return Some("invalid float".to_string());
+            }
             if out_of_bounds(def, n) {
                 return Some("out of range".to_string());
             }
@@ -293,7 +299,9 @@ pub fn client_value_error(def: &Def, value: &str) -> Option<String> {
 }
 
 fn out_of_bounds(def: &Def, value: f64) -> bool {
-    def.min.is_some_and(|min| value < min) || def.max.is_some_and(|max| value > max)
+    !value.is_finite()
+        || def.min.is_some_and(|min| value < min)
+        || def.max.is_some_and(|max| value > max)
 }
 
 /// Check for an absolute `http`/`https` URL with a non-empty authority.
@@ -314,6 +322,9 @@ fn is_http_url(value: &str) -> bool {
 }
 
 fn check_bounds(key: &str, def: &Def, value: f64) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err(format!("{key}: value {value} is not finite"));
+    }
     if let Some(min) = def.min {
         if value < min {
             return Err(format!("{key}: value {value} is below minimum {min}"));

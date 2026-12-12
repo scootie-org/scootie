@@ -218,3 +218,33 @@ fn the_error_messages_are_non_empty() {
         assert!(!err.to_string().is_empty());
     }
 }
+
+#[test]
+fn read_bounded_log_truncates_multibyte_utf8_at_char_boundary() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-swupdate-utf8-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("swupdate.log");
+    // 511 ASCII bytes + a 3-byte UTF-8 char puts byte 512 inside the character.
+    let mut payload = vec![b'a'; 511];
+    payload.extend_from_slice("€".as_bytes());
+    payload.push(b'\n');
+    // Also include invalid bytes that `from_utf8_lossy` turns into 3-byte U+FFFD.
+    payload.extend_from_slice(&vec![b'b'; 511]);
+    payload.push(0xFF);
+    payload.push(b'\n');
+    std::fs::write(&log, &payload).unwrap();
+
+    let diag = read_bounded_log(&log);
+    assert!(!diag.is_empty());
+    for line in diag.lines() {
+        assert!(line.len() <= 512, "truncated line exceeded 512 bytes: {}", line.len());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

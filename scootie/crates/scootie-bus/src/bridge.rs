@@ -83,7 +83,17 @@ pub fn serve_bridge(peer: &str, listener: UnixListener) -> std::io::Result<()> {
         thread::spawn(move || monitor_peer(&peer, &peer_up));
     }
     for stream in listener.incoming() {
-        let local = stream?;
+        let local = match stream {
+            Ok(s) => s,
+            Err(e) if crate::broker::is_transient_accept_error(&e) => {
+                log::warn!("scootie-broker bridge: transient Unix accept error: {e}");
+                if crate::broker::is_accept_resource_exhaustion(&e) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let peer = peer.to_string();
         let peer_up = Arc::clone(&peer_up);
         thread::spawn(move || match dial(&peer) {

@@ -195,11 +195,18 @@ pub fn write_fragment(
 /// ACK every reliable message the service has sent and return credits, as the
 /// real peer does; without it the service's 4-message window fills up.
 pub fn peer_ack(svc: &mut Service, bus: &mut Client, link: &mut WireLink) {
+    peer_ack_on(svc, bus, link, PATH_OWNER);
+}
+
+pub fn peer_ack_on(svc: &mut Service, bus: &mut Client, link: &mut WireLink, path: u8) {
     let mut pending: Vec<(u8, u16)> = Vec::new();
     for payload in link.tunnel_out() {
-        let Some((_, fragment)) = payload.split_first() else {
+        let Some((&p, fragment)) = payload.split_first() else {
             continue;
         };
+        if p != path {
+            continue;
+        }
         let Ok(fragment) = Fragment::decode(fragment) else {
             continue;
         };
@@ -230,7 +237,7 @@ pub fn peer_ack(svc: &mut Service, bus: &mut Client, link: &mut WireLink) {
             frag_idx: 0,
             payload: ack.encode(),
         };
-        write_fragment(svc, bus, link, PATH_OWNER, &fragment.encode());
+        write_fragment(svc, bus, link, path, &fragment.encode());
     }
     // Restore credits in one window per reliable channel.
     for channel in [CH_CTRL, CH_BULK, CH_OTA] {
@@ -245,7 +252,7 @@ pub fn peer_ack(svc: &mut Service, bus: &mut Client, link: &mut WireLink) {
             frag_idx: 0,
             payload: window.encode(),
         };
-        write_fragment(svc, bus, link, PATH_OWNER, &fragment.encode());
+        write_fragment(svc, bus, link, path, &fragment.encode());
     }
 }
 
@@ -327,7 +334,7 @@ pub fn rpc(
     // Let the peer ACK and window, which releases a response split across
     // several credit windows (a large reply at a small MTU).
     for _ in 0..16 {
-        peer_ack(svc, bus, link);
+        peer_ack_on(svc, bus, link, path);
         svc.pump(bus, link).unwrap();
     }
     // Decode only the frames this call produced.

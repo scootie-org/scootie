@@ -349,6 +349,11 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         let Some(key) = key.as_text() else {
             return Err(E_INVALID);
         };
+        if scootie_access::settings_read_requires_manage(key)
+            && !ctx.session.has_scope(SCOPE_MANAGE)
+        {
+            return Err(E_DENIED);
+        }
         if let Some(value) = hash.get(key) {
             out.push((Value::Text(key.to_string()), Value::Text(value.to_string())));
         }
@@ -359,6 +364,11 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 fn settings_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let key = p.text_field("key").ok_or(E_INVALID)?;
     let value = p.text_field("value").ok_or(E_INVALID)?;
+    if scootie_access::settings_write_requires_manage(key)
+        && !ctx.session.has_scope(SCOPE_MANAGE)
+    {
+        return Err(E_DENIED);
+    }
     ctx.bus
         .state_push(
             StateKey::Settings,

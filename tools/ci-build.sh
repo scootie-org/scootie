@@ -245,15 +245,6 @@ say "writing BUILD-INFO.txt and SHA256SUMS"
         echo "slot_ext4_bytes_${b}=${SLOT_SIZES[$b]}"
     done
     echo ""
-    echo "[scootie-crates]"
-    ws_ver=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)"/\1/p;}' "$REPO_ROOT/scootie/Cargo.toml" | head -n1)
-    for manifest in "$REPO_ROOT"/scootie/crates/*/Cargo.toml; do
-        crate_name=$(sed -n '/^\[package\]/,/^\[/{s/^name *= *"\([^"]*\)"/\1/p;}' "$manifest" | head -n1)
-        crate_ver=$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\([^"]*\)"/\1/p;}' "$manifest" | head -n1)
-        [[ -n "$crate_ver" ]] || crate_ver="${ws_ver:-unknown}"
-        [[ -n "$crate_name" ]] && echo "  ${crate_name} ${crate_ver}"
-    done
-    echo ""
     echo "[nrf-firmware]"
     for z in "$REPO_ROOT"/meta-scootie/recipes-core/scootie-bluetooth/files/mdb-nrf52-*.zip; do
         [[ -f "$z" ]] && echo "  $(basename "$z")"

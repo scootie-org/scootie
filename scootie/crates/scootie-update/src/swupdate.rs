@@ -198,7 +198,11 @@ pub fn read_bounded_log(log_path: &Path) -> String {
                         continue;
                     }
                     let owned = if line.len() > 512 {
-                        line[..512].to_string()
+                        let mut end = 512;
+                        while !line.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        line[..end].to_string()
                     } else {
                         line.to_string()
                     };
