@@ -389,33 +389,56 @@ fn bus_worker_loop(
         let mut dirty = false;
         let mut telemetry_only = false;
 
+        let handle_event = |event: WorkerEvent,
+                                svc: &mut Service,
+                                bus: &mut Client,
+                                dev: &mut WorkerDisplay,
+                                nav_state: &mut NavState,
+                                dirty: &mut bool,
+                                telemetry_only: &mut bool| match event {
+            WorkerEvent::Inbound(at, msg) => {
+                if let Err(e) = svc.handle_inbound_at(at, bus, dev, msg) {
+                    eprintln!("scootie-ui: inbound: {e}");
+                }
+                *dirty = true;
+                *telemetry_only = false;
+            }
+            WorkerEvent::TelemetryReady => {
+                if svc.refresh_engine(bus).is_ok() {
+                    if !*dirty {
+                        *telemetry_only = true;
+                    }
+                    *dirty = true;
+                }
+            }
+            WorkerEvent::RoutingUpdated(nav) => {
+                *nav_state = nav;
+                *dirty = true;
+                *telemetry_only = false;
+            }
+        };
+
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
-                let mut process = |event: WorkerEvent| match event {
-                    WorkerEvent::Inbound(at, msg) => {
-                        if let Err(e) = svc.handle_inbound_at(at, &mut bus, &mut dev, msg) {
-                            eprintln!("scootie-ui: inbound: {e}");
-                        }
-                        dirty = true;
-                        telemetry_only = false;
-                    }
-                    WorkerEvent::TelemetryReady => {
-                        if svc.refresh_engine(&mut bus).is_ok() {
-                            if !dirty {
-                                telemetry_only = true;
-                            }
-                            dirty = true;
-                        }
-                    }
-                    WorkerEvent::RoutingUpdated(nav) => {
-                        nav_state = nav;
-                        dirty = true;
-                        telemetry_only = false;
-                    }
-                };
-                process(ev);
+                handle_event(
+                    ev,
+                    &mut svc,
+                    &mut bus,
+                    &mut dev,
+                    &mut nav_state,
+                    &mut dirty,
+                    &mut telemetry_only,
+                );
                 while let Ok(more) = rx.try_recv() {
-                    process(more);
+                    handle_event(
+                        more,
+                        &mut svc,
+                        &mut bus,
+                        &mut dev,
+                        &mut nav_state,
+                        &mut dirty,
+                        &mut telemetry_only,
+                    );
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -447,8 +470,21 @@ fn bus_worker_loop(
             next_bl_at = now_inst + Duration::from_millis(step_ms);
         }
 
-        // Periodic 200 ms service pump.
+        // Periodic 200 ms service pump. Drain any queued button/inbound events
+        // first so `advance_to(now_ms)` cannot fire a spurious LongTap or push
+        // gesture timestamps forward past an already-delivered release edge.
         if now_inst >= next_pump_at {
+            while let Ok(more) = rx.try_recv() {
+                handle_event(
+                    more,
+                    &mut svc,
+                    &mut bus,
+                    &mut dev,
+                    &mut nav_state,
+                    &mut dirty,
+                    &mut telemetry_only,
+                );
+            }
             if !first_tick_logged {
                 first_tick_logged = true;
                 eprintln!(

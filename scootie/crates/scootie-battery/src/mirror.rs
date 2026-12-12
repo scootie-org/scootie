@@ -117,15 +117,16 @@ impl BusMirror {
 
     /// Follow the bus until the process exits, re-subscribing after a failure.
     pub fn run(self: &Arc<Self>, mut bus: Client) {
-        // The loop blocks in `next_notification`, which is a receive: a silent
-        // bus must not be mistaken for a dead connection, so the exchange
-        // timeout is only a backstop for a wedged socket.
+        // The loop blocks in `next_notification`, which polls in 1 s slices and
+        // returns `"broker idle"` when no notification arrives so callers can
+        // stay responsive without treating a quiet bus as a lost session.
         bus.set_io_timeout(Duration::from_secs(3_600));
         loop {
             match bus.next_notification() {
                 Ok(Notification::StateDelta { key, changed }) => self.apply(key, &changed),
                 // The battery subscribes to state only.
                 Ok(_) => {}
+                Err(error) if error == "broker idle" => continue,
                 Err(error) => {
                     log::warn!("battery inputs: bus subscription lost: {error}");
                     std::thread::sleep(Duration::from_millis(500));

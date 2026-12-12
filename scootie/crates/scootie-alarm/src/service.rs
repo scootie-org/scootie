@@ -835,9 +835,11 @@ impl Service {
             return;
         }
 
+        // `enter_state(TriggerLevel2)` immediately calls `alarm_start`, which
+        // emits `Q_BLINKER = "both"`. Emitting `blink_hazards` right before it
+        // only double-queues `"both"` and races the blinker fade.
         if old == State::TriggerLevel1 && new == State::TriggerLevel2 && is_tamper(&ev) {
-            self.note("tampering during L1, blinking hazards");
-            self.blink_hazards(bus);
+            self.note("tampering during L1, escalating to L2 hazards");
         }
 
         self.exit_state(old, bus);
@@ -952,14 +954,17 @@ impl Service {
         }
     }
 
-    /// `triggerLevel1Cue`: blink once, then the hair-trigger short alarm unless
-    /// this edge is a hibernation wake.
+    /// `triggerLevel1Cue`: start the hair-trigger short alarm (which already
+    /// engages hazards), or blink hazards when hair-trigger is inactive or
+    /// suppressed on a hibernation-wake edge.
     fn trigger_level1_cue(&mut self, bus: &mut Client) {
-        self.blink_hazards(bus);
         if self.flags.wake_from_hibernation {
+            self.blink_hazards(bus);
             self.note("hair trigger skipped on hibernation-wake edge");
         } else if self.flags.hair_trigger_enabled {
             self.alarm_start(self.flags.hair_trigger_duration * 1_000, bus);
+        } else {
+            self.blink_hazards(bus);
         }
     }
 

@@ -185,8 +185,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             service.stop(&mut bus, &mut dev);
             break;
         }
-        let work_deadline = Instant::now() + Duration::from_millis(10);
-        bus.set_work_deadline(Some(work_deadline));
+        // Run slow device recovery and physical input edge delivery BEFORE
+        // starting the 10 ms bus-polling budget so a recovery pass or empty-
+        // queue polling never drops physical button edges (`TOPIC_BUTTONS`).
+        bus.set_work_deadline(None);
         service.refresh_clock();
         let now = service.now();
         dev.recover(now, service.hardware_setup_allowed());
@@ -197,6 +199,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         for (line, value) in dev.poll_inputs(now) {
             service.input(line, value, &mut bus, &mut dev);
         }
+        let work_deadline = Instant::now() + Duration::from_millis(10);
+        bus.set_work_deadline(Some(work_deadline));
         service.advance_realtime(&mut bus, &mut dev);
         let mut cycle_complete = false;
         while Instant::now() < work_deadline && !cycle_complete {

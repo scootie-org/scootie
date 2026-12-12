@@ -377,3 +377,67 @@ fn paired_workers_eventually_admit_the_second_pack_after_stability_window() {
         "admission must preserve existing supply"
     );
 }
+
+struct QuietEmptyDevice {
+    waits: u32,
+}
+
+impl NfcDevice for QuietEmptyDevice {
+    fn initialize(&mut self, _: usize) -> Result<(), NfcError> {
+        Ok(())
+    }
+    fn deinitialize(&mut self, _: usize) -> Result<(), NfcError> {
+        Ok(())
+    }
+    fn start_discovery(&mut self, _: usize, _: u32) -> Result<(), NfcError> {
+        Ok(())
+    }
+    fn stop_discovery(&mut self, _: usize) -> Result<(), NfcError> {
+        Ok(())
+    }
+    fn select_tag(&mut self, _: usize, _: u32) -> Result<(), NfcError> {
+        Ok(())
+    }
+    fn detect_tags(&mut self, _: usize) -> Result<Vec<Tag>, NfcError> {
+        Ok(Vec::new())
+    }
+    fn wait_event(&mut self, _: usize, timeout_ms: u32) -> Result<bool, NfcError> {
+        self.waits += 1;
+        // Simulate a real blocking wait that consumes the full budget (capped
+        // so the test stays fast while still advancing past the original `now`).
+        std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(120))));
+        Ok(false)
+    }
+    fn read_binary(&mut self, _: usize, _: u16) -> Result<Vec<u8>, NfcError> {
+        Err(NfcError::TagDeparted)
+    }
+    fn write_binary(&mut self, _: usize, _: u16, _: &[u8]) -> Result<(), NfcError> {
+        Err(NfcError::TagDeparted)
+    }
+}
+
+#[test]
+fn empty_slot_absent_poll_does_not_loop_inside_advance_to() {
+    let bus = Bus::new();
+    let mut client = Client::connect(&bus.socket).unwrap();
+    let mut reader = Reader::new(1, Role::Inactive, false, 0);
+    let origin = Instant::now();
+    reader.use_realtime(origin);
+    let mut service = Service::with_readers(ServiceConfig::default(), vec![reader]);
+    let mut dev = QuietEmptyDevice { waits: 0 };
+    service.start(&mut client, &mut dev);
+    service.pump(&mut client, &mut dev);
+    // Advance until `WaitArrival` arms its fast `AbsentPoll` (100 ms), then wait
+    // past the first deadline and run one `advance_to` pass.
+    let deadline = service.next_deadline().expect("absent poll armed");
+    let wait_until = origin + Duration::from_millis(deadline + 20);
+    if let Some(rem) = wait_until.checked_duration_since(Instant::now()) {
+        std::thread::sleep(rem);
+    }
+    dev.waits = 0;
+    service.advance_to(origin.elapsed().as_millis() as u64, &mut client, &mut dev);
+    assert_eq!(
+        dev.waits, 1,
+        "a single advance_to pass must not re-fire absent_poll in a tight loop"
+    );
+}

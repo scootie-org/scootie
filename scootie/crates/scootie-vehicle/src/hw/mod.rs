@@ -93,7 +93,7 @@ impl BoardHardware {
                 self.inputs = Some(reader);
             }
         }
-        if allow_setup && !self.pwm.as_ref().is_some_and(Pwm::ready) && pwm::devices_ready() {
+        if allow_setup && self.pwm.is_none() && pwm::devices_ready() {
             self.pwm = Pwm::open().ok();
             if self.pwm.is_some() { log::info!("PWM lighting recovered"); }
         }
@@ -128,7 +128,10 @@ impl BoardHardware {
 
 impl VehicleHardware for BoardHardware {
     fn ready(&self) -> bool {
-        self.inputs.as_ref().is_some_and(InputReader::healthy) && self.pwm.as_ref().is_some_and(Pwm::ready) && self.outputs.healthy()
+        // Propulsion readiness depends on physical inputs and safety GPIO
+        // outputs; decorative PWM LED cues must never lock the parking brake
+        // on or block ReadyToDrive.
+        self.inputs.as_ref().is_some_and(InputReader::healthy) && self.outputs.healthy()
     }
     fn read_input(&mut self, line: &str) -> Result<bool, HwError> {
         match self.inputs.as_mut() {
@@ -142,12 +145,13 @@ impl VehicleHardware for BoardHardware {
     }
 
     fn play_cue(&mut self, cue: u8) -> Result<(), HwError> {
-        let result = match self.pwm.as_mut() {
+        // Do not tear down `self.pwm` on a single ioctl error (e.g. EBUSY
+        // while a previous fade is active): dropping all 8 handles forces a
+        // 1 s `Pwm::open()` + `cue 0` reset loop that flickers the blinkers.
+        match self.pwm.as_mut() {
             Some(pwm) => pwm.play_cue(cue),
             None => Err(HwError::LineFailed),
-        };
-        if result.is_err() { self.pwm = None; }
-        result
+        }
     }
 
     fn play_fade(&mut self, channel: u8, fade: u8) -> Result<(), HwError> {

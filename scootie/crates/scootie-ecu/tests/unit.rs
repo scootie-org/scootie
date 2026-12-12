@@ -1427,9 +1427,16 @@ fn unavailable_cleared_by_valid_status1_only() {
     rig.pump(&mut dev, 500);
     assert_eq!(dev.unavailable(), Some(UNAVAILABLE_CAUSE), "open is not acceptance");
 
+    transport.written.borrow_mut().clear();
     transport.push_frame(fresh_status1());
     rig.pump(&mut dev, 500);
     assert_eq!(dev.unavailable(), None, "a well-formed Status1 clears the latch");
+    let ids: Vec<u32> = transport.written.borrow().iter().map(|f| f.id).collect();
+    assert!(
+        ids.contains(&scootie_ecu::can::TX_CONTROL)
+            && ids.contains(&scootie_ecu::can::TX_EBS_SET),
+        "first valid Status1 after reconnect must transmit control frames, got {ids:#x?}"
+    );
 }
 
 #[test]

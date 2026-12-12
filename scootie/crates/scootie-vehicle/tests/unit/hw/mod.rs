@@ -142,8 +142,10 @@ fn pwm_paths_are_reached_when_a_backend_exists() {
     assert!(hw.has_inputs());
     assert_eq!(hw.read_input("horn_button"), Ok(true));
     // /dev/null-backed fake devices reject ioctls, so the call still maps
-    // to LineFailed — but through the PWM path.
+    // to LineFailed — but through the PWM path, and without tearing down
+    // the PWM subsystem into a 1 s re-open reset loop.
     assert_eq!(hw.play_cue(0), Err(HwError::LineFailed));
+    assert!(hw.has_pwm(), "a single cue error must not drop the PWM backend");
     assert_eq!(hw.play_fade(0, 0), Err(HwError::LineFailed));
     state.set(46, false);
     hw.resync_inputs();

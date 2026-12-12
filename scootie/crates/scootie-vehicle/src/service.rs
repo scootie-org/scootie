@@ -2476,20 +2476,20 @@ impl Service {
         self.refresh_clock();
         self.note(format!("input:{line}={}", u8::from(value)));
 
-        // Button PUBSUB events and synthesized gestures precede every state
-        // gate: the UI's combo matcher must see presses in hop-on too
+        // Button PUBSUB events precede synthesized gestures and every state
+        // gate: the UI subscribes to `buttons` for menu/combo matching
         // (`system.go:1085-1123`).
-        if !matches!(
-            line,
-            IN_HANDLEBAR_LOCK_SENSOR | IN_SEATBOX_LOCK_SENSOR | IN_KICKSTAND | IN_48V_DETECT
-        ) {
-            self.gesture_change(line, value, bus);
-        }
         if matches!(
             line,
             IN_HORN_BUTTON | IN_SEATBOX_BUTTON | IN_BRAKE_LEFT | IN_BRAKE_RIGHT
         ) {
             self.publish_button_edge(line, value, bus);
+        }
+        if !matches!(
+            line,
+            IN_HANDLEBAR_LOCK_SENSOR | IN_SEATBOX_LOCK_SENSOR | IN_KICKSTAND | IN_48V_DETECT
+        ) {
+            self.gesture_change(line, value, bus);
         }
 
         // Hop-on family: publish the level, drop every hardware side effect.
@@ -2854,12 +2854,17 @@ impl Service {
             (self.read(dev, IN_BLINKER_LEFT), value)
         };
 
+        let prev = self.blinker;
         let (state, cue) = match (left, right) {
             (true, true) => (Blinker::Both, CUE_BLINK_BOTH),
             (false, true) => (Blinker::Right, CUE_BLINK_RIGHT),
             (true, false) => (Blinker::Left, CUE_BLINK_LEFT),
             (false, false) => (Blinker::Off, CUE_BLINK_NONE),
         };
+        if state == prev && state != Blinker::Off {
+            self.publish_button_edge(channel, value, bus);
+            return;
+        }
         self.blinker = state;
         self.blinker_tick_at = None;
 
@@ -2879,6 +2884,12 @@ impl Service {
             return;
         }
 
+        // Switching between active blinker sides (e.g. Left <-> Right or
+        // Both -> Left) must clear the previous side's channels first so the
+        // old and new fades never overlap.
+        if prev != Blinker::Off && prev != state {
+            self.cue(dev, CUE_BLINK_NONE);
+        }
         self.blinker_start_ms = self.now;
         self.cue(dev, cue);
         self.dbc_led_begin(cue, dev);
@@ -2964,6 +2975,12 @@ impl Service {
                     "right" => (Blinker::Right, CUE_BLINK_RIGHT),
                     _ => (Blinker::Both, CUE_BLINK_BOTH),
                 };
+                if self.blinker == b {
+                    return;
+                }
+                if self.blinker != Blinker::Off {
+                    self.cue(dev, CUE_BLINK_NONE);
+                }
                 self.blinker = b;
                 self.blinker_start_ms = self.now;
                 self.cue(dev, cue);
@@ -3668,6 +3685,7 @@ impl Service {
                     Blinker::Both => CUE_BLINK_BOTH,
                     Blinker::Off => CUE_BLINK_NONE,
                 };
+                self.blinker_start_ms = self.now;
                 self.cue(dev, cue);
                 self.blinker_tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
             }

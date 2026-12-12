@@ -616,7 +616,9 @@ fn the_input_mirror_follows_only_the_watched_fields() {
         baseline = next;
     }
 
-    // An unwatched field of a watched hash must not bump the generation.
+    // An unwatched field of a watched hash must not bump the generation, and
+    // surviving the broker's 1 s `"broker idle"` read slice must stay quiet
+    // without re-subscribing or waking workers.
     client
         .state_push(
             StateKey::Vehicle,
@@ -624,8 +626,8 @@ fn the_input_mirror_follows_only_the_watched_fields() {
         )
         .unwrap();
     assert_eq!(
-        mirror.wait(baseline, Duration::from_millis(400)),
+        mirror.wait(baseline, Duration::from_millis(1_500)),
         baseline,
-        "a field nobody watches woke the mirror"
+        "a quiet bus or unwatched field woke the mirror"
     );
 }

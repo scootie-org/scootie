@@ -365,11 +365,13 @@ export component DesignHeader inherits Rectangle {
         background: transparent;
         visible: DesignState.bluetooth-visible;
         x: Status.bt-dx;
-        opacity: DesignState.bluetooth-connected ? 1 : 0.35;
+        // Apply disconnected alpha directly to each child's ink rather than
+        // container `opacity`, avoiding an offscreen FBO layer on GC880/etnaviv.
+        property <color> bt-ink: DesignState.bluetooth-connected ? T.top-bt : T.top-bt.with-alpha(0.35);
     // + the two side dots (measured ink 392..406 x 12..28).
     Path {
         fit: ImageFit.preserve;
-        stroke: T.top-bt;
+        stroke: parent.bt-ink;
         stroke-width: 1.5px;
         stroke-line-cap: round;
         MoveTo { x: 395.0; y: 16.0; }
@@ -381,11 +383,11 @@ export component DesignHeader inherits Rectangle {
     }
     Rectangle {
         x: 391.4px; y: 18.6px; width: 2.8px; height: 2.8px;
-        border-radius: 1.4px; background: T.top-bt;
+        border-radius: 1.4px; background: parent.bt-ink;
     }
     Rectangle {
         x: 403.8px; y: 18.6px; width: 2.8px; height: 2.8px;
-        border-radius: 1.4px; background: T.top-bt;
+        border-radius: 1.4px; background: parent.bt-ink;
     }
 
     }
@@ -830,17 +832,22 @@ export component DesignCluster inherits Rectangle {
         // below have alpha masks and work on both backgrounds.
         visible: DesignState.ambient-halo && T.dark;
     }
+    // Pre-tinted halo PNGs avoid Slint's runtime `colorize:` offscreen FBO
+    // (`GL_STENCIL_INDEX8`), which corrupts `GL_STENCIL_TEST` on Vivante GC880
+    // (etnaviv) for every subsequent path/stroke/large-glyph draw on FBO 0.
     Image {
         width: T.canvas; height: T.canvas;
-        source: @image-url("halo-left.png");
-        colorize: DesignState.indicator-mode == "hazard" ? T.halo-hazard : T.halo-turn;
+        source: DesignState.indicator-mode == "hazard"
+            ? @image-url("halo-left-hazard.png")
+            : @image-url("halo-left-turn.png");
         opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
             ? DesignState.indicator-level : 0;
     }
     Image {
         width: T.canvas; height: T.canvas;
-        source: @image-url("halo-right.png");
-        colorize: DesignState.indicator-mode == "hazard" ? T.halo-hazard : T.halo-turn;
+        source: DesignState.indicator-mode == "hazard"
+            ? @image-url("halo-right-hazard.png")
+            : @image-url("halo-right-turn.png");
         opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
             ? DesignState.indicator-level : 0;
     }
@@ -920,8 +927,7 @@ export component DesignCluster inherits Rectangle {
         y: T.caption-y;
         width: T.caption-w;
         height: T.caption-h;
-        source: @image-url("energy-output.png");
-        colorize: T.energy-caption;
+        source: T.dark ? @image-url("energy-output-dark.png") : @image-url("energy-output-light.png");
     }
     // `0 %` — the 0 % value caption at the 0 tick, upright (§2.2).
     DialLabel { cx: T.zero-pct-cx; cy: T.zero-pct-cy; text: "0 %"; }

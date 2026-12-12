@@ -243,6 +243,11 @@ impl Ecu {
             // acknowledgement, and carries nothing to decode.
             return false;
         }
+        // Clear the transport's unavailable latch BEFORE sending the power-on
+        // control/gear frames (`0x4E2`/`0x4E0`/`0x4E1`), otherwise
+        // `ReconnectingCanDevice::send` silently drops them while `state_acked`
+        // and `gears_sent_on_power` latch true for the rest of the power cycle.
+        dev.note_frame_accepted();
         self.saw_frame = true;
         self.last_frame_ms = Some(now);
         // Frame arrival is the one thing that proves the controller is

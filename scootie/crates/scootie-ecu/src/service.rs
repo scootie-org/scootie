@@ -864,7 +864,9 @@ impl Service {
     }
 
     fn sync_vehicle(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
-        let vehicle = bus.state_get(StateKey::Vehicle).unwrap_or_default();
+        let Ok(vehicle) = bus.state_get(StateKey::Vehicle) else {
+            return;
+        };
         let state = field_text(&vehicle, "state");
         if state == self.seen_vehicle_state {
             return;
@@ -879,7 +881,9 @@ impl Service {
 
     fn sync_batteries(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
         for (idx, key) in [StateKey::Battery0, StateKey::Battery1].into_iter().enumerate() {
-            let h = bus.state_get(key).unwrap_or_default();
+            let Ok(h) = bus.state_get(key) else {
+                continue;
+            };
             let active = field_text(&h, "state").as_deref() == Some("active");
             let temp = parse_temp_state(&field_text(&h, "temperature-state").unwrap_or_default());
             if self.seen_battery[idx] == Some((active, temp)) {
@@ -908,7 +912,9 @@ impl Service {
     }
 
     fn sync_settings(&mut self, bus: &mut Client, dev: &mut dyn CanDevice, now: u64) {
-        let settings = bus.state_get(StateKey::Settings).unwrap_or_default();
+        let Ok(settings) = bus.state_get(StateKey::Settings) else {
+            return;
+        };
         let watched = [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL, S_KERS_VOLTAGE];
         let mut changed: Vec<(&str, Option<String>)> = Vec::new();
         for key in watched {

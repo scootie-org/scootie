@@ -312,6 +312,10 @@ impl Admission {
         self.paired = Some((id, first));
         self.round = None;
     }
+    pub fn vehicle_fresh(&self, now: u64) -> bool {
+        self.vehicle_observed
+            .is_some_and(|at| now.saturating_sub(at) <= MAX_AGE)
+    }
     pub fn check_on(&self, index: usize, now: u64, max_delta: u64) -> Result<(), &'static str> {
         let s = &self.slots[index];
         let peer = &self.slots[1 - index];
@@ -326,9 +330,7 @@ impl Admission {
         if s.held && s.active {
             return Ok(());
         }
-        if !self
-            .vehicle_observed
-            .is_some_and(|at| now.saturating_sub(at) <= MAX_AGE)
+        if !self.vehicle_fresh(now)
             || !matches!(
                 self.vehicle,
                 VehicleState::Parked | VehicleState::Standby | VehicleState::WaitingSeatbox

@@ -427,6 +427,28 @@ impl Reader {
         }
     }
 
+    /// Refresh `vehicle.state` directly from the broker when an admission
+    /// decision needs fresh evidence and the quiet-bus mirror has not seen a
+    /// recent change. Keeps quiet operation free of polling while preserving
+    /// the fail-closed freshness guard across suspend or broker loss.
+    fn ensure_fresh_vehicle_evidence(&mut self, env: &mut Env) {
+        self.sync_now();
+        if self.admission.lock().unwrap().vehicle_fresh(self.now) {
+            return;
+        }
+        match env.bus.state_get(StateKey::Vehicle) {
+            Ok(h) => {
+                let state = scootie_bus::broker::field_text(&h, "state")
+                    .as_deref()
+                    .map(VehicleState::from_wire);
+                self.refresh_vehicle_evidence(state);
+            }
+            Err(_) => {
+                self.refresh_vehicle_evidence(None);
+            }
+        }
+    }
+
     pub fn state(&self) -> St {
         self.st
     }
@@ -592,14 +614,17 @@ impl Reader {
                     // its unpaired read would repeatedly erase the stability
                     // window. Check without reserving; write_command rechecks
                     // and reserves atomically at the actual wire boundary.
-                    let ready = self
-                        .admission
-                        .lock()
-                        .unwrap()
-                        .check_on(self.index, self.now, env.live.max_voltage_delta_mv)
-                        .is_ok();
-                    if self.enabled && self.data.state != BmsState::Active && ready {
-                        self.send(Ev::HeartbeatTimeout, env);
+                    if self.enabled && self.data.state != BmsState::Active {
+                        self.ensure_fresh_vehicle_evidence(env);
+                        let ready = self
+                            .admission
+                            .lock()
+                            .unwrap()
+                            .check_on(self.index, self.now, env.live.max_voltage_delta_mv)
+                            .is_ok();
+                        if ready {
+                            self.send(Ev::HeartbeatTimeout, env);
+                        }
                     }
                 }
                 self.sync_now();
@@ -1500,6 +1525,9 @@ impl Reader {
             self.sync_now();
             if cmd == BmsCommand::On {
                 let maintaining = self.admission.lock().unwrap().maintaining(self.index);
+                if !maintaining {
+                    self.ensure_fresh_vehicle_evidence(env);
+                }
                 let decision = self.admission.lock().unwrap().request_on(
                     self.index,
                     self.now,
@@ -1644,6 +1672,7 @@ impl Reader {
         match env.dev.wait_event(self.index, budget as u32) {
             Ok(true) => {}
             Ok(false) => {
+                self.sync_now();
                 self.set_timer(Tk::AbsentPoll, self.now + budget, None);
                 return;
             }
@@ -1653,6 +1682,7 @@ impl Reader {
                     self.queue.push_back(Ev::Reinit);
                     return;
                 }
+                self.sync_now();
                 self.set_timer(Tk::AbsentPoll, self.now + budget, None);
                 return;
             }
@@ -1664,6 +1694,7 @@ impl Reader {
                     // stays in its current state and discovery retries.
                     if tags.len() > 1 || !tags[0].t2t {
                         self.admission.lock().unwrap().invalidate(self.index);
+                        self.sync_now();
                         self.set_timer(Tk::AbsentPoll, self.now + window, None);
                         return;
                     }
@@ -1684,6 +1715,7 @@ impl Reader {
                     self.queue.push_back(Ev::Reinit);
                     return;
                 }
+                self.sync_now();
                 self.set_timer(Tk::AbsentPoll, self.now + window, None);
             }
         }

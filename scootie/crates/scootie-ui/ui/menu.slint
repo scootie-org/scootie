@@ -96,7 +96,7 @@ export component MenuScreen inherits Rectangle {
     in property <bool> fade-close: true;
     width: 480px; height: 480px; background: T.background;
     opacity: shown ? 1 : 0;
-    visible: self.opacity > 0;
+    visible: root.shown || self.opacity > 0;
     animate opacity { duration: Menu.animate && (root.shown || root.fade-close) ? 180ms : 0ms; easing: ease-out; }
 
     property <MenuItem> focused: Menu.items[Menu.selected];

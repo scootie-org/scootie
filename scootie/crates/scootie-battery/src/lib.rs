@@ -409,7 +409,10 @@ fn run(opts: RunOptions) {
                         // Publish the wake time before blocking: the supervisor
                         // treats a pass past its own deadline as a stall.
                         wake.store(now + sleep, Ordering::Relaxed);
-                        seen = mirror.wait(seen, Duration::from_millis(sleep));
+                        // Do not advance `seen` here: the top of the loop
+                        // compares `mirror.generation() != seen` to apply any
+                        // delta that woke us from `wait`.
+                        let _ = mirror.wait(seen, Duration::from_millis(sleep));
                     }
                 })
                 .expect("spawn battery reader worker"),

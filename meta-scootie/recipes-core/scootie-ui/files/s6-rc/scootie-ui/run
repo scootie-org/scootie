@@ -19,8 +19,11 @@ export SCOOTIE_MAP_DIR /run/maps
 export SCOOTIE_MAP_MBTILES /run/maps/map.mbtiles
 export SCOOTIE_GEOCODER_BIN /run/maps/geocoder.bin
 # Explicit renderer selection: `linuxkms-femtovg` for GLES2/etnaviv over
-# DRM/KMS (no software fallback).
+# DRM/KMS (no software fallback). Disable etnaviv Tile Status on Vivante GC880
+# (HALTI0) so mid-frame FBO switches (opacity layers / colorize) cannot corrupt
+# subsequent `GL_STENCIL_TEST` draws on FBO 0.
 export SLINT_BACKEND linuxkms-femtovg
+export ETNA_MESA_DEBUG no_ts
 # Unbind fbcon immediately before the UI takes the display so the kernel splash
 # stays on the panel until the first UI frame flips. Non-fatal by construction.
 foreground { /usr/bin/scootie-ui-fbcon-unbind }

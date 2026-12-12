@@ -571,14 +571,27 @@ impl Service {
         dev: &mut dyn Display,
         inbound: Inbound,
     ) -> Result<(), DisplayError> {
+        // Use the edge's own arrival timestamp `at_ms` for gesture timing so a
+        // slow cross-board `pump()` cannot stretch a fast double-tap past
+        // `DOUBLE_TAP_MS` or prematurely fire `LongTap`.
         self.now_ms = self.now_ms.max(at_ms);
-        let timed = self.gestures.tick(self.now_ms);
+        let timed = self.gestures.tick(at_ms);
         self.dispatch_gestures(timed, bus, dev)?;
-        self.handle_inbound(bus, dev, inbound)
+        self.handle_inbound_with_ts(at_ms, bus, dev, inbound)
     }
 
     pub fn handle_inbound(
         &mut self,
+        bus: &mut Client,
+        dev: &mut dyn Display,
+        inbound: Inbound,
+    ) -> Result<(), DisplayError> {
+        self.handle_inbound_with_ts(self.now_ms, bus, dev, inbound)
+    }
+
+    fn handle_inbound_with_ts(
+        &mut self,
+        at_ms: u64,
         bus: &mut Client,
         dev: &mut dyn Display,
         inbound: Inbound,
@@ -605,7 +618,7 @@ impl Service {
                             if pressed { "on" } else { "off" }
                         )
                     );
-                    let evs = self.gestures.on_change(&input, pressed, self.now_ms);
+                    let evs = self.gestures.on_change(&input, pressed, at_ms);
                     self.dispatch_gestures(evs, bus, dev)?;
                 }
             }
@@ -652,6 +665,13 @@ impl Service {
         let dash = bus.state_get(StateKey::Dashboard).unwrap_or_default();
         if field_text(&dash, "ready").as_deref() != Some("true") {
             self.publish_ready(bus);
+        }
+        let want_menu_open = if self.menu.open() { "true" } else { "false" };
+        if field_text(&dash, "menu-open").as_deref() != Some(want_menu_open) {
+            let _ = bus.state_push(
+                StateKey::Dashboard,
+                &[("menu-open".to_string(), Val::Text(want_menu_open.into()))],
+            );
         }
 
         if let Ok(h) = bus.state_get(StateKey::Vehicle) {
