@@ -78,11 +78,16 @@ rescue() {
 
 [ -n "$rootdev" ] || rescue "no root= on the kernel command line; cannot find the OS slot"
 
-# The slot, read-only. Its fstype is mender's ARTIFACTIMG_FSTYPE (ext4 on both
-# boards), named rather than probed.
+# The slot, read-only and without loading the journal (`noload`). Its fstype is
+# mender's ARTIFACTIMG_FSTYPE (ext4 on both boards), named rather than probed.
+# `noload` is required for delta OTA integrity: even on a read-only mount,
+# Linux's `ext4_load_journal()` mutates the JBD2 journal superblock
+# (`s_feature_incompat` and `s_checksum_type`) in-place in the block device's
+# page cache without writing back to eMMC, which changes chunk 1's SHA-256 as
+# read by SWUpdate and breaks precomputed `source.zhr` chunk reuse.
 mkdir -p /os-slot
 try_slot_mount() {
-    mount -t ext4 -o ro "$rootdev" /os-slot
+    mount -t ext4 -o ro,noload "$rootdev" /os-slot
 }
 # Bounded wait, the same shape as the /data wait below: an initramfs /init can
 # run before the MMC bus has finished probing, so the first attempt is immediate
