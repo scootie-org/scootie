@@ -4,6 +4,6 @@ DESCRIPTION = "Orchestrates A/B slot updates per board: stages the release \
 the loopback range server, then flips mender_boot_part and reboots into the \
 commit gate. Uses zchunk + SWUpdate's delta handler against the active slot."
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 RDEPENDS:${PN} += "swupdate zchunk dropbear"

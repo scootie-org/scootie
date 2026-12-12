@@ -4,7 +4,7 @@ waiting-seatbox / shutting-down), GPIO and LED actions, DBC power rail, and \
 usb0 boot failsafe gate. Publishes vehicle.* and system.dashboard-power (which \
 gates the ppp link), and consumes the scooter:* command queues."
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 SCOOTIE_S6_FRAGMENTS = "scootie-vehicle scootie-usb0-failsafe"
 

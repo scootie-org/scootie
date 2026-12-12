@@ -9,4 +9,4 @@ and internet.unu-cloud, accepts cloud commands and fans them into the \
 scooter:* queues. Does not own the cellular data connection (that is \
 scootie-modem)."
 
-inherit scootie-s6-service
+inherit scootie_s6_service

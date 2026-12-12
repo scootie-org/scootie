@@ -4,4 +4,4 @@ the credential settings held by the broker (keycard.masters, keycard.authorized,
 keycard.phone-keys), publishes the transient authentication hash, and drives \
 ring/learn LED feedback over the bus."
 
-inherit scootie-s6-service
+inherit scootie_s6_service

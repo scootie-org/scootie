@@ -46,6 +46,8 @@ SRC_URI:append:scootie-dbc = " file://dbc/0008-enable-fastboot.patch"
 
 PR = "r1"
 SRCREV = "b76bb1bf9fd21e21006d79552e28855ac43ad43c"
+# Out-of-tree build directory so u-boot.inc's O=${B} does not equal ${S} and trip U-Boot 2017.03's prepare3 check.
+B = "${WORKDIR}/build"
 
 # Meta-mender owns uboot.env; do not emit a competing UBOOT_INITIAL_ENV.
 UBOOT_INITIAL_ENV = ""

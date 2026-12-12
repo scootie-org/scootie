@@ -4,7 +4,7 @@ profiles; manages the PPP backup link and route failover; publishes firmware \
 version metadata; and handles board-to-board SSH file transfers from a single \
 applet with multiple entry points."
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 SRC_URI += " \
     file://ppp \

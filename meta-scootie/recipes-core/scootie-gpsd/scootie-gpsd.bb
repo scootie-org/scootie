@@ -5,7 +5,7 @@ upstream gpsd on the SIM7100E NMEA interface."
 SCOOTIE_S6_BASE_RDEPENDS = "execline scootie-supervisor"
 SCOOTIE_S6_FRAGMENTS = "gpsd"
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI += " \

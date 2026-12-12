@@ -4,7 +4,7 @@ sequence whose VERSION request satisfies the 2-minute boot watchdog, mirrors \
 vehicle/battery/power state onto the nRF, and routes BLE events and mux tunnel \
 traffic back onto the bus."
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 # nRF52 DFU tooling and v1.0.5-sct bootloader/app firmware images staged in /usr/share/nrf-fw.
 SRC_URI += "file://nrfupdate.py \

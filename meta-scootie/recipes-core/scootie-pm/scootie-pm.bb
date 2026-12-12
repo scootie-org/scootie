@@ -5,4 +5,4 @@ suspend-inhibitor set, the wake-timer arm-and-ACK handshake, the idle \
 hibernation timer, and cron-scheduled hibernation with time-sync gating and \
 clock-jump resilience."
 
-inherit scootie-s6-service
+inherit scootie_s6_service

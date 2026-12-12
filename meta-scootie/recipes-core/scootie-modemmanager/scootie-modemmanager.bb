@@ -6,7 +6,7 @@ No NetworkManager, session bus or D-Bus activation."
 SCOOTIE_S6_BASE_RDEPENDS = "execline scootie-supervisor"
 SCOOTIE_S6_FRAGMENTS = "dbus-system modemmanager"
 
-inherit scootie-s6-service
+inherit scootie_s6_service
 
 SRC_URI += "file://scootie-dbus-system"
 
