@@ -225,8 +225,12 @@ pub struct CdnSource {
     started: Instant,
     /// What the plan's status reports for this source.
     kind: SourceKind,
-    /// Bytes that arrived since the current stall window opened.
-    window: Mutex<(u64, Instant)>,
+    /// Active download time and bytes accumulated in the current stall window.
+    /// Tracking active I/O time (rather than wall time since `open`) prevents
+    /// SWUpdate's local `/dev/slot_a` indexing (which can take >2 min when
+    /// `source.zhr` is missing) from tripping the stall floor on the very first
+    /// byte requested.
+    window: Mutex<(u64, Duration)>,
 }
 
 impl CdnSource {
@@ -255,7 +259,7 @@ impl CdnSource {
             budget,
             started,
             kind,
-            window: Mutex::new((0, started)),
+            window: Mutex::new((0, Duration::ZERO)),
         })
     }
 
@@ -272,19 +276,20 @@ impl CdnSource {
         Ok(())
     }
 
-    /// Account one arriving block against the throughput floor.
-    fn account(&self, n: u64) -> Result<(), SourceError> {
+    /// Account one arriving read step against the throughput floor.
+    fn account(&self, n: u64, elapsed: Duration) -> Result<(), SourceError> {
         if !self.budget.stall_enabled() {
             return Ok(());
         }
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         window.0 += n;
+        window.1 = window.1.saturating_add(elapsed);
         if window.0 >= self.budget.stall_min_bytes {
             window.0 = 0;
-            window.1 = Instant::now();
+            window.1 = Duration::ZERO;
             return Ok(());
         }
-        if window.1.elapsed() >= Duration::from_millis(self.budget.stall_window_ms) {
+        if window.1 >= Duration::from_millis(self.budget.stall_window_ms) {
             return Err(SourceError::Stalled);
         }
         Ok(())
@@ -297,6 +302,7 @@ impl CdnSource {
             return Err(SourceError::NoRangeSupport);
         }
         let end = offset + len - 1;
+        let call_start = Instant::now();
         let response = self
             .agent
             .get(&self.url)
@@ -309,6 +315,7 @@ impl CdnSource {
                 },
                 e => unreachable(&self.url, e),
             })?;
+        self.account(0, call_start.elapsed())?;
         match response.status() {
             206 => {
                 let header = response
@@ -328,11 +335,12 @@ impl CdnSource {
         let mut reader = response.into_reader();
         while got < buf.len() {
             self.check_duration()?;
+            let read_start = Instant::now();
             match reader.read(&mut buf[got..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     got += n;
-                    self.account(n as u64)?;
+                    self.account(n as u64, read_start.elapsed())?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(SourceError::Unreachable(format!("{}: {e}", self.url))),

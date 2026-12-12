@@ -233,6 +233,19 @@ fn single(
     conn: &str,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let first = if head_only {
+        None
+    } else {
+        let len = BLOCK.min(range.len());
+        match shared.block(range.start, len) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                log::warn!("range server upstream read failed: {e}");
+                let _ = status(stream, 502, "Bad Gateway", "close", stop);
+                return Err(e);
+            }
+        }
+    };
     let head = format!(
         "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Type: {OCTET}\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         range.start,
@@ -240,10 +253,23 @@ fn single(
         range.len()
     );
     write_all_checked(stream, head.as_bytes(), stop)?;
-    if head_only {
+    let Some(first) = first else {
         return Ok(());
+    };
+    write_all_checked(stream, &first, stop)?;
+    let next = range.start + first.len() as u64;
+    if next <= range.end {
+        write_range(
+            stream,
+            shared,
+            Range {
+                start: next,
+                end: range.end,
+            },
+            stop,
+        )?;
     }
-    write_range(stream, shared, range, stop)
+    Ok(())
 }
 
 fn multipart(
@@ -255,6 +281,22 @@ fn multipart(
     conn: &str,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    // Prefetch the first block before committing to `206 Partial Content` so
+    // an immediate upstream failure returns a clean `502 Bad Gateway` instead
+    // of a truncated multipart stream that confuses SWUpdate's zstd decoder.
+    let first = if head_only || ranges.is_empty() {
+        None
+    } else {
+        let len = BLOCK.min(ranges[0].len());
+        match shared.block(ranges[0].start, len) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                log::warn!("range server upstream read failed: {e}");
+                let _ = status(stream, 502, "Bad Gateway", "close", stop);
+                return Err(e);
+            }
+        }
+    };
     let mut heads = Vec::with_capacity(ranges.len());
     let mut body_len: u64 = 0;
     for r in ranges {
@@ -274,9 +316,27 @@ fn multipart(
     if head_only {
         return Ok(());
     }
-    for (head, range) in heads.iter().zip(ranges) {
+    for (idx, (head, range)) in heads.iter().zip(ranges).enumerate() {
         write_all_checked(stream, head.as_bytes(), stop)?;
-        write_range(stream, shared, *range, stop)?;
+        if idx == 0 {
+            if let Some(ref bytes) = first {
+                write_all_checked(stream, bytes, stop)?;
+                let next = range.start + bytes.len() as u64;
+                if next <= range.end {
+                    write_range(
+                        stream,
+                        shared,
+                        Range {
+                            start: next,
+                            end: range.end,
+                        },
+                        stop,
+                    )?;
+                }
+            }
+        } else {
+            write_range(stream, shared, *range, stop)?;
+        }
         write_all_checked(stream, b"\r\n", stop)?;
     }
     write_all_checked(stream, closing.as_bytes(), stop)

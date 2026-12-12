@@ -334,6 +334,30 @@ fn stall_window_budget_is_enforced() {
     assert!(started.elapsed() < Duration::from_secs(5), "bounded by the window");
 }
 
+/// Regression: idle time between `CdnSource::open` and the first `read_at`
+/// (e.g. SWUpdate spending >2 min scanning `/dev/slot_a` when `source.zhr` is
+/// absent) must NOT trip the stall window on the first small range request.
+#[test]
+fn idle_time_before_first_read_does_not_trip_cdn_stall_window() {
+    let data = payload(64 * 1024);
+    let cdn = fixture(data.clone(), Mode::Ranges);
+    let budget = Budget {
+        max_duration_ms: 0,
+        stall_window_ms: 40,
+        stall_min_bytes: 32 * 1024,
+    };
+    let source = CdnSource::open(cdn.url("/x.zck"), budget).expect("open");
+    // Sleep longer than `stall_window_ms` before requesting a small first range
+    // (< `stall_min_bytes`), mirroring a missing-`source.zhr` slot scan.
+    std::thread::sleep(Duration::from_millis(80));
+    let mut buf = vec![0u8; 728];
+    let n = source
+        .read_at(0, &mut buf)
+        .expect("idle time before first read must not stall");
+    assert_eq!(n, 728);
+    assert_eq!(&buf[..n], &data[..728]);
+}
+
 /// The wall-clock cap aborts an attempt that does move bytes but too slowly.
 #[test]
 fn max_duration_budget_is_enforced() {

@@ -587,6 +587,7 @@ impl Service {
         let index = self.cfg.index_path();
         crate::sourceindex::clear_at(&index);
         crate::sourceindex::clear_pending_at(&index);
+        self.index_running_slot();
         self.clear_activation_attempt();
         if let Err(e) = self.reporter.set_idle(bus) {
             let _ = self.recovery_failed(bus, &format!("publish reverted gate window: {e}"));

@@ -176,6 +176,8 @@ pub struct Service {
     local_zck: Option<std::path::PathBuf>,
     /// Set while an install owns the slots: the idle indexer stands down.
     install_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Prevents overlapping background `zck` scans from racing on `source.zck.tmp`.
+    indexing_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The zchunk header of the slot the last delta install wrote. Persisted as
     /// `source.zhr.pending` across reboot and promoted on verified commit.
     pending_index: Option<Vec<u8>>,
@@ -200,6 +202,7 @@ impl Service {
         Service {
             cfg,
             install_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            indexing_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_index: None,
             live: LiveSettings::default(),
             reporter,
@@ -587,7 +590,7 @@ impl Service {
     /// It reads one slot and writes ~200 KiB of detached-header scratch on
     /// `/data` (`--header-only`); it never touches the running slot and cannot
     /// race an install, which writes the *inactive* one.
-    fn index_running_slot(&self) {
+    pub(crate) fn index_running_slot(&self) {
         let component = self.cfg.component;
         let index = self.cfg.index_path();
         if index.is_file() {
@@ -598,12 +601,26 @@ impl Service {
             log::warn!("OTA source index: the boot environment names no A/B slot");
             return;
         };
+        if self
+            .indexing_active
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let slot = std::path::PathBuf::from(match collection {
             boot::Collection::Copy1 => "/dev/slot_a",
             boot::Collection::Copy2 => "/dev/slot_b",
         });
         let install_active = self.install_active.clone();
-        std::thread::spawn(move || {
+        let indexing_active = self.indexing_active.clone();
+        let spawned = std::thread::spawn(move || {
+            struct IndexingGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for IndexingGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = IndexingGuard(indexing_active);
             let scratch = crate::sourceindex::scratch_path(component);
             match crate::sourceindex::ensure_at(
                 crate::sourceindex::INDEX_TOOL,
@@ -616,6 +633,7 @@ impl Service {
                 Err(e) => log::warn!("OTA source index: {e}"),
             }
         });
+        let _ = spawned;
     }
 
     fn refresh_settings(&mut self, bus: &mut Client) {
@@ -1620,11 +1638,23 @@ impl Service {
         drop(active_guard);
 
         if let Some(failure) = range_failure {
-            // A delta that failed may have failed because the cached index
-            // describes different bytes than the running slot; drop it so the
-            // next attempt indexes the source instead of failing identically.
+            // Only drop `source.zhr` when SWUpdate actually ran and failed
+            // (not on pre-install refusals like missing BLE/CDN capability or
+            // exhausted retry budget), then immediately re-index the running
+            // slot in the background so the next attempt doesn't scan inline.
+            let pre_install_refusal = matches!(
+                failure.trigger,
+                Some(
+                    Trigger::NoDeltaAssets
+                        | Trigger::NoRangeCapability
+                        | Trigger::RetryBudgetExhausted
+                        | Trigger::CdnWithoutRange
+                )
+            );
             let index = self.cfg.index_path();
-            crate::sourceindex::clear_at(&index);
+            if !pre_install_refusal {
+                crate::sourceindex::clear_at(&index);
+            }
             crate::sourceindex::clear_pending_at(&index);
             self.release_hold(bus, "install");
             if dbc_started {
@@ -1642,6 +1672,9 @@ impl Service {
                 );
             }
             self.fail(bus, "install-failed", &failure.message);
+            if !pre_install_refusal {
+                self.index_running_slot();
+            }
             return;
         }
 
@@ -1714,6 +1747,9 @@ impl Service {
                 self.fail(bus, e.install_code(), &format!("install: {e}"));
                 if self.cfg.component == Component::Dbc {
                     let _ = bus.queue_send(Q_UPDATE, b"complete-dbc");
+                }
+                if self.method == Method::Delta {
+                    self.index_running_slot();
                 }
             }
         }
@@ -2561,6 +2597,7 @@ impl Service {
         let index = self.cfg.index_path();
         crate::sourceindex::clear_at(&index);
         crate::sourceindex::clear_pending_at(&index);
+        self.index_running_slot();
         let _ = crate::dbcstate::clear(&self.activation_attempt_path);
         self.reporter
             .set_idle(bus)
@@ -2663,6 +2700,7 @@ impl Service {
         let index = self.cfg.index_path();
         crate::sourceindex::clear_at(&index);
         crate::sourceindex::clear_pending_at(&index);
+        self.index_running_slot();
         crate::dbcstate::clear(&self.activation_attempt_path).map_err(|e| {
             self.recovery_failed(bus, &format!("clear DBC activation attempt after rollback: {e}"))
         })?;
