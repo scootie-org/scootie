@@ -30,11 +30,12 @@ fn help(group: &str) -> &'static str {
         "queue" => "queue send <QUEUE> <PAYLOAD>\nqueue recv <QUEUE> [WAIT_MS]",
         "ota" => ota::HELP,
         "firmware" => firmware::HELP,
+        "overlay" => "overlay show <TITLE> [--body TEXT] [--caption TEXT] [--icon NAME] [--busy]\noverlay clear\nShow or clear a full-screen dashboard message overlay.",
         "rpc" => "rpc call <METHOD> [PAYLOAD]",
         "get" => "get <STATE_KEY>\nPrint a raw state hash. For a setting, use settings get <KEY>.",
         "push" | "seed" => "push <STATE_KEY> k=v [k=v ...]\nseed <STATE_KEY> k=v [k=v ...]",
         "watch" => "watch <STATE_KEY> [FIELD]\nPrint state changes until interrupted.",
-        _ => "usage: scootie-cli [--socket PATH] <command>\n\n  status                       scooter, batteries, connectivity and faults\n  battery [status] [ID ...]     battery details (0, 1, aux, cb)\n  version                      board and component versions\n  lock | unlock | open          guarded vehicle/seatbox requests\n  vehicle [status|lock|unlock|open]\n  modem [status|enable|disable|apn]\n  gps [status]                  receiver and fix status\n  faults [GROUP ...]            currently reported faults\n  settings [list|get|set]       view or change validated settings\n  diag battery|version|modem|gps|faults\n\n  button ACTION BUTTON         inject bench brake input (button --help)\n  broker status                broker readiness\n  keys | get KEY | watch KEY [FIELD]\n  push KEY k=v ... | seed KEY k=v ...\n  fault raise|clear GROUP CODE\n  rpc call METHOD [PAYLOAD]\n  queue send QUEUE PAYLOAD | queue recv QUEUE [MS]\n  ota install <source> [--component mdb|dbc] [--swu PATH]\n  firmware [status] | firmware update | firmware force-install <path>\n\nUse '<command> --help' or 'help <command>' for details.",
+        _ => "usage: scootie-cli [--socket PATH] <command>\n\n  status                       scooter, batteries, connectivity and faults\n  battery [status] [ID ...]     battery details (0, 1, aux, cb)\n  version                      board and component versions\n  lock | unlock | open          guarded vehicle/seatbox requests\n  vehicle [status|lock|unlock|open]\n  modem [status|enable|disable|apn]\n  gps [status]                  receiver and fix status\n  faults [GROUP ...]            currently reported faults\n  settings [list|get|set]       view or change validated settings\n  diag battery|version|modem|gps|faults\n\n  button ACTION BUTTON         inject bench brake input (button --help)\n  broker status                broker readiness\n  keys | get KEY | watch KEY [FIELD]\n  push KEY k=v ... | seed KEY k=v ...\n  fault raise|clear GROUP CODE\n  rpc call METHOD [PAYLOAD]\n  queue send QUEUE PAYLOAD | queue recv QUEUE [MS]\n  ota install <source> [--component mdb|dbc] [--swu PATH]\n  firmware [status] | firmware update | firmware force-install <path>\n  overlay show <TITLE> [--body TEXT] [--caption TEXT] [--icon NAME] [--busy]\n  overlay clear\n\nUse '<command> --help' or 'help <command>' for details.",
     }
 }
 
@@ -171,6 +172,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
         },
         "settings" => operational::settings(&mut c, rest),
         "firmware" => firmware::run(&mut c, rest),
+        "overlay" => run_overlay(&mut c, rest),
         "ota" => match rest {
             [install, tail @ ..] if install == "install" => ota::install(&mut c, tail),
             _ => usage(),
@@ -202,6 +204,85 @@ fn run(args: Vec<String>) -> Result<String, String> {
         _ => usage(),
     };
     out
+}
+
+fn run_overlay(c: &mut Client, rest: &[String]) -> Result<String, String> {
+    match rest.first().map(String::as_str) {
+        Some("clear") if rest.len() == 1 => {
+            c.state_push(
+                StateKey::Dashboard,
+                &[
+                    ("overlay-title".into(), Val::Text(String::new())),
+                    ("overlay-body".into(), Val::Text(String::new())),
+                    ("overlay-caption".into(), Val::Text(String::new())),
+                    ("overlay-busy".into(), Val::Bool(false)),
+                    ("overlay-icon".into(), Val::Text(String::new())),
+                ],
+            )?;
+            Ok("overlay cleared".to_string())
+        }
+        Some("show") => {
+            let mut title: Option<String> = None;
+            let mut body = String::new();
+            let mut caption = String::new();
+            let mut icon = String::new();
+            let mut busy = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--body" => {
+                        i += 1;
+                        body = rest
+                            .get(i)
+                            .ok_or_else(|| "overlay show: --body requires a value".to_string())?
+                            .clone();
+                    }
+                    "--caption" => {
+                        i += 1;
+                        caption = rest
+                            .get(i)
+                            .ok_or_else(|| "overlay show: --caption requires a value".to_string())?
+                            .clone();
+                    }
+                    "--icon" => {
+                        i += 1;
+                        icon = rest
+                            .get(i)
+                            .ok_or_else(|| "overlay show: --icon requires a value".to_string())?
+                            .clone();
+                    }
+                    "--busy" => {
+                        busy = true;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("overlay show: unknown flag {arg}"));
+                    }
+                    arg if title.is_none() => {
+                        title = Some(arg.to_string());
+                    }
+                    other => {
+                        return Err(format!("overlay show: unexpected argument {other}"));
+                    }
+                }
+                i += 1;
+            }
+            let title = title
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| "overlay show: missing <TITLE>".to_string())?;
+            c.state_push(
+                StateKey::Dashboard,
+                &[
+                    ("overlay-title".into(), Val::Text(title)),
+                    ("overlay-body".into(), Val::Text(body)),
+                    ("overlay-caption".into(), Val::Text(caption)),
+                    ("overlay-busy".into(), Val::Bool(busy)),
+                    ("overlay-icon".into(), Val::Text(icon)),
+                ],
+            )?;
+            Ok("overlay shown".to_string())
+        }
+        _ => Err("usage: scootie-cli overlay show <TITLE> [--body TEXT] [--caption TEXT] [--icon NAME] [--busy] | overlay clear".to_string()),
+    }
 }
 
 fn with_key<F>(rest: &[String], f: F) -> Result<String, String>

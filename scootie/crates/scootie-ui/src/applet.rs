@@ -151,6 +151,7 @@ struct UiSnapshot {
     hopon_learn_seconds: i32,
     address: AddressView,
     nav: NavState,
+    message_overlay: Option<crate::service::MessageOverlayState>,
 }
 
 impl UiSnapshot {
@@ -211,6 +212,7 @@ impl UiSnapshot {
             hopon_learn_seconds: svc.hopon_learn_seconds(),
             address: svc.address_view(),
             nav,
+            message_overlay: svc.message_overlay().cloned(),
         }
     }
 }
@@ -1176,9 +1178,35 @@ fn apply_snapshot(
         None => ui.set_notification_visible(false),
     }
 
-    // State-driven overlays: Maintenance, VersionInfo, Hibernation, AutoLock.
+    // State-driven overlays: Maintenance, VersionInfo, Hibernation, AutoLock, MessageOverlay.
     ui.global::<Maintenance>()
         .set_state_raw(snap.maintenance_label.as_str().into());
+
+    let mo = ui.global::<MessageOverlay>();
+    match &snap.message_overlay {
+        Some(ov) => {
+            let glyph = match ov.icon.to_ascii_lowercase().as_str() {
+                "map" => "\u{e55b}",
+                "sync" | "refresh" | "download" => "\u{e863}",
+                "check" | "ok" | "success" => "\u{f0be}",
+                "warning" | "warn" => "\u{f083}",
+                "info" => "\u{e88e}",
+                "lock" => "\u{e899}",
+                "power" => "\u{f8c7}",
+                "" => if ov.busy { "\u{e863}" } else { "\u{e88e}" },
+                _ => ov.icon.as_str(),
+            };
+            mo.set_visible(true);
+            mo.set_title(ov.title.as_str().into());
+            mo.set_body(ov.body.as_str().into());
+            mo.set_caption(ov.caption.as_str().into());
+            mo.set_busy(ov.busy);
+            mo.set_icon(glyph.into());
+        }
+        None => {
+            mo.set_visible(false);
+        }
+    }
 
     let vi = ui.global::<VersionInfo>();
     vi.set_mdb(c.mdb_version.as_deref().unwrap_or("—").into());

@@ -108,6 +108,18 @@ pub struct ShortcutItem {
     pub icon: String,
 }
 
+/// Bus-driven full-screen message overlay (`dashboard` hash fields
+/// `overlay-title`, `overlay-body`, `overlay-caption`, `overlay-busy`,
+/// `overlay-icon`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageOverlayState {
+    pub title: String,
+    pub body: String,
+    pub caption: String,
+    pub busy: bool,
+    pub icon: String,
+}
+
 macro_rules! note {
     ($service:expr, $message:expr) => {{
         #[cfg(any(test, feature = "test-support"))]
@@ -177,6 +189,8 @@ pub struct Service {
     hopon_learning_active: bool,
     /// Handlebar-driven offline address search state machine.
     address_search: AddressSearch,
+    /// Optional bus-driven full-screen message overlay (`dashboard.overlay-*`).
+    message_overlay: Option<MessageOverlayState>,
 }
 
 impl Default for Service {
@@ -226,6 +240,7 @@ impl Service {
             bt_pin_auto_shown: false,
             hopon_learning_active: false,
             address_search: AddressSearch::new(None),
+            message_overlay: None,
         }
     }
 
@@ -541,6 +556,10 @@ impl Service {
         self.notice.as_ref()
     }
 
+    pub fn message_overlay(&self) -> Option<&MessageOverlayState> {
+        self.message_overlay.as_ref()
+    }
+
     /// Boot the UI: paint cluster as the first frame, then publish `dashboard.ready=true`.
     pub fn start(
         &mut self,
@@ -673,6 +692,30 @@ impl Service {
                 &[("menu-open".to_string(), Val::Text(want_menu_open.into()))],
             );
         }
+        let overlay_title = field_text(&dash, "overlay-title")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        self.message_overlay = if overlay_title.is_empty() {
+            None
+        } else {
+            let busy = field_bool(&dash, "overlay-busy").unwrap_or(false);
+            let body = field_text(&dash, "overlay-body")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let caption = field_text(&dash, "overlay-caption")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let icon = field_text(&dash, "overlay-icon")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            Some(MessageOverlayState {
+                title: overlay_title,
+                body,
+                caption,
+                busy,
+                icon,
+            })
+        };
 
         if let Ok(h) = bus.state_get(StateKey::Vehicle) {
             self.cluster.apply(StateKey::Vehicle, &h);
@@ -930,6 +973,9 @@ impl Service {
         bus: &mut Client,
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
+        if self.message_overlay.is_some() {
+            return Ok(());
+        }
         for e in events {
             match (e.input.as_str(), e.gesture) {
                 ("brake:left", Gesture::DoubleTap) => {

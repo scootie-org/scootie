@@ -802,3 +802,133 @@ export component HibernationOverlay inherits Rectangle {
         }
     }
 }
+
+// -------------------------------------------------------------- message overlay
+
+export global MessageOverlay {
+    in property <bool> visible: false;
+    in property <string> title: "";
+    in property <string> body: "";
+    in property <string> caption: "";
+    in property <bool> busy: false;
+    in property <string> icon: "\u{e88e}";
+}
+
+/// Full-screen system/installer message overlay controlled via `dashboard` bus
+/// fields (`overlay-title`, `overlay-body`, `overlay-caption`, `overlay-busy`,
+/// `overlay-icon`). Sits above all active screens except hardware shutdown.
+export component MessageOverlayScreen inherits Rectangle {
+    width: 480px;
+    height: 480px;
+    background: T.background;
+
+    VerticalLayout {
+        x: 36px;
+        y: (parent.height - self.preferred-height) / 2 - (MessageOverlay.caption != "" ? 12px : 0px);
+        width: parent.width - 72px;
+        height: self.preferred-height;
+        spacing: 16px;
+        alignment: center;
+
+        if MessageOverlay.busy: Rectangle {
+            width: parent.width;
+            height: 132px;
+            background: transparent;
+
+            RadialArcSpinner {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                ring-size: 132px;
+                active: root.visible && MessageOverlay.busy;
+                arc-color: T.accent-ui;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: MessageOverlay.icon != "" ? MessageOverlay.icon : "\u{e863}";
+                    font-family: "Material Symbols Outlined";
+                    font-size: 36px;
+                    color: T.accent-ui;
+                }
+            }
+        }
+
+        if !MessageOverlay.busy && MessageOverlay.icon != "": Rectangle {
+            width: parent.width;
+            height: 84px;
+            background: transparent;
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                width: 84px;
+                height: 84px;
+                border-radius: 42px;
+                background: T.accent-soft;
+                border-width: 1.5px;
+                border-color: T.accent-border;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: MessageOverlay.icon;
+                    font-family: "Material Symbols Outlined";
+                    font-size: 36px;
+                    color: T.accent-ui;
+                }
+            }
+        }
+
+        Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: MessageOverlay.title;
+            font-family: "Roboto Medium";
+            font-weight: 500;
+            font-size: 26px;
+            color: T.text-primary;
+        }
+
+        if MessageOverlay.body != "": Text {
+            width: parent.width;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            text: MessageOverlay.body;
+            font-family: "Roboto";
+            font-size: 15px;
+            color: T.text-secondary;
+        }
+    }
+
+    if MessageOverlay.caption != "": Rectangle {
+        x: 36px;
+        y: parent.height - 46px;
+        width: parent.width - 72px;
+        height: 1px;
+        background: T.divider;
+    }
+
+    if MessageOverlay.caption != "": Text {
+        x: 24px;
+        y: parent.height - 36px;
+        width: parent.width - 48px;
+        height: 20px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: MessageOverlay.caption;
+        font-family: "Roboto Light";
+        font-weight: 300;
+        font-size: 10px;
+        letter-spacing: 1.1px;
+        color: T.text-muted;
+    }
+}

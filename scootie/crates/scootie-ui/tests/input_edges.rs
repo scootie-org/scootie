@@ -1040,3 +1040,45 @@ fn address_search_degrades_without_maps_and_starts_navigation_with_geocoder() {
         Some("Alexanderplatz 1, 10178 Berlin")
     );
 }
+
+#[test]
+fn dashboard_message_overlay_activates_blocks_gestures_and_clears() {
+    use scootie_ui::Screen;
+
+    let (mut svc, mut bus, mut dev) = menu_service("msg-overlay");
+    assert!(svc.message_overlay().is_none());
+
+    bus.state_push(
+        StateKey::Dashboard,
+        &[
+            ("overlay-title".into(), Val::Text("Copying Offline Maps".into())),
+            ("overlay-body".into(), Val::Text("Please wait...".into())),
+            ("overlay-caption".into(), Val::Text("DO NOT POWER OFF".into())),
+            ("overlay-busy".into(), Val::Bool(true)),
+            ("overlay-icon".into(), Val::Text("map".into())),
+        ],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+
+    let ov = svc.message_overlay().expect("overlay active");
+    assert_eq!(ov.title, "Copying Offline Maps");
+    assert_eq!(ov.body, "Please wait...");
+    assert_eq!(ov.caption, "DO NOT POWER OFF");
+    assert!(ov.busy);
+    assert_eq!(ov.icon, "map");
+
+    // Gestures do not open the menu while the full-screen overlay is up.
+    assert_eq!(svc.screen(), Screen::Cluster);
+    menu_tap(&mut svc, &mut bus, &mut dev, "brake:left");
+    assert_eq!(svc.screen(), Screen::Cluster);
+
+    // Clearing overlay-title dismisses the overlay.
+    bus.state_push(
+        StateKey::Dashboard,
+        &[("overlay-title".into(), Val::Text(String::new()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
+    assert!(svc.message_overlay().is_none());
+}

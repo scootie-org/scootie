@@ -25,7 +25,10 @@ import { DebugScreen } from "debug.slint";
 import { ShortcutMenuOverlay } from "shortcut_menu.slint";
 import { NotificationDock } from "notification.slint";
 import { MapScreen } from "map.slint";
-import { MaintenanceScreen, VersionOverlay, AutoLockCountdownOverlay, HibernationOverlay } from "overlays.slint";
+import {
+    MaintenanceScreen, VersionOverlay, AutoLockCountdownOverlay,
+    HibernationOverlay, MessageOverlay, MessageOverlayScreen,
+} from "overlays.slint";
 import {
     FaultsScreen, NavSetupScreen, AddressSelectionScreen, UpdateChannelScreen,
     KeycardEnrollScreen, HopOnInfoScreen, HopOnLearnOverlay,
@@ -44,7 +47,7 @@ export { SystemInfo } from "system_info.slint";
 export { DebugInfo } from "debug.slint";
 export { ShortcutMenu } from "shortcut_menu.slint";
 export { Map } from "map.slint";
-export { Maintenance, VersionInfo, AutoLock, Hibernation } from "overlays.slint";
+export { Maintenance, VersionInfo, AutoLock, Hibernation, MessageOverlay } from "overlays.slint";
 export { S4, AddressItem } from "screens4.slint";
 
 export component Dashboard inherits Window {
@@ -164,5 +167,11 @@ export component Dashboard inherits Window {
         body: root.notification-body;
         priority: root.notification-priority;
         kind: root.notification-kind;
+    }
+
+    // Bus-driven full-screen message overlay (e.g. map transfer / system notice).
+    // Sits above all UI layers except hardware shutdown blackout (`screen == 4`).
+    MessageOverlayScreen {
+        visible: MessageOverlay.visible && root.screen != 4;
     }
 }
