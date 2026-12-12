@@ -2,45 +2,45 @@
   "nightly": {
     "assets": [
       {
-        "name": "scootie-dbc-nightly-20261212T143901.img.zck",
-        "sha256": "fb4135a89be60da2f6fda7542cf09d7f63455bb81ef7be5482e600a750785f5c",
-        "size": 83393175,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-dbc-nightly-20261212T143901.img.zck"
+        "name": "scootie-dbc-nightly-20261212T144658.img.zck",
+        "sha256": "5c3f70dc006ed2d36c965ba23d39612b0b2e41011b83324ae13e6f646a295d1c",
+        "size": 83393309,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-dbc-nightly-20261212T144658.img.zck"
       },
       {
-        "name": "scootie-dbc-nightly-20261212T143901.sdimg.sparse",
-        "sha256": "ebdac0e2a0c63ae10b9ab143aad6d97fc5766bd30d67e7c092c0236f76c1004d",
+        "name": "scootie-dbc-nightly-20261212T144658.sdimg.sparse",
+        "sha256": "599fa373b96aa3f62cfb77076e75f2b9a77d4f37c6a52b899f664bf8a8901c2c",
         "size": 174322564,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-dbc-nightly-20261212T143901.sdimg.sparse"
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-dbc-nightly-20261212T144658.sdimg.sparse"
       },
       {
-        "name": "scootie-dbc-nightly-20261212T143901.swu",
-        "sha256": "605bcb800d0afeeb28b199ea6670b6320fab0424774845b3ca6cbc7e19f2a9d2",
+        "name": "scootie-dbc-nightly-20261212T144658.swu",
+        "sha256": "8a46fc74fcbbfe7087da6ae8477129101ba175f7997cd4961de70e850ae93f45",
         "size": 164864,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-dbc-nightly-20261212T143901.swu"
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-dbc-nightly-20261212T144658.swu"
       },
       {
-        "name": "scootie-mdb-nightly-20261212T143901.img.zck",
-        "sha256": "65524e16fc4e0d4d5fe6a959049a5fb7b6e37c49672e04d25d210f314e76dfa4",
-        "size": 40095636,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-mdb-nightly-20261212T143901.img.zck"
+        "name": "scootie-mdb-nightly-20261212T144658.img.zck",
+        "sha256": "8915ff4917a593fe51f8b4532e648ac1f88155d0fe3e6081c92cb274a4a92bc4",
+        "size": 40095843,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-mdb-nightly-20261212T144658.img.zck"
       },
       {
-        "name": "scootie-mdb-nightly-20261212T143901.sdimg.sparse",
-        "sha256": "1407c152883c232f3bdc3669a8520489fd5bf2f90902a8ce86d60529980b7995",
+        "name": "scootie-mdb-nightly-20261212T144658.sdimg.sparse",
+        "sha256": "31ab32dafc9bbcd6e4eba4834cad0210bc7a15e6b200c36eda22a3032e03a28a",
         "size": 86713084,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-mdb-nightly-20261212T143901.sdimg.sparse"
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-mdb-nightly-20261212T144658.sdimg.sparse"
       },
       {
-        "name": "scootie-mdb-nightly-20261212T143901.swu",
-        "sha256": "66781720bca7b9fe088990fd0878d3722da335a2dcdb119393ad2fd96b3305be",
+        "name": "scootie-mdb-nightly-20261212T144658.swu",
+        "sha256": "f146de167d2eea58013ee9f5dad919a588a8cebea733a0c492d4fc52de4cc068",
         "size": 91648,
-        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T143901/scootie-mdb-nightly-20261212T143901.swu"
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261212T144658/scootie-mdb-nightly-20261212T144658.swu"
       }
     ],
-    "name": "Scootie nightly-20261212T143901 (nightly)",
+    "name": "Scootie nightly-20261212T144658 (nightly)",
     "prerelease": true,
-    "published_at": "2026-12-12T14:55:05Z",
-    "tag_name": "nightly-20261212T143901"
+    "published_at": "2026-12-12T15:01:17Z",
+    "tag_name": "nightly-20261212T144658"
   }
 }
