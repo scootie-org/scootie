@@ -25,17 +25,16 @@ SRC_URI += "file://s6-rc"
 # and pyserial. `pc_ble_driver_py` is optional — the nrfutil recipe's patch puts
 # the exception import behind one fallback shim, so the serial path imports and
 # flashes without the BLE backend.
-# The image pair is `v1.0.3-sct` — renames the advertised BLE device to
-# "Scootie", switches to the Scootie base UUID (`24cc0000-...`), hardens
-# tunnel relay/policy/PM/usock, and tightens app-only DFU `--sd-req 0x0100`
-# (annotated tag on scootie-nrf commit 7fd9944) — built by Segger Embedded
-# Studio 7.32a + pc-nrfutil (`utils/build.sh`, `utils/firmware-release.sh`).
+# The image pair is `v1.0.4-sct` — replaces the 100 ms / 2 s hibernation brake
+# rail polling with a 5 ms raw-pin fast probe every 6 s (annotated tag on
+# scootie-nrf commit 28ebf5f) — built by Segger Embedded Studio 7.32a +
+# pc-nrfutil (`utils/build.sh`, `utils/firmware-release.sh`).
 # Both halves are in files/ and ship in /usr/share/nrf-fw so
 # `find_latest_zip_pair` stages them and the caps gate can bootstrap an nRF
 # that predates the mux.
 SRC_URI += "file://nrfupdate.py \
-            file://mdb-nrf52-bl-v1.0.3-sct.zip;unpack=0 \
-            file://mdb-nrf52-app-v1.0.3-sct.zip;unpack=0"
+            file://mdb-nrf52-bl-v1.0.4-sct.zip;unpack=0 \
+            file://mdb-nrf52-app-v1.0.4-sct.zip;unpack=0"
 
 # scootie-supervisor provides the limiter/run wrapper (scootie-run-limits); the
 # broker it must reach before it opens the UART is scootie-bus (BLE-02).
@@ -67,8 +66,8 @@ do_install:append() {
     # directory 0700 on the first grant (shares.rs), which is when it is needed.
     install -d ${D}${datadir}/nrf-fw/
     install -m 0644 ${UNPACKDIR}/nrfupdate.py ${D}${datadir}/nrf-fw/nrfupdate.py
-    install -m 0644 ${UNPACKDIR}/mdb-nrf52-bl-v1.0.3-sct.zip ${D}${datadir}/nrf-fw/mdb-nrf52-bl-v1.0.3-sct.zip
-    install -m 0644 ${UNPACKDIR}/mdb-nrf52-app-v1.0.3-sct.zip ${D}${datadir}/nrf-fw/mdb-nrf52-app-v1.0.3-sct.zip
+    install -m 0644 ${UNPACKDIR}/mdb-nrf52-bl-v1.0.4-sct.zip ${D}${datadir}/nrf-fw/mdb-nrf52-bl-v1.0.4-sct.zip
+    install -m 0644 ${UNPACKDIR}/mdb-nrf52-app-v1.0.4-sct.zip ${D}${datadir}/nrf-fw/mdb-nrf52-app-v1.0.4-sct.zip
     # The s6 service directory: the reviewable contract of how the service is
     # supervised. The compiled database the init reads is compiled at
     # image build time (scootie-s6-rc.inc) from every installed unit's
