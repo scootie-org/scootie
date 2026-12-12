@@ -1923,7 +1923,9 @@ pub static SCENARIOS: &[Scenario] = &[
         layer: Layer::H2,
         hw: Hw::N,
         corpus: true,
-        settings_toml: || "[scooter]\nauto-standby-seconds = 2\n".to_string(),
+        settings_toml: || {
+            "[scooter]\nauto-standby-seconds = 2\nonboarding-completed = true\n".to_string()
+        },
         run: vs_11,
     },
     Scenario {

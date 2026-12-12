@@ -491,7 +491,7 @@ pub static SCENARIOS: &[Scenario] = &[
         layer: Layer::H2,
         hw: Hw::Y,
         corpus: true,
-        settings_toml: || String::new(),
+        settings_toml: || "[scooter]\nonboarding-completed = true\n".to_string(),
         run: bot_05,
     },
     Scenario {
@@ -500,7 +500,7 @@ pub static SCENARIOS: &[Scenario] = &[
         layer: Layer::H2,
         hw: Hw::P,
         corpus: true,
-        settings_toml: || String::new(),
+        settings_toml: || "[scooter]\nonboarding-completed = true\n".to_string(),
         run: ui_01,
     },
 ];

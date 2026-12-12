@@ -552,26 +552,32 @@ fn kc_03(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// KC-04 — first boot, no master: the next card becomes master and RGB blinks
-/// 500 ms until then. Bootstrap only sets the master; it never touches the
-/// authorized list (which is empty in this precondition).
+/// KC-04 — first boot, no master: keycards are optional so the service stays
+/// `Idle` with no RGB blink. Explicit `learn:master:start` still teaches in a
+/// master without touching the (empty) authorized list.
 fn kc_04(ctx: &mut Ctx) -> Result<(), Fail> {
     let (mut rig, steps, trace) = rig(ctx)?;
-    steps.push("first boot: no master on file, RGB blinks for a card".into());
+    steps.push("first boot: no master on file, stays Idle without blinking RGB LED".into());
     rig.start();
     rig.step(100);
     let blink = line_actions(rig.dev, "led:rgb:blink");
     check!(
-        blink.first().map(String::as_str) == Some("start:500"),
-        "bootstrap must blink the RGB LED at 500 ms; blink={blink:?}"
+        blink.is_empty(),
+        "factory-fresh boot must not blink the RGB LED; blink={blink:?}"
     );
     check!(
-        rig.svc.mode() == Mode::Bootstrap,
-        "mode={:?}, want Bootstrap",
+        rig.svc.mode() == Mode::Idle,
+        "mode={:?}, want Idle",
         rig.svc.mode()
     );
 
-    steps.push("the first card presented becomes master".into());
+    steps.push("explicit learn:master:start teaches in the first master card".into());
+    rig.command("learn:master:start");
+    check!(
+        rig.svc.mode() == Mode::MasterTeachIn,
+        "mode={:?}, want MasterTeachIn",
+        rig.svc.mode()
+    );
     rig.tap("04AA11111111", 10);
     check!(
         rig.setting(S_MASTERS)?.as_deref() == Some("04AA11111111"),
@@ -580,20 +586,13 @@ fn kc_04(ctx: &mut Ctx) -> Result<(), Fail> {
     );
     check!(
         rig.setting(S_AUTHORIZED)?.as_deref() == Some(""),
-        "bootstrap must leave the (empty) authorized list alone; {S_AUTHORIZED}={:?}",
+        "master teach-in must leave the (empty) authorized list alone; {S_AUTHORIZED}={:?}",
         rig.setting(S_AUTHORIZED)?
     );
     check!(
         rig.svc.mode() == Mode::Idle,
         "mode={:?}, want Idle",
         rig.svc.mode()
-    );
-    check!(
-        line_actions(rig.dev, "led:rgb:blink")
-            .last()
-            .map(String::as_str)
-            == Some("stop"),
-        "the bootstrap blink must stop once the master is learned"
     );
 
     trace.push(TraceEvent::StateSet {
@@ -1081,21 +1080,8 @@ fn kc_12(ctx: &mut Ctx) -> Result<(), Fail> {
 
     rig.start();
     check!(
-        rig.svc.mode() == Mode::Bootstrap,
-        "factory-fresh mode={:?}, want Bootstrap",
-        rig.svc.mode()
-    );
-
-    steps.push("learn:master:stop cancels the bootstrap, answering ok".into());
-    rig.command("learn:master:stop");
-    check!(
-        rig.hash("command-result")?.as_deref() == Some("ok"),
-        "learn:master:stop answer={:?}",
-        rig.hash("command-result")?
-    );
-    check!(
         rig.svc.mode() == Mode::Idle,
-        "mode={:?}, want Idle",
+        "factory-fresh mode={:?}, want Idle",
         rig.svc.mode()
     );
 
@@ -1187,8 +1173,6 @@ fn kc_12(ctx: &mut Ctx) -> Result<(), Fail> {
     );
 
     let want = [
-        "mode-entered:master-bootstrap:boot",
-        "mode-exited:master-bootstrap:command",
         "master-added:04AA00000000:command",
         "master-added:04BB00000000:command",
         "card-added:04CC00000000:command",
@@ -1523,20 +1507,26 @@ fn kc_16(ctx: &mut Ctx) -> Result<(), Fail> {
 
     {
         let (mut rig, steps, _trace) = rig(ctx)?;
-        steps.push("factory-fresh: bootstrap blinks; a phone is rejected, a card is master".into());
+        steps.push("factory-fresh: stays Idle; explicit teach-in rejects phone and learns card".into());
         rig.use_phones(store_with(&[]));
         rig.subscribe_events(0)?;
         rig.start();
         check!(
-            rig.svc.mode() == Mode::Bootstrap,
-            "factory-fresh mode={:?}, want Bootstrap",
+            rig.svc.mode() == Mode::Idle,
+            "factory-fresh mode={:?}, want Idle",
+            rig.svc.mode()
+        );
+        rig.command("learn:master:start");
+        check!(
+            rig.svc.mode() == Mode::MasterTeachIn,
+            "teach-in mode={:?}, want MasterTeachIn",
             rig.svc.mode()
         );
         rig.set_signer(Some(phone_key(7)));
         rig.tap_phone("04F000000001", 5);
         check!(
-            rig.svc.mode() == Mode::Bootstrap,
-            "a phone must not end bootstrap; mode={:?}",
+            rig.svc.mode() == Mode::MasterTeachIn,
+            "a phone must not end master teach-in; mode={:?}",
             rig.svc.mode()
         );
         check!(
@@ -1556,13 +1546,14 @@ fn kc_16(ctx: &mut Ctx) -> Result<(), Fail> {
             rig.svc.mode()
         );
         let want = [
-            "mode-entered:master-bootstrap:boot",
+            "mode-entered:master",
             "phone-rejected",
-            "master-added:04AA12345678:bootstrap",
-            "mode-exited:master-bootstrap:card",
+            "master-learned:04AA12345678",
+            "master-added:04AA12345678:teach-in",
+            "mode-exited:master",
         ];
         let got = rig.collect_events(want.len())?;
-        check!(got == want, "bootstrap event stream {got:?}, want {want:?}");
+        check!(got == want, "master teach-in event stream {got:?}, want {want:?}");
     }
 
     ctx.trace.push(TraceEvent::StateSet {

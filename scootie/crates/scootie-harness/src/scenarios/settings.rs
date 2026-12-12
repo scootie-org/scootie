@@ -33,8 +33,8 @@ fn set_01(ctx: &mut Ctx) -> Result<(), Fail> {
         .status()
         .map_err(|e| Fail::new(format!("status: {e}")))?;
     check!(ready, "broker reports settings not ready after a successful connect");
-    // Revision 10: 69 schema keys, 57 of them with defaults.
-    check!(seeded == 57, "expected the schema defaults to be seeded, got {seeded}");
+    // Revision 10: 70 schema keys, 58 of them with defaults.
+    check!(seeded == 58, "expected the schema defaults to be seeded, got {seeded}");
 
     ctx.step("read the TOML override and an untouched default");
     let override_val = ctx.setting("scooter.auto-standby-seconds")?;
