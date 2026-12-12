@@ -1086,6 +1086,30 @@ impl Service {
         }
     }
 
+    /// Capture the pre-install `ota` hash baseline right before handing a
+    /// completed bundle to `update-service`, so the next `poll_ota_install_fields`
+    /// tick does not mistake stale pre-install `idle`/`error`/`pending-reboot`
+    /// values for an outcome of the install that was just queued.
+    fn snapshot_ota_seen(&mut self, bus: &mut Client) {
+        self.ota_seen.clear();
+        let Ok(hash) = bus.state_get(StateKey::Ota) else {
+            return;
+        };
+        for component in ["mdb", "dbc"] {
+            for field in [
+                format!("install-progress:{component}"),
+                format!("status:{component}"),
+                format!("error-message:{component}"),
+                format!("update-version:{component}"),
+            ] {
+                if let Some(value) = hash.get(&field) {
+                    self.ota_seen
+                        .insert(format!("ota.{field}"), value.to_string());
+                }
+            }
+        }
+    }
+
     /// Relay update-service's install progress (`ota` hash) to the phone.
     fn poll_ota_install_fields(&mut self, bus: &mut Client) {
         let receiver = &self.ota_tunnel.receiver;
@@ -1098,6 +1122,20 @@ impl Service {
         };
         let mut changes = Vec::new();
         for component in ["mdb", "dbc"] {
+            let mut meta_changed = false;
+            for meta in [
+                format!("error-message:{component}"),
+                format!("update-version:{component}"),
+            ] {
+                if let Some(value) = hash.get(&meta) {
+                    let value = value.to_string();
+                    let slot = format!("ota.{meta}");
+                    if self.ota_seen.get(&slot) != Some(&value) {
+                        self.ota_seen.insert(slot, value);
+                        meta_changed = true;
+                    }
+                }
+            }
             for field in [
                 format!("install-progress:{component}"),
                 format!("status:{component}"),
@@ -1107,7 +1145,14 @@ impl Service {
                 };
                 let value = value.to_string();
                 let slot = format!("ota.{field}");
-                if self.ota_seen.get(&slot) == Some(&value) {
+                let unchanged = self.ota_seen.get(&slot) == Some(&value);
+                // If an install fails so fast that `status:<c>` went
+                // `error -> downloading -> error` between two polls, a changed
+                // `error-message` or `update-version` still lets us relay the
+                // new failure rather than missing it.
+                let fast_repeat_error =
+                    unchanged && meta_changed && field == format!("status:{component}") && value == "error";
+                if unchanged && !fast_repeat_error {
                     continue;
                 }
                 self.ota_seen.insert(slot, value.clone());
@@ -3137,6 +3182,11 @@ impl Service {
         link: &mut dyn NrfLink,
     ) -> Result<ble_cbor::Value, u16> {
         // The entry point authorized this method (MANAGE, or VIEW for status).
+        // Snapshot pre-install `ota` status before `ota.complete` queues
+        // `update-from-file:` and switches the receiver to `Installing`.
+        if method == M_OTA_COMPLETE {
+            self.snapshot_ota_seen(bus);
+        }
         let now = self.now_ms;
         let result = {
             let mut host = TunnelHost {

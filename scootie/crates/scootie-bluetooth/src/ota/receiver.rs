@@ -168,6 +168,12 @@ pub struct Receiver {
     range_last_ack_ms: u64,
     install_comp: Option<Component>,
     install_bundle_id: String,
+    /// True once update-service has been observed in an active phase
+    /// (`downloading`, `preparing`, `installing`, or `install-progress`) for
+    /// the current install. Prevents a pre-install `status:<c> = "idle"` from
+    /// being misread as "update-service cleared to idle" before it even
+    /// dequeues `update-from-file:`.
+    install_observed_active: bool,
     last_phase: u8,
     last_percent: u8,
     /// Install finished, still observing the component's status until it
@@ -192,6 +198,7 @@ impl Receiver {
             range_last_ack_ms: 0,
             install_comp: None,
             install_bundle_id: String::new(),
+            install_observed_active: false,
             last_phase: PHASE_IDLE,
             last_percent: 0,
             waiting_outcome: false,
@@ -689,6 +696,7 @@ impl Receiver {
         self.state = State::Installing;
         self.install_comp = Some(start.component);
         self.install_bundle_id = start.bundle_id;
+        self.install_observed_active = false;
         self.last_phase = PHASE_INSTALLING;
         self.last_percent = 0;
         self.publish_status("installing", host);
@@ -950,6 +958,7 @@ impl Receiver {
         self.clear_range(host);
         self.last_range_component = None;
         self.state = State::Idle;
+        self.install_observed_active = false;
         self.last_phase = PHASE_IDLE;
         self.last_percent = 0;
         self.idle_deadline_ms = None;
@@ -988,6 +997,7 @@ impl Receiver {
             }
             if let Ok(pct) = value.parse::<i64>() {
                 if (0..=100).contains(&pct) {
+                    self.install_observed_active = true;
                     self.last_phase = PHASE_INSTALLING;
                     self.last_percent = pct as u8;
                     self.send_progress_paced(now_ms, "", host);
@@ -1000,10 +1010,11 @@ impl Receiver {
         }
 
         match value {
-            "preparing" | "installing" => {
+            "downloading" | "preparing" | "installing" => {
                 if self.waiting_outcome {
                     return;
                 }
+                self.install_observed_active = true;
                 self.last_phase = if value == "preparing" {
                     PHASE_VERIFYING
                 } else {
@@ -1037,8 +1048,12 @@ impl Receiver {
                 if !self.waiting_outcome {
                     // update-service cleared to idle without a terminal
                     // outcome; staying in `Installing` would block every new
-                    // START and latch a stale phase.
-                    if self.state == State::Installing {
+                    // START and latch a stale phase. Only act on `idle` after
+                    // update-service was actually seen entering the install;
+                    // otherwise a pre-install `idle` before update-service
+                    // dequeues `update-from-file:` would discard the staged
+                    // `.swu` right out from under it.
+                    if self.state == State::Installing && self.install_observed_active {
                         self.finish_install(host);
                     }
                     return;
@@ -1084,6 +1099,7 @@ impl Receiver {
             self.staging.discard(comp.name(), &bundle_id);
         }
         self.install_bundle_id.clear();
+        self.install_observed_active = false;
         self.inhibitor_deadline_ms = None;
 
         self.state = State::Idle;

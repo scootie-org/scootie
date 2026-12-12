@@ -447,3 +447,135 @@ fn ota_range_dbc_component_polls_dbc_req_queue_and_routes_to_dbc_range_queue() {
     assert_eq!(&delivered[..8], &1024u64.to_le_bytes());
     assert_eq!(&delivered[8..], b"dbcchunk");
 }
+
+#[test]
+fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_service_starts() {
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    for (case, pre_status) in [("idle", "idle"), ("stale-error", "error")] {
+        let (mut bus, mut svc, mut link) = start_service(&format!("ota-pre-{case}"));
+        hello_owner(&mut svc, &mut bus.client, &mut link);
+
+        // Real scooters always have `status:mdb` populated on the bus before a
+        // BLE OTA starts ("idle" after boot, or "error" after a previous failed
+        // attempt).
+        bus.client
+            .state_push(
+                StateKey::Ota,
+                &[
+                    ("status:mdb".to_string(), Val::Text(pre_status.to_string())),
+                    (
+                        "error-message:mdb".to_string(),
+                        Val::Text(if pre_status == "error" {
+                            "previous failure".to_string()
+                        } else {
+                            String::new()
+                        }),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let open = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_OTA_RANGE_OPEN,
+            2,
+            scootie_bluetooth::ble_cbor::map([
+                ("tag", scootie_bluetooth::ble_cbor::Value::Text("v2.0.0".into())),
+                ("size", scootie_bluetooth::ble_cbor::Value::U64(1 << 20)),
+                ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(vec![0xAB; 32])),
+            ]),
+        );
+        assert_eq!(open.bool_field("o"), Some(true), "{case}: range_open: {open:?}");
+
+        let swu = b"delta-swu-manifest-bytes";
+        let start = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_OTA_START,
+            3,
+            scootie_bluetooth::ble_cbor::map([
+                ("component", scootie_bluetooth::ble_cbor::Value::Text("mdb".into())),
+                (
+                    "bundle_id",
+                    scootie_bluetooth::ble_cbor::Value::Text("scootie-mdb-v2.0.0.swu".into()),
+                ),
+                ("size", scootie_bluetooth::ble_cbor::Value::U64(swu.len() as u64)),
+                ("sha256", scootie_bluetooth::ble_cbor::Value::Bytes(sha(swu).to_vec())),
+            ]),
+        );
+        assert_eq!(start.bool_field("o"), Some(true), "{case}: start: {start:?}");
+        let swu_sess = start.get("p").and_then(|p| p.u32_field("session")).unwrap();
+        let swu_frame = bulk::encode_data_frame(swu_sess, 0, swu);
+        send_message(&mut svc, &mut bus.client, &mut link, PATH_OWNER, CH_OTA, &swu_frame);
+
+        let complete = rpc(
+            &mut svc,
+            &mut bus.client,
+            &mut link,
+            PATH_OWNER,
+            M_OTA_COMPLETE,
+            4,
+            scootie_bluetooth::ble_cbor::map([(
+                "session",
+                scootie_bluetooth::ble_cbor::Value::U64(u64::from(swu_sess)),
+            )]),
+        );
+        assert_eq!(complete.bool_field("o"), Some(true), "{case}: complete: {complete:?}");
+
+        // Tick scootie-bluetooth BEFORE scootie-update has woken up to change
+        // `status:mdb` away from the pre-install value.
+        svc.advance_to(100, &mut bus.client, &mut link);
+        svc.pump(&mut bus.client, &mut link).unwrap();
+
+        // Drain the update queue: first item is `range-session:open:v2.0.0`,
+        // second is `update-from-file:<path>`, and there must be NO premature
+        // `range-session:end`.
+        let mut cmds = Vec::new();
+        while let Ok(Some(raw)) = bus.client.queue_receive("scooter:update:mdb", 1) {
+            cmds.push(String::from_utf8(raw).unwrap());
+        }
+        let staged = cmds
+            .iter()
+            .find_map(|c| c.strip_prefix("update-from-file:"))
+            .unwrap_or_else(|| panic!("{case}: missing update-from-file in {cmds:?}"));
+        assert!(
+            std::path::Path::new(staged).exists(),
+            "{case}: staged .swu {staged} was deleted before update-service could read it!"
+        );
+        assert!(
+            !cmds.iter().any(|c| c == "range-session:end"),
+            "{case}: premature range-session:end queued: {cmds:?}"
+        );
+        let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+        assert_eq!(
+            ota_hash.get("range-session:mdb"),
+            Some(&Val::Text("open".into())),
+            "{case}: range session must remain open"
+        );
+
+        // Now scootie-update transitions downloading -> installing -> pending-reboot.
+        for status in ["downloading", "installing", "pending-reboot"] {
+            bus.client
+                .state_push(
+                    StateKey::Ota,
+                    &[("status:mdb".to_string(), Val::Text(status.to_string()))],
+                )
+                .unwrap();
+            svc.advance_to(250, &mut bus.client, &mut link);
+            svc.pump(&mut bus.client, &mut link).unwrap();
+        }
+        let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+        assert_eq!(
+            ota_hash.get("range-session:mdb"),
+            Some(&Val::Text(String::new())),
+            "{case}: range session clears once install reaches pending-reboot"
+        );
+    }
+}
