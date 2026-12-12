@@ -6,7 +6,7 @@
 //! triggers bounded off-route reroutes, and degrades cleanly when Valhalla or
 //! `/data/valhalla/tiles.tar` is absent.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -554,14 +554,60 @@ fn parse_http_url(url: &str) -> Result<(String, String, String), String> {
     Ok((host_port, authority.to_string(), path.to_string()))
 }
 
-/// Decode HTTP/1.1 `Transfer-Encoding: chunked` body.
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
+/// Upper bounds on Valhalla HTTP response sizes to prevent runaway allocations.
+const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Read one `\n`-terminated line from `reader`, bounded to `max_len` bytes.
+fn read_http_line(reader: &mut impl BufRead, max_len: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read response: {e}")),
+        };
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(line))
+            };
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len() + take > max_len {
+                return Err("HTTP header line too long".to_string());
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(line));
+        }
+        let take = available.len();
+        if line.len() + take > max_len {
+            return Err("HTTP header line too long".to_string());
+        }
+        line.extend_from_slice(available);
+        reader.consume(take);
+    }
+}
+
+/// Read an HTTP/1.1 `Transfer-Encoding: chunked` body without waiting for EOF.
+fn read_chunked_body(reader: &mut impl BufRead, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+        let Some(size_bytes) = read_http_line(reader, 4096)? else {
             return Err("truncated chunked response".to_string());
         };
-        let size_line = std::str::from_utf8(&input[..crlf])
+        if !size_bytes.ends_with(b"\n") {
+            return Err("truncated chunked response".to_string());
+        }
+        let size_line = std::str::from_utf8(trim_crlf(&size_bytes))
             .map_err(|_| "invalid chunk size encoding".to_string())?
             .split(';')
             .next()
@@ -569,17 +615,121 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
             .trim();
         let size = usize::from_str_radix(size_line, 16)
             .map_err(|_| format!("invalid chunk size: {size_line}"))?;
-        input = &input[crlf + 2..];
         if size == 0 {
+            // Consume optional trailer headers and terminating blank line.
+            loop {
+                match read_http_line(reader, 8192)? {
+                    None => break,
+                    Some(trailer) if trim_crlf(&trailer).is_empty() => break,
+                    Some(_) => {}
+                }
+            }
             break;
         }
-        if input.len() < size + 2 {
-            return Err("truncated chunk payload".to_string());
+        if out.len().saturating_add(size) > max_bytes {
+            return Err("Valhalla response too large".to_string());
         }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader
+            .read_exact(&mut out[start..start + size])
+            .map_err(|_| "truncated chunk payload".to_string())?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| "truncated chunk payload".to_string())?;
+        if crlf != *b"\r\n" {
+            return Err("malformed chunk terminator".to_string());
+        }
     }
     Ok(out)
+}
+
+/// Read a single HTTP/1.1 response honoring `Content-Length` and chunked framing
+/// so keep-alive servers (such as Valhalla's `prime_server`) do not stall until
+/// `SO_RCVTIMEO` waiting for EOF.
+fn read_http_response(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    let Some(status_bytes) = read_http_line(reader, MAX_RESPONSE_HEADERS_BYTES)? else {
+        return Err("malformed HTTP response (missing headers)".to_string());
+    };
+    if !status_bytes.ends_with(b"\n") {
+        return Err("malformed HTTP response (missing headers)".to_string());
+    }
+    let mut header_bytes = status_bytes.len();
+    let status_line = String::from_utf8_lossy(trim_crlf(&status_bytes));
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+
+    loop {
+        let remaining = MAX_RESPONSE_HEADERS_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err("HTTP response headers too large".to_string());
+        }
+        let Some(line) = read_http_line(reader, remaining)? else {
+            return Err("malformed HTTP response (missing headers)".to_string());
+        };
+        if !line.ends_with(b"\n") {
+            return Err("malformed HTTP response (missing headers)".to_string());
+        }
+        header_bytes += line.len();
+        let trimmed = trim_crlf(&line);
+        if trimmed.is_empty() {
+            break;
+        }
+        let header_line = String::from_utf8_lossy(trimmed);
+        if let Some((name, value)) = header_line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid Content-Length: {value}"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length headers".to_string());
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+
+    if status_code != 200 {
+        return Err(format!("Valhalla HTTP {status_code}"));
+    }
+
+    if chunked {
+        read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES)
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BODY_BYTES {
+            return Err("Valhalla response too large".to_string());
+        }
+        let mut body = vec![0u8; len];
+        reader
+            .read_exact(&mut body)
+            .map_err(|e| format!("read response: {e}"))?;
+        Ok(body)
+    } else {
+        let mut body = Vec::new();
+        reader
+            .take((MAX_RESPONSE_BODY_BYTES as u64) + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| format!("read response: {e}"))?;
+        if body.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err("Valhalla response too large".to_string());
+        }
+        Ok(body)
+    }
 }
 
 /// Derive Valhalla's `/locate` URL from a `/route` endpoint URL.
@@ -677,35 +827,8 @@ fn post_valhalla_json(
         .map_err(|e| format!("write request: {e}"))?;
     let _ = stream.flush();
 
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
-
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response (missing headers)".to_string())?;
-    let header_text = String::from_utf8_lossy(&raw[..header_end]);
-    let status_line = header_text.lines().next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status_code != 200 {
-        return Err(format!("Valhalla HTTP {status_code}"));
-    }
-    let chunked = header_text.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let body = &raw[header_end + 4..];
-    if chunked {
-        decode_chunked(body)
-    } else {
-        Ok(body.to_vec())
-    }
+    let mut reader = BufReader::new(stream);
+    read_http_response(&mut reader)
 }
 
 /// Query Valhalla `/route` over local HTTP/1.1 with strict connect & I/O timeouts.

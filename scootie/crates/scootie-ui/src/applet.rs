@@ -628,7 +628,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     #[cfg(feature = "map")]
     let map_worker = Arc::new(start_map_worker(ui.as_weak()));
     #[cfg(feature = "map")]
-    let map_requested = Rc::new(RefCell::new(None::<MapRequest>));
+    let map_scheduler = Rc::new(RefCell::new(MapScheduler::default()));
 
     let indicator_state = Arc::new(Mutex::new((Blinker::Off, Screen::Cluster)));
     let started = Instant::now();
@@ -661,7 +661,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         #[cfg(feature = "map")]
         let map_worker = Arc::clone(&map_worker);
         #[cfg(feature = "map")]
-        let map_requested = map_requested.clone();
+        let map_scheduler = map_scheduler.clone();
         let weak = ui.as_weak();
         ui.on_input_ready(move || {
             pending.store(false, Ordering::Release);
@@ -680,13 +680,16 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             {
                 let show_map = snap.screen == Screen::Map
                     || (snap.screen == Screen::Menu && snap.menu_background == Screen::Map);
-                if show_map {
-                    let req = map_request(&snap);
-                    let mut last = map_requested.borrow_mut();
-                    if last.as_ref() != Some(&req) {
-                        map_worker.submit(req.clone());
-                        *last = Some(req);
-                    }
+                let map_ready = ui.global::<Map>().get_map_ready();
+                let req = map_request(&snap);
+                if let Some(job) = map_scheduler.borrow_mut().next_job(
+                    Instant::now(),
+                    show_map,
+                    snap.gps_recent_fix,
+                    map_ready,
+                    req,
+                ) {
+                    map_worker.submit(job);
                 }
             }
             if snap.quit {
@@ -722,6 +725,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         let indicator_state = Arc::clone(&indicator_state);
         let mut previous = Blinker::Off;
         let mut since = Instant::now();
+        let mut loading_tick = false;
         indicators.start(slint::TimerMode::Repeated, Duration::from_millis(40), move || {
             let Some(ui) = ui.upgrade() else {
                 return;
@@ -732,7 +736,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                 .unwrap_or((Blinker::Off, Screen::Cluster));
             let map = ui.global::<Map>();
             if screen == Screen::Map && !map.get_map_ready() && map.get_load_error().is_empty() {
-                map.set_loading_phase((started.elapsed().as_millis() % 1600) as f32 / 1600.0);
+                // Pace the loading pulse at 12.5 Hz (every other 40 ms tick) so
+                // FemtoVG redraws compete less with MapLibre's cold start on CPU 1 / GC880.
+                loading_tick = !loading_tick;
+                if loading_tick {
+                    map.set_loading_phase((started.elapsed().as_millis() % 1600) as f32 / 1600.0);
+                }
             }
             if current != previous {
                 since = Instant::now();
@@ -756,13 +765,99 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 }
 
 #[cfg(feature = "map")]
-#[derive(Clone, PartialEq)]
+const MAP_PREWARM_DELAY: Duration = Duration::from_millis(1500);
+
+#[cfg(feature = "map")]
+#[derive(Clone, Debug, PartialEq)]
 struct MapRequest {
     camera: scootie_map::Camera,
     course: f64,
     dark: bool,
     view2d: bool,
     route: Option<String>,
+}
+
+#[cfg(feature = "map")]
+#[derive(Clone, Debug, PartialEq)]
+struct MapJob {
+    request: MapRequest,
+    /// Background warm-up while the Cluster screen is shown: skip silently
+    /// when `map.mbtiles` is missing and never spin in retry loops or surface
+    /// load errors until the user explicitly opens the Map screen.
+    prewarm: bool,
+    /// Jump straight to `request.camera` without a 200 ms interpolation sweep
+    /// (used on prewarm and when re-entering the Map screen).
+    snap_camera: bool,
+}
+
+#[cfg(feature = "map")]
+#[derive(Default)]
+struct MapScheduler {
+    first_frame_at: Option<Instant>,
+    last: Option<MapRequest>,
+    was_shown: bool,
+    prewarmed: bool,
+    prewarmed_with_fix: bool,
+}
+
+#[cfg(feature = "map")]
+impl MapScheduler {
+    fn next_job(
+        &mut self,
+        now: Instant,
+        show_map: bool,
+        gps_recent_fix: bool,
+        map_ready: bool,
+        req: MapRequest,
+    ) -> Option<MapJob> {
+        let first_frame_at = *self.first_frame_at.get_or_insert(now);
+        let was_shown = std::mem::replace(&mut self.was_shown, show_map);
+
+        if show_map {
+            self.prewarmed = true;
+            if gps_recent_fix {
+                self.prewarmed_with_fix = true;
+            }
+            let force_live = !was_shown && !map_ready;
+            if self.last.as_ref() != Some(&req) || force_live {
+                self.last = Some(req.clone());
+                return Some(MapJob {
+                    request: req,
+                    prewarm: false,
+                    snap_camera: !was_shown,
+                });
+            }
+            return None;
+        }
+
+        // Wait until after the Cluster boot sweep settles before warming up
+        // MapLibre so boot-to-first-frame and startup animation are untouched.
+        if now.saturating_duration_since(first_frame_at) < MAP_PREWARM_DELAY {
+            return None;
+        }
+
+        // Warm once after startup, and at most once more when the first real
+        // GPS fix arrives while still in Cluster mode (replacing fallback
+        // Berlin tiles with the rider's actual neighborhood).
+        let want_initial = !self.prewarmed;
+        let want_fix_refresh = self.prewarmed && !self.prewarmed_with_fix && gps_recent_fix;
+        if !want_initial && !want_fix_refresh {
+            return None;
+        }
+        self.prewarmed = true;
+        if gps_recent_fix {
+            self.prewarmed_with_fix = true;
+        }
+        if self.last.as_ref() != Some(&req) {
+            self.last = Some(req.clone());
+            return Some(MapJob {
+                request: req,
+                prewarm: true,
+                snap_camera: true,
+            });
+        }
+        None
+    }
 }
 
 #[cfg(feature = "map")]
@@ -812,7 +907,7 @@ fn map_request(snap: &UiSnapshot) -> MapRequest {
 #[cfg(feature = "map")]
 fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
-    let latest = Arc::new(Mutex::new(None::<MapRequest>));
+    let latest = Arc::new(Mutex::new(None::<MapJob>));
     let worker_latest = latest.clone();
     thread::spawn(move || {
         if rx.recv().is_err() {
@@ -837,29 +932,47 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
             }
             pending = false;
             while rx.try_recv().is_ok() {}
-            let Some(request) = worker_latest.lock().unwrap().take() else {
+            let Some(job) = worker_latest.lock().unwrap().take() else {
                 continue;
             };
+            let prewarm = job.prewarm;
+            let snap_camera = job.snap_camera;
+            let request = job.request;
             if shown.is_none() {
                 let error = match std::fs::metadata(&mbtiles) {
                     Ok(file) if file.is_file() && file.len() > 0 => "",
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => "Map not installed",
                     _ => "Map file unreadable",
                 };
-                if !error.is_empty()
-                    || matches!(
-                        last_error.as_str(),
-                        "Map not installed" | "Map file unreadable"
-                    )
-                {
-                    report_map_error(&ui, &mut last_error, error);
-                }
-                if !error.is_empty() {
-                    if !retry_map_request(&rx, &worker_latest, request) {
-                        break;
+                if prewarm {
+                    if !error.is_empty() {
+                        pending = worker_latest.lock().unwrap().is_some();
+                        continue;
                     }
-                    pending = true;
-                    continue;
+                } else {
+                    if !error.is_empty()
+                        || matches!(
+                            last_error.as_str(),
+                            "Map not installed" | "Map file unreadable"
+                        )
+                    {
+                        report_map_error(&ui, &mut last_error, error);
+                    }
+                    if !error.is_empty() {
+                        if !retry_map_request(
+                            &rx,
+                            &worker_latest,
+                            MapJob {
+                                request,
+                                prewarm,
+                                snap_camera,
+                            },
+                        ) {
+                            break;
+                        }
+                        pending = true;
+                        continue;
+                    }
                 }
             }
             if renderer.is_none() {
@@ -869,14 +982,27 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     Ok(value) => {
                         renderer = Some(value);
                         eprintln!(
-                            "scootie-ui: map renderer initialized in {} ms",
-                            init_started.elapsed().as_millis()
+                            "scootie-ui: map renderer initialized in {} ms{}",
+                            init_started.elapsed().as_millis(),
+                            if prewarm { " (prewarm)" } else { "" }
                         );
                     }
                     Err(e) => {
                         eprintln!("scootie-ui: map renderer: {e}");
+                        if prewarm {
+                            pending = worker_latest.lock().unwrap().is_some();
+                            continue;
+                        }
                         report_map_error(&ui, &mut last_error, "Map could not load");
-                        if !retry_map_request(&rx, &worker_latest, request) {
+                        if !retry_map_request(
+                            &rx,
+                            &worker_latest,
+                            MapJob {
+                                request,
+                                prewarm,
+                                snap_camera,
+                            },
+                        ) {
                             break;
                         }
                         pending = true;
@@ -905,8 +1031,20 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     }
                     Err(e) => {
                         eprintln!("scootie-ui: map style: {e}");
+                        if prewarm {
+                            pending = worker_latest.lock().unwrap().is_some();
+                            continue;
+                        }
                         report_map_error(&ui, &mut last_error, "Map could not load");
-                        if !retry_map_request(&rx, &worker_latest, request) {
+                        if !retry_map_request(
+                            &rx,
+                            &worker_latest,
+                            MapJob {
+                                request,
+                                prewarm,
+                                snap_camera,
+                            },
+                        ) {
                             break;
                         }
                         pending = true;
@@ -914,7 +1052,7 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     }
                 }
             }
-            let from = if changed_style {
+            let from = if changed_style || snap_camera {
                 request.camera
             } else {
                 shown.unwrap_or(request.camera)
@@ -933,8 +1071,9 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     Ok(frame) => {
                         if let Some(started) = first_frame_at.take() {
                             eprintln!(
-                                "scootie-ui: first map frame in {} ms",
-                                started.elapsed().as_millis()
+                                "scootie-ui: first map frame in {} ms{}",
+                                started.elapsed().as_millis(),
+                                if prewarm { " (prewarm)" } else { "" }
                             );
                         }
                         report_map_error(&ui, &mut last_error, "");
@@ -960,10 +1099,22 @@ fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                     }
                     Err(e) => {
                         eprintln!("scootie-ui: map render: {e}");
+                        if prewarm {
+                            pending = worker_latest.lock().unwrap().is_some();
+                            break;
+                        }
                         if !matches!(e, scootie_map::MapError::StyleTimeout) {
                             report_map_error(&ui, &mut last_error, "Map could not load");
                         }
-                        if !retry_map_request(&rx, &worker_latest, request.clone()) {
+                        if !retry_map_request(
+                            &rx,
+                            &worker_latest,
+                            MapJob {
+                                request: request.clone(),
+                                prewarm,
+                                snap_camera,
+                            },
+                        ) {
                             return;
                         }
                         pending = true;
@@ -1006,10 +1157,10 @@ fn report_map_error(ui: &slint::Weak<Dashboard>, last: &mut String, message: &st
 #[cfg(feature = "map")]
 fn retry_map_request(
     wake: &mpsc::Receiver<()>,
-    latest: &Mutex<Option<MapRequest>>,
-    request: MapRequest,
+    latest: &Mutex<Option<MapJob>>,
+    job: MapJob,
 ) -> bool {
-    latest.lock().unwrap().get_or_insert(request);
+    latest.lock().unwrap().get_or_insert(job);
     !matches!(
         wake.recv_timeout(Duration::from_secs(1)),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -1019,13 +1170,13 @@ fn retry_map_request(
 #[cfg(feature = "map")]
 struct MapWorker {
     wake: mpsc::SyncSender<()>,
-    latest: Arc<Mutex<Option<MapRequest>>>,
+    latest: Arc<Mutex<Option<MapJob>>>,
 }
 
 #[cfg(feature = "map")]
 impl MapWorker {
-    fn submit(&self, request: MapRequest) {
-        *self.latest.lock().unwrap() = Some(request);
+    fn submit(&self, job: MapJob) {
+        *self.latest.lock().unwrap() = Some(job);
         let _ = self.wake.try_send(());
     }
 }
@@ -1762,5 +1913,101 @@ fn eta_hhmm(remaining_s: i64) -> String {
             return String::new();
         }
         format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+#[cfg(all(test, feature = "map"))]
+mod map_scheduler_tests {
+    use super::*;
+
+    fn req(lat: f64, lon: f64) -> MapRequest {
+        MapRequest {
+            camera: crate::mapstate::dash_camera(lat, lon, crate::mapstate::ZOOM_DEFAULT, 0.0, false),
+            course: 0.0,
+            dark: true,
+            view2d: false,
+            route: None,
+        }
+    }
+
+    #[test]
+    fn prewarms_once_after_cluster_settle_and_refreshes_once_on_first_gps_fix() {
+        let mut sched = MapScheduler::default();
+        let t0 = Instant::now();
+        let berlin = req(52.52, 13.405);
+        let munich = req(48.137, 11.576);
+        let munich2 = req(48.138, 11.577);
+
+        // Too early after boot: stay silent so boot sweep is untouched.
+        assert_eq!(sched.next_job(t0, false, false, false, berlin.clone()), None);
+        assert_eq!(
+            sched.next_job(t0 + Duration::from_millis(1000), false, false, false, berlin.clone()),
+            None
+        );
+
+        // After MAP_PREWARM_DELAY: submit one background prewarm.
+        let job = sched
+            .next_job(t0 + MAP_PREWARM_DELAY, false, false, false, berlin.clone())
+            .expect("initial prewarm");
+        assert!(job.prewarm);
+        assert!(job.snap_camera);
+        assert_eq!(job.request, berlin);
+
+        // Subsequent cluster frames without GPS fix do not re-render.
+        assert_eq!(
+            sched.next_job(t0 + Duration::from_secs(5), false, false, true, berlin.clone()),
+            None
+        );
+
+        // First real GPS fix triggers one warm refresh in Cluster mode.
+        let fix_job = sched
+            .next_job(t0 + Duration::from_secs(6), false, true, true, munich.clone())
+            .expect("first GPS fix prewarm refresh");
+        assert!(fix_job.prewarm);
+        assert!(fix_job.snap_camera);
+        assert_eq!(fix_job.request, munich);
+
+        // Ongoing GPS movement while still in Cluster mode does zero background rendering.
+        assert_eq!(
+            sched.next_job(t0 + Duration::from_secs(7), false, true, true, munich2.clone()),
+            None
+        );
+
+        // Switching to Map view snaps directly to the latest position.
+        let live = sched
+            .next_job(t0 + Duration::from_secs(8), true, true, true, munich2.clone())
+            .expect("live map switch");
+        assert!(!live.prewarm);
+        assert!(live.snap_camera);
+        assert_eq!(live.request, munich2);
+
+        // Subsequent updates while staying on Map view interpolate smoothly.
+        let munich3 = req(48.139, 11.578);
+        let pan = sched
+            .next_job(t0 + Duration::from_secs(9), true, true, true, munich3.clone())
+            .expect("smooth pan on map");
+        assert!(!pan.prewarm);
+        assert!(!pan.snap_camera);
+    }
+
+    #[test]
+    fn switching_to_map_forces_live_job_when_prewarm_did_not_produce_a_frame() {
+        let mut sched = MapScheduler::default();
+        let t0 = Instant::now();
+        let berlin = req(52.52, 13.405);
+
+        assert_eq!(sched.next_job(t0, false, false, false, berlin.clone()), None);
+        let pre = sched
+            .next_job(t0 + MAP_PREWARM_DELAY, false, false, false, berlin.clone())
+            .expect("prewarm");
+        assert!(pre.prewarm);
+
+        // Prewarm skipped (e.g. map.mbtiles absent -> map_ready is still false).
+        // Opening Map with the exact same request must submit a live job so errors/retries run.
+        let live = sched
+            .next_job(t0 + Duration::from_secs(3), true, false, false, berlin.clone())
+            .expect("live job must run when map is not ready");
+        assert!(!live.prewarm);
+        assert!(live.snap_camera);
     }
 }

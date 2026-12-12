@@ -22,9 +22,11 @@ struct DashboardMap : SlintMapLibre {
     bool frame_started_with_style = false;
     bool style_rendered = false;
     bool load_failed = false;
+    bool render_hint = false;
 
     void beginStyle(const char* url) {
         style_loaded = frame_started_with_style = style_rendered = load_failed = false;
+        render_hint = false;
         setStyleUrl(url);
     }
     void onDidFinishLoadingStyle() override {
@@ -37,6 +39,15 @@ struct DashboardMap : SlintMapLibre {
         // setTransitionOptions does not publish fresh renderer parameters.
         get_map()->triggerRepaint();
         style_loaded = true;
+        render_hint = true;
+    }
+    void onSourceChanged(mbgl::style::Source& source) override {
+        SlintMapLibre::onSourceChanged(source);
+        render_hint = true;
+    }
+    void onDidBecomeIdle() override {
+        SlintMapLibre::onDidBecomeIdle();
+        render_hint = true;
     }
     void onWillStartRenderingFrame() override {
         frame_started_with_style = style_loaded;
@@ -94,12 +105,31 @@ int scootie_map_render_frame(void* renderer, const char* style_url,
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         const auto settle_end = std::chrono::steady_clock::now()
             + std::chrono::milliseconds(std::max(settle_ms, 0));
+        // `render_map()` runs `renderOnce()` + synchronous `glReadPixels()` +
+        // CPU unpremultiply. Calling it every 5 ms while tiles are still being
+        // read from MBTiles and decoded starves the worker threads and stalls
+        // the Vivante GC880. Keep pumping the run loop every 5 ms, but coalesce
+        // probe renders until tiles arrive or a 50 ms fallback elapses.
+        bool rendered_once = false;
+        auto last_render = std::chrono::steady_clock::now();
         slint::Image image;
         do {
             r->map.run_map_loop();
-            image = r->map.render_map();
             if (r->map.load_failed) return -3;
-            const bool ready = image.size().width > 0 && r->map.style_rendered
+            if (r->map.style_loaded) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool due = !rendered_once
+                    || (r->map.render_hint && (now - last_render) >= std::chrono::milliseconds(25))
+                    || (now - last_render) >= std::chrono::milliseconds(50);
+                if (due) {
+                    r->map.render_hint = false;
+                    image = r->map.render_map();
+                    rendered_once = true;
+                    last_render = std::chrono::steady_clock::now();
+                }
+            }
+            if (r->map.load_failed) return -3;
+            const bool ready = rendered_once && image.size().width > 0 && r->map.style_rendered
                 && map->getStyle().getURL() == style_url;
             if (ready && ((!new_style && settle_ms == 0) || map->isFullyLoaded()) &&
                 std::chrono::steady_clock::now() >= settle_end) break;

@@ -309,3 +309,145 @@ fn query_valhalla_locate_talks_to_local_mock_server() {
     assert_eq!(ctx.road_name.as_deref(), Some("Unter den Linden"));
     assert_eq!(ctx.speed_limit.as_deref(), Some("50"));
 }
+
+#[test]
+fn query_valhalla_succeeds_against_keep_alive_server_without_eof() {
+    // Regression test for prime_server (Valhalla's HTTP daemon), which replies
+    // with Content-Length + Connection: Keep-Alive and keeps the TCP socket open
+    // even when the client sends Connection: close.
+    let pts = vec![
+        LatLng::new(52.520000, 13.400000),
+        LatLng::new(52.521000, 13.402000),
+    ];
+    let response_json = serde_json::json!({
+        "trip": {
+            "legs": [{
+                "shape": encode_polyline6(&pts),
+                "summary": { "length": 0.2, "time": 25.0 },
+                "maneuvers": [
+                    {
+                        "type": 1,
+                        "length": 0.2,
+                        "time": 25.0,
+                        "begin_shape_index": 0,
+                        "instruction": "Head northeast on Alexanderstraße.",
+                        "street_names": ["Alexanderstraße"]
+                    },
+                    {
+                        "type": 4,
+                        "length": 0.0,
+                        "time": 0.0,
+                        "begin_shape_index": 1,
+                        "instruction": "You have arrived."
+                    }
+                ]
+            }]
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).unwrap();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=utf-8\r\nContent-Length: {}\r\nConnection: Keep-Alive\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+        stream.write_all(http.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        // Hold the connection open until the client has returned to prove we
+        // do not wait for EOF.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let route = query_valhalla(
+        &format!("http://{addr}/route"),
+        pts[0],
+        pts[1],
+        Some(45.0),
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+    )
+    .expect("keep-alive Content-Length response must not time out waiting for EOF");
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert_eq!(route.waypoints.len(), 2);
+    assert_eq!(route.maneuvers[0].street_name, "Alexanderstraße");
+}
+
+#[test]
+fn query_valhalla_locate_handles_keep_alive_chunked_response() {
+    let part1 = r#"[{"edges":[{"edge_info":{"names":["Friedrichstraße"]},"#;
+    let part2 = r#""edge":{"speed_limit":30}}]}]"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).unwrap();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Keep-Alive\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        stream.write_all(http.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let ctx = query_valhalla_locate(
+        &format!("http://{addr}/locate"),
+        LatLng::new(52.5170, 13.3888),
+        None,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+    )
+    .expect("keep-alive chunked response succeeds without EOF");
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert_eq!(ctx.road_name.as_deref(), Some("Friedrichstraße"));
+    assert_eq!(ctx.speed_limit.as_deref(), Some("30"));
+}
+
+#[test]
+fn query_valhalla_non_200_keep_alive_returns_status_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).unwrap();
+        let body = r#"{"error_code":171,"error":"No suitable edges near location"}"#;
+        let http = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: Keep-Alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(http.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let err = query_valhalla(
+        &format!("http://{addr}/route"),
+        LatLng::new(52.52, 13.40),
+        LatLng::new(52.53, 13.41),
+        None,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+    )
+    .expect_err("HTTP 400 must fail");
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert_eq!(err, "Valhalla HTTP 400");
+}
