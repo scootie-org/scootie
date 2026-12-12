@@ -32,6 +32,11 @@ use crate::tools::{ip, Paths, Tools};
 /// The directory where provisioned WireGuard configs live (`/data/wireguard`).
 pub const WIREGUARD_DIR: &str = "/data/wireguard";
 
+/// Maximum MTU allowed on any WireGuard interface. Capping at 1300 bytes keeps
+/// WireGuard-encapsulated packets below typical cellular bearer MTUs (1360–1428 B)
+/// and avoids outer fragmentation or PMTU blackholes without mutating user configs.
+pub const MAX_MTU: u32 = 1300;
+
 /// What an apply must do to one interface, decided purely from the two name
 /// sets with no tool call or filesystem access so it is directly unit-testable.
 #[derive(Debug, PartialEq, Eq)]
@@ -75,14 +80,20 @@ pub fn apply(paths: &Paths, tools: &Tools) -> Summary {
     for action in plan(&configs, &up) {
         match &action {
             Action::Up(name) => {
-                let conf = conf_path(&dir, name);
-                tools.call("wg-quick", &["up".to_string(), conf]);
+                let conf_file = dir.join(format!("{name}.conf"));
+                let conf = conf_file.to_string_lossy().into_owned();
+                if tools.call("wg-quick", &["up".to_string(), conf]) {
+                    clamp_mtu(paths, tools, name, &conf_file);
+                }
                 summary.up += 1;
             }
             Action::Refresh(name) => {
-                let conf = conf_path(&dir, name);
+                let conf_file = dir.join(format!("{name}.conf"));
+                let conf = conf_file.to_string_lossy().into_owned();
                 tools.call("wg-quick", &["down".to_string(), conf.clone()]);
-                tools.call("wg-quick", &["up".to_string(), conf]);
+                if tools.call("wg-quick", &["up".to_string(), conf]) {
+                    clamp_mtu(paths, tools, name, &conf_file);
+                }
                 summary.refreshed += 1;
             }
             Action::Delete(name) => {
@@ -108,8 +119,62 @@ impl Summary {
     }
 }
 
-fn conf_path(dir: &Path, name: &str) -> String {
-    dir.join(format!("{name}.conf")).to_string_lossy().into_owned()
+/// Parse an explicit `MTU = <bytes>` from the `[Interface]` section of a
+/// `wg-quick` config file.
+pub fn parse_config_mtu(contents: &str) -> Option<u32> {
+    let mut in_interface = false;
+    for raw in contents.lines() {
+        let line = raw
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_interface = line[1..line.len() - 1].trim().eq_ignore_ascii_case("interface");
+            continue;
+        }
+        if !in_interface {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("mtu") {
+                if let Ok(mtu) = val.trim().parse::<u32>() {
+                    if mtu > 0 {
+                        return Some(mtu);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Clamp `name`'s MTU to [`MAX_MTU`] after `wg-quick up`, without raising an
+/// interface that already came up with a smaller MTU (e.g. `MTU = 1280` or a
+/// low-MTU bearer).
+fn clamp_mtu(paths: &Paths, tools: &Tools, name: &str, conf_file: &Path) {
+    let sysfs_mtu = std::fs::read_to_string(paths.root(&format!("/sys/class/net/{name}/mtu")))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| m > 0);
+
+    let needs_clamp = match sysfs_mtu {
+        Some(live) => live > MAX_MTU,
+        None => {
+            let cfg_mtu = std::fs::read_to_string(conf_file)
+                .ok()
+                .and_then(|s| parse_config_mtu(&s));
+            cfg_mtu.is_none_or(|m| m > MAX_MTU)
+        }
+    };
+
+    if needs_clamp {
+        let cap = MAX_MTU.to_string();
+        tools.call("ip", &ip(&["link", "set", "dev", name, "mtu", &cap]));
+    }
 }
 
 /// The interface names the configs describe: every `*.conf`'s basename, sorted
