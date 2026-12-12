@@ -1,4 +1,5 @@
-//! Blinker state machine and DBC LP5562 30 Hz LED mirror.
+//! Blinker state machine, DBC LP5562 30 Hz LED mirror, and single-owner
+//! `scooter:led:ring` override arbitration.
 
 #[cfg(test)]
 use std::path::Path;
@@ -7,12 +8,11 @@ use scootie_bus::broker::Val;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::Bus;
-
 use crate::consts::*;
 use crate::device::VehicleHardware;
 use crate::led_curves;
 
-use super::Service;
+use super::{BlinkerMirrorState, Service};
 
 /// The blinker switch position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,73 @@ impl Blinker {
     }
 }
 
+/// Active LP5562 ring LED override driven via `scooter:led:ring`.
+///
+/// While present, this override takes priority over blinker mirroring on the
+/// DBC LP5562; blink toggling runs on [`Service::next_deadline`] with zero
+/// background threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RingOverride {
+    Solid {
+        color: &'static str,
+        brightness: u8,
+    },
+    Blink {
+        color: &'static str,
+        brightness: u8,
+        interval_ms: u64,
+        on: bool,
+        next_toggle_at: u64,
+    },
+}
+
+impl BlinkerMirrorState {
+    pub(super) fn ring_next_deadline(&self) -> Option<u64> {
+        match &self.ring_override {
+            Some(RingOverride::Blink { next_toggle_at, .. }) => Some(*next_toggle_at),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a `scooter:led:ring` color token: either a named colour (`amber`,
+/// `green`, `red`, `yellow`, `orange`, `off`) or an `R,G,B` decimal triple.
+/// Returns `Ok(None)` for explicit off / `(0,0,0)`, `Ok(Some((color, brightness)))`
+/// for a lit colour, or `Err(())` for an invalid token.
+fn parse_ring_color(spec: &str) -> Result<Option<(&'static str, u8)>, ()> {
+    match spec {
+        "off" => return Ok(None),
+        "amber" | "yellow" | "orange" => return Ok(Some(("amber", 255))),
+        "green" => return Ok(Some(("green", 255))),
+        "red" => return Ok(Some(("red", 255))),
+        _ => {}
+    }
+    let mut parts = spec.split(',');
+    let (Some(r), Some(g), Some(b), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(());
+    };
+    let r: u8 = r.parse().map_err(|_| ())?;
+    let g: u8 = g.parse().map_err(|_| ())?;
+    let b: u8 = b.parse().map_err(|_| ())?;
+    let brightness = r.max(g).max(b);
+    if brightness == 0 {
+        return Ok(None);
+    }
+    // Map RGB to the LP5562's physical Amber/Green/Red channels.
+    let color = if r > 0 && g > 0 && b == 0 {
+        "amber"
+    } else if r >= g && r >= b {
+        "red"
+    } else if g >= r && g >= b {
+        "green"
+    } else {
+        "amber"
+    };
+    Ok(Some((color, brightness)))
+}
+
 impl Service {
     pub(super) fn blinker_change(
         &mut self,
@@ -50,7 +117,7 @@ impl Service {
             (self.read(dev, IN_BLINKER_LEFT), value)
         };
 
-        let prev = self.blinker;
+        let prev = self.blinker.blinker;
         let (state, cue) = match (left, right) {
             (true, true) => (Blinker::Both, CUE_BLINK_BOTH),
             (false, true) => (Blinker::Right, CUE_BLINK_RIGHT),
@@ -61,13 +128,13 @@ impl Service {
             self.publish_button_edge(channel, value, bus);
             return;
         }
-        self.blinker = state;
-        self.blinker_tick_at = None;
+        self.blinker.blinker = state;
+        self.blinker.tick_at = None;
 
         if state == Blinker::Off {
             self.cue(dev, cue);
             self.dbc_led_stop(dev);
-            self.blinker_start_ms = 0;
+            self.blinker.start_ms = 0;
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[("blinker:switch".into(), Val::Text("off".into()))],
@@ -86,21 +153,19 @@ impl Service {
         if prev != Blinker::Off && prev != state {
             self.cue(dev, CUE_BLINK_NONE);
         }
-        self.blinker_start_ms = self.now;
+        self.blinker.start_ms = self.now;
         self.cue(dev, cue);
         self.dbc_led_begin(cue, dev);
-        self.blinker_tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
+        self.blinker.tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
+        let wire = self.blinker.blinker.wire();
         let _ = bus.state_push(
             StateKey::Vehicle,
-            &[(
-                "blinker:switch".into(),
-                Val::Text(self.blinker.wire().into()),
-            )],
+            &[("blinker:switch".into(), Val::Text(wire.into()))],
         );
         // The event names the *channel edge*, not the combined state, so a
         // hazard pair releasing one side still reports `blinker:right:off`.
         self.publish_button_edge(channel, value, bus);
-        self.note(format!("bus:vehicle.blinker:state={}", self.blinker.wire()));
+        self.record_journal_fmt(|| format!("bus:vehicle.blinker:state={wire}"));
         // Write the start-time anchor only for a live, non-zero start; the
         // dashboard reads a missing/zero anchor as "no phase".
         let nanos = self.wall_ms().saturating_mul(1_000_000);
@@ -108,32 +173,26 @@ impl Service {
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[
-                    (
-                        "blinker:state".into(),
-                        Val::Text(self.blinker.wire().into()),
-                    ),
+                    ("blinker:state".into(), Val::Text(wire.into())),
                     ("blinker:start_nanos".into(), Val::Text(nanos.to_string())),
                 ],
             );
         } else {
             let _ = bus.state_push(
                 StateKey::Vehicle,
-                &[(
-                    "blinker:state".into(),
-                    Val::Text(self.blinker.wire().into()),
-                )],
+                &[("blinker:state".into(), Val::Text(wire.into()))],
             );
         }
     }
 
     pub(super) fn blinker_off(&mut self, dev: &mut dyn VehicleHardware, bus: &mut dyn Bus) {
-        if self.blinker == Blinker::Off {
+        if self.blinker.blinker == Blinker::Off {
             return;
         }
-        self.blinker = Blinker::Off;
-        self.blinker_tick_at = None;
+        self.blinker.blinker = Blinker::Off;
+        self.blinker.tick_at = None;
         self.dbc_led_stop(dev);
-        self.blinker_start_ms = 0;
+        self.blinker.start_ms = 0;
         self.cue(dev, CUE_BLINK_NONE);
         let _ = bus.state_push(
             StateKey::Vehicle,
@@ -160,10 +219,10 @@ impl Service {
     ) {
         match state {
             "off" => {
-                self.blinker = Blinker::Off;
-                self.blinker_tick_at = None;
+                self.blinker.blinker = Blinker::Off;
+                self.blinker.tick_at = None;
                 self.dbc_led_stop(dev);
-                self.blinker_start_ms = 0;
+                self.blinker.start_ms = 0;
                 self.cue(dev, CUE_BLINK_NONE);
                 let _ = bus.state_push(
                     StateKey::Vehicle,
@@ -176,17 +235,17 @@ impl Service {
                     "right" => (Blinker::Right, CUE_BLINK_RIGHT),
                     _ => (Blinker::Both, CUE_BLINK_BOTH),
                 };
-                if self.blinker == b {
+                if self.blinker.blinker == b {
                     return;
                 }
-                if self.blinker != Blinker::Off {
+                if self.blinker.blinker != Blinker::Off {
                     self.cue(dev, CUE_BLINK_NONE);
                 }
-                self.blinker = b;
-                self.blinker_start_ms = self.now;
+                self.blinker.blinker = b;
+                self.blinker.start_ms = self.now;
                 self.cue(dev, cue);
                 self.dbc_led_begin(cue, dev);
-                self.blinker_tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
+                self.blinker.tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
                 let nanos = self.wall_ms().saturating_mul(1_000_000);
                 let mut fields = vec![
                     ("blinker:switch".into(), Val::Text(state.into())),
@@ -204,14 +263,14 @@ impl Service {
     /// Load the fade/cue library from the shipped directories. The binary does
     /// this once at start; a missing tree leaves the square fallback in place.
     pub fn load_led_curves(&mut self) {
-        self.led_curves = led_curves::CurveLibrary::load_default();
+        self.blinker.led_curves = led_curves::CurveLibrary::load_default();
     }
 
     /// Load from explicit directories (tests, and a board with a different
     /// curve root).
     #[cfg(test)]
     pub fn load_led_curves_from(&mut self, fades_dir: &Path, cues_dir: &Path) {
-        self.led_curves = led_curves::CurveLibrary::load_from_dirs(fades_dir, cues_dir);
+        self.blinker.led_curves = led_curves::CurveLibrary::load_from_dirs(fades_dir, cues_dir);
     }
 
     /// Arm the DBC mirror for a blinker run. Captures the setting at start and
@@ -222,32 +281,37 @@ impl Service {
         // disable cannot leave the chip latched at the last brightness. Unarmed
         // runs make this a no-op.
         self.dbc_led_stop(dev);
-        self.dbc_led_at = None;
-        self.dbc_led_last = None;
-        self.dbc_led_fade = self.led_curves.first_fade_for_cue(i32::from(cue)).cloned();
-        self.dbc_led_color = if self.blinker == Blinker::Both {
+        self.blinker.dbc_led_at = None;
+        self.blinker.dbc_led_last = None;
+        self.blinker.dbc_led_fade = self
+            .blinker
+            .led_curves
+            .first_fade_for_cue(i32::from(cue))
+            .cloned();
+        self.blinker.dbc_led_color = if self.blinker.blinker == Blinker::Both {
             "blinker_red"
         } else {
             "blinker_green"
         };
-        self.dbc_led_run = self.dbc_blinker_led;
-        if !self.dbc_led_run {
+        self.blinker.dbc_led_run = self.settings.dbc_blinker_led;
+        if !self.blinker.dbc_led_run {
             return;
         }
-        // Always write the first sample immediately, even when it is zero.
+        // Always write the first sample immediately, even when it is zero
+        // (suppressed if a ring override currently owns the LP5562).
         let brightness = self.dbc_led_brightness();
         self.dbc_led_write(dev, brightness);
-        self.dbc_led_at = Some(self.now + T_DBC_LED_SAMPLE);
+        self.blinker.dbc_led_at = Some(self.now + T_DBC_LED_SAMPLE);
     }
 
     /// Write the single off sample when a run stops. Runs that never armed
     /// (setting disabled at start) write nothing at all.
     pub(super) fn dbc_led_stop(&mut self, dev: &mut dyn VehicleHardware) {
-        self.dbc_led_at = None;
-        self.dbc_led_fade = None;
-        let armed = self.dbc_led_run;
-        self.dbc_led_run = false;
-        self.dbc_led_last = None;
+        self.blinker.dbc_led_at = None;
+        self.blinker.dbc_led_fade = None;
+        let armed = self.blinker.dbc_led_run;
+        self.blinker.dbc_led_run = false;
+        self.blinker.dbc_led_last = None;
         if !armed {
             return;
         }
@@ -259,8 +323,8 @@ impl Service {
     /// fallback when no curve file is loaded.
     pub(super) fn dbc_led_brightness(&self) -> u8 {
         let cycle = self.cfg.blinker_cycle_ms.max(1);
-        let position = self.now.saturating_sub(self.blinker_start_ms) % cycle;
-        match &self.dbc_led_fade {
+        let position = self.now.saturating_sub(self.blinker.start_ms) % cycle;
+        match &self.blinker.dbc_led_fade {
             Some(fade) => led_curves::gamma_brightness(fade.duty_at(position)),
             None if position < cycle / 2 => 255,
             None => 0,
@@ -268,13 +332,119 @@ impl Service {
     }
 
     pub(super) fn dbc_led_write(&mut self, dev: &mut dyn VehicleHardware, brightness: u8) {
-        self.note(format!("dbc_led:{}={brightness}", self.dbc_led_color));
-        self.dbc_led_last = Some(brightness);
-        if let Err(e) = dev.set_dbc_led(self.dbc_led_color, brightness) {
-            if !self.dbc_led_warned {
-                self.dbc_led_warned = true;
-                log::warn!("DBC LED unavailable; blinker mirror continues without it: {e:?}");
+        if self.blinker.ring_override.is_some() {
+            return;
+        }
+        let color = self.blinker.dbc_led_color;
+        self.record_journal_fmt(|| format!("dbc_led:{color}={brightness}"));
+        self.blinker.dbc_led_last = Some(brightness);
+        self.write_dbc_led_hw(dev, color, brightness);
+    }
+
+    fn write_dbc_led_hw(&mut self, dev: &mut dyn VehicleHardware, color: &str, brightness: u8) {
+        if let Err(e) = dev.set_dbc_led(color, brightness) {
+            if !self.blinker.dbc_led_warned {
+                self.blinker.dbc_led_warned = true;
+                log::warn!("DBC LED unavailable; ring/blinker output continues without it: {e:?}");
             }
         }
+    }
+
+    /// Handle a local-only `scooter:led:ring` command:
+    /// - `"off"` — release the ring override (resuming blinker mirroring if live,
+    ///   otherwise driving the LP5562 dark).
+    /// - `"rgb:<color|R,G,B>"` — hold a solid colour on the LP5562 ring.
+    /// - `"blink:<color|R,G,B>:<interval_ms>"` — blink the colour via the main
+    ///   service deadline loop (no extra thread).
+    pub(super) fn ring_led_request(&mut self, payload: &str, dev: &mut dyn VehicleHardware) {
+        if payload == "off" {
+            self.ring_led_clear(dev);
+            return;
+        }
+        if let Some(spec) = payload.strip_prefix("rgb:") {
+            match parse_ring_color(spec) {
+                Ok(None) => self.ring_led_clear(dev),
+                Ok(Some((color, brightness))) => {
+                    self.blinker.ring_override = Some(RingOverride::Solid { color, brightness });
+                    self.record_journal_fmt(|| format!("led-ring:{color}={brightness}"));
+                    self.write_dbc_led_hw(dev, color, brightness);
+                }
+                Err(()) => {
+                    log::debug!("led-ring: invalid payload {payload:?}");
+                    self.record_journal_fmt(|| format!("led-ring: invalid payload {payload:?}"));
+                }
+            }
+            return;
+        }
+        if let Some(rest) = payload.strip_prefix("blink:") {
+            let mut parts = rest.split(':');
+            if let (Some(spec), Some(interval_str), None) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(parsed), Ok(interval_ms)) =
+                    (parse_ring_color(spec), interval_str.parse::<u64>())
+                {
+                    if interval_ms > 0 {
+                        match parsed {
+                            None => self.ring_led_clear(dev),
+                            Some((color, brightness)) => {
+                                self.blinker.ring_override = Some(RingOverride::Blink {
+                                    color,
+                                    brightness,
+                                    interval_ms,
+                                    on: true,
+                                    next_toggle_at: self.now + interval_ms,
+                                });
+                                self.record_journal_fmt(|| {
+                                    format!("led-ring:blink:{color}={brightness}:{interval_ms}")
+                                });
+                                self.write_dbc_led_hw(dev, color, brightness);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            log::debug!("led-ring: invalid payload {payload:?}");
+            self.record_journal_fmt(|| format!("led-ring: invalid payload {payload:?}"));
+            return;
+        }
+        log::debug!("led-ring: invalid payload {payload:?}");
+        self.record_journal_fmt(|| format!("led-ring: invalid payload {payload:?}"));
+    }
+
+    fn ring_led_clear(&mut self, dev: &mut dyn VehicleHardware) {
+        self.blinker.ring_override = None;
+        self.record_journal("led-ring:off");
+        if self.blinker.dbc_led_run && self.blinker.blinker != Blinker::Off {
+            self.blinker.dbc_led_last = None;
+            let brightness = self.dbc_led_brightness();
+            self.dbc_led_write(dev, brightness);
+        } else {
+            self.write_dbc_led_hw(dev, "off", 0);
+        }
+    }
+
+    pub(super) fn ring_led_tick(&mut self, dev: &mut dyn VehicleHardware) {
+        let Some(RingOverride::Blink {
+            color,
+            brightness,
+            interval_ms,
+            on,
+            next_toggle_at,
+        }) = self.blinker.ring_override.as_mut()
+        else {
+            return;
+        };
+        *on = !*on;
+        let (target_color, target_brightness) = if *on {
+            (*color, *brightness)
+        } else {
+            ("off", 0)
+        };
+        let interval = *interval_ms;
+        *next_toggle_at = self.now + interval;
+        self.record_journal_fmt(|| format!("led-ring:{target_color}={target_brightness}"));
+        self.write_dbc_led_hw(dev, target_color, target_brightness);
     }
 }

@@ -46,12 +46,17 @@ pub fn dns_unavailable(reason: &str) -> String {
     format!("DNS unavailable: {reason}")
 }
 
-/// Raise `code` (one of the `CODE_*` constants) with its trigger text.
+/// Raise `code` (one of the `CODE_*` constants) and log `desc` on a new transition.
 /// Returns the broker's changed flag: `false` when the fault was already
 /// present or the broker call failed.
 pub fn raise(bus: &mut dyn Bus, code: &str, desc: &str) -> bool {
-    match bus.fault_raise(GROUP, code, desc) {
-        Ok(changed) => changed,
+    match bus.fault_raise(GROUP, code) {
+        Ok(changed) => {
+            if changed && !desc.is_empty() {
+                log::warn!("fault raised {GROUP}/{code}: {desc}");
+            }
+            changed
+        }
         Err(e) => {
             log::warn!("fault raise {GROUP}/{code} failed: {e}");
             false

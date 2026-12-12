@@ -661,6 +661,70 @@ impl Service {
         Ok(())
     }
 
+    /// Exact `now_ms` timestamp when `gps_recent_fix()` will flip from `true`
+    /// to `false`, or `None` when no expiring fix is active.
+    pub fn gps_stale_deadline(&self) -> Option<u64> {
+        if !self.gps_recent_fix() {
+            return None;
+        }
+        // Fixtures that report `active=true` without a timestamp refresh
+        // `last_gps_fix_ms` on every pump and never expire.
+        if self.cluster.gps.timestamp.is_none() && self.cluster.gps.active == Some(true) {
+            return None;
+        }
+        self.last_gps_fix_ms
+            .map(|at| at.saturating_add(GPS_FIX_STALE_MS).saturating_add(1))
+    }
+
+    /// Next 1 s display-countdown tick in `now_ms` monotonic coordinates for
+    /// forced hibernation hold or Hop-on combo learning.
+    pub fn countdown_deadline_ms(&self) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        let mut push = |t: u64| {
+            next = Some(match next {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        if let Some(start) = self.hibernation_hold_start_ms {
+            let elapsed_s = self.now_ms.saturating_sub(start) / 1_000;
+            if elapsed_s < 15 {
+                push(start.saturating_add((elapsed_s + 1) * 1_000));
+            }
+        }
+        if self.screen == Screen::HopOnLearn && self.hopon.mode() == HopOnMode::Learning {
+            if let Some(deadline) = self.hopon.next_deadline() {
+                let rem_ms = deadline.saturating_sub(self.now_ms);
+                let displayed = rem_ms.div_ceil(1_000);
+                if displayed > 1 {
+                    push(deadline.saturating_sub((displayed - 1) * 1_000));
+                }
+            }
+        }
+        next
+    }
+
+    /// Milliseconds until the next auto-lock overlay transition or 1 s
+    /// countdown tick, given current Unix epoch time `wall_ms`.
+    pub fn auto_lock_next_wakeup_ms(&self, wall_ms: u64) -> Option<u64> {
+        if self.cluster.vehicle.state != STATE_PARKED {
+            return None;
+        }
+        let dl_s = self.cluster.vehicle.auto_standby_deadline_s?;
+        let wall_s = (wall_ms / 1_000) as i64;
+        let rem_s = dl_s - wall_s;
+        if rem_s <= 0 {
+            return None;
+        }
+        if rem_s > AUTO_LOCK_OVERLAY_WINDOW_SECS {
+            let enter_ms = (dl_s - AUTO_LOCK_OVERLAY_WINDOW_SECS).max(0) as u64 * 1_000;
+            Some(enter_ms.saturating_sub(wall_ms).saturating_add(20))
+        } else {
+            let next_sec_ms = (wall_ms / 1_000 + 1) * 1_000;
+            Some(next_sec_ms.saturating_sub(wall_ms).saturating_add(20))
+        }
+    }
+
     pub fn next_deadline(&self) -> Option<u64> {
         [
             self.hopon.next_deadline(),
@@ -701,17 +765,18 @@ impl Service {
         bus: &mut (impl UiBus + ?Sized),
         dev: &mut dyn Display,
     ) -> Result<(), DisplayError> {
-        let dirty = bus.take_dirty();
+        let dirty_states = bus.take_dirty_states();
+        let dirty_sets = bus.take_dirty_sets();
         let key_dirty = |key: StateKey| -> bool {
-            match &dirty {
+            match &dirty_states {
                 None => true,
-                Some((keys, _)) => keys.contains(&key),
+                Some(keys) => keys.contains(&key),
             }
         };
         let set_dirty = |set: &str| -> bool {
-            match &dirty {
+            match &dirty_sets {
                 None => true,
-                Some((_, sets)) => sets.contains(set),
+                Some(sets) => sets.contains(set),
             }
         };
 

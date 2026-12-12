@@ -162,25 +162,21 @@ fn the_recipe_packages_each_rule_for_its_machines() {
         "the resolver symlink belongs to the base package:\n{base}"
     );
 
-    // The DBC rule must be packaged for every DBC machine. `scootie-dbc-rpi4`
-    // carries the `scootie-rpi4` override, not `scootie-dbc`, so both appends
-    // are required.
-    for machine in ["scootie-dbc", "scootie-rpi4"] {
-        let prefix = format!("FILES:${{PN}}:append:{machine}");
-        let i = lines
-            .iter()
-            .position(|l| l.starts_with(&prefix))
-            .unwrap_or_else(|| panic!("the {machine}-scoped FILES append exists"));
-        let value = files_value(&lines, i);
-        assert!(
-            value.contains("${sysconfdir}/udev/rules.d/90-scootie-usb0.rules"),
-            "the DBC rule must be in FILES:{prefix}:\n{value}"
-        );
-        assert!(
-            !value.contains("${sysconfdir}/resolv.conf"),
-            "the resolver symlink is unconditional, not in FILES:{prefix}:\n{value}"
-        );
-    }
+    // The DBC rule must be packaged for the DBC machine override.
+    let prefix = "FILES:${PN}:append:scootie-dbc";
+    let i = lines
+        .iter()
+        .position(|l| l.starts_with(prefix))
+        .expect("the scootie-dbc-scoped FILES append exists");
+    let value = files_value(&lines, i);
+    assert!(
+        value.contains("${sysconfdir}/udev/rules.d/90-scootie-usb0.rules"),
+        "the DBC rule must be in FILES:{prefix}:\n{value}"
+    );
+    assert!(
+        !value.contains("${sysconfdir}/resolv.conf"),
+        "the resolver symlink is unconditional, not in FILES:{prefix}:\n{value}"
+    );
 
     // No duplicate ownership: neither rule is unconditional *and* scoped, and
     // the DBC rule is not in the base package.

@@ -61,10 +61,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// notices at its next iteration and `Service::stop` runs in normal context.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Idle cap. Timers (blinker/PWM, debounces, hibernation) pull the sleep down
-/// to their own deadline; evdev readiness interrupts the wait immediately.
-/// With nothing armed, bus commands are checked at most 100 ms apart.
-const IDLE_CAP_MS: u64 = 100;
+/// Idle cap. State, sets, and command queues are push-driven via
+/// [`scootie_bus::MirroredClient`] + `WakePipe`, and evdev/SIGTERM wake
+/// `poll(2)` immediately, so an idle service sleeps up to 60 s.
+const IDLE_CAP_MS: u64 = 60_000;
 
 /// Sleep before the next pass: to the earliest armed timer, bounded by the cap.
 fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
@@ -136,9 +136,16 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         trip_counter_socket: Some(std::path::PathBuf::from(&socket)),
         ..ServiceConfig::default()
     };
+    let stop = match scootie_bus::StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("cannot create stop handle: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut service = Service::new(cfg);
     service.load_led_curves();
-    let mut bus = match LiveBus::connect(std::path::Path::new(&socket)) {
+    let mut bus = match LiveBus::connect_with_stop(std::path::Path::new(&socket), stop.clone()) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {socket}: {e}");
@@ -153,7 +160,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         std::process::exit(1);
     }
     log::info!("connected to {socket}; running");
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::warn!("could not install SIGTERM/SIGINT handlers; stopping only on a fatal error");
     }
     if readiness_requested {
@@ -164,9 +172,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     }
 
     loop {
-        if SHUTDOWN.load(Ordering::SeqCst) {
+        if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
             log::info!("shutting down vehicle service");
             service.stop(&mut bus, &mut dev);
+            bus.stop();
             break;
         }
         bus.drain_wake();
@@ -189,7 +198,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             .flatten()
             .min();
         let sleep = sleep_budget(next, crate::service::monotonic_ms());
-        dev.wait_with_wake(sleep, bus.wake_fd());
+        dev.wait_with_wake_and_stop(sleep, bus.wake_fd(), Some(stop.raw_fd()));
     }
     0
 }

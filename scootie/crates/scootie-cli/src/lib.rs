@@ -170,7 +170,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
             [list, groups @ ..] if list == "list" => operational::faults(&mut c, groups),
             [verb, group, code] if matches!(verb.as_str(), "raise" | "clear") => {
                 let changed = if verb == "raise" {
-                    c.fault_raise(group, code, "")
+                    c.fault_raise(group, code)
                 } else {
                     c.fault_clear(group, code)
                 };

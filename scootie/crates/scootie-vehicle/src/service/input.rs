@@ -34,7 +34,7 @@ impl Service {
         dev: &mut dyn VehicleHardware,
     ) {
         self.refresh_clock();
-        self.note(format!("input:{line}={}", u8::from(value)));
+        self.record_journal_fmt(|| format!("input:{line}={}", u8::from(value)));
 
         // Button topic events and synthesized gestures precede every state
         // gate so the UI's combo matcher sees presses in hop-on too.
@@ -77,7 +77,7 @@ impl Service {
                     | IN_BLINKER_RIGHT
             )
         {
-            self.note("input:ignored-in-standby");
+            self.record_journal("input:ignored-in-standby");
             return;
         }
 
@@ -86,7 +86,7 @@ impl Service {
                 let wire = if value { "down" } else { "up" };
                 // Publish kickstand changes only outside stand-by.
                 if self.state != VehicleState::Standby {
-                    self.note(format!("bus:vehicle.kickstand={wire}"));
+                    self.record_journal_fmt(|| format!("bus:vehicle.kickstand={wire}"));
                     let _ = bus.state_push(
                         StateKey::Vehicle,
                         &[("kickstand".into(), Val::Text(wire.into()))],
@@ -103,7 +103,7 @@ impl Service {
                         Some(ms) if ms > 0 => {
                             // Defer instead of dropping, so a quick flip is never
                             // lost; re-read the line when the window closes.
-                            self.note(format!("timer:park-debounce={ms}"));
+                            self.record_journal_fmt(|| format!("timer:park-debounce={ms}"));
                             self.park_debounce_at = Some(self.now + ms);
                         }
                         _ => {
@@ -111,7 +111,7 @@ impl Service {
                         }
                     }
                 } else {
-                    if self.lock_close_active {
+                    if self.safety.lock_close_active {
                         self.write_output(dev, OUT_HANDLEBAR_LOCK_CLOSE, false);
                     }
                     self.cancel_handlebar_lock();
@@ -179,7 +179,7 @@ impl Service {
                         | VehicleState::HibernationConfirm
                 );
                 if !active {
-                    self.note("input:blinker-ignored");
+                    self.record_journal("input:blinker-ignored");
                     return;
                 }
                 self.blinker_change(line, value, bus, dev);
@@ -195,9 +195,9 @@ impl Service {
             }
 
             IN_HANDLEBAR_LOCK_SENSOR => {
-                self.handlebar_unlocked = value;
+                self.steering.unlocked = value;
                 let wire = if value { "unlocked" } else { "locked" };
-                self.note(format!("bus:vehicle.handlebar.lock-sensor={wire}"));
+                self.record_journal_fmt(|| format!("bus:vehicle.handlebar.lock-sensor={wire}"));
                 let _ = bus.state_push(
                     StateKey::Vehicle,
                     &[("handlebar:lock-sensor".into(), Val::Text(wire.into()))],
@@ -205,11 +205,11 @@ impl Service {
             }
 
             IN_HANDLEBAR_POSITION => {
-                if self.handlebar_lock_window_at.is_some() {
+                if self.steering.lock_window_at.is_some() {
                     // While the positioning window is active, handlebar
                     // position triggers a lock attempt without publishing.
                     if value {
-                        self.note("handlebar: bars reached the detent");
+                        self.log_info("handlebar: bars reached the detent");
                         self.lock_handlebar_attempt(bus, dev);
                     }
                     return;
@@ -222,7 +222,7 @@ impl Service {
                     )
                 {
                     let unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
-                    self.handlebar_unlocked = unlocked;
+                    self.steering.unlocked = unlocked;
                     if !unlocked {
                         self.unlock_handlebar(bus, dev);
                     }
@@ -253,7 +253,7 @@ impl Service {
             IN_BLINKER_RIGHT => format!("blinker:right:{}", on_off(value)),
             _ => return,
         };
-        self.note(format!("bus:topic:buttons={event}"));
+        self.record_journal_fmt(|| format!("bus:topic:buttons={event}"));
         let _ = bus.topic_publish(TOPIC_BUTTONS, event.as_bytes(), TOPIC_MAX_LEN);
     }
 
@@ -314,7 +314,7 @@ impl Service {
 
     fn emit_gesture(&mut self, bus: &mut dyn Bus, name: &str, gesture: &str) {
         let event = format!("{name}:{gesture}");
-        self.note(format!("bus:topic:{TOPIC_INPUT_EVENTS}={event}"));
+        self.record_journal_fmt(|| format!("bus:topic:{TOPIC_INPUT_EVENTS}={event}"));
         let _ = bus.topic_publish(TOPIC_INPUT_EVENTS, event.as_bytes(), TOPIC_MAX_LEN);
     }
 
@@ -380,7 +380,7 @@ impl Service {
             }
             _ => return,
         };
-        self.note(format!("bus:vehicle.{field}={wire}"));
+        self.record_journal_fmt(|| format!("bus:vehicle.{field}={wire}"));
         let _ = bus.state_push(
             StateKey::Vehicle,
             &[(field.to_string(), Val::Text(wire.to_string()))],

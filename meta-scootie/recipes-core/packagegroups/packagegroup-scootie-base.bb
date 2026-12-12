@@ -17,22 +17,10 @@ PACKAGE_ARCH = "${TUNE_PKGARCH}"
 
 inherit packagegroup
 
-# `base-passwd` is explicit because it is the account database, not a library.
-# Without it there is no /etc/passwd and no /etc/group in the rootfs: `getpwnam`
-# fails for every name, chronyd dies at start ("Could not get user/group ID of
-# root"), dropbear cannot resolve a login user, and `login` on the console has
-# nothing to check. The DBC image has shipped it only by accident — `seatd`
-# (pulled in by the dashboard UI) is what RDEPENDS it — so the headless MDB never
-# got it and its image had no account files at all. Both boards need accounts;
-# state it once, here, and the image's own package list no longer decides it.
-# OTA/image-identity requirements:
-#   * `os-release` is what creates /etc/os-release at all — no package installed
-#     it before, so scootie-link had no VERSION_ID/VARIANT_ID to publish;
-#   * `zchunk-bin` is the `zck` CLI, used by scootie-update to index the
-#     running slot at idle (sourceindex.rs). Without it the install indexes the
-#     source itself, which costs minutes on the MDB.
-#   * `swupdate` is the updater both boards run, using the pinned unsigned
-#     build from meta-swupdate (recipes-support/swupdate).
+# `base-passwd` provides /etc/passwd and /etc/group (needed by chronyd, dropbear, login).
+# `os-release` provides /etc/os-release for scootie-link version publishing;
+# `zchunk-bin` provides `zck` for idle slot indexing; `swupdate` is the OTA updater.
+# `bash` is omitted from base: MDB pulls it via wireguard-tools; DBC has no bash scripts.
 RDEPENDS:${PN} = " \
     base-passwd \
     busybox \
@@ -46,10 +34,7 @@ RDEPENDS:${PN} = " \
     scootie-link \
     scootie-update \
     dropbear \
-    rsync \
-    bash \
     iproute2 \
-    iproute2-tc \
     util-linux-taskset \
     eudev \
     kmod \

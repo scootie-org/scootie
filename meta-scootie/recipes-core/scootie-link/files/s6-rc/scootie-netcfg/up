@@ -1,17 +1,3 @@
 #!/usr/bin/execlineb -P
-# The network configuration step: applies interface addresses, link parameters,
-# router/firewall rules directly with `ip`/`iptables`, and any WireGuard
-# interfaces defined under /data/wireguard (`wg-quick`/`ip`).
-#
-# It runs on the device manager alone — not on a network daemon and not on the
-# clock — so the board-to-board link comes up before the bridge and dashboard
-# UI start.
-#
-# `scootie-early` is the one extra dependency because this step reads
-# /data/wireguard, so the persistence store must be mounted first (a local
-# mount, keeping startup fast and deterministic).
-#
-# The board's role comes from /etc/scootie/netcfg, which the supervisor bakes per
-# machine; the step reads it rather than repeating it here.
-# The modem owner uses wwan0; the firewall also preserves eth0/end0 uplinks.
+# Configure interfaces, firewall rules, and /data/wireguard profiles using role from /etc/scootie/netcfg.
 /usr/bin/scootie-link netcfg --wan-iface wwan0

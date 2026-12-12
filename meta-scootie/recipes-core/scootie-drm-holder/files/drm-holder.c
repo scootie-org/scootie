@@ -1,51 +1,73 @@
 /*
- * drm-holder — keep /dev/dri/cardN open to suppress lastclose modeset.
+ * drm-holder — hold /dev/dri/cardN open to suppress drm_fb_helper_lastclose().
  *
- * When the last userspace DRM client closes its fd, the kernel's fb helper
- * runs drm_fb_helper_lastclose(), which does a full modeset back to the
- * fbdev-emulation mode. On the DBC (imx-drm, DPI-1 480x480) that modeset
- * manifests as a visible "no-signal" flash — the panel loses sync during
- * CRTC disable → reprogram → enable.
+ * When the last userspace DRM client closes its fd, imx-drm runs a full modeset
+ * back to fbdev emulation, causing a visible panel resync flash on the DBC.
+ * Holding any open fd keeps dev->open_count > 0 so lastclose never runs.
  *
- * Holding any fd on the primary DRM node keeps dev->open_count above zero,
- * so lastclose never runs. We don't need to be master; a plain open is
- * enough.
+ * Because the first opener automatically becomes DRM master, we immediately
+ * call DRM_IOCTL_DROP_MASTER so scootie-ui can acquire master (EINVAL means
+ * another client opened first, which is equally fine). If `-n <fd>` is given,
+ * we write a newline to `<fd>` and close it for s6 readiness notification once
+ * the node is held and master is dropped.
  *
- * NOTE: the comment above says we don't need master, but the
- * open() itself makes the FIRST client master. Because this service runs
- * before the UI, it explicitly drops master via DRM_IOCTL_DROP_MASTER so the
- * UI's libseat/backend would be locked out of every privileged ioctl (EPERM:
- * set_crtc, page flip, present). The holder therefore drops master right
- * after the open — the fd stays open and dev->open_count stays above zero,
- * which is the whole point — so the UI can take master. EINVAL means we were
- * not master (the UI opened first): that is the desired state too.
- *
- * Invariant: a helper that holds the node must not hold master.
- *
- * Usage: drm-holder [/dev/dri/cardN]   (default: /dev/dri/card1)
+ * Usage: drm-holder [-n <fd>] [/dev/dri/cardN]   (default: /dev/dri/card1)
  */
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-/* <drm/drm.h>: #define DRM_IOCTL_DROP_MASTER DRM_IO(0x1f), DRM_IO(nr) =
- * _IO('d', nr). Defined locally so this helper does not link libdrm. */
+/* <drm/drm.h>: DRM_IOCTL_DROP_MASTER = _IO('d', 0x1f), defined locally to avoid libdrm. */
 #define DRM_IOCTL_DROP_MASTER _IO('d', 0x1f)
 
+static int parse_fd(const char *arg) {
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(arg, &end, 10);
+    if (errno != 0 || end == arg || *end != '\0' || val < 0 || val > INT_MAX)
+        return -1;
+    return (int)val;
+}
+
 int main(int argc, char **argv) {
-    const char *path = (argc > 1) ? argv[1] : "/dev/dri/card1";
+    int notify_fd = -1;
+    const char *path = "/dev/dri/card1";
+    int i = 1;
+
+    if (i < argc && strcmp(argv[i], "-n") == 0) {
+        if (i + 1 >= argc) return 2;
+        notify_fd = parse_fd(argv[i + 1]);
+        if (notify_fd < 0) return 2;
+        i += 2;
+    }
+    if (i < argc) {
+        path = argv[i++];
+    }
+    if (i < argc) return 2;
+
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return 1;
 
-    /* Relinquish DRM master; the open fd is what suppresses lastclose.
-     * EINVAL = we were not master: fine. Any other error is left to the
-     * caller's log; never close the fd over it. */
     if (ioctl(fd, DRM_IOCTL_DROP_MASTER) < 0 && errno != EINVAL)
         perror("drm-holder: DRM_IOCTL_DROP_MASTER");
+
+    if (notify_fd >= 0) {
+        const char nl = '\n';
+        ssize_t n;
+        do {
+            n = write(notify_fd, &nl, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n != 1)
+            perror("drm-holder: notify write");
+        close(notify_fd);
+    }
 
     sigset_t mask;
     sigfillset(&mask);

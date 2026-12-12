@@ -202,4 +202,42 @@ fn tracking_probe_handles_success_failure_and_timeout() {
     assert_eq!(run_tracking_cmd(slow.to_str().expect("path")), None);
     // The child was killed at the 2 s deadline rather than waited out.
     assert!(started.elapsed() < CHRONYC_TIMEOUT + std::time::Duration::from_secs(3));
+
+    let err = run_tracking_with("/nonexistent/scootie-chronyc", Duration::from_millis(100))
+        .expect_err("missing binary must error");
+    assert!(err.contains("spawning"), "unexpected error: {err}");
+}
+
+#[test]
+fn chrony_is_pseudo_ref_id_rejects_lowercase_and_short_hex_pseudo_refs() {
+    for pseudo in [
+        "",
+        "   ",
+        "127.0.0.1",
+        "127.127.1.1",
+        "0.0.0.0",
+        "7F7F0101",
+        "7f7f0101",
+        "7f000001",
+        "7F000001",
+        "00000000",
+        "0",
+    ] {
+        assert!(
+            is_pseudo_ref_id(pseudo),
+            "expected {pseudo:?} to be rejected as pseudo ref id"
+        );
+    }
+    for real in [
+        "C0A80001",
+        "c0a80001",
+        "192.168.0.1",
+        "10.0.0.1",
+        "ntp.example",
+    ] {
+        assert!(
+            !is_pseudo_ref_id(real),
+            "expected {real:?} to be accepted as real ref id"
+        );
+    }
 }

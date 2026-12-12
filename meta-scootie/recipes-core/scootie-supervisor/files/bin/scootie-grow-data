@@ -1,33 +1,8 @@
 #!/bin/sh
-# scootie-grow-data — grow the data partition, then its filesystem, to the end of
-# the eMMC.
-#
-# The partition starts at its image-time size, leaving the rest of the eMMC
-# unallocated after flashing. Expanding it makes room for offline maps and OTA
-# staging.
-#
-# **Idempotent by measurement, not by a flag.** Measures free space after the
-# data partition using an 8196-sector (4 MiB) threshold (a resize always leaves
-# a small alignment slack). Re-imaging a device re-arms it automatically.
-#
-# **Never fatal.** A missing tool, or a step that fails, logs one loud line and
-# exits 0: a board that cannot grow /data still boots, just with the image-time
-# partition. The caller must therefore not run under `set -e` (scootie-early does
-# not abort the boot on this).
-#
-# The data partition device is per board and baked at image build time into
-# /etc/default/scootie-grow-data (SCOOTIE_DATA_PART, from MENDER_DATA_PART).
+# scootie-grow-data — idempotently expand SCOOTIE_DATA_PART and its ext4
+# filesystem to the end of the eMMC (never fatal: logs errors and exits 0).
 set -u
 
-# This script's own start, so its last line can say how long it took. The boot
-# log's TAI64N stamps are wall time, offset from uptime by the hwclock seed, so
-# they can order events but not measure this step; the answer to "is the delay
-# before /data this script or the s6 bring-up?" needs the script to time itself.
-#
-# Two phases, timed separately: `partition` (sfdisk + resizepart, the fallback
-# when the table is already full) and `filesystem sweep` (resize2fs, which walks
-# the block-group/superblock backups even when it has nothing to grow). Without
-# the split, a slow sweep and a slow table write look the same on the console.
 now_ms() {
     awk '{ printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null || echo 0
 }
@@ -43,31 +18,16 @@ if [ -z "$data_part" ]; then
     exit 0
 fi
 
-# One line to both stderr (the supervisor's log) and the kernel ring, which is
-# the only console a board with a broken display has.
 log() {
     echo "scootie-grow-data: $*" >&2
     echo "scootie: grow-data: $*" > /dev/kmsg 2>/dev/null || true
 }
 
-# The clock starts **at the first line**, not before it. Both clocks here are
-# the kernel's boot clock (`/proc/uptime`, CLOCK_BOOTTIME), the same one dmesg
-# prints, so the two self-measurements below are comparable to the log:
-#
-#   * `grow-data took N ms` is the script's own start→end timer;
-#   * the grow-data start -> complete interval in dmesg is the measurement
-#     between the first and last `scootie: grow-data:` line.
-#
-# They disagreed on the 2026-10-18 boot (200 ms self-timed vs 0.125 s of log
-# span) only because the first line used to come *after* the geometry reads:
-# the log span missed the preamble. With `started` printed first, the two
-# measure the same interval; any residual is the two log calls themselves.
 start_uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
 t_start=$(now_ms)
 log "started; growing $data_part (timed from this line)"
 
-# Geometry straight from /sys, in 512-byte sectors: the device that owns the
-# partition, and the partition's start and size within it.
+# Read partition geometry in 512-byte sectors from /sys.
 part_base=$(basename "$data_part")
 disk_base=$(basename "$(readlink -f "/sys/class/block/$part_base/.." 2>/dev/null)" 2>/dev/null)
 partnum=$(cat "/sys/class/block/$part_base/partition" 2>/dev/null)
@@ -84,8 +44,7 @@ disk="/dev/$disk_base"
 end=$((start + size))
 free=$((total - end))
 
-# All three tools up front, before anything is written: a partition grown with no
-# way to resize the filesystem on top of it is worse than no growth at all.
+# Verify all tools exist before modifying the partition table.
 missing=
 for tool in sfdisk resizepart resize2fs; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
@@ -96,20 +55,12 @@ if [ -n "$missing" ]; then
 fi
 
 if [ "$free" -ge 8196 ]; then
-    # Grow the partition to the end of the disk, keeping its start.
-    #
-    # `--no-reread --no-tell-kernel`: sfdisk's own checks refuse a disk that
-    # has a mounted partition ("This disk is currently in use"), and its
-    # BLKRRPART reread would fail with EBUSY on one — both are the DBC's case,
-    # where /init mounts the store before this runs. The kernel is updated by
-    # `resizepart` below instead, which is the ioctl (BLKPG_RESIZE_PARTITION)
-    # that does work on a mounted partition.
+    # Use --no-reread --no-tell-kernel + resizepart (BLKPG_RESIZE_PARTITION) so
+    # expansion works even when /data is already mounted.
     if ! printf ', +\n' | sfdisk --no-reread --no-tell-kernel -N "$partnum" "$disk" >/dev/null 2>&1; then
         log "sfdisk could not grow partition $partnum of $disk; /data stays at its image-time size"
         exit 0
     fi
-    # resizepart takes the new length in 512-byte sectors; it does not read the
-    # table, so the length is computed here: to the end of the device.
     if ! resizepart "$disk" "$partnum" "$((total - start))" >/dev/null 2>&1; then
         log "resizepart did not update the kernel for $disk partition $partnum; /data stays at its image-time size"
         exit 0
@@ -119,15 +70,7 @@ else
     log "partition $partnum of $disk already fills the device; only the filesystem is checked"
 fi
 
-# Resize the ext4 filesystem unconditionally (online resize2fs is a fast no-op
-# when the filesystem already fills the partition).
-# filesystem step (systemd-growfs /data, BindsTo=data.mount) ran on every boot.
-# resize2fs is its own no-op when the filesystem already fills the partition
-# ("Nothing to do!"), and running it every time is what retries a filesystem grow
-# that failed on an earlier boot (the partition already grew then, so the
-# measurement says "done" and would otherwise strand /data at 128 MiB). It grows
-# online when /data is mounted (the DBC) and offline when it is not (the eMMC
-# boards).
+# Always run resize2fs (fast no-op when already full; recovers if a prior boot grew only the partition).
 t_part=$(now_ms)
 log "partition phase $((t_part - t_start)) ms (the superblock sweep below is timed separately)"
 t_sweep=$(now_ms)

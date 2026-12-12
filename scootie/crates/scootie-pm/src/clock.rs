@@ -14,8 +14,11 @@
 //! `/etc` or run a real `chronyc`; a failed probe is evidence `false`, never a
 //! panic.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Slack absorbed by the clock guard for NTP slew and initial anchor offset;
 /// also bounds the shortest suspend divergence the guard can detect.
@@ -78,19 +81,62 @@ pub fn time_sync_evidence(now_ms: i64, floor_ms: Option<i64>, gps: bool, ntp: bo
 
 /// The `Reference ID` and `Leap status` fields of `chronyc tracking`.
 pub fn parse_chrony_tracking(out: &str) -> (String, String) {
-    scootie_bus::sys::chrony::parse_tracking(out)
+    let mut ref_id = String::new();
+    let mut leap = String::new();
+    for line in out.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "Reference ID" => {
+                ref_id = value.split_whitespace().next().unwrap_or("").to_string();
+            }
+            "Leap status" => leap = value.trim().to_string(),
+            _ => {}
+        }
+    }
+    (ref_id, leap)
 }
 
 /// Whether a chrony reference ID is a local pseudo-source (loopback,
 /// unspecified, or empty) rather than a real external reference. A bare
 /// hostname is treated as real.
 pub fn is_pseudo_ref_id(refid: &str) -> bool {
-    scootie_bus::sys::chrony::is_pseudo_ref_id(refid)
+    let refid = refid.trim();
+    if refid.is_empty() {
+        return true;
+    }
+    let ip: Option<[u8; 4]> = if refid.contains('.') {
+        parse_ipv4(refid)
+    } else if refid.len() <= 8 {
+        u32::from_str_radix(refid, 16).ok().map(|v| v.to_be_bytes())
+    } else {
+        None
+    };
+    match ip {
+        None => false,
+        Some([127, _, _, _]) | Some([0, 0, 0, 0]) => true,
+        Some(_) => false,
+    }
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = 0;
+    for part in s.split('.') {
+        if parts == 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        out[parts] = part.parse::<u8>().ok()?;
+        parts += 1;
+    }
+    (parts == 4).then_some(out)
 }
 
 /// `ntpSynced`: chronyd converged on a real external source.
 pub fn ntp_synced(tracking: &str) -> bool {
-    scootie_bus::sys::chrony::ntp_synced(tracking)
+    let (ref_id, leap) = parse_chrony_tracking(tracking);
+    leap == "Normal" && !is_pseudo_ref_id(&ref_id)
 }
 
 /// Anchors a validated wall-clock reading together with `CLOCK_BOOTTIME`.
@@ -174,10 +220,57 @@ pub fn boot_elapsed_ms() -> Option<u64> {
     scootie_bus::sys::try_boottime_ms()
 }
 
+/// Run `<bin> tracking` with a hard timeout, killing and reaping the child on
+/// timeout or wait error.
+fn run_tracking_with(bin: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new(bin)
+        .arg("tracking")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawning {bin} tracking: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{bin} tracking timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{bin} tracking wait failed: {e}"));
+            }
+        }
+    };
+
+    if !status.success() {
+        return Err(format!("{bin} tracking exited with {status}"));
+    }
+
+    let mut buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("reading {bin} tracking stdout: {e}"))?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Run `<bin> tracking` with the 2 s deadline. A missing binary or a non-zero
 /// exit is evidence `false`, never a panic.
 fn run_tracking_cmd(bin: &str) -> Option<String> {
-    scootie_bus::sys::chrony::run_tracking(bin, CHRONYC_TIMEOUT).ok()
+    run_tracking_with(bin, CHRONYC_TIMEOUT).ok()
 }
 
 #[cfg(test)]

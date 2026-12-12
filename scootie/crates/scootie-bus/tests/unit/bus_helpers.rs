@@ -28,6 +28,9 @@ fn val_display_matches_expected_strings() {
 fn field_u64_accepts_int_decimal_text_and_bool() {
     let mut h = Hash::new();
     h.insert("int".into(), Val::Int(42));
+    h.insert("zero".into(), Val::Int(0));
+    h.insert("neg".into(), Val::Int(-1));
+    h.insert("min".into(), Val::Int(i64::MIN));
     h.insert("text".into(), Val::Text("43".into()));
     h.insert("bad".into(), Val::Text("nope".into()));
     h.insert("bool".into(), Val::Bool(true));
@@ -35,6 +38,9 @@ fn field_u64_accepts_int_decimal_text_and_bool() {
     h.insert("absent".into(), Val::Absent);
 
     assert_eq!(field_u64(&h, "int"), Some(42));
+    assert_eq!(field_u64(&h, "zero"), Some(0));
+    assert_eq!(field_u64(&h, "neg"), None);
+    assert_eq!(field_u64(&h, "min"), None);
     assert_eq!(field_u64(&h, "text"), Some(43));
     assert_eq!(field_u64(&h, "bad"), None);
     assert_eq!(field_u64(&h, "bool"), Some(1));

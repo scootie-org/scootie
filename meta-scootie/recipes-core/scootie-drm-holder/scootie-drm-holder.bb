@@ -31,15 +31,10 @@ do_install() {
     install -d ${D}${bindir}
     install -m 0755 ${B}/drm-holder ${D}${bindir}/drm-holder
 
-    # The s6 service directory: the reviewable contract, compiled into the
-    # image's database at image build time (scootie-s6-rc.inc). `scootie-ui`'s
-    # dependencies name this service, which is what orders it before the UI;
-    # nothing depends on it.
+    # Install s6-rc fragment (type, run, finish, dependencies, notification-fd, timeout-up).
     install -d ${D}${sysconfdir}/s6-rc/source
     cp -a ${UNPACKDIR}/s6-rc/. ${D}${sysconfdir}/s6-rc/source/
 
-    # The unpack tree carries the build host uid/gid, and a target with no
-    # matching passwd entry makes do_package's ownership walk die.
     chown -R root:root ${D}
     chmod 0755 ${D}${sysconfdir}/s6-rc/source/scootie-drm-holder/run \
                ${D}${sysconfdir}/s6-rc/source/scootie-drm-holder/finish

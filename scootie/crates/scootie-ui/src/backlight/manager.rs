@@ -181,6 +181,14 @@ impl Manager {
         self.smoothed_lux
     }
 
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn is_ramping(&self) -> bool {
+        self.output != self.target
+    }
+
     /// Force the panel off; the state becomes 0/0 so a resume ramps up from 0.
     /// The brightness being replaced is remembered for [`Manager::restore_saved`].
     pub fn force_off(&mut self) -> io::Result<()> {

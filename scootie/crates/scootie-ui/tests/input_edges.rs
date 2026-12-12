@@ -1328,14 +1328,17 @@ fn onboarding_screen_shows_until_completed_and_allows_bluetooth_pin_overlay() {
 #[test]
 fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
 
     use scootie_bus::broker::Hash;
-    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
+    use scootie_bus::{
+        BusError, DisconnectPolicy, MirrorMeta, MirroredClient, QueueBus, RpcBus, SetBus, StateBus,
+        StopHandle, TopicBus,
+    };
     use scootie_ui::backlight::Bus as BacklightBus;
-    use scootie_ui::bus::{start_mirror, UiBus, WATCHED_FAULT_SETS, WATCHED_STATE_KEYS};
+    use scootie_ui::bus::{start_mirror, WATCHED_FAULT_SETS, WATCHED_STATE_KEYS};
     use scootie_ui::consts::{FAULT_BATTERY0, FAULT_BATTERY1, FAULT_ENGINE_ECU};
 
     // Sanity-check exact coverage: 20 watched StateKeys and 3 fault sets.
@@ -1348,41 +1351,83 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
         set_reads: Vec<String>,
     }
 
-    impl UiBus for CountingBus {
+    impl StateBus for CountingBus {
         fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
             self.state_reads.push(key);
-            UiBus::state_get(&mut self.inner, key)
+            StateBus::state_get(&mut self.inner, key)
         }
         fn state_push(
             &mut self,
             key: StateKey,
             fields: &[(String, Val)],
         ) -> Result<Vec<String>, BusError> {
-            UiBus::state_push(&mut self.inner, key, fields)
+            StateBus::state_push(&mut self.inner, key, fields)
+        }
+    }
+
+    impl SetBus for CountingBus {
+        fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            SetBus::set_add(&mut self.inner, set, member)
+        }
+        fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            SetBus::set_remove(&mut self.inner, set, member)
+        }
+        fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            SetBus::set_has(&mut self.inner, set, member)
         }
         fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
             self.set_reads.push(set.to_string());
-            UiBus::set_all(&mut self.inner, set)
+            SetBus::set_all(&mut self.inner, set)
         }
+    }
+
+    impl QueueBus for CountingBus {
         fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-            UiBus::queue_send(&mut self.inner, queue, payload)
+            QueueBus::queue_send(&mut self.inner, queue, payload)
+        }
+        fn queue_receive(
+            &mut self,
+            queue: &str,
+            deadline_ms: u64,
+        ) -> Result<Option<Vec<u8>>, BusError> {
+            QueueBus::queue_receive(&mut self.inner, queue, deadline_ms)
+        }
+    }
+
+    impl TopicBus for CountingBus {
+        fn topic_publish(
+            &mut self,
+            topic: &str,
+            payload: &[u8],
+            max_len: u32,
+        ) -> Result<u64, BusError> {
+            TopicBus::topic_publish(&mut self.inner, topic, payload, max_len)
         }
         fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-            UiBus::topic_subscribe(&mut self.inner, topic, from_seq)
+            TopicBus::topic_subscribe(&mut self.inner, topic, from_seq)
         }
+    }
+
+    impl RpcBus for CountingBus {
         fn rpc_call(
             &mut self,
             method: &str,
             payload: &[u8],
             deadline_ms: u64,
         ) -> Result<Vec<u8>, BusError> {
-            UiBus::rpc_call(&mut self.inner, method, payload, deadline_ms)
+            RpcBus::rpc_call(&mut self.inner, method, payload, deadline_ms)
         }
-        fn take_dirty(&mut self) -> Option<(BTreeSet<StateKey>, BTreeSet<String>)> {
-            UiBus::take_dirty(&mut self.inner)
+    }
+
+    impl MirrorMeta for CountingBus {
+        fn take_dirty_states(&mut self) -> Option<BTreeSet<StateKey>> {
+            MirrorMeta::take_dirty_states(&mut self.inner)
         }
-        fn mirror_generation(&self) -> Option<u64> {
-            UiBus::mirror_generation(&self.inner)
+        fn take_dirty_sets(&mut self) -> Option<BTreeSet<String>> {
+            MirrorMeta::take_dirty_sets(&mut self.inner)
+        }
+        fn mirror_generation(&self) -> u64 {
+            MirrorMeta::mirror_generation(&self.inner)
         }
     }
 
@@ -1397,12 +1442,12 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
     )
     .unwrap();
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = StopHandle::new().unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let mirror = Arc::new(start_mirror(
         sock.clone(),
-        Arc::clone(&stop),
+        stop.clone(),
         Some(Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
         })),

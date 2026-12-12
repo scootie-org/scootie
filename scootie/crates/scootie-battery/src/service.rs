@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use scootie_bus::broker::{field_bool, field_text, field_u64};
+use scootie_bus::broker::{field_bool, field_text, field_u64, Val};
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
 
@@ -103,6 +103,10 @@ impl Service {
     /// aux override, then start every reader.
     pub fn start(&mut self, bus: &mut Client, dev: &mut dyn NfcDevice) {
         log::info!("starting {} reader(s)", self.readers.len());
+        // Never allow a broker reconnect replay to re-assert `power-confirmed-off=true`
+        // from a stale pre-disconnect cache; the interlock must be freshly proven.
+        bus.set_reconnect_override(StateKey::Battery0, "power-confirmed-off", Val::Bool(false));
+        bus.set_reconnect_override(StateKey::Battery1, "power-confirmed-off", Val::Bool(false));
         // A `power:inhibits` member has no TTL, so a crash between take and
         // release leaves a stale per-reader entry that would block suspend
         // forever. Clear only this worker's own stale entries on start so one

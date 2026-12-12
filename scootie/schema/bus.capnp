@@ -65,7 +65,7 @@ struct KeyField { key  @0 :StateKey; field @1 :Text; }   # field "" = whole hash
 struct Push     { key  @0 :StateKey; fields @1 :List(Field); }
 struct Expire   { key  @0 :StateKey; ttlMillis @1 :UInt64; }
 struct QueueSend    { queue @0 :Text; payload @1 :Data; }
-struct QueueReceive { queue @0 :Text; deadlineMillis @1 :UInt64; }
+struct QueueReceive { queue @0 :Text; deadlineMillis @1 :UInt64; tryOnce @2 :Bool; }
 struct TopicPublish { topic @0 :Text; payload @1 :Data; maxLen @2 :UInt32; }
 struct TopicSubscribe { topic @0 :Text; fromSeq @1 :UInt64; }
 struct SetOp    { set @0 :Text; member @1 :Text; }
@@ -117,7 +117,8 @@ struct Request {
     rpcInvoke         @20 :RpcInvoke;  # broker -> registered handler
     rpcReply          @21 :RpcReply;   # handler -> broker
     status            @22 :Void;
-    # @23 reserved (former updateCheckAndMark)
+    reserved23        @23 :Void;         # @23 reserved (former updateCheckAndMark)
+    queueSubscribe    @24 :Text;
   }
 }
 
@@ -162,5 +163,6 @@ struct Notify {
     reserved1  @1 :Void;         # @1 reserved (former queueItem)
     topicEntry @2 :TopicEntry;
     setChange  @3 :SetChange;
+    queueReady @4 :Text;
   }
 }

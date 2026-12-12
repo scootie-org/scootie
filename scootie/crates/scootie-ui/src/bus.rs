@@ -7,18 +7,18 @@
 //! `StateMirror` in memory with zero broker polling round-trips per `pump()`.
 //!
 //! Unit and integration tests may pass `&mut Client` (which implements
-//! [`UiBus`] directly without a mirror) or a custom [`UiBus`] implementation.
+//! [`UiBus`] directly without a mirror) or a custom implementation of the
+//! composable [`scootie_bus`] capability traits.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
-use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::Client;
+use scootie_bus::broker::Val;
 use scootie_bus::mirror::{MirrorSpec, WakeCallback};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, MirroredClient, StateMirror};
+use scootie_bus::{
+    MirrorMeta, MirroredClient, QueueBus, RpcBus, SetBus, StateBus, StateMirror, StopHandle,
+    TopicBus,
+};
 
 use crate::consts::{FAULT_BATTERY0, FAULT_BATTERY1, FAULT_ENGINE_ECU};
 
@@ -71,133 +71,27 @@ pub fn mirror_spec(wake: Option<WakeCallback>) -> MirrorSpec {
 /// Start a [`StateMirror`] subscribed to all 20 watched [`StateKey`]s and 3 fault sets.
 pub fn start_mirror(
     socket: impl Into<PathBuf>,
-    stop: Arc<AtomicBool>,
+    stop: StopHandle,
     wake: Option<WakeCallback>,
 ) -> StateMirror {
     StateMirror::start(socket, mirror_spec(wake), stop)
 }
 
-/// Bus operations required by [`crate::service::Service`].
+/// Composable bus capability supertrait required by [`crate::service::Service`].
 ///
-/// Implemented directly for [`Client`] (for synchronous tests and harness
-/// scenarios) and for [`MirroredClient`] (which serves watched reads from a
-/// push-based [`StateMirror`] in memory).
-pub trait UiBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError>;
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError>;
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError>;
-    fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError>;
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        deadline_ms: u64,
-    ) -> Result<Vec<u8>, BusError>;
+/// Automatically satisfied by [`scootie_bus::client::Client`], [`MirroredClient`],
+/// and any test double implementing the shared [`scootie_bus`] capability traits.
+pub trait UiBus: StateBus + QueueBus + SetBus + TopicBus + RpcBus + MirrorMeta {}
 
-    /// Drain dirty state keys and set names changed since the last drain.
-    ///
-    /// Returns `None` when the bus has no push mirror (e.g. a bare [`Client`]),
-    /// telling [`crate::service::Service::pump`] to poll all watched keys/sets.
-    fn take_dirty(&mut self) -> Option<(BTreeSet<StateKey>, BTreeSet<String>)> {
-        None
-    }
-
-    /// Current change generation counter when backed by a [`StateMirror`].
-    fn mirror_generation(&self) -> Option<u64> {
-        None
-    }
-}
-
-impl UiBus for Client {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        Client::state_get(self, key)
-    }
-
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        Client::state_push(self, key, fields)
-    }
-
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
-        Client::set_all(self, set)
-    }
-
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        Client::queue_send(self, queue, payload)
-    }
-
-    fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-        Client::topic_subscribe(self, topic, from_seq)
-    }
-
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        deadline_ms: u64,
-    ) -> Result<Vec<u8>, BusError> {
-        Client::rpc_call(self, method, payload, deadline_ms)
-    }
-}
-
-impl UiBus for MirroredClient {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        MirroredClient::state_get(self, key)
-    }
-
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        MirroredClient::state_push(self, key, fields)
-    }
-
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
-        MirroredClient::set_all(self, set)
-    }
-
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        MirroredClient::queue_send(self, queue, payload)
-    }
-
-    fn topic_subscribe(&mut self, topic: &str, from_seq: u64) -> Result<(), BusError> {
-        MirroredClient::topic_subscribe(self, topic, from_seq)
-    }
-
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        deadline_ms: u64,
-    ) -> Result<Vec<u8>, BusError> {
-        MirroredClient::rpc_call(self, method, payload, deadline_ms)
-    }
-
-    fn take_dirty(&mut self) -> Option<(BTreeSet<StateKey>, BTreeSet<String>)> {
-        Some(MirroredClient::take_dirty(self))
-    }
-
-    fn mirror_generation(&self) -> Option<u64> {
-        Some(MirroredClient::generation(self))
-    }
-}
+impl<T: StateBus + QueueBus + SetBus + TopicBus + RpcBus + MirrorMeta + ?Sized> UiBus for T {}
 
 impl crate::backlight::Bus for MirroredClient {
     fn get(&mut self, key: StateKey, field: &str) -> Result<Option<String>, String> {
-        MirroredClient::get_field(self, key, field).map_err(Into::into)
+        StateBus::get_field(self, key, field).map_err(Into::into)
     }
 
     fn set(&mut self, key: StateKey, field: &str, value: &str) -> Result<(), String> {
-        MirroredClient::state_push(
+        StateBus::state_push(
             self,
             key,
             &[(field.to_string(), Val::Text(value.to_string()))],

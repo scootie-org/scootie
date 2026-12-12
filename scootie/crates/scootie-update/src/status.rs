@@ -129,7 +129,7 @@ impl Reporter {
                 log::warn!("OTA {} phase publication failed", self.component.wire());
             }
         }
-        result
+        result.map_err(Into::into)
     }
 
     /// A terminal transition: set the status and clear everything else, with a
@@ -146,7 +146,7 @@ impl Reporter {
                 TOPIC_OTA_ERRORS_MAX_LEN,
             ),
         ];
-        bus.transaction(&ops)
+        bus.transaction(&ops).map_err(Into::into)
     }
 
     fn cleared_fields(&self) -> Vec<(String, Val)> {
@@ -391,7 +391,7 @@ impl Reporter {
                 TOPIC_OTA_ERRORS_MAX_LEN,
             ),
         ];
-        bus.transaction(&ops)
+        bus.transaction(&ops).map_err(Into::into)
     }
 
     /// Partial progress update: `status` is untouched.

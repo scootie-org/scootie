@@ -54,12 +54,8 @@ export global DesignState {
     // Turn indicators. `indicator-mode` is the static state
     // ("off" | "left" | "right" | "hazard"); `indicator-level` is the
     // envelope value 0..1 the arrows and the turn/hazard halo share.
-    // `ambient-halo` toggles the static green spill (`halo-ambient.png`);
-    // live turn/hazard states switch it off and draw the turn/hazard halo
-    // instead.
     in property <string> indicator-mode: "off";
     in property <float> indicator-level: 0;
-    in property <bool> ambient-halo: true;
     // Battery cluster. `battery-pct` is the pack the ring shows; the
     // small run is the second pack. `battery-dual` draws the `²` badge.
     // Green normally, orange at 30 %, red at 20 %.
@@ -103,9 +99,6 @@ export global DesignState {
     in property <string> range-text: "86 KM";
     in property <string> trip-text: "34.0";
     in property <string> total-text: "13120.0 KM";
-    // The control-lamp layer is an independent export layer in the designer's
-    // AEP: `Final_Street` has it on, `Final_Nostreet` off.
-    in property <bool> lamps-visible: false;
     in property <bool> engine-visible: false;
     in property <bool> hazard-visible: false;
     in property <bool> turtle-visible: false;
@@ -767,7 +760,7 @@ export component DesignChrome inherits Rectangle {
         ink: T.power-green;
         op: DesignState.power-chevron ? T.chevron-opacity : 0;
         animate op { duration: 180ms; easing: ease-in-out; }
-        text: DesignState.reku-active && !DesignState.ambient-halo ? "«" : "»";
+        text: DesignState.reku-active ? "«" : "»";
     }
 
 }
@@ -808,27 +801,17 @@ export component DesignCluster inherits Rectangle {
         fill: T.background;
         commands: "M 0 0 H 302 V 302 H 0 Z M 151 1 A 150 150 0 0 0 1 151 A 150 150 0 0 0 151 301 A 150 150 0 0 0 301 151 A 150 150 0 0 0 151 1 Z";
     }
-    // Rasterised once from the adjacent SVG sources. Slint's software renderer
-    // rerasterises an SVG on every paint; PNGs reuse the decoded pixel buffer.
-    // The static reference spill is separate from live turn indicators.
-    // Draw above the map and its square-corner cover so the glow stays
-    // continuous across the navigation dial instead of stopping at x391.
-    Image {
-        width: T.canvas; height: T.canvas;
-        source: @image-url("halo-ambient.png");
-        // Reference-only spill is an opaque black-backed asset; live indicators
-        // below have alpha masks and work on both backgrounds.
-        visible: DesignState.ambient-halo && T.dark;
-    }
     // Pre-tinted halo PNGs avoid Slint's runtime `colorize:` offscreen FBO
     // (`GL_STENCIL_INDEX8`), which corrupts `GL_STENCIL_TEST` on Vivante GC880
     // (etnaviv) for every subsequent path/stroke/large-glyph draw on FBO 0.
+    // Drawn above the map and its square-corner cover so the glow stays
+    // continuous across the navigation dial instead of stopping at x391.
     Image {
         width: T.canvas; height: T.canvas;
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-left-hazard.png")
             : @image-url("halo-left-turn.png");
-        opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
+        opacity: (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
             ? DesignState.indicator-level : 0;
     }
     Image {
@@ -836,7 +819,7 @@ export component DesignCluster inherits Rectangle {
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-right-hazard.png")
             : @image-url("halo-right-turn.png");
-        opacity: !DesignState.ambient-halo && (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
+        opacity: (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
             ? DesignState.indicator-level : 0;
     }
 
@@ -1025,7 +1008,7 @@ export component DesignCluster inherits Rectangle {
     // measured silhouette with a 1.9 px stroke. The upper layout moves the
     // group above the range line at the left edge.
     Path {
-        visible: DesignState.lamps-visible || DesignState.engine-visible;
+        visible: DesignState.engine-visible;
         x: Layout.lamp-dx;
         y: 1.2px;
         fit: ImageFit.preserve;
@@ -1056,7 +1039,7 @@ export component DesignCluster inherits Rectangle {
         LineTo { x: 340.8; y: 409.6; }
     }
     Path {
-        visible: DesignState.lamps-visible || DesignState.hazard-visible;
+        visible: DesignState.hazard-visible;
         x: Layout.lamp-dx;
         y: 1.5px;
         fit: ImageFit.preserve;
@@ -1076,7 +1059,7 @@ export component DesignCluster inherits Rectangle {
     // Turtle-mode lamp: shell (circle + hexagonal plates + six spokes), head,
     // four flippers and the tail, at the measured 21 x 23 px.
     Rectangle {
-        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        visible: DesignState.turtle-visible;
         x: 406.3px + Layout.lamp-dx - 7.4px;
         y: 398.6px;
         width: 14.8px;
@@ -1087,7 +1070,7 @@ export component DesignCluster inherits Rectangle {
         background: transparent;
     }
     Rectangle {
-        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        visible: DesignState.turtle-visible;
         x: 406.3px + Layout.lamp-dx - 2.5px;
         y: 394.9px;
         width: 5px;
@@ -1098,7 +1081,7 @@ export component DesignCluster inherits Rectangle {
         background: transparent;
     }
     Path {
-        visible: DesignState.lamps-visible || DesignState.turtle-visible;
+        visible: DesignState.turtle-visible;
         x: Layout.lamp-dx;
         fit: ImageFit.preserve;
         stroke: T.lamp-orange;

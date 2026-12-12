@@ -49,7 +49,10 @@ pub use service::Service;
 
 use crate::config::{Role, ServiceConfig};
 use crate::device::{NfcDevice, NfcError, Tag};
-use scootie_bus::sys::{boottime_ms, install_shutdown_handlers};
+use scootie_bus::broker::Val;
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::sys::{boottime_ms, install_shutdown_stop};
+use scootie_bus::StopHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -301,13 +304,22 @@ fn run(opts: RunOptions) {
             .lock()
             .configure(reader.index, reader.role == Role::Active);
     }
-    if !install_shutdown_handlers(&SHUTDOWN) {
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("failed to create shutdown handle: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (sig_ok, _shutdown_guard) = install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
     let origin = boottime_ms();
     // One subscription connection feeds both workers, avoiding periodic polling
     // on an idle scooter.
-    let mirror = crate::mirror::BusMirror::start(&opts.socket, Arc::new(AtomicBool::new(false)));
+    let mirror = crate::mirror::BusMirror::start(&opts.socket, stop.clone());
+    mirror.wait_connected(Duration::from_secs(2));
     let mut workers = Vec::new();
     let mut next_wake: Vec<Arc<AtomicU64>> = Vec::new();
     for mut reader in readers {
@@ -330,6 +342,16 @@ fn run(opts: RunOptions) {
                                 std::process::exit(1);
                             }
                         };
+                    bus.set_reconnect_override(
+                        StateKey::Battery0,
+                        "power-confirmed-off",
+                        Val::Bool(false),
+                    );
+                    bus.set_reconnect_override(
+                        StateKey::Battery1,
+                        "power-confirmed-off",
+                        Val::Bool(false),
+                    );
                     let mut service = Service::with_readers(ServiceConfig::default(), vec![reader]);
                     service.share_admission(admission);
                     let mut dev = Pn7150::new();
@@ -385,8 +407,9 @@ fn run(opts: RunOptions) {
     // battery monitor even if its thread has not returned, so exit for the
     // supervisor to restart. A legitimately long sleep (e.g., an inactive slot
     // waiting out its 30 min off update) sets a far deadline and is not a stall.
-    let mut stalled_checks = 0u64;
-    while !SHUTDOWN.load(Ordering::SeqCst) {
+    const WATCHDOG_INTERVAL_MS: u64 = 5_000;
+    let mut stalled_ms = 0u64;
+    while !SHUTDOWN.load(Ordering::SeqCst) && !stop.is_stopped() {
         if workers.iter().any(|worker| worker.is_finished()) {
             log::error!("battery reader worker terminated unexpectedly");
             std::process::exit(1);
@@ -395,13 +418,25 @@ fn run(opts: RunOptions) {
         let late = next_wake
             .iter()
             .any(|wake| now > wake.load(Ordering::Relaxed) + LIVENESS_CAP_MS);
-        stalled_checks = if late { stalled_checks + 250 } else { 0 };
-        if stalled_checks >= LIVENESS_CAP_MS {
+        stalled_ms = if late {
+            stalled_ms.saturating_add(WATCHDOG_INTERVAL_MS)
+        } else {
+            0
+        };
+        if stalled_ms >= LIVENESS_CAP_MS {
             log::error!("battery reader workers stalled past their deadline");
             std::process::exit(1);
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let mut pfd = libc::pollfd {
+            fd: stop.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element pollfd on `StopHandle`'s eventfd;
+        // both SIGTERM/SIGINT (via `install_shutdown_stop`) and `stop.stop()` wake it.
+        let _ = unsafe { libc::poll(&mut pfd, 1, WATCHDOG_INTERVAL_MS as libc::c_int) };
     }
+    stop.stop();
     mirror.stop();
     for worker in workers {
         // A worker panic is a process failure, never a silently dead battery.

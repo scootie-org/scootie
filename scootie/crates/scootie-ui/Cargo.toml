@@ -36,13 +36,13 @@ serde_json = { workspace = true }
 ureq = { version = "2.12", default-features = false }
 # Slint is pulled here with NO renderer: the renderer is a feature choice, and
 # the device must not be able to fall back to the software renderer. The base
-# carries only what both paths need — `compat-1-2` is also what brings the
-# linuxkms backend's libseat/libinput halves. Host tests use `software` (the
+# carries only what both paths need — `compat-1-18` keeps the linuxkms backend
+# free of libseat/libinput/xkbcommon/udev. Host tests use `software` (the
 # default); interactive desktop and device windows use FemtoVG OpenGL, selected
 # by their respective features below.
 slint = { version = "1.18", default-features = false, features = [
     "std",
-    "compat-1-2",
+    "compat-1-18",
 ] }
 # Direct only to switch on the runtime resource decoders on `i-slint-core`
 # (feature unification; nothing here imports it). The facade does not expose

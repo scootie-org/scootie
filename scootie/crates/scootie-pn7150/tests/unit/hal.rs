@@ -505,3 +505,42 @@ fn select_tag_reports_a_departure_when_activation_never_arrives() {
         libc::close(ctl)
     };
 }
+
+#[test]
+fn transfer_reads_full_255_byte_nci_payload_without_overflow() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    assert_eq!(dev.raw_fd(), dev_fd);
+
+    // Full 258-byte NCI DATA frame: 3-byte header + maximum 255-byte payload.
+    let mut expected_payload: Vec<u8> = (0u8..253u8).collect();
+    expected_payload.extend_from_slice(&[0x90, 0x00]);
+    assert_eq!(expected_payload.len(), NCI_MAX_PAYLOAD);
+
+    let mut frame = Vec::with_capacity(NCI_BUFFER_SIZE);
+    frame.extend_from_slice(&[0x00, 0x00, 0xFF]);
+    frame.extend_from_slice(&expected_payload);
+    assert_eq!(frame.len(), 258);
+
+    write_bytes(ctl, &frame);
+    let got = dev
+        .exchange_apdu(&[0x00, 0xa4, 0x04, 0x00])
+        .expect("full-size apdu");
+    assert_eq!(got.len(), 255);
+    assert_eq!(got, expected_payload);
+
+    // Also exercise raw notification transfer with a 255-byte payload.
+    let mut ntf = Vec::with_capacity(NCI_BUFFER_SIZE);
+    ntf.extend_from_slice(&[0x61, 0x07, 0xFF]);
+    ntf.extend((0u8..255u8).rev());
+    write_bytes(ctl, &ntf);
+    let raw = dev.transfer(None, READ_TIMEOUT).expect("full-size ntf");
+    assert_eq!(raw.len(), 258);
+    assert_eq!(raw, ntf);
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl)
+    };
+}

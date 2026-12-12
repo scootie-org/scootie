@@ -68,9 +68,7 @@ fn main() {
     }
 
     if !scootie_map::available() {
-        eprintln!(
-            "scootie-map-render: the maplibre-native-slint backend is not built into this binary"
-        );
+        eprintln!("scootie-map-render: the maplibre-native backend is not built into this binary");
         std::process::exit(3);
     }
 

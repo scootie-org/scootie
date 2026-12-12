@@ -266,7 +266,7 @@ impl Service {
         }
         // Read a fresh snapshot; cached state after a broker failure is not
         // evidence that the scooter is stationary or that its rail is held.
-        let vehicle = match bus.state_get(StateKey::Vehicle) {
+        let vehicle = match bus.state_get_fresh(StateKey::Vehicle) {
             Ok(vehicle) => vehicle,
             Err(_) => {
                 self.abort_boot_before_write(bus, "read vehicle boot safety state failed");

@@ -8,6 +8,7 @@
 //! on a virtual clock.
 
 use scootie_bus::broker::{field_text, Val};
+use scootie_bus::client::Invoke;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::Bus;
@@ -284,7 +285,41 @@ impl Service {
         bus: &mut dyn Bus,
         dev: &mut dyn Imu,
     ) -> Result<RpcHandled, String> {
-        let (call_id, method, payload) = bus.next_invoke()?;
+        let invoke = bus.next_invoke()?;
+        self.handle_invoke(invoke, bus, dev)
+    }
+
+    /// Non-blocking drain of every routed RPC invoke currently queued or
+    /// readable on `bus`, replying on the same connection.
+    pub fn drain_rpcs(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
+        loop {
+            match bus.try_next_invoke() {
+                Ok(Some(invoke)) => {
+                    if let Err(e) = self.handle_invoke(invoke, bus, dev) {
+                        log::warn!("scootie-motion: rpc: {e}");
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log::debug!("scootie-motion: try_next_invoke: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Dispatch a single routed RPC invoke on `bus`.
+    pub fn handle_invoke(
+        &mut self,
+        invoke: Invoke,
+        bus: &mut dyn Bus,
+        dev: &mut dyn Imu,
+    ) -> Result<RpcHandled, String> {
+        let Invoke {
+            call_id,
+            method,
+            payload,
+        } = invoke;
         if method != rpc::METHOD_PREPARE_HIBERNATION {
             let _ = bus.rpc_reply(call_id, b"", &format!("no handler for {method}"));
             return Err(format!("unknown rpc method {method}"));

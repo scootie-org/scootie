@@ -989,7 +989,14 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // fed by the byte-source precedence over the same broker socket.
     let mut service = Service::new(cfg)
         .with_range_backend(crate::service::RangeBackend::on_target(socket.clone()));
-    let mut bus = match crate::bus::connect_mirrored(&socket) {
+    let stop = match scootie_bus::StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("scootie-update: failed to create shutdown handle: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut bus = match crate::bus::connect_mirrored_with_stop(&socket, Some(stop.clone())) {
         Ok(c) => c,
         Err(e) => {
             log::error!("scootie-update: connect {socket}: {e}");
@@ -999,7 +1006,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     service.start(&mut bus, &mut dev);
     log::info!("scootie-update: running");
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::error!("scootie-update: could not install SIGTERM/SIGINT handlers");
     }
     let start = Instant::now();
@@ -1007,6 +1015,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("scootie-update: shutting down");
             service.stop(&mut bus, &mut dev);
+            stop.stop();
             bus.stop();
             break;
         }

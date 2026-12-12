@@ -537,3 +537,79 @@ fn healthy_peer_is_not_polled_and_relay_loss_triggers_recovery_log() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Concurrent multi-client large-frame stress test across the single-thread
+/// epoll broker and single-thread epoll raw-forwarding bridge, plus clean
+/// StopHandle shutdown.
+#[test]
+fn epoll_broker_and_raw_bridge_handle_concurrent_large_frames_and_clean_stop() {
+    use scootie_bus::broker::{self, Broker};
+    use scootie_bus::settings::Schema;
+    use scootie_bus::StopHandle;
+
+    let dir = unique_dir("epoll-stress");
+    let owner_sock = dir.join("owner.sock");
+    let bridge_sock = dir.join("bridge.sock");
+    let settings = dir.join("settings.toml");
+    std::fs::write(&settings, "[scooter]\n").unwrap();
+
+    let broker = Arc::new(Broker::new(Schema::load(), settings));
+    broker.seed_settings().unwrap();
+    let unix_l = broker::bind(&owner_sock).unwrap();
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_l.local_addr().unwrap();
+
+    let broker_stop = StopHandle::new().unwrap();
+    let b_stop = broker_stop.clone();
+    let b_arc = Arc::clone(&broker);
+    let broker_thread = std::thread::spawn(move || {
+        broker::serve_listeners(b_arc, Some(unix_l), Some(tcp_l), b_stop)
+    });
+
+    let bridge_l = broker::bind(&bridge_sock).unwrap();
+    let bridge_stop = StopHandle::new().unwrap();
+    let br_stop = bridge_stop.clone();
+    let peer_str = tcp_addr.to_string();
+    let bridge_thread = std::thread::spawn(move || {
+        scootie_bus::bridge::serve_bridge_until(&peer_str, bridge_l, br_stop)
+    });
+
+    // Spawn 8 simultaneous clients through the raw-forwarding bridge, each
+    // pushing and receiving 64 KiB payloads (> 4x the 16 KiB ring buffer to
+    // exercise ring wrapping and EPOLLIN/EPOLLOUT backpressure).
+    let mut handles = Vec::new();
+    for worker in 0..8usize {
+        let sock = bridge_sock.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut c = connect(&sock);
+            c.set_io_timeout(Duration::from_secs(5));
+            let queue = format!("stress:q:{worker}");
+            let payload = vec![(worker as u8).wrapping_add(0x41); 64 * 1024];
+            for round in 0..4u8 {
+                let mut msg = payload.clone();
+                msg[0] = round;
+                c.queue_send(&queue, &msg).unwrap();
+                let got = c.queue_receive(&queue, 2000).unwrap().expect("payload");
+                assert_eq!(got.len(), msg.len());
+                assert_eq!(got, msg);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Both single-thread epoll reactors must stop promptly via StopHandle.
+    let started = Instant::now();
+    bridge_stop.stop();
+    broker_stop.stop();
+    bridge_thread.join().unwrap().unwrap();
+    broker_thread.join().unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "epoll reactors took too long to stop: {:?}",
+        started.elapsed()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

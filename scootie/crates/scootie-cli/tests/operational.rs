@@ -663,7 +663,7 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     rig.client
         .state_push(StateKey::Battery1, &[("present".into(), Val::Bool(false))])
         .unwrap();
-    rig.client.fault_raise("vehicle", "20", "").unwrap();
+    rig.client.fault_raise("vehicle", "20").unwrap();
     let output = rig.text(&["status"]);
     assert_table_layout(&output);
     for expected in [

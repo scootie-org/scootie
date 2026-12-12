@@ -12,57 +12,57 @@ use super::Service;
 
 impl Service {
     pub(super) fn disable_modem(&mut self, bus: &mut dyn Bus) {
-        if self.modem_disabled {
+        if self.transition.modem_disabled {
             return;
         }
-        self.modem_disabled = true;
-        self.modem_command_pending = Some(false);
+        self.transition.modem_disabled = true;
+        self.transition.modem_command_pending = Some(false);
         self.flush_modem_command(bus);
     }
 
     pub(super) fn resend_disable_modem(&mut self, bus: &mut dyn Bus) {
-        self.modem_disabled = true;
-        self.modem_command_pending = Some(false);
+        self.transition.modem_disabled = true;
+        self.transition.modem_command_pending = Some(false);
         self.flush_modem_command(bus);
     }
 
     pub(super) fn enable_modem(&mut self, bus: &mut dyn Bus) {
-        if !self.modem_disabled {
+        if !self.transition.modem_disabled {
             return;
         }
-        self.modem_disabled = false;
-        self.modem_command_pending = Some(true);
+        self.transition.modem_disabled = false;
+        self.transition.modem_command_pending = Some(true);
         self.flush_modem_command(bus);
     }
 
     /// The command may have reached the broker even if its response was lost.
     /// Retrying the latest desired state is safe: enable/disable are idempotent.
     pub(super) fn flush_modem_command(&mut self, bus: &mut dyn Bus) {
-        let Some(enabled) = self.modem_command_pending else {
+        let Some(enabled) = self.transition.modem_command_pending else {
             return;
         };
         let command = if enabled { "enable" } else { "disable" };
         if bus.queue_send(Q_MODEM, command.as_bytes()).is_ok() {
             self.log(format!("modem:{command}"));
-            self.modem_command_pending = None;
+            self.transition.modem_command_pending = None;
         }
     }
 
     // -------------------------------------------------------------- publishing
 
     pub(super) fn wake_timer_max_seconds(&self) -> u32 {
-        if self.wake_timer_max_override == 0 {
+        if self.wake_timer.max_override == 0 {
             self.cfg.wake_timer_max_seconds
         } else {
-            self.wake_timer_max_override
+            self.wake_timer.max_override
         }
     }
 
     pub(super) fn wake_timer_ack_timeout(&self) -> u64 {
-        if self.wake_timer_ack_timeout_override_ms == 0 {
+        if self.wake_timer.ack_timeout_override_ms == 0 {
             self.cfg.wake_timer_ack_timeout_ms
         } else {
-            self.wake_timer_ack_timeout_override_ms
+            self.wake_timer.ack_timeout_override_ms
         }
     }
 
@@ -87,15 +87,15 @@ impl Service {
     pub(super) fn notify_state(&mut self, state: StateId, bus: &mut dyn Bus) {
         let label = match state {
             S_RUNNING => "running".to_string(),
-            S_PRE_SUSPEND => format!("{}-pending", map_power_state(&self.target)),
+            S_PRE_SUSPEND => format!("{}-pending", map_power_state(&self.transition.target)),
             S_SUSPEND_IMMINENT | S_LOW_POWER_IMMINENT | S_WAITING_INHIBITORS => {
-                map_power_state(&format!("{}-imminent", self.target))
+                map_power_state(&format!("{}-imminent", self.transition.target))
             }
             S_ISSUING_LOW_POWER => {
-                if self.awaiting_wake_timer {
-                    map_power_state(&format!("{}-imminent", self.target))
+                if self.wake_timer.awaiting {
+                    map_power_state(&format!("{}-imminent", self.transition.target))
                 } else {
-                    map_power_state(&self.target)
+                    map_power_state(&self.transition.target)
                 }
             }
             _ => return,
@@ -111,7 +111,7 @@ impl Service {
         log::info!(
             "power inhibitors changed count={} blocking={}",
             self.inhibitors.len(),
-            inhibitor::has_blocking(&self.inhibitors, &self.target)
+            inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
         );
         let current: Vec<String> = self.inhibitors.iter().map(|i| i.member.clone()).collect();
         let mut fields: Vec<(String, Val)> = self

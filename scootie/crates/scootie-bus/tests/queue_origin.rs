@@ -218,16 +218,45 @@ fn a_remote_tag_that_cannot_be_decoded_is_not_emitted() {
 }
 
 #[test]
-fn a_local_token_exists_only_for_an_accepted_connection() {
+fn queue_try_receive_tagged_returns_none_immediately_when_empty() {
     let mut rig = Rig::new();
-    // No listening broker => connect fails => there is no `Client` and no way
-    // to ask for a token. `Client::connect` is the only producer of `Client`.
-    assert!(Client::connect(&rig.dir.join("nobody.sock")).is_err());
-
-    // Outside `scootie-bus` the seal cannot be constructed at all: see the
-    // three `compile_fail` doctests on `LocalToken`. This assertion is the
-    // runtime half — the seal names the connection that produced it.
     rig.start();
-    let client = Client::connect(&rig.path()).unwrap();
-    let _token = client.local_token();
+    let mut sender = Client::connect(&rig.path()).unwrap();
+    let mut reader = Client::connect(&rig.path()).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(
+        reader.queue_try_receive_tagged("scooter:horn").unwrap(),
+        None
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "queue_try_receive_tagged blocked for {:?}",
+        started.elapsed()
+    );
+
+    sender
+        .queue_send_tagged(
+            "scooter:horn",
+            Origin::Remote {
+                role: 2,
+                scopes: SCOPE_RIDE,
+            },
+            b"beep",
+        )
+        .unwrap();
+    assert_eq!(
+        reader.queue_try_receive_tagged("scooter:horn").unwrap(),
+        Some((
+            Origin::Remote {
+                role: 2,
+                scopes: SCOPE_RIDE
+            },
+            b"beep".to_vec()
+        ))
+    );
+    assert_eq!(
+        reader.queue_try_receive_tagged("scooter:horn").unwrap(),
+        None
+    );
 }

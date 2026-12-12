@@ -576,7 +576,7 @@ fn aux_latch_restarts_active_readers_only_on_a_flip() {
 fn the_input_mirror_follows_only_the_watched_fields() {
     let bus = start_bus();
     let mut client = bus.connect();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = scootie_bus::StopHandle::new().unwrap();
     let mirror = scootie_battery::mirror::BusMirror::start(&bus.socket, stop);
     let seen = mirror.wait(0, Duration::from_secs(5));
     assert_ne!(seen, 0, "the mirror never completed its initial seed");

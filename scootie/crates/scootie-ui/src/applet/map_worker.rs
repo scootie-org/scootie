@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use slint::ComponentHandle;
 
 use super::snapshot::UiSnapshot;
+use super::worker::WorkerEvent;
 use super::{resolve_mbtiles_path, Dashboard, Map};
 
 const MAP_PREWARM_DELAY: Duration = Duration::from_millis(1500);
@@ -146,7 +147,11 @@ pub(super) fn map_request(snap: &UiSnapshot) -> MapRequest {
 }
 
 /// One worker owns the native GL context and loaded tiles for its lifetime.
-pub(super) fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
+pub(super) fn start_map_worker(
+    ui: slint::Weak<Dashboard>,
+    map_ready: Arc<AtomicBool>,
+    worker_tx: mpsc::Sender<WorkerEvent>,
+) -> MapWorker {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let latest = Arc::new(Mutex::new(None::<MapJob>));
     let worker_latest = latest.clone();
@@ -162,7 +167,13 @@ pub(super) fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
         let mut style_url = String::new();
         let mut generation = 0u64;
         let mut shown = None;
-        let frame_slot = Arc::new(Mutex::new(None));
+        let frame_slot = Arc::new(Mutex::new(
+            None::<(
+                scootie_map::Camera,
+                f64,
+                slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+            )>,
+        ));
         let frame_pending = Arc::new(AtomicBool::new(false));
         let mut pending = true;
         let mut first_frame_at = None;
@@ -304,12 +315,14 @@ pub(super) fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                 let fraction = (started.elapsed().as_secs_f64() / 0.2).min(1.0);
                 let camera = crate::mapstate::interpolate_camera(from, request.camera, fraction);
                 let final_frame = fraction >= 1.0 || from == request.camera;
-                match renderer
-                    .as_mut()
-                    .unwrap()
-                    .render(&style_url, camera, u32::from(final_frame))
-                {
-                    Ok(frame) => {
+                let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+                match renderer.as_mut().unwrap().render_into(
+                    &style_url,
+                    camera,
+                    u32::from(final_frame),
+                    buffer.make_mut_bytes(),
+                ) {
+                    Ok(()) => {
                         if let Some(started) = first_frame_at.take() {
                             eprintln!(
                                 "scootie-ui: first map frame in {} ms{}",
@@ -319,15 +332,18 @@ pub(super) fn start_map_worker(ui: slint::Weak<Dashboard>) -> MapWorker {
                         }
                         report_map_error(&ui, &mut last_error, "");
                         shown = Some(camera);
-                        *frame_slot.lock() = Some((camera, request.course, frame));
+                        if !map_ready.swap(true, Ordering::AcqRel) {
+                            let _ = worker_tx.send(WorkerEvent::MapReady);
+                        }
+                        *frame_slot.lock() = Some((camera, request.course, buffer));
                         if !frame_pending.swap(true, Ordering::AcqRel) {
                             let slot = frame_slot.clone();
                             let flag = frame_pending.clone();
                             if ui
                                 .upgrade_in_event_loop(move |ui| {
                                     flag.store(false, Ordering::Release);
-                                    if let Some((camera, course, frame)) = slot.lock().take() {
-                                        apply_map_frame(&ui, camera, course, frame);
+                                    if let Some((camera, course, buffer)) = slot.lock().take() {
+                                        apply_map_frame(&ui, camera, course, buffer);
                                     }
                                 })
                                 .is_err()
@@ -420,15 +436,10 @@ fn apply_map_frame(
     ui: &Dashboard,
     camera: scootie_map::Camera,
     course: f64,
-    frame: scootie_map::MapFrame,
+    buffer: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
 ) {
     let map = ui.global::<Map>();
-    let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-        &frame.rgba,
-        frame.width,
-        frame.height,
-    );
-    map.set_map_image(slint::Image::from_rgba8(buffer));
+    map.set_map_image(slint::Image::from_rgba8_premultiplied(buffer));
     map.set_map_ready(true);
     map.set_view_2d(camera.pitch == 0.0);
     map.set_vehicle_offset_y(camera.offset_y as f32);

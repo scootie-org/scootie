@@ -7,15 +7,13 @@
 //! [`crate::service::Service::pump`] reads the bus directly for synchronous
 //! tests; production feeds the same path through [`BusMirror::snapshot`].
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use scootie_bus::broker::{Hash, Val};
+use scootie_bus::broker::Hash;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::StateMirror;
+use scootie_bus::{StateMirror, StopHandle};
 
 /// Every field the service reacts to.
 pub const WATCHED: [(StateKey, &str); 8] = [
@@ -46,10 +44,6 @@ pub struct Inputs {
     pub settings: Hash,
 }
 
-fn to_hash(fields: BTreeMap<String, String>) -> Hash {
-    fields.into_iter().map(|(k, v)| (k, Val::Text(v))).collect()
-}
-
 /// Current inputs plus a change counter, backed by [`StateMirror`].
 /// Cloneable by `Arc`.
 pub struct BusMirror {
@@ -58,9 +52,9 @@ pub struct BusMirror {
 
 impl BusMirror {
     /// Start the background subscriber against `socket` for every field in
-    /// [`WATCHED`]. Setting `stop` (or calling [`BusMirror::stop`]) exits the
-    /// background thread and wakes waiters.
-    pub fn start(socket: impl Into<PathBuf>, stop: Arc<AtomicBool>) -> Arc<BusMirror> {
+    /// [`WATCHED`]. Signaling `stop` (or calling [`BusMirror::stop`]) exits the
+    /// background thread and wakes waiters immediately.
+    pub fn start(socket: impl Into<PathBuf>, stop: StopHandle) -> Arc<BusMirror> {
         let mut builder = StateMirror::builder();
         for &(key, field) in &WATCHED {
             builder = builder.state(key, field);
@@ -70,15 +64,20 @@ impl BusMirror {
         })
     }
 
+    /// Block up to `timeout` until the mirror completes its initial seed.
+    pub fn wait_connected(&self, timeout: Duration) -> bool {
+        self.inner.wait_connected(timeout)
+    }
+
     pub fn generation(&self) -> u64 {
         self.inner.generation()
     }
 
     pub fn snapshot(&self) -> Inputs {
         Inputs {
-            vehicle: to_hash(self.inner.get_state(StateKey::Vehicle)),
-            aux: to_hash(self.inner.get_state(StateKey::AuxBattery)),
-            settings: to_hash(self.inner.get_state(StateKey::Settings)),
+            vehicle: self.inner.get_hash(StateKey::Vehicle),
+            aux: self.inner.get_hash(StateKey::AuxBattery),
+            settings: self.inner.get_hash(StateKey::Settings),
         }
     }
 

@@ -19,8 +19,11 @@ mod outbound;
 mod rtc;
 mod tunnel;
 
-pub use mirror::{mirror_spec, MIRRORED_KEYS, MIRRORED_SETS};
-pub use rtc::{ntp_trusted_with, parse_ntp_tracking, pseudo_ntp_reference, NTP_QUERY_TIMEOUT_MS};
+pub use mirror::{mirror_spec, MIRRORED_KEYS, MIRRORED_QUEUES, MIRRORED_SETS};
+pub use rtc::{
+    ntp_trusted_with, parse_ntp_tracking, pseudo_ntp_reference, MAX_BACKWARD_CORRECTION_S,
+    NTP_QUERY_TIMEOUT_MS,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -175,8 +178,11 @@ pub struct Service {
     dbc_wait: Option<DbcWait>,
     /// One outstanding keycard command, awaiting `Keycard.command-result`.
     keycard_wait: Option<KeycardWait>,
-    /// Optional push-based in-memory mirror of broker state keys and sets.
+    /// Optional push-based in-memory mirror of broker state keys, sets, and
+    /// queue readiness (`Q_BLUETOOTH`).
     mirror: Option<MirrorCache>,
+    /// Whether the startup `Q_BLUETOOTH` drain has executed once.
+    q_bluetooth_initial_drained: bool,
     /// `LINK_CAPS & 0x10` was seen: the tunnel may carry traffic.
     tunnel_ready: bool,
     /// The DBC bundle handoff: lock claim, heartbeat and transfer worker.
@@ -250,6 +256,12 @@ impl Service {
             serial_device: cfg.serial_device.clone(),
             ..FirmwareUpdateConfig::default()
         });
+        let rtc = RtcClockState::new();
+        let initial_wall_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .max(rtc::read_hwclock_stamp(&rtc.hwclock_stamp).unwrap_or(0));
         Service {
             cfg,
             now_ms: 0,
@@ -271,7 +283,7 @@ impl Service {
             nrf_init_error: None,
             cb_alert: None,
             cb_fault: None,
-            rtc: RtcClockState::new(),
+            rtc,
             ltc_pending: false,
             ltc_status: "unknown".to_string(),
             mux: Mux::new(),
@@ -279,9 +291,9 @@ impl Service {
             telemetry: Telemetry::new().expect("the compiled-in telemetry registry"),
             bulk,
             ota_tunnel,
-            shares: GrantStore::load(grants_file, 0).unwrap_or_else(|e| {
+            shares: GrantStore::load(grants_file, initial_wall_s).unwrap_or_else(|e| {
                 log::error!("grants store unavailable: {e}");
-                GrantStore::load("/nonexistent/grants.json", 0)
+                GrantStore::load("/nonexistent/grants.json", initial_wall_s)
                     .expect("an empty grants store is always constructible")
             }),
             grant_clock: None,
@@ -291,6 +303,7 @@ impl Service {
             dbc_wait: None,
             keycard_wait: None,
             mirror: None,
+            q_bluetooth_initial_drained: false,
             tunnel_ready: false,
             dbc_handoff: Handoff::new(),
             ota_seen: BTreeMap::new(),
@@ -373,6 +386,9 @@ impl Service {
     #[doc(hidden)]
     pub fn set_epoch_source(&mut self, source: impl Fn() -> i64 + 'static) {
         self.rtc.epoch_source = Box::new(source);
+        let initial_s = (self.rtc.epoch_source)().max(0) as u64;
+        self.shares.reset_volatile_floor(initial_s);
+        self.grant_clock = None;
     }
 
     /// Replace the system-clock write; unprivileged tests record the calls.
@@ -800,7 +816,7 @@ impl Service {
                     return;
                 }
                 log::error!("serial link failure: {e}");
-                match bus.fault_raise("ble", "1", e) {
+                match bus.fault_raise("ble", "1") {
                     Ok(_) => self.serial_fault = true,
                     Err(bus_err) => log::error!("raising ble/1 fault failed: {bus_err}"),
                 }
@@ -824,7 +840,7 @@ impl Service {
                 if self.nrf_init_fault {
                     return;
                 }
-                match bus.fault_raise("ble", NRF_INIT_FAULT_CODE, e) {
+                match bus.fault_raise("ble", NRF_INIT_FAULT_CODE) {
                     Ok(_) => {
                         self.nrf_init_fault = true;
                         self.nrf_init_error = Some(e.to_string());
@@ -967,7 +983,17 @@ impl Service {
         if self.fatal {
             return Ok(());
         }
-        while let Ok(Some(payload)) = bus.queue_receive(Q_BLUETOOTH, 1) {
+        let dirty = self
+            .mirror
+            .as_ref()
+            .and_then(MirrorCache::take_dirty_queues);
+        let should_drain = !self.q_bluetooth_initial_drained
+            || dirty.as_ref().is_none_or(|q| q.contains(Q_BLUETOOTH));
+        self.q_bluetooth_initial_drained = true;
+        if !should_drain {
+            return Ok(());
+        }
+        while let Ok(Some(payload)) = bus.queue_try_receive(Q_BLUETOOTH) {
             let command = String::from_utf8_lossy(&payload).trim().to_string();
             log::debug!("Bluetooth control command received");
             self.on_bluetooth_command(&command, link)?;

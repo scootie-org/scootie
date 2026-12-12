@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::BusError;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_vehicle::trip::{Bus, Trip as Service, COMMAND_RESULT as RESULT, COUNTER, READY};
+use scootie_bus::{MirrorMeta, QueueBus, StateBus};
+use scootie_vehicle::trip::{Trip as Service, COMMAND_RESULT as RESULT, COUNTER, READY};
 
 const NOW_MS: i64 = 1_700_000_000_000;
 
@@ -24,7 +25,7 @@ struct FakeBus {
     fail_push_once: Option<StateKey>,
 }
 
-impl Bus for FakeBus {
+impl StateBus for FakeBus {
     fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
         self.reads.push(key);
         if self.fail_reads {
@@ -54,6 +55,12 @@ impl Bus for FakeBus {
         self.expires.push((key, ttl_ms));
         Ok(())
     }
+}
+
+impl QueueBus for FakeBus {
+    fn queue_send(&mut self, _queue: &str, _payload: &[u8]) -> Result<(), BusError> {
+        Ok(())
+    }
 
     fn queue_receive(
         &mut self,
@@ -63,6 +70,8 @@ impl Bus for FakeBus {
         Ok(self.queue.pop_front())
     }
 }
+
+impl MirrorMeta for FakeBus {}
 
 impl FakeBus {
     fn last_result(&self) -> Option<Hash> {

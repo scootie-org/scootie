@@ -136,39 +136,6 @@ impl BackendBuilder {
     }
 }
 
-/// Milliseconds since this process was exec'd, for the startup markers
-/// (ADR-0044 bring-up: exec → EGL → first draw). **Every** `scootie-ui:` marker
-/// uses this base — the ones printed here and the ones printed from
-/// `scootie-ui` itself (`ms_since_exec` in `crates/scootie-ui/src/applet.rs`)
-/// — so their values are directly comparable. `main` is ~1.08 s after exec on
-/// the DBC, so a main-relative marker is not a substitute; the 2026-10-18
-/// boot's `fonts registered after 1214 ms` / `first pump tick after 1461 ms`
-/// were exactly that ~1.08 s short.
-///
-/// `/proc/self/stat` field 22 is the process start in `USER_HZ` ticks since
-/// boot (always 100 on Linux), and `/proc/uptime` is the boot clock
-/// (`CLOCK_BOOTTIME`, the clock those ticks are measured on). A read
-/// failure degrades to 0 ms — visibly wrong in the log, never a startup
-/// change.
-#[cfg(target_os = "linux")]
-pub(crate) fn ms_since_exec() -> u128 {
-    let start_ticks: u64 = std::fs::read_to_string("/proc/self/stat")
-        .ok()
-        .and_then(|stat| {
-            // The comm field may contain spaces and parentheses, so fields are
-            // counted from the last ')': field 3 is the first one after it.
-            let after_comm = &stat[stat.rfind(')')? + 1..];
-            after_comm.split_whitespace().nth(19)?.parse().ok()
-        })
-        .unwrap_or(0);
-    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
-        .unwrap_or(0.0);
-    let start_s = start_ticks as f64 / 100.0;
-    ((uptime - start_s).max(0.0) * 1000.0) as u128
-}
-
 #[doc(hidden)]
 pub type NativeWidgets = ();
 #[doc(hidden)]

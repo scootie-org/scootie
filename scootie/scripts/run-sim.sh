@@ -26,17 +26,14 @@ fi
 export CARGO_HOME="$(realpath "$base/cargo")" RUSTUP_HOME="$(realpath "$base/rustup")" CARGO_TARGET_DIR="$(realpath "$base/target")"
 export PATH="$CARGO_HOME/bin:$PATH"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=6
-export SCOOTIE_MAP_MLN_ROOT="$base/native-map/mln-slint"
+export SCOOTIE_MAP_MLN_ROOT="$base/native-map/maplibre-native"
 export SCOOTIE_MAP_MLN_BUILD="$base/native-map/build"
-export SCOOTIE_MAP_SLINT_SRC="$base/native-map/slint-src"
 cd "$base/scootie"
 scripts/build-map-backend.sh
 cargo build --locked -p scootie-ui --features desktop,map --bin scootie-ui --bin scootie-sim
 BUILD
 mkdir -p "$runtime"
 rsync -az "$host:$remote/target/debug/scootie-ui" "$host:$remote/target/debug/scootie-sim" "$runtime/"
-rsync -az "$host:$remote/native-map/build/_deps/slint-build/libslint_cpp.so" \
-    "$host:$remote/native-map/build/vendor/cpr/cpr/libcpr.so*" "$runtime/"
 # Match Ubuntu's ICU ABI and MapLibre's strict libpng version check.
 rsync -az "$host:/lib/x86_64-linux-gnu/libicuuc.so.70*" \
     "$host:/lib/x86_64-linux-gnu/libicui18n.so.70*" \

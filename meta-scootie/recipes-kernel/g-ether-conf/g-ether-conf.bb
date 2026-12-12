@@ -13,7 +13,7 @@ SRC_URI = " \
 S = "${UNPACKDIR}"
 
 # /sbin/modprobe is kmod's; the install rule is a /bin/sh one-liner over
-# busybox tools (tr, sed, cut, md5sum) and the image's bash.
+# busybox tools (tr, sed, cut, md5sum).
 RDEPENDS:${PN} = "kmod busybox"
 
 do_install() {

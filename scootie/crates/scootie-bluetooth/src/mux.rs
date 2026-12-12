@@ -386,15 +386,9 @@ impl Session {
     /// holds Peer Manager's verdict — `Role::Owner` is only ever set by HELLO
     /// on an authenticated owner-path link — so no bond id is needed.
     pub fn principal(&self) -> scootie_access::Principal {
-        use scootie_access::Role as AccessRole;
-        let role = match self.role {
-            Role::Owner => AccessRole::Owner,
-            Role::Guest => AccessRole::Guest,
-            Role::Anonymous => AccessRole::Anonymous,
-        };
         match (self.path, self.role) {
             (PATH_OWNER, Role::Owner) => scootie_access::Principal::owner_path(),
-            _ => scootie_access::Principal::share_path(role, self.scopes),
+            _ => scootie_access::Principal::share_path(self.scopes),
         }
     }
 }

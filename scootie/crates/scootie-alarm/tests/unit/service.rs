@@ -1,5 +1,69 @@
 use super::*;
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{BusError, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus, TopicBus};
+
+/// Minimal disconnected fake for testing error handling in `read_watched`.
+struct DisconnectedBus;
+
+impl StateBus for DisconnectedBus {
+    fn state_get(&mut self, _key: StateKey) -> Result<Hash, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+    fn state_push(
+        &mut self,
+        _key: StateKey,
+        _fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+}
+impl QueueBus for DisconnectedBus {
+    fn queue_send(&mut self, _queue: &str, _payload: &[u8]) -> Result<(), BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+    fn queue_receive(
+        &mut self,
+        _queue: &str,
+        _deadline_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+}
+impl SetBus for DisconnectedBus {
+    fn set_add(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+    fn set_remove(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+    fn set_has(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+    fn set_all(&mut self, _set: &str) -> Result<Vec<String>, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+}
+impl TopicBus for DisconnectedBus {
+    fn topic_publish(
+        &mut self,
+        _topic: &str,
+        _payload: &[u8],
+        _max_len: u32,
+    ) -> Result<u64, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+}
+impl RpcBus for DisconnectedBus {
+    fn rpc_call(
+        &mut self,
+        _method: &str,
+        _payload: &[u8],
+        _deadline_ms: u64,
+    ) -> Result<Vec<u8>, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
+}
+impl MirrorMeta for DisconnectedBus {}
 
 #[test]
 fn missing_vehicle_state_does_not_erase_tamper_baseline() {
@@ -27,10 +91,9 @@ fn missing_vehicle_state_does_not_erase_tamper_baseline() {
     let mut service = Service::new(ServiceConfig::default());
     service.seen_handlebar_lock = Some("locked".into());
     service.handlebar_trigger_enabled = true;
-    bus.set_work_deadline(Some(std::time::Instant::now()));
-    service.read_watched(&mut bus);
+    let mut disconnected = DisconnectedBus;
+    service.read_watched(&mut disconnected);
     assert_eq!(service.seen_handlebar_lock.as_deref(), Some("locked"));
-    bus.set_work_deadline(None);
     service.read_watched(&mut bus); // Broker is reachable but owner has not republished yet.
     assert_eq!(service.seen_handlebar_lock.as_deref(), Some("locked"));
     bus.state_push(

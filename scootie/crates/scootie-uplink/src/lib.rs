@@ -40,16 +40,53 @@ pub use service::{Service, ServiceConfig};
 
 use crate::config::FileConfig;
 use crate::ws::WsCloud;
-use scootie_bus::{DisconnectPolicy, MirroredClient};
+use scootie_bus::{DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
 use std::fs;
+use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
-/// notices at its next pass and `Service::stop` closes the link in normal
-/// context.
+/// notices immediately via `StopHandle`'s eventfd and `Service::stop` closes
+/// the link in normal context.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Upper bound on an idle `poll(2)` wait when no shorter deadline is armed.
+const IDLE_CAP_MS: u64 = 60_000;
+
+fn system_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn poll_wait(ws_fd: Option<RawFd>, wake: &WakePipe, stop_fd: RawFd, timeout_ms: u64) {
+    let mut fds = [
+        libc::pollfd {
+            fd: wake.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: ws_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if ws_fd.is_some() { 3 } else { 2 };
+    let timeout = timeout_ms.min(i32::MAX as u64) as libc::c_int;
+    // SAFETY: `fds[..nfds]` is a valid array of `pollfd` structs.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
+    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        wake.drain();
+    }
+}
 
 /// Read the YAML config file. An explicitly requested file must exist and be
 /// readable; the default path is allowed to be absent on a dev host, where the
@@ -123,10 +160,24 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         i += 1;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("failed to create shutdown handle: {e}");
+            std::process::exit(1);
+        }
+    };
+    let wake = match WakePipe::new() {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("failed to create wake pipe: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut bus = match MirroredClient::builder(bus::mirror_spec())
         .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .stop(Arc::clone(&stop))
+        .wake(wake.wake_callback())
+        .stop(stop.clone())
         .connect(&socket)
     {
         Ok(c) => c,
@@ -164,14 +215,19 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     let mut link = WsCloud::new();
 
     let start = Instant::now();
+    service.set_wall_ms(system_time_ms());
     if let Err(e) = service.start(&mut bus) {
         log::error!("start refused: {e}");
         std::process::exit(1);
     }
 
-    let mut topics = topics::TopicReader::start(std::path::PathBuf::from(&socket));
+    let mut topics = topics::TopicReader::start_with_wake(
+        std::path::PathBuf::from(&socket),
+        Some(wake.wake_callback()),
+    );
     log::info!("service running");
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
 
@@ -180,10 +236,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             log::info!("service shutting down");
             service.stop(&mut link);
             topics.stop();
+            stop.stop();
             bus.stop();
             break;
         }
         let now = start.elapsed().as_millis() as u64;
+        service.set_wall_ms(system_time_ms());
         service.advance_to(now, &mut bus, &mut link);
         for event in topics.drain() {
             service.topic_event(&event.topic, &event.payload);
@@ -193,7 +251,15 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             log::warn!("dropped {dropped} broker events (bounded queue/payload limit)");
         }
         service.pump(&mut bus, &mut link);
-        std::thread::sleep(Duration::from_millis(250));
+        let after = start.elapsed().as_millis() as u64;
+        let wait_ms = service
+            .next_deadline()
+            .map(|due| due.saturating_sub(after).clamp(1, IDLE_CAP_MS))
+            .unwrap_or(IDLE_CAP_MS);
+        poll_wait(link.raw_fd(), &wake, stop.raw_fd(), wait_ms);
     }
+    drop(topics);
+    drop(bus);
+    drop(wake);
     0
 }

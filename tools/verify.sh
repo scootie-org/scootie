@@ -157,6 +157,15 @@ else
     step_fail "scootie-harness binary missing"
 fi
 
+# -------------------------------------------------------------- host tests
+echo "== tools/test-host.sh"
+if sh "$ROOT/tools/test-host.sh" >"$OUT/test-host.log" 2>&1; then
+    step_ok "host tests"
+else
+    step_fail "host tests (see $OUT/test-host.log)"
+    tail -n 40 "$OUT/test-host.log" >&2
+fi
+
 # ------------------------------------------------------------------ summary
 total_scenarios=$((corpus_passed + corpus_failed + corpus_blocked))
 echo

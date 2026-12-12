@@ -146,16 +146,6 @@ impl Backend {
             }
         }
 
-        // Startup split marker (ADR-0044 bring-up): the platform is complete
-        // (renderer factory chosen, seat opened). The Slint context — and with
-        // it the font collection over the embedded faces and the system fonts —
-        // is created next, before `create_window_adapter`, so the `font
-        // database after` line minus this one is that collection's cost.
-        eprintln!(
-            "scootie-ui: platform after {} ms (since exec)",
-            crate::ms_since_exec()
-        );
-
         Ok(Backend {
             context: Default::default(),
             #[cfg(feature = "libseat")]
@@ -181,17 +171,6 @@ impl i_slint_core::platform::Platform for Backend {
     fn create_window_adapter(
         &self,
     ) -> Result<std::rc::Rc<dyn i_slint_core::window::WindowAdapter>, PlatformError> {
-        // Startup split marker (ADR-0044 bring-up): the platform exists, and
-        // the Slint context that owns it has created its font collection
-        // (`SlintContext::new` -> `create_collection`, which registers the
-        // embedded faces and scans the system fonts). This adapter is the
-        // first thing created after that, and the renderer below (EGL) comes
-        // next, so this line is "fonts ready, renderer not yet".
-        eprintln!(
-            "scootie-ui: font database after {} ms (since exec)",
-            crate::ms_since_exec()
-        );
-
         #[cfg(feature = "libseat")]
         let device_accessor = |device: &std::path::Path| -> Result<Rc<OwnedFd>, PlatformError> {
             let device = self

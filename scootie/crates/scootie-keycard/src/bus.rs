@@ -1,93 +1,43 @@
-//! The narrow slice of the bus the service uses. Three implementations exist —
-//! [`scootie_bus::MirroredClient`] (the production adapter opened via
-//! [`connect_mirrored`], backed by a push-updated [`scootie_bus::StateMirror`]
-//! for zero-poll reads), bare [`scootie_bus::client::Client`] (harness and
-//! integration tests), and a recording double in unit tests.
+//! The narrow slice of the bus the service uses, composed from `scootie-bus`
+//! capability traits. Automatically covers [`scootie_bus::MirroredClient`]
+//! (production, via [`mirrored_builder`] / [`connect_mirrored`]), bare
+//! [`scootie_bus::client::Client`] (harness and integration tests), and test
+//! doubles.
 
 use std::path::Path;
 
-use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::{Client, Op};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror};
+use scootie_bus::{
+    BusError, DisconnectPolicy, FaultBus, MirrorMeta, MirroredClient, MirroredClientBuilder,
+    QueueBus, SetBus, StateBus, StateMirror, TopicBus, TransactionBus,
+};
 
-use crate::service::{SET_AUTHORIZED, SET_MASTERS, SET_PHONES};
+use crate::service::{COMMAND_QUEUE, SET_AUTHORIZED, SET_MASTERS, SET_PHONES};
 
 /// Power-inhibitor set watched alongside the keycard credential sets.
 pub const SET_POWER_INHIBITS: &str = "power:inhibits";
 
-pub trait Bus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String>;
-    /// Blocking receive with a deadline: `0` blocks forever; a positive value
-    /// bounds the wait in milliseconds.
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String>;
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String>;
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String>;
-    /// Append to a retained topic (the dashboard event stream).
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String>;
-    /// Current members of a set, so a snapshot can compute its diff.
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, String>;
-    /// Apply set operations atomically.
-    fn transaction(&mut self, ops: &[Op]) -> Result<(), String>;
+/// Local-only ring LED queue owned by `scootie-vehicle` (LP5562 on i²c-2).
+pub const Q_LED_RING: &str = "scooter:led:ring";
+
+/// Turn-signal PWM fade queue owned by `scootie-vehicle`.
+pub const Q_LED_FADE: &str = "scooter:led:fade";
+
+pub trait Bus:
+    StateBus + QueueBus + SetBus + TopicBus + FaultBus + TransactionBus + MirrorMeta
+{
 }
 
-macro_rules! impl_bus {
-    ($ty:ty) => {
-        impl Bus for $ty {
-            fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-                Ok(<$ty>::state_get(self, key)?)
-            }
-            fn state_push(
-                &mut self,
-                key: StateKey,
-                fields: &[(String, Val)],
-            ) -> Result<Vec<String>, String> {
-                Ok(<$ty>::state_push(self, key, fields)?)
-            }
-            fn queue_receive(
-                &mut self,
-                queue: &str,
-                deadline_ms: u64,
-            ) -> Result<Option<Vec<u8>>, String> {
-                Ok(<$ty>::queue_receive(self, queue, deadline_ms)?)
-            }
-            fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-                Ok(<$ty>::fault_raise(self, group, code, desc)?)
-            }
-            fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-                Ok(<$ty>::fault_clear(self, group, code)?)
-            }
-            fn topic_publish(
-                &mut self,
-                topic: &str,
-                payload: &[u8],
-                max_len: u32,
-            ) -> Result<u64, String> {
-                Ok(<$ty>::topic_publish(self, topic, payload, max_len)?)
-            }
-            fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
-                Ok(<$ty>::set_all(self, set)?)
-            }
-            fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
-                Ok(<$ty>::transaction(self, ops)?)
-            }
-        }
-    };
+impl<T> Bus for T where
+    T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + TransactionBus + MirrorMeta
+{
 }
 
-impl_bus!(Client);
-impl_bus!(MirroredClient);
-
-/// Connect a [`MirroredClient`] to the broker at `socket`, mirroring all state
-/// keys (`System`, `Settings`) and sets (`keycard:authorized`,
-/// `keycard:masters`, `keycard:phones`, `power:inhibits`) read by the keycard
-/// service.
-pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+/// Build a [`MirroredClientBuilder`] mirroring all state keys (`System`,
+/// `Settings`), sets (`keycard:authorized`, `keycard:masters`,
+/// `keycard:phones`, `power:inhibits`), and the `scooter:keycard` command
+/// queue.
+pub fn mirrored_builder() -> MirroredClientBuilder {
     let spec = StateMirror::builder()
         .state_all(StateKey::System)
         .state_all(StateKey::Settings)
@@ -95,10 +45,15 @@ pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusE
         .set(SET_MASTERS)
         .set(SET_PHONES)
         .set(SET_POWER_INHIBITS)
+        .queue(COMMAND_QUEUE)
         .build();
-    MirroredClient::builder(spec)
-        .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .connect(socket)
+    MirroredClient::builder(spec).disconnect_policy(DisconnectPolicy::FallbackToClient)
+}
+
+/// Connect a [`MirroredClient`] to the broker at `socket`, mirroring all state
+/// keys, sets, and command queue read by the keycard service.
+pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+    mirrored_builder().connect(socket)
 }
 
 #[cfg(test)]
@@ -107,7 +62,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use scootie_bus::broker::{self, Broker};
+    use scootie_bus::broker::{self, Broker, Val};
+    use scootie_bus::client::Client;
     use scootie_bus::settings::Schema;
 
     #[test]
@@ -136,17 +92,17 @@ mod tests {
         let mut live = connect_mirrored(&sock).unwrap();
         assert!(live.is_mirror_connected());
 
-        let sys = Bus::state_get(&mut live, StateKey::System).unwrap();
+        let sys = StateBus::state_get(&mut live, StateKey::System).unwrap();
         assert_eq!(
             sys.get("settings-store-health"),
             Some(&Val::Text("healthy".into()))
         );
         assert_eq!(
-            Bus::set_all(&mut live, SET_AUTHORIZED).unwrap(),
+            SetBus::set_all(&mut live, SET_AUTHORIZED).unwrap(),
             vec!["AABBCCDD".to_string()]
         );
         assert_eq!(
-            Bus::set_all(&mut live, SET_POWER_INHIBITS).unwrap(),
+            SetBus::set_all(&mut live, SET_POWER_INHIBITS).unwrap(),
             vec!["scootie-modem".to_string()]
         );
 
@@ -154,9 +110,16 @@ mod tests {
         writer.set_add(SET_MASTERS, "11223344").unwrap();
         assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
         assert_eq!(
-            Bus::set_all(&mut live, SET_MASTERS).unwrap(),
+            SetBus::set_all(&mut live, SET_MASTERS).unwrap(),
             vec!["11223344".to_string()]
         );
+
+        // Queue readiness notifications arrive via the mirror too.
+        let mirror_gen = live.generation();
+        writer.queue_send(COMMAND_QUEUE, b"count").unwrap();
+        assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
+        let dirty = live.take_dirty_queues();
+        assert!(dirty.contains(COMMAND_QUEUE));
 
         drop(live);
         let _ = std::fs::remove_dir_all(&dir);

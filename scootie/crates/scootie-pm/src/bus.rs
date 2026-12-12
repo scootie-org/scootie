@@ -118,10 +118,11 @@ pub const SCHEDULED_MARKER: &str = "/data/pm-scheduled-hibernate";
 
 use std::time::Duration;
 
-use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror};
+use scootie_bus::{
+    DisconnectPolicy, MirrorMeta, MirroredClient, MirroredClientBuilder, QueueBus, RpcBus, SetBus,
+    StateBus, StateMirror,
+};
 
 /// Every state key read by `scootie-pm` and kept hot in memory by [`LiveBus`].
 pub const WATCHED_STATE_KEYS: &[StateKey] = &[
@@ -138,114 +139,35 @@ pub const WATCHED_STATE_KEYS: &[StateKey] = &[
     StateKey::Clock,
 ];
 
-/// Bus surface used by [`crate::Service`].
-///
-/// Tests and the scenario harness pass a raw [`Client`] directly; production
-/// [`crate::applet_main`] passes [`LiveBus`], which serves watched state and
-/// inhibitor reads from an in-memory [`StateMirror`].
-pub trait Bus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError>;
-    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError>;
-    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError>;
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError>;
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        timeout_ms: u64,
-    ) -> Result<Vec<u8>, BusError>;
-}
+/// Command queues subscribed for push readiness (`QueueReady`) by [`LiveBus`].
+pub const WATCHED_QUEUES: &[&str] = &[Q_POWER, Q_GOVERNOR];
 
-impl Bus for Client {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        Client::state_get(self, key)
-    }
+/// Bus surface used by [`crate::Service`]: composed directly from
+/// [`scootie_bus`] capability traits (implemented for both `Client` and
+/// [`MirroredClient`]).
+pub trait Bus: StateBus + QueueBus + SetBus + RpcBus + MirrorMeta {}
 
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        Client::state_push(self, key, fields)
-    }
-
-    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError> {
-        Client::set_all(self, name)
-    }
-
-    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError> {
-        Client::queue_receive(self, queue, timeout_ms)
-    }
-
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        Client::queue_send(self, queue, payload)
-    }
-
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        timeout_ms: u64,
-    ) -> Result<Vec<u8>, BusError> {
-        Client::rpc_call(self, method, payload, timeout_ms)
-    }
-}
+impl<T: StateBus + QueueBus + SetBus + RpcBus + MirrorMeta + ?Sized> Bus for T {}
 
 /// Production bus adapter for `scootie-pm`: writes, queues and RPCs go through
-/// a [`Client`], while watched state keys and [`SET_POWER_INHIBITS`] are served
-/// in memory from a push-based [`StateMirror`].
+/// a `Client`, while watched state keys, [`SET_POWER_INHIBITS`], and
+/// [`WATCHED_QUEUES`] readiness are served in memory from a push-based
+/// [`StateMirror`].
 pub type LiveBus = MirroredClient;
 
 /// Configure a [`MirroredClientBuilder`] for `scootie-pm` watching all
-/// [`WATCHED_STATE_KEYS`] and [`SET_POWER_INHIBITS`] with fail-closed reads
-/// and own-write synchronization.
+/// [`WATCHED_STATE_KEYS`], [`SET_POWER_INHIBITS`], and [`WATCHED_QUEUES`] with
+/// fail-closed reads and own-write synchronization.
 pub fn live_bus_builder() -> MirroredClientBuilder {
     let mut builder = StateMirror::builder();
     for &key in WATCHED_STATE_KEYS {
         builder = builder.state_all(key);
     }
-    let spec = builder.set(SET_POWER_INHIBITS).build();
-    MirroredClient::builder(spec)
+    builder = builder.set(SET_POWER_INHIBITS);
+    for &queue in WATCHED_QUEUES {
+        builder = builder.queue(queue);
+    }
+    MirroredClient::builder(builder.build())
         .disconnect_policy(DisconnectPolicy::FailClosed)
         .sync_own_writes(Duration::from_millis(20))
-}
-
-impl Bus for MirroredClient {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        MirroredClient::state_get(self, key)
-    }
-
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        MirroredClient::state_push(self, key, fields)
-    }
-
-    fn set_all(&mut self, name: &str) -> Result<Vec<String>, BusError> {
-        MirroredClient::set_all(self, name)
-    }
-
-    fn queue_receive(&mut self, queue: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, BusError> {
-        MirroredClient::queue_receive(self, queue, timeout_ms)
-    }
-
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
-        MirroredClient::queue_send(self, queue, payload)
-    }
-
-    fn rpc_call(
-        &mut self,
-        method: &str,
-        payload: &[u8],
-        timeout_ms: u64,
-    ) -> Result<Vec<u8>, BusError> {
-        MirroredClient::rpc_call(self, method, payload, timeout_ms)
-    }
 }

@@ -1,7 +1,6 @@
 // Hop-on lock overlay, unified to the bespoke cluster automotive design language.
 // Intentionally does NOT visualize the secret unlock combo.
 
-import { DesignCluster } from "design/cluster.slint";
 import { DesignTokens as T } from "design/tokens.slint";
 import { RadialPulseHalo, StatusPill } from "design/chrome.slint";
 
@@ -9,8 +8,6 @@ export component LockScreen inherits Rectangle {
     width: 100%;
     height: 100%;
     background: transparent;
-
-    DesignCluster {}
 
     Rectangle {
         x: 0px;

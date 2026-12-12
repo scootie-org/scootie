@@ -47,10 +47,16 @@ pub mod mirror;
 pub mod nav;
 pub mod settings;
 pub mod sys;
+pub mod traits;
 pub mod wire;
 
-pub use client::BusError;
+pub use client::{BusError, TaggedMessage};
 pub use mirror::{DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror, WakePipe};
+pub use sys::StopHandle;
+pub use traits::{
+    BrokerStatus, FaultBus, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus, StatusBus, TopicBus,
+    TransactionBus,
+};
 
 // The generated enum is more useful as a map key in the broker. Derived `Eq`
 // stays; `Hash`/`Ord` are the discriminant, which is what the schema orders by.
@@ -68,37 +74,6 @@ impl Ord for state_keys_capnp::StateKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (*self as u16).cmp(&(*other as u16))
     }
-}
-
-/// Proof that its holder owns a client for an accepted connection to the local
-/// bus socket.
-///
-/// The field is private and there is no public constructor: the only producer
-/// is [`client::Client::connect`] (minting happens in the constructor, and
-/// [`client::Client::local_token`] hands the seal out). The seal therefore
-/// cannot be forged by any other crate — in particular a remote principal,
-/// which never holds a local bus client, cannot obtain one. Its sole consumer
-/// is `scootie_access::Principal::local`, the only way to reach `Path::Local`.
-///
-/// Deliberately neither `Clone`, `Copy` nor `Default`: a seal that could be
-/// duplicated or conjured from nowhere would not be a seal.
-///
-/// ```compile_fail
-/// // The field is private to `scootie-bus`: no external struct literal.
-/// let _ = scootie_bus::LocalToken { _private: () };
-/// ```
-///
-/// ```compile_fail
-/// // No `Default`: absence is part of the seal.
-/// let _ = <scootie_bus::LocalToken as Default>::default();
-/// ```
-///
-/// ```compile_fail
-/// // No `Clone`: a token cannot be duplicated.
-/// fn duplicate(t: scootie_bus::LocalToken) -> scootie_bus::LocalToken { t.clone() }
-/// ```
-pub struct LocalToken {
-    _private: (),
 }
 
 /// Who issued a queued command.
@@ -274,8 +249,18 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         exit(2);
     }
 
-    // Bridge role: serve the local UDS, relay to the peer over TCP (no local
-    // state — the peer broker is authoritative).
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!(target: "scootie_broker", "scootie-broker: FATAL: eventfd: {e}");
+            exit(1);
+        }
+    };
+    static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (_sig_ok, _shutdown_guard) = sys::install_shutdown_stop(&SHUTDOWN, &stop);
+
+    // Bridge role: serve the local UDS, raw-forward to the peer over TCP (no
+    // local state — the peer broker is authoritative).
     if let Some(peer) = bridge_connect {
         let listener = match broker::bind(&socket) {
             Ok(l) => l,
@@ -289,7 +274,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             "scootie-broker: bridging {} → {peer}",
             socket.display()
         );
-        if let Err(e) = bridge::serve_bridge(&peer, listener) {
+        if let Err(e) = bridge::serve_bridge_until(&peer, listener, stop) {
             log::error!(target: "scootie_broker", "scootie-broker: bridge: {e}");
             exit(1);
         }
@@ -322,7 +307,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     // The cross-board listener is bound **after** seeding too, so the
     // barrier holds for a bridged client exactly as for a local one.
-    if let Some(addr) = bridge_listen {
+    let tcp_listener = if let Some(addr) = bridge_listen {
         let listener = match std::net::TcpListener::bind(&addr) {
             Ok(l) => l,
             Err(e) => {
@@ -338,13 +323,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                 log::info!(target: "scootie_broker", "scootie-broker: bridge listening on {addr}")
             }
         }
-        let b = broker.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = broker::serve_tcp(b, listener) {
-                log::error!(target: "scootie_broker", "scootie-broker: bridge listener: {e}");
-            }
-        });
-    }
+        Some(listener)
+    } else {
+        None
+    };
 
     let listener = match broker::bind(&socket) {
         Ok(l) => l,
@@ -354,7 +336,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
     };
     log::info!(target: "scootie_broker", "scootie-broker: listening on {}", socket.display());
-    if let Err(e) = broker::serve(broker, listener) {
+    if let Err(e) = broker::serve_listeners(broker, Some(listener), tcp_listener, stop) {
         log::error!(target: "scootie_broker", "scootie-broker: {e}");
         exit(1);
     }

@@ -60,7 +60,7 @@ impl Reader {
         }
         let key = self.battery_key();
         if present {
-            let _ = env.bus.fault_raise(&group, &code, desc);
+            let _ = env.bus.fault_raise(&group, &code);
             let _ = env
                 .bus
                 .state_push(key, &[("fault".to_string(), Val::Text(code))]);

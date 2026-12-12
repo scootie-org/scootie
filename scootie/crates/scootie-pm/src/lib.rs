@@ -44,6 +44,8 @@ pub(crate) static TEST_SCRIPT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 use crate::bus::live_bus_builder;
 use crate::clock::{boot_elapsed_ms, system_wall_ms};
 use crate::platform::Platform;
+use scootie_bus::{StopHandle, WakePipe};
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -60,6 +62,26 @@ fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
     next_deadline
         .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
         .unwrap_or(IDLE_CAP_MS)
+}
+
+/// Block in `poll(2)` until the mirror [`WakePipe`] fires, shutdown is
+/// signaled via [`StopHandle`], or `timeout_ms` elapses.
+fn poll_wait(wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) {
+    let mut fds = [
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+    // SAFETY: `fds` holds 2 valid pollfd entries.
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
 }
 
 /// Suspend-inclusive monotonic clock (`CLOCK_BOOTTIME`) for driving `Service`
@@ -136,10 +158,44 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     }
     log::info!("starting power manager");
     let socket = socket_path(args);
+    // Declared before `bus` so the mirror stops before the wake pipe drops.
+    let wake_pipe = match WakePipe::new() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("scootie-pm: failed to create wake pipe: {e}");
+            std::process::exit(1);
+        }
+    };
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("scootie-pm: failed to create stop handle: {e}");
+            std::process::exit(1);
+        }
+    };
+    // s6 stops the service with SIGTERM. Without a handler the default action
+    // kills the process while it may be holding the modem disabled, so the
+    // queued `disable` outlives the process and nothing re-enables the uplink.
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
+        log::error!("scootie-pm: could not install SIGTERM/SIGINT handlers");
+    }
     let mut bus = loop {
-        match live_bus_builder().connect(&socket) {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            return 0;
+        }
+        match live_bus_builder()
+            .wake(wake_pipe.wake_callback())
+            .stop(stop.clone())
+            .connect(&socket)
+        {
             Ok(b) => break b,
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            Err(_) => {
+                if stop.wait_timeout(Duration::from_millis(500)) || SHUTDOWN.load(Ordering::SeqCst)
+                {
+                    return 0;
+                }
+            }
         }
     };
     // The real backend: the kernel suspend state and the s6-linux-init commands,
@@ -152,12 +208,6 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         bus.stop();
         std::process::exit(1);
     }
-    // s6 stops the service with SIGTERM. Without a handler the default action
-    // kills the process while it may be holding the modem disabled, so the
-    // queued `disable` outlives the process and nothing re-enables the uplink.
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
-        log::error!("scootie-pm: could not install SIGTERM/SIGINT handlers");
-    }
     let boot_clock = BoottimeClock::start();
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
@@ -166,7 +216,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             log::info!("scootie-pm: stopped");
             return 0;
         }
-        let mirror_gen = bus.generation();
+        wake_pipe.drain();
         let now_ms = boot_clock.elapsed_ms();
         svc.pump(&mut bus, &mut dev);
         if let Some(wall_ms) = system_wall_ms() {
@@ -174,8 +224,11 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         } else {
             svc.advance_to(now_ms, &mut bus, &mut dev);
         }
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            continue;
+        }
         let sleep = sleep_budget(svc.next_deadline(), boot_clock.elapsed_ms());
-        bus.wait_change(mirror_gen, Duration::from_millis(sleep));
+        poll_wait(wake_pipe.raw_fd(), stop.raw_fd(), sleep);
     }
 }
 

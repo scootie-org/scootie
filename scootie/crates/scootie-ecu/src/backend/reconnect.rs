@@ -22,6 +22,7 @@
 //! frame timestamp; those are updated only by a decoded frame.
 
 use std::io;
+use std::os::unix::io::RawFd;
 
 use crate::backend::socketcan::SocketCanDevice;
 use crate::can::{CanDevice, Frame, LinkLevel, LinkSample};
@@ -48,6 +49,10 @@ pub trait CanTransport {
     /// The link sample for the currently open socket; `None` when the transport
     /// has no link knowledge.
     fn link_sample(&mut self) -> Option<LinkSample> {
+        None
+    }
+    /// Raw file descriptor of the open CAN socket for `poll(2)`, when available.
+    fn raw_fd(&self) -> Option<RawFd> {
         None
     }
 }
@@ -102,6 +107,10 @@ impl CanTransport for SocketCanTransport {
 
     fn link_sample(&mut self) -> Option<LinkSample> {
         self.dev.as_mut().and_then(|dev| dev.link_sample())
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.dev.as_ref().map(SocketCanDevice::raw_fd)
     }
 }
 
@@ -168,6 +177,15 @@ impl<T: CanTransport> ReconnectingCanDevice<T> {
     /// When the next reopen attempt is due; `None` while the socket is open.
     pub fn retry_at_ms(&self) -> Option<u64> {
         self.retry_at_ms
+    }
+
+    /// Raw file descriptor of the currently open CAN socket for `poll(2)`.
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        if self.open {
+            self.transport.raw_fd()
+        } else {
+            None
+        }
     }
 
     /// Take the lifecycle lines produced so far.

@@ -305,7 +305,7 @@ fn grant_create(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let scope = p.u16_field("scope").ok_or(E_INVALID)?;
     let ttl = p.u32_field("ttl_s").ok_or(E_INVALID)?;
     let label = p.text_field("label").ok_or(E_INVALID)?;
-    let entropy = random_entropy();
+    let entropy = random_entropy()?;
     let grant = ctx
         .shares
         .create(scope, ttl, label, ctx.now_s, entropy)
@@ -347,8 +347,11 @@ fn grant_revoke(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(crate::ble_cbor::map([]))
 }
 
-fn settings_hash(ctx: &mut RpcCtx) -> scootie_bus::broker::Hash {
-    ctx.bus.state_get(StateKey::Settings).unwrap_or_default()
+fn settings_hash(ctx: &mut RpcCtx) -> Result<scootie_bus::broker::Hash, u16> {
+    ctx.bus.state_get(StateKey::Settings).map_err(|e| {
+        log::warn!("reading settings state from bus failed: {e}");
+        E_UNAVAILABLE
+    })
 }
 
 fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
@@ -358,7 +361,7 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     if keys.len() > SETTINGS_GET_MAX_KEYS {
         return Err(E_INVALID);
     }
-    let hash = settings_hash(ctx);
+    let hash = settings_hash(ctx)?;
     let mut out = Vec::new();
     for key in keys {
         let Some(key) = key.as_text() else {
@@ -448,8 +451,8 @@ fn nav_clear(ctx: &mut RpcCtx) -> Result<Value, u16> {
     Ok(crate::ble_cbor::map([]))
 }
 
-fn saved_locations(ctx: &mut RpcCtx) -> Vec<Value> {
-    let hash = settings_hash(ctx);
+fn saved_locations(ctx: &mut RpcCtx) -> Result<Vec<Value>, u16> {
+    let hash = settings_hash(ctx)?;
     let mut items = Vec::new();
     for slot in 0..30 {
         let prefix = format!("dashboard.saved-locations.{slot}");
@@ -469,11 +472,11 @@ fn saved_locations(ctx: &mut RpcCtx) -> Vec<Value> {
             ("label", Value::Text(get("label"))),
         ]));
     }
-    items
+    Ok(items)
 }
 
 fn nav_saved_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
-    let (items, next) = page(saved_locations(ctx), p.u32_field("cursor"));
+    let (items, next) = page(saved_locations(ctx)?, p.u32_field("cursor"));
     let mut out = vec![(Value::Text("items".into()), Value::Array(items))];
     if let Some(next) = next {
         out.push((Value::Text("next".into()), Value::U64(next as u64)));
@@ -513,7 +516,7 @@ fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 fn nav_saved_delete(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let id = p.text_field("id").ok_or(E_INVALID)?;
     // Resolve the UUID to its slot.
-    let hash = settings_hash(ctx);
+    let hash = settings_hash(ctx)?;
     let mut slot = None;
     for candidate in 0..30 {
         let key = format!("dashboard.saved-locations.{candidate}.uuid");
@@ -528,8 +531,9 @@ fn nav_saved_delete(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(crate::ble_cbor::map([]))
 }
 
-fn keycard_setting(ctx: &mut RpcCtx, key: &str) -> Vec<String> {
-    settings_hash(ctx)
+fn keycard_setting(ctx: &mut RpcCtx, key: &str) -> Result<Vec<String>, u16> {
+    let hash = settings_hash(ctx)?;
+    Ok(hash
         .get(key)
         .map(|v| {
             v.to_string()
@@ -538,13 +542,13 @@ fn keycard_setting(ctx: &mut RpcCtx, key: &str) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 fn keycard_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
-    let cards = keycard_setting(ctx, "keycard.authorized");
-    let masters = keycard_setting(ctx, "keycard.masters");
-    let phones = keycard_setting(ctx, "keycard.phone-keys");
+    let cards = keycard_setting(ctx, "keycard.authorized")?;
+    let masters = keycard_setting(ctx, "keycard.masters")?;
+    let phones = keycard_setting(ctx, "keycard.phone-keys")?;
     // One combined page keeps the whole response at <= PAGE_MAX entries
     // instead of paginating each list independently.
     let mut entries: Vec<(Field, Value)> = Vec::new();
@@ -585,7 +589,7 @@ enum Field {
 }
 
 fn keycard_phone_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
-    let phones = keycard_setting(ctx, "keycard.phone-keys");
+    let phones = keycard_setting(ctx, "keycard.phone-keys")?;
     let (items, next) = page(
         phones.into_iter().map(Value::Text).collect(),
         p.u32_field("cursor"),
@@ -598,24 +602,26 @@ fn keycard_phone_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 }
 
 fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
-    let system = ctx.bus.state_get(StateKey::System).unwrap_or_default();
+    let system = ctx.bus.state_get(StateKey::System).map_err(|e| {
+        log::warn!("reading system state from bus failed: {e}");
+        E_UNAVAILABLE
+    })?;
     let field = |hash: &scootie_bus::broker::Hash, key: &str| {
         hash.get(key).map(|v| v.to_string()).unwrap_or_default()
     };
-    let mdb = ctx
-        .bus
-        .state_get(StateKey::VersionMdb)
-        .ok()
-        .map(|h| field(&h, "version_id"))
+    let mdb_hash = ctx.bus.state_get(StateKey::VersionMdb).map_err(|e| {
+        log::warn!("reading mdb version state from bus failed: {e}");
+        E_UNAVAILABLE
+    })?;
+    let mdb = Some(field(&mdb_hash, "version_id"))
         .filter(|s| !s.is_empty())
         .or_else(|| Some(field(&system, "mdb-version")).filter(|s| !s.is_empty()))
         .unwrap_or_default();
-    let dbc = ctx
-        .bus
-        .state_get(StateKey::VersionDbc)
-        .ok()
-        .map(|h| field(&h, "version_id"))
-        .unwrap_or_default();
+    let dbc_hash = ctx.bus.state_get(StateKey::VersionDbc).map_err(|e| {
+        log::warn!("reading dbc version state from bus failed: {e}");
+        E_UNAVAILABLE
+    })?;
+    let dbc = field(&dbc_hash, "version_id");
     Ok(crate::ble_cbor::map([
         ("nrf", Value::Text(field(&system, "nrf-fw-version"))),
         ("mdb", Value::Text(mdb)),
@@ -625,10 +631,10 @@ fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
 }
 
 fn reset_info(ctx: &mut RpcCtx) -> Result<Value, u16> {
-    let hash = ctx
-        .bus
-        .state_get(StateKey::PowerManager)
-        .unwrap_or_default();
+    let hash = ctx.bus.state_get(StateKey::PowerManager).map_err(|e| {
+        log::warn!("reading power-manager state from bus failed: {e}");
+        E_UNAVAILABLE
+    })?;
     let num = |key: &str| -> u64 {
         hash.get(key)
             .and_then(|v| v.to_string().parse::<u64>().ok())
@@ -657,30 +663,56 @@ fn service_mode(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(crate::ble_cbor::map([]))
 }
 
-fn random_entropy() -> [u8; 40] {
+/// Fill `out` with cryptographic OS randomness via `getrandom(2)` (retrying
+/// `EINTR`), falling back to `/dev/urandom` only when the kernel returns
+/// `ENOSYS`. Fails closed with `Err(E_INTERNAL)` — never falls back to a
+/// predictable PRNG.
+pub(crate) fn fill_os_random(out: &mut [u8]) -> Result<(), u16> {
     use std::io::Read;
-    let mut out = [0u8; 40];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut out).is_ok() {
-            return out;
+    let mut filled = 0;
+    let mut use_urandom = false;
+    while filled < out.len() {
+        let dst = &mut out[filled..];
+        // SAFETY: `dst` is a valid mutable slice of `dst.len()` bytes.
+        let n = unsafe { libc::getrandom(dst.as_mut_ptr().cast(), dst.len(), 0) };
+        if n > 0 {
+            filled += n as usize;
+            continue;
+        }
+        if n == 0 {
+            log::error!("OS random source (getrandom) returned 0 bytes");
+            return Err(E_INTERNAL);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOSYS) => {
+                use_urandom = true;
+                break;
+            }
+            _ => {
+                log::error!("OS random source (getrandom) failed: {err}");
+                return Err(E_INTERNAL);
+            }
         }
     }
-    // Fall back to a time/pid mix; the HMAC still needs an unguessable secret,
-    // so this path is logged loudly.
-    log::error!("no /dev/urandom: share grant entropy is weak");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mut seed = nanos ^ (pid << 64);
-    for (i, byte) in out.iter_mut().enumerate() {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *byte = (seed >> (i % 16 * 8)) as u8;
+    if use_urandom {
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+            log::error!("OS random source (/dev/urandom open) failed: {e}");
+            E_INTERNAL
+        })?;
+        f.read_exact(out).map_err(|e| {
+            log::error!("OS random source (/dev/urandom read) failed: {e}");
+            E_INTERNAL
+        })?;
     }
-    out
+    Ok(())
+}
+
+fn random_entropy() -> Result<[u8; 40], u16> {
+    let mut out = [0u8; 40];
+    fill_os_random(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -767,5 +799,121 @@ mod tests {
             .map(|(_, _, scope)| *scope)
             .unwrap();
         assert_eq!(scope, SCOPE_RIDE);
+    }
+
+    #[test]
+    fn random_entropy_returns_os_random_bytes() {
+        let a = random_entropy().expect("OS RNG should succeed");
+        let b = random_entropy().expect("OS RNG should succeed");
+        assert_ne!(a, b, "two 40-byte OS random draws must not collide");
+    }
+
+    #[test]
+    fn bus_errors_return_unavailable_instead_of_empty_or_not_found() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bt-rpc-buserr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let broker = Arc::new(scootie_bus::broker::Broker::new(
+            Schema::load(),
+            dir.join("settings.toml"),
+        ));
+        broker.seed_settings().unwrap();
+        let stop = scootie_bus::StopHandle::new().unwrap();
+        let stop_srv = stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            let _ = scootie_bus::broker::serve_listeners(broker, Some(listener), None, stop_srv);
+        });
+
+        let mut bus = Client::connect(&socket).unwrap();
+        // Shut down the broker and unlink its socket so reconnect also fails.
+        stop.stop();
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_file(&socket);
+
+        let mut session = crate::mux::Session::new(PATH_OWNER, "scooter", 247);
+        session.role = crate::mux::Role::Owner;
+        session.scopes = SCOPE_ALL;
+        let mut telemetry = Telemetry::new().unwrap();
+        let mut shares = GrantStore::load(dir.join("grants.json"), 1_000).unwrap();
+        let mut bulk = Bulk::new(vec![], crate::mux::DEFAULT_MAX_FRAGMENT);
+        let mut events = Vec::new();
+        let mut end_session = false;
+        let root_password = crate::root_password::RootPasswordPaths::default();
+
+        let mut call = |method: u16, params: Value| {
+            let mut ctx = RpcCtx {
+                bus: &mut bus,
+                session: &mut session,
+                telemetry: &mut telemetry,
+                shares: &mut shares,
+                bulk: &mut bulk,
+                scooter_id: "scooter".into(),
+                now_ms: 0,
+                now_s: 1_000,
+                events: &mut events,
+                end_session: &mut end_session,
+                origin: scootie_bus::Origin::Local,
+                root_password: &root_password,
+            };
+            dispatch(&mut ctx, method, &params)
+        };
+
+        assert_eq!(
+            call(
+                M_SETTINGS_GET,
+                crate::ble_cbor::map([(
+                    "keys",
+                    Value::Array(vec![Value::Text("dashboard.theme".into())]),
+                )]),
+            ),
+            Err(E_UNAVAILABLE),
+            "settings.get must propagate bus error as E_UNAVAILABLE"
+        );
+        assert_eq!(
+            call(M_NAV_SAVED_LIST, crate::ble_cbor::map([])),
+            Err(E_UNAVAILABLE),
+            "navigation.saved_list must propagate bus error as E_UNAVAILABLE"
+        );
+        assert_eq!(
+            call(
+                M_NAV_SAVED_DELETE,
+                crate::ble_cbor::map([("id", Value::Text("some-uuid".into()))]),
+            ),
+            Err(E_UNAVAILABLE),
+            "navigation.saved_delete must return E_UNAVAILABLE (not false E_NOT_FOUND) on bus error"
+        );
+        assert_eq!(
+            call(M_KEYCARD_LIST, crate::ble_cbor::map([])),
+            Err(E_UNAVAILABLE),
+            "keycard.list must propagate bus error as E_UNAVAILABLE"
+        );
+        assert_eq!(
+            call(M_KEYCARD_PHONE_LIST, crate::ble_cbor::map([])),
+            Err(E_UNAVAILABLE),
+            "keycard.phone_list must propagate bus error as E_UNAVAILABLE"
+        );
+        assert_eq!(
+            call(M_SYSTEM_VERSION, crate::ble_cbor::map([])),
+            Err(E_UNAVAILABLE),
+            "system.version must propagate bus error as E_UNAVAILABLE"
+        );
+        assert_eq!(
+            call(M_SYSTEM_RESET_INFO, crate::ble_cbor::map([])),
+            Err(E_UNAVAILABLE),
+            "system.reset_info must propagate bus error as E_UNAVAILABLE"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,7 @@
 //! Bus watchers, settings ingestion, keycard taps, and command queue dispatch.
 
+use std::collections::BTreeSet;
+
 use scootie_bus::broker::field_text;
 use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::Origin;
@@ -31,20 +33,20 @@ impl Service {
         let mut seen = Vec::new();
         if let Some(v) = field_text(&s, S_AUTO_STANDBY) {
             if let Ok(secs) = v.parse::<u32>() {
-                self.auto_standby_seconds = secs;
+                self.settings.auto_standby_seconds = secs;
             }
             seen.push((S_AUTO_STANDBY, v));
         }
         if let Some(v) = field_text(&s, S_OPEN_SEATBOX_ON_UNLOCK) {
-            self.open_seatbox_on_unlock = v == "true";
+            self.settings.open_seatbox_on_unlock = v == "true";
             seen.push((S_OPEN_SEATBOX_ON_UNLOCK, v));
         }
         if let Some(v) = field_text(&s, S_ONBOARDING_COMPLETED) {
-            self.onboarding_completed = v == "true";
+            self.settings.onboarding_completed = v == "true";
             seen.push((S_ONBOARDING_COMPLETED, v));
         }
         if let Some(v) = field_text(&s, S_USB0_POLICY) {
-            self.usb0_policy = v.clone();
+            self.settings.usb0_policy = v.clone();
             seen.push((S_USB0_POLICY, v));
         }
         if let Some(v) = field_text(&s, S_BRAKE_HIBERNATION) {
@@ -52,7 +54,7 @@ impl Service {
             seen.push((S_BRAKE_HIBERNATION, v));
         }
         if let Some(v) = field_text(&s, S_LOCK_ON_BLE_DISCONNECT) {
-            self.lock_on_ble_disconnect_seconds =
+            self.settings.lock_on_ble_disconnect_seconds =
                 v.parse::<i64>().map(clamp_lock_on_disconnect).unwrap_or(0);
             seen.push((S_LOCK_ON_BLE_DISCONNECT, v));
         }
@@ -61,15 +63,15 @@ impl Service {
             seen.push((S_HORN_ENABLE, v));
         }
         if let Some(v) = field_text(&s, S_HORN_SEATBOX_OPEN) {
-            self.horn_when_seatbox_open = v == "true";
+            self.settings.horn_when_seatbox_open = v == "true";
             seen.push((S_HORN_SEATBOX_OPEN, v));
         }
         if let Some(v) = field_text(&s, S_HANDLEBAR_UNLOCKED) {
-            self.handlebar_unlocked_override = v == "true";
+            self.settings.handlebar_unlocked_override = v == "true";
             seen.push((S_HANDLEBAR_UNLOCKED, v));
         }
         if let Some(v) = field_text(&s, S_DBC_BLINKER_LED) {
-            self.dbc_blinker_led = v == "enabled";
+            self.settings.dbc_blinker_led = v == "enabled";
             seen.push((S_DBC_BLINKER_LED, v));
         }
         for (k, v) in seen {
@@ -81,7 +83,7 @@ impl Service {
     /// else keeps the current mode (startup defaults to `true`).
     fn apply_horn_enable(&mut self, value: &str) {
         if matches!(value, "true" | "false" | "in-drive") {
-            self.horn_enable_mode = value.to_string();
+            self.settings.horn_enable_mode = value.to_string();
         }
     }
 
@@ -90,8 +92,8 @@ impl Service {
     /// defaults to enabled).
     fn apply_brake_hibernation(&mut self, value: &str) {
         match value {
-            "enabled" => self.brake_hibernation_enabled = true,
-            "disabled" => self.brake_hibernation_enabled = false,
+            "enabled" => self.settings.brake_hibernation_enabled = true,
+            "disabled" => self.settings.brake_hibernation_enabled = false,
             _ => {}
         }
     }
@@ -104,22 +106,22 @@ impl Service {
         match status {
             "disconnected" => {
                 if prev.as_deref() != Some("connected")
-                    || self.lock_on_ble_disconnect_seconds == 0
+                    || self.settings.lock_on_ble_disconnect_seconds == 0
                     || self.keyless_countdown_active
                     || self.state != VehicleState::Parked
                 {
                     return;
                 }
-                self.note(format!(
-                    "ble disconnected while parked; locking in {} s",
-                    self.lock_on_ble_disconnect_seconds
-                ));
+                let secs = self.settings.lock_on_ble_disconnect_seconds;
+                self.record_journal_fmt(|| {
+                    format!("ble disconnected while parked; locking in {secs} s")
+                });
                 self.keyless_countdown_active = true;
                 self.cancel_auto_standby(bus);
-                self.arm_auto_standby(bus, u64::from(self.lock_on_ble_disconnect_seconds) * 1_000);
+                self.arm_auto_standby(bus, u64::from(secs) * 1_000);
             }
             "connected" if self.keyless_countdown_active => {
-                self.note("ble reconnected during lock countdown; cancelling");
+                self.record_journal("ble reconnected during lock countdown; cancelling");
                 self.clear_keyless_countdown(bus);
             }
             _ => {}
@@ -134,6 +136,7 @@ impl Service {
         self.maintain_hardware(bus, dev);
 
         let dirty = bus.take_dirty_states();
+        let dirty_queues = bus.take_dirty_queues();
         let should_check = |key: StateKey| dirty.as_ref().is_none_or(|keys| keys.contains(&key));
 
         if should_check(StateKey::Dashboard) {
@@ -182,7 +185,7 @@ impl Service {
                     if self.seen.get("power-manager:state") != Some(&v) {
                         self.seen.insert("power-manager:state".into(), v.clone());
                         if v == "running" {
-                            self.note("power state -> running, resyncing inputs");
+                            self.record_journal("power state -> running, resyncing inputs");
                             dev.resync_inputs();
                         }
                     }
@@ -263,12 +266,12 @@ impl Service {
                     }
                 }
                 for (k, v) in changed {
-                    self.note(format!("settings:{k}={v}"));
+                    self.record_journal_fmt(|| format!("settings:{k}={v}"));
                     match k {
                         S_AUTO_STANDBY => {
-                            let old = self.auto_standby_seconds;
+                            let old = self.settings.auto_standby_seconds;
                             if let Ok(secs) = v.parse::<u32>() {
-                                self.auto_standby_seconds = secs;
+                                self.settings.auto_standby_seconds = secs;
                                 // Parked only, and only when the value actually
                                 // changed.
                                 if self.state == VehicleState::Parked {
@@ -280,25 +283,28 @@ impl Service {
                                 }
                             }
                         }
-                        S_OPEN_SEATBOX_ON_UNLOCK => self.open_seatbox_on_unlock = v == "true",
+                        S_OPEN_SEATBOX_ON_UNLOCK => {
+                            self.settings.open_seatbox_on_unlock = v == "true";
+                        }
                         S_ONBOARDING_COMPLETED => {
-                            let was = self.onboarding_completed;
-                            self.onboarding_completed = v == "true";
+                            let was = self.settings.onboarding_completed;
+                            self.settings.onboarding_completed = v == "true";
                             self.reapply_usb0_gate(bus, dev);
                             if self.state == VehicleState::Parked {
-                                if !self.onboarding_completed {
+                                if !self.settings.onboarding_completed {
                                     self.cancel_auto_standby(bus);
-                                } else if !was && self.auto_standby_seconds > 0 {
+                                } else if !was && self.settings.auto_standby_seconds > 0 {
                                     self.arm_auto_standby(
                                         bus,
-                                        u64::from(self.auto_standby_seconds) * 1_000,
+                                        u64::from(self.settings.auto_standby_seconds) * 1_000,
                                     );
                                 }
                             }
                         }
                         S_USB0_POLICY => {
                             // Anything but `always-on`/`auto` falls back to `auto`.
-                            self.usb0_policy = if v == "always-on" { v } else { "auto".into() };
+                            self.settings.usb0_policy =
+                                if v == "always-on" { v } else { "auto".into() };
                             // Apply the new usb0 policy to the link immediately,
                             // not on the next rail change.
                             self.reapply_usb0_gate(bus, dev);
@@ -307,15 +313,15 @@ impl Service {
                         // disable still lets `brakes-released` cancel the hold.
                         S_BRAKE_HIBERNATION => self.apply_brake_hibernation(&v),
                         S_LOCK_ON_BLE_DISCONNECT => {
-                            self.lock_on_ble_disconnect_seconds =
+                            self.settings.lock_on_ble_disconnect_seconds =
                                 v.parse::<i64>().map(clamp_lock_on_disconnect).unwrap_or(0);
                         }
                         S_HORN_ENABLE => self.apply_horn_enable(&v),
-                        S_HORN_SEATBOX_OPEN => self.horn_when_seatbox_open = v == "true",
+                        S_HORN_SEATBOX_OPEN => self.settings.horn_when_seatbox_open = v == "true",
                         S_HANDLEBAR_UNLOCKED => {
                             self.apply_handlebar_override(bus, dev, v == "true");
                         }
-                        S_DBC_BLINKER_LED => self.dbc_blinker_led = v == "enabled",
+                        S_DBC_BLINKER_LED => self.settings.dbc_blinker_led = v == "enabled",
                         _ => {}
                     }
                 }
@@ -340,41 +346,44 @@ impl Service {
                     }
                 }
                 for f in changed {
-                    self.note(format!("ota:{f}=changed"));
+                    self.record_journal_fmt(|| format!("ota:{f}=changed"));
                     self.reset_dbc_watchdog(&f);
                 }
             }
         }
 
         if self.realtime {
-            self.pump_trip(bus, dirty.as_ref());
+            self.pump_trip(bus, dirty.as_ref(), dirty_queues.as_ref());
         } else if self.trip.started() {
-            if let Err(e) = self.trip.pump_dirty(&mut TripBus(bus), dirty.as_ref()) {
+            if let Err(e) =
+                self.trip
+                    .pump_dirty(&mut TripBus(bus), dirty.as_ref(), dirty_queues.as_ref())
+            {
                 log::warn!("trip: pump: {e}");
             }
         }
 
-        self.drain_commands(bus, dev);
+        self.drain_commands_dirty(bus, dev, dirty_queues.as_ref());
     }
 
     /// A keycard tap: three taps within the window while a brake is held is the
     /// force-standby gesture, anything else is a plain auth.
     fn keycard_tap(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
-        if !self.keycard_tapped
-            || self.now.saturating_sub(self.keycard_last_tap_ms) > T_KEYCARD_TAP_WINDOW
+        if !self.keycard.tapped
+            || self.now.saturating_sub(self.keycard.last_tap_ms) > T_KEYCARD_TAP_WINDOW
         {
-            self.keycard_taps = 1;
+            self.keycard.taps = 1;
         } else {
-            self.keycard_taps += 1;
+            self.keycard.taps += 1;
         }
-        self.keycard_tapped = true;
-        self.keycard_last_tap_ms = self.now;
+        self.keycard.tapped = true;
+        self.keycard.last_tap_ms = self.now;
 
         let (l, r) = self.brake_states(dev);
-        if self.keycard_taps >= KEYCARD_FORCE_STANDBY_TAPS {
-            self.keycard_taps = 0;
+        if self.keycard.taps >= KEYCARD_FORCE_STANDBY_TAPS {
+            self.keycard.taps = 0;
             if l || r {
-                self.note("keycard:force-standby gesture");
+                self.record_journal("keycard:force-standby gesture");
                 self.dispatch(Event::ForceLock, bus, dev);
                 return;
             }
@@ -382,19 +391,31 @@ impl Service {
         self.dispatch(Event::KeycardAuth, bus, dev);
     }
 
-    /// Drain pending commands from every consumed command queue. Non-blocking
-    /// (1 ms deadline) so callers never stall: when a queue is empty the broker
-    /// returns `Ok(None)`.
+    /// Drain pending commands from consumed command queues. When backed by a
+    /// connected push-based mirror (`take_dirty_queues() == Some(dirty)`), only
+    /// queues notified via `QueueReady` are drained (0 RPCs/s while idle); when
+    /// using a direct client or unit-test double (`None`), every queue in
+    /// [`COMMAND_QUEUES`] is drained non-blockingly via `queue_try_receive_tagged`.
     pub fn drain_commands(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
-        const NONBLOCKING_MS: u64 = 1;
-        let mut remaining = 32;
-        for q in COMMAND_QUEUES {
-            while remaining > 0 {
-                match bus.queue_receive_tagged(q, NONBLOCKING_MS) {
+        let dirty = bus.take_dirty_queues();
+        self.drain_commands_dirty(bus, dev, dirty.as_ref());
+    }
+
+    fn drain_commands_dirty(
+        &mut self,
+        bus: &mut dyn Bus,
+        dev: &mut dyn VehicleHardware,
+        dirty: Option<&BTreeSet<String>>,
+    ) {
+        for &q in COMMAND_QUEUES {
+            if dirty.is_some_and(|qs| !qs.contains(q)) {
+                continue;
+            }
+            loop {
+                match bus.queue_try_receive_tagged(q) {
                     Ok(Some((origin, payload))) => {
-                        remaining -= 1;
                         let text = String::from_utf8_lossy(&payload).into_owned();
-                        self.note(format!("command:{q}={text}"));
+                        self.record_journal_fmt(|| format!("command:{q}={text}"));
                         self.command(q, origin, &text, bus, dev);
                     }
                     Ok(None) => break,
@@ -413,7 +434,7 @@ impl Service {
     /// resolves to `Path::Local` (`SCOPE_ALL`), an owner-tagged remote command
     /// to the owner path, and any other remote tag to the share path carrying
     /// its declared scopes. A failed check, or a remote verb the table does not
-    /// know, is dropped with a note and changes no state.
+    /// know, is dropped and changes no state.
     fn command(
         &mut self,
         queue: &str,
@@ -422,10 +443,10 @@ impl Service {
         bus: &mut dyn Bus,
         dev: &mut dyn VehicleHardware,
     ) {
-        use scootie_access::{MethodId, Principal, Role};
+        use scootie_access::{MethodId, Principal};
 
         let principal = match origin {
-            Origin::Local => Principal::local(bus.local_token()),
+            Origin::Local => Principal::local(),
             Origin::Remote {
                 role: ORIGIN_ROLE_OWNER,
                 ..
@@ -435,18 +456,20 @@ impl Service {
             Origin::Remote {
                 role: ORIGIN_ROLE_GUEST,
                 scopes,
-            } => Principal::share_path(Role::Guest, scopes),
-            Origin::Remote { .. } => Principal::share_path(Role::Anonymous, 0),
+            } => Principal::share_path(scopes),
+            Origin::Remote { .. } => Principal::anonymous(),
         };
         match command_method(queue, payload) {
             Some(id) if scootie_access::authorize(&principal, MethodId(id)).is_ok() => {}
             Some(_) => {
-                self.note(format!("command refused (scope): {queue}={payload}"));
+                self.record_journal_fmt(|| format!("command refused (scope): {queue}={payload}"));
                 return;
             }
             None if principal.is_local() => {}
             None => {
-                self.note(format!("command refused (unknown verb): {queue}={payload}"));
+                self.record_journal_fmt(|| {
+                    format!("command refused (unknown verb): {queue}={payload}")
+                });
                 return;
             }
         }
@@ -454,13 +477,13 @@ impl Service {
         match queue {
             Q_STATE => match payload {
                 "unlock" => {
-                    if self.state == VehicleState::ShuttingDown && self.dbc_poweroff_sent {
+                    if self.state == VehicleState::ShuttingDown && self.dbc_ota.poweroff_sent {
                         // The DBC is already halting: the FSM abort is gated off,
                         // so drop any armed hibernation intent and queue the
                         // unlock for replay from standby.
                         self.cancel_hibernation_request(bus);
                         self.pending_unlock = true;
-                        self.note("unlock deferred until standby");
+                        self.record_journal("unlock deferred until standby");
                         return;
                     }
                     self.dispatch(Event::Unlock, bus, dev);
@@ -470,7 +493,7 @@ impl Service {
                         self.state,
                         VehicleState::Parked | VehicleState::WaitingSeatbox
                     ) {
-                        self.note("lock refused (not parked)");
+                        self.record_journal("lock refused (not parked)");
                         return;
                     }
                     self.dispatch(Event::Lock, bus, dev);
@@ -481,7 +504,7 @@ impl Service {
                 "lock-hibernate" => {
                     // `scootie-pm` is the admission authority, so this only
                     // forwards the manual request and leaves the FSM alone.
-                    self.note("queue:scooter:power=hibernate-manual");
+                    self.record_journal("queue:scooter:power=hibernate-manual");
                     let _ = bus.queue_send(Q_POWER, b"hibernate-manual");
                 }
                 other if other.starts_with("prepare-hibernate:") => {
@@ -492,14 +515,14 @@ impl Service {
                     // preparation failed.
                     let id = &other["prepare-hibernate:".len()..];
                     if id.is_empty() {
-                        self.note("prepare-hibernate: missing request id");
+                        self.record_journal("prepare-hibernate: missing request id");
                         return;
                     }
                     self.dispatch_payload(Event::LockHibernate, Some(id), bus, dev);
                     if self.state != VehicleState::ShuttingDown {
-                        self.note(format!(
-                            "queue:scooter:power=hibernate-preparation-failed:{id}"
-                        ));
+                        self.record_journal_fmt(|| {
+                            format!("queue:scooter:power=hibernate-preparation-failed:{id}")
+                        });
                         let _ = bus.queue_send(
                             Q_POWER,
                             format!("hibernate-preparation-failed:{id}").as_bytes(),
@@ -524,11 +547,11 @@ impl Service {
                 };
                 if let Some((want, ev)) = target {
                     if self.state == want {
-                        self.note("hop-on:already engaged");
+                        self.record_journal("hop-on:already engaged");
                         return;
                     }
                     if self.state != VehicleState::Parked {
-                        self.note("hop-on:refused (not parked)");
+                        self.record_journal("hop-on:refused (not parked)");
                         return;
                     }
                     self.dispatch(ev, bus, dev);
@@ -537,7 +560,7 @@ impl Service {
                         self.state,
                         VehicleState::HopOn | VehicleState::HopOnLearning
                     ) {
-                        self.note("hop-on:release ignored (not engaged)");
+                        self.record_journal("hop-on:release ignored (not engaged)");
                         return;
                     }
                     self.dispatch(Event::HopOnRelease, bus, dev);
@@ -547,14 +570,16 @@ impl Service {
                 // An `on` request is silently refused when the horn mode
                 // disallows it; `off` always reaches the line.
                 if payload == "on" && !self.horn_allowed() {
-                    self.note("horn:request denied (mode)");
+                    self.record_journal("horn:request denied (mode)");
                     return;
                 }
                 self.write_output(dev, OUT_HORN, payload == "on");
             }
             Q_LED_CUE => match payload.parse::<u8>() {
                 Ok(cue) => self.cue(dev, cue),
-                Err(_) => self.note(format!("led-cue: invalid payload {payload:?}")),
+                Err(_) => {
+                    self.record_journal_fmt(|| format!("led-cue: invalid payload {payload:?}"))
+                }
             },
             Q_LED_FADE => {
                 // Payload format: `channel:index`.
@@ -562,14 +587,19 @@ impl Service {
                 match (parts.next(), parts.next(), parts.next()) {
                     (Some(ch), Some(fade), None) => match (ch.parse::<u8>(), fade.parse::<u8>()) {
                         (Ok(ch), Ok(fade)) => {
-                            self.note(format!("fade:{ch}:{fade}"));
+                            self.record_journal_fmt(|| format!("fade:{ch}:{fade}"));
                             let _ = dev.play_fade(ch, fade);
                         }
-                        _ => self.note(format!("led-fade: invalid payload {payload:?}")),
+                        _ => self.record_journal_fmt(|| {
+                            format!("led-fade: invalid payload {payload:?}")
+                        }),
                     },
-                    _ => self.note(format!("led-fade: invalid payload {payload:?}")),
+                    _ => {
+                        self.record_journal_fmt(|| format!("led-fade: invalid payload {payload:?}"))
+                    }
                 }
             }
+            Q_LED_RING => self.ring_led_request(payload, dev),
             Q_UPDATE => match payload {
                 // The DBC's updater brackets its install with `start-dbc` /
                 // `complete-dbc`, driving the flag and watchdog without
@@ -581,7 +611,7 @@ impl Service {
                     self.dbc_update_complete(bus, dev);
                 }
                 // Unknown or non-DBC update payloads are ignored.
-                _ => self.note("update:ignored payload"),
+                _ => self.log_info("update:ignored payload"),
             },
             Q_HARDWARE => self.hardware_request(payload, bus, dev),
             _ => {}

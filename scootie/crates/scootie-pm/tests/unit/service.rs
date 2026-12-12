@@ -71,7 +71,7 @@ fn catch_up_dispatch_requires_an_established_guard() {
         || None,
     ));
     assert_eq!(svc.accept_time_sync(true), Some(28_800));
-    assert!(svc.time_synced);
+    assert!(svc.clock_sync.time_synced);
 
     // Without the probe the evidence is accepted but the guard stays
     // unanchored: no catch-up is ever dispatched.
@@ -81,7 +81,7 @@ fn catch_up_dispatch_requires_an_established_guard() {
     svc.wall_ms = base + 3_600_000;
     svc.set_clock_sources(ClockSources::injected(PathBuf::from("/"), || None, || None));
     assert_eq!(svc.accept_time_sync(true), None);
-    assert!(svc.time_synced);
+    assert!(svc.clock_sync.time_synced);
 }
 
 /// The shipped binary seeds the wall from `CLOCK_REALTIME` before `start`;
@@ -103,7 +103,7 @@ fn real_wall_seed_opens_the_gate_while_wall_zero_stays_shut() {
     // the latch is dispatched as a catch-up.
     let mut svc = Service::new(cfg.clone());
     svc.load_clock_floor();
-    assert_eq!(svc.clock_floor, Some(floor));
+    assert_eq!(svc.clock_sync.floor, Some(floor));
     scheduled(&mut svc, base);
     svc.now_ms = 3_600_000;
     svc.set_wall(base + 3_600_000);
@@ -113,7 +113,10 @@ fn real_wall_seed_opens_the_gate_while_wall_zero_stays_shut() {
         || None,
     ));
     assert_eq!(svc.accept_time_sync(true), Some(28_800));
-    assert!(svc.time_synced, "a real wall seed must open the latch");
+    assert!(
+        svc.clock_sync.time_synced,
+        "a real wall seed must open the latch"
+    );
 
     // Wall 0, monotonically advanced by uptime: below the floor forever.
     let mut svc = Service::new(cfg);
@@ -127,7 +130,10 @@ fn real_wall_seed_opens_the_gate_while_wall_zero_stays_shut() {
         || None,
     ));
     assert_eq!(svc.accept_time_sync(true), None);
-    assert!(!svc.time_synced, "uptime must never pass the build floor");
+    assert!(
+        !svc.clock_sync.time_synced,
+        "uptime must never pass the build floor"
+    );
     // The scheduler gate stays shut as well.
     assert_eq!(svc.sched.tick(svc.wall_ms, svc.now_ms), None);
 
@@ -138,7 +144,7 @@ fn real_wall_seed_opens_the_gate_while_wall_zero_stays_shut() {
         ..ServiceConfig::default()
     });
     svc.load_clock_floor();
-    assert_eq!(svc.clock_floor, None);
+    assert_eq!(svc.clock_sync.floor, None);
 }
 
 #[test]
@@ -185,7 +191,7 @@ fn gps_evidence_skips_the_ntp_probe() {
     // Accepted evidence is `true`; the scheduler has no schedule installed,
     // so no catch-up seconds exist.
     assert_eq!(svc.accept_time_sync(true), None);
-    assert!(svc.time_synced);
+    assert!(svc.clock_sync.time_synced);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,

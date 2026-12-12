@@ -2,7 +2,6 @@
 //! locations, and service-mode overlay).
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use parking_lot::MutexGuard;
@@ -24,95 +23,43 @@ impl Broker {
             || (crate::nav::is_builtin(&method) && !crate::nav::is_navigation(&method));
         let _writer = writes_settings.then(|| self.settings_writer.lock());
 
-        let (call_id, rx) = {
-            let mut inner = self.inner.lock();
-            if method == settings::OVERLAY_METHOD {
-                return self.on_overlay_rpc(conn, id, &payload, &mut inner);
+        let mut inner = self.inner.lock();
+        if method == settings::OVERLAY_METHOD {
+            return self.on_overlay_rpc(conn, id, &payload, &mut inner);
+        }
+        if crate::nav::is_builtin(&method) {
+            return self.on_builtin_rpc(conn, id, &method, &payload, &mut inner);
+        }
+        let handler = match inner.handlers.get(&method) {
+            Some(h) => *h,
+            None => {
+                return self.reply_err_locked(&inner, conn, id, &format!("no handler for {method}"))
             }
-            if crate::nav::is_builtin(&method) {
-                return self.on_builtin_rpc(conn, id, &method, &payload, &mut inner);
-            }
-            let handler = match inner.handlers.get(&method) {
-                Some(h) => *h,
-                None => {
-                    return self.reply_err_locked(
-                        &inner,
-                        conn,
-                        id,
-                        &format!("no handler for {method}"),
-                    )
-                }
-            };
-            let call_id = self.next_call.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = mpsc::sync_channel(1);
-            inner.pending.insert(
-                call_id,
-                PendingCall {
-                    caller: conn,
-                    handler,
-                    tx,
-                },
-            );
-            let invoke = wire::encode(|e| {
-                let mut r = e.init_request();
-                r.set_id(call_id);
-                let mut i = r.reborrow().init_rpc_invoke();
-                i.set_call_id(call_id);
-                i.set_method(method.as_str());
-                i.set_payload(payload.as_slice());
-            });
-            inner.send(handler, invoke);
-            (call_id, rx)
         };
-
+        let call_id = self.next_call.fetch_add(1, Ordering::Relaxed);
         let deadline = if deadline_ms == 0 {
             None
         } else {
             Some(Instant::now() + Duration::from_millis(deadline_ms))
         };
-
-        let wait_res = match deadline {
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(d) => {
-                let now = Instant::now();
-                if now >= d {
-                    Err(RecvTimeoutError::Timeout)
-                } else {
-                    rx.recv_timeout(d - now)
-                }
-            }
-        };
-
-        let mut inner = self.inner.lock();
-        inner.pending.remove(&call_id);
-        if !inner.conns.contains_key(&conn) {
-            return;
-        }
-        let reply = match wait_res {
-            Ok(reply) => Some(reply),
-            Err(RecvTimeoutError::Timeout) => rx.try_recv().ok(),
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
-        let bytes = match reply {
-            Some((payload, err)) => wire::encode(|e| {
-                let mut r = e.init_response();
-                r.set_id(id);
-                if err.is_empty() {
-                    r.set_ok(true);
-                    r.reborrow().set_payload(payload.as_slice());
-                } else {
-                    r.set_ok(false);
-                    r.set_error(err.as_str());
-                }
-            }),
-            None => wire::encode(|e| {
-                let mut r = e.init_response();
-                r.set_id(id);
-                r.set_ok(false);
-                r.set_error("rpc deadline exceeded");
-            }),
-        };
-        inner.send(conn, bytes);
+        inner.pending.insert(
+            call_id,
+            PendingCall {
+                caller: conn,
+                req_id: id,
+                handler,
+                deadline,
+            },
+        );
+        let invoke = wire::encode(|e| {
+            let mut r = e.init_request();
+            r.set_id(call_id);
+            let mut i = r.reborrow().init_rpc_invoke();
+            i.set_call_id(call_id);
+            i.set_method(method.as_str());
+            i.set_payload(payload.as_slice());
+        });
+        inner.send(handler, invoke);
     }
 
     /// Apply navigation commands or persist saved-location changes.
@@ -141,12 +88,25 @@ impl Broker {
             match crate::nav::destination_call(&mut next, method, payload) {
                 Ok(payload) => {
                     let ops = diff_hash(&old, &next);
-                    if !ops.is_empty() {
-                        let delta = apply_push(inner, StateKey::Settings, ops, false);
-                        inner.emit_state_delta(StateKey::Settings, &delta);
-                        settings_dirty = true;
+                    let mut validation_err = None;
+                    for (k, v) in &ops {
+                        if *v != super::value::Val::Absent {
+                            if let Err(e) = inner.schema.validate(k, &v.to_string()) {
+                                validation_err = Some(e);
+                                break;
+                            }
+                        }
                     }
-                    Ok(payload)
+                    if let Some(err) = validation_err {
+                        Err(err)
+                    } else {
+                        if !ops.is_empty() {
+                            let delta = apply_push(inner, StateKey::Settings, ops, false);
+                            inner.emit_state_delta(StateKey::Settings, &delta);
+                            settings_dirty = true;
+                        }
+                        Ok(payload)
+                    }
                 }
                 Err(e) => Err(e),
             }

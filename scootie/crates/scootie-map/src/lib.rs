@@ -1,13 +1,14 @@
-//! `scootie-map` — the Rust face of the `maplibre-native-slint` C++ backend.
+//! `scootie-map` — the Rust face of the MapLibre Native (`mbgl-core`) C++ backend.
 //!
-//! A thin FFI boundary to MapLibre Native's supported C++ headless backend.
+//! A thin FFI boundary to MapLibre Native's headless OpenGL ES 2 renderer.
 //! Live views keep a [`Renderer`] on one worker thread, retaining its GL
 //! context, run loop, loaded style and tile cache across camera updates.
 //! [`render`] uses the same implementation for one-shot captures.
 //!
-//! Rendering returns an RGBA8 buffer for Slint to display. Initial/style loads
-//! and explicitly settled frames wait for native tile readiness off the UI
-//! thread; warm camera frames render immediately without rebuilding the map.
+//! Rendering writes premultiplied RGBA8 pixels directly into the caller's
+//! buffer (or an owned [`MapFrame`]). Initial/style loads and explicitly
+//! settled frames wait for native tile readiness off the UI thread; warm
+//! camera frames render immediately without rebuilding the map.
 //!
 //! When the backend has not been built (see `build.rs`), the crate compiles to
 //! the `MapError::Unavailable` variant and never touches the FFI. That variant
@@ -59,7 +60,7 @@ pub fn tilt_for_zoom(zoom: f64) -> f64 {
     60.0 - 5.0 * p
 }
 
-/// One rendered map frame: straight (non-premultiplied) RGBA8, row-major.
+/// One rendered map frame: premultiplied RGBA8, row-major.
 #[derive(Clone, Debug)]
 pub struct MapFrame {
     pub width: u32,
@@ -88,7 +89,7 @@ impl std::fmt::Display for MapError {
             #[cfg(scootie_map_unavailable)]
             MapError::Unavailable => write!(
                 f,
-                "scootie-map: maplibre-native-slint backend not built (see crates/scootie-map/build.rs)"
+                "scootie-map: maplibre-native backend not built (see crates/scootie-map/build.rs)"
             ),
             MapError::StyleTimeout => write!(f, "scootie-map: style did not load"),
             MapError::BadFrame => write!(f, "scootie-map: no RGBA8 frame"),
@@ -160,6 +161,54 @@ impl Renderer {
         }
     }
 
+    /// Render premultiplied RGBA8 pixels directly into `out`.
+    ///
+    /// `out` must be exactly `width * height * 4` bytes (for example a Slint
+    /// `SharedPixelBuffer`'s byte slice). Camera updates reuse the existing
+    /// context; a changed style URL loads its tiles before returning.
+    pub fn render_into(
+        &mut self,
+        style_url: &str,
+        camera: Camera,
+        settle_ms: u32,
+        out: &mut [u8],
+    ) -> Result<(), MapError> {
+        #[cfg(scootie_map_unavailable)]
+        {
+            let _ = (style_url, camera, settle_ms, out);
+            Err(MapError::Unavailable)
+        }
+        #[cfg(not(scootie_map_unavailable))]
+        {
+            let expected = self.width as usize * self.height as usize * 4;
+            if out.len() != expected {
+                return Err(MapError::BadArgs(-1));
+            }
+            let c_url = CString::new(style_url).map_err(|_| MapError::BadArgs(-1))?;
+            let n = unsafe {
+                scootie_map_render_frame(
+                    self.native.as_ptr(),
+                    c_url.as_ptr(),
+                    camera.lat,
+                    camera.lon,
+                    camera.zoom,
+                    camera.pitch,
+                    camera.bearing,
+                    camera.offset_y,
+                    settle_ms.min(i32::MAX as u32) as i32,
+                    out.as_mut_ptr(),
+                    out.len() as i32,
+                )
+            };
+            match n {
+                n if n == expected as i32 => Ok(()),
+                -2 => Err(MapError::StyleTimeout),
+                -3 => Err(MapError::BadFrame),
+                other => Err(MapError::BadArgs(other)),
+            }
+        }
+    }
+
     /// Camera updates reuse the existing context. A changed style URL loads
     /// its tiles before returning; warm updates normally use `settle_ms = 0`.
     /// A nonzero settle value also waits for all tiles, useful on the final
@@ -177,33 +226,13 @@ impl Renderer {
         }
         #[cfg(not(scootie_map_unavailable))]
         {
-            let c_url = CString::new(style_url).map_err(|_| MapError::BadArgs(-1))?;
             let mut rgba = vec![0; self.width as usize * self.height as usize * 4];
-            let n = unsafe {
-                scootie_map_render_frame(
-                    self.native.as_ptr(),
-                    c_url.as_ptr(),
-                    camera.lat,
-                    camera.lon,
-                    camera.zoom,
-                    camera.pitch,
-                    camera.bearing,
-                    camera.offset_y,
-                    settle_ms.min(i32::MAX as u32) as i32,
-                    rgba.as_mut_ptr(),
-                    rgba.len() as i32,
-                )
-            };
-            match n {
-                n if n == rgba.len() as i32 => Ok(MapFrame {
-                    width: self.width,
-                    height: self.height,
-                    rgba,
-                }),
-                -2 => Err(MapError::StyleTimeout),
-                -3 => Err(MapError::BadFrame),
-                other => Err(MapError::BadArgs(other)),
-            }
+            self.render_into(style_url, camera, settle_ms, &mut rgba)?;
+            Ok(MapFrame {
+                width: self.width,
+                height: self.height,
+                rgba,
+            })
         }
     }
 }
@@ -217,7 +246,7 @@ impl Drop for Renderer {
     }
 }
 
-/// Render one settled frame for a capture. Live views retain a [`Renderer`].
+/// Render one settled premultiplied RGBA8 frame for a capture. Live views retain a [`Renderer`].
 pub fn render(
     style_url: &str,
     camera: Camera,

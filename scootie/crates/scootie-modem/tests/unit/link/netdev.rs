@@ -233,7 +233,7 @@ fn netdev_bring_up_session_without_gateway_uses_a_device_route() {
                 "dev",
                 "wwan0"
             ]),
-            argv(&["ip", "route", "replace", "default", "dev", "wwan0"]),
+            argv(&["ip", "route", "replace", "default", "dev", "wwan0", "metric", "700",]),
         ]
     );
 }

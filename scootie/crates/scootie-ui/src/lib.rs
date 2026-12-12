@@ -21,7 +21,6 @@
 //! `tests/unit.rs`.
 
 pub mod address_search;
-pub mod backdrop;
 pub mod backlight;
 pub mod bus;
 pub mod consts;

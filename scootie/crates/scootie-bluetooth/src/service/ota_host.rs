@@ -214,7 +214,7 @@ impl ota::Host for TunnelHost<'_> {
             // next delta install never inherits stale `range-req` entries.
             let req_queue = ota::handoff::range_req_queue(component);
             for _ in 0..512 {
-                match self.bus.queue_receive(&req_queue, 1) {
+                match self.bus.queue_try_receive(&req_queue) {
                     Ok(Some(_)) => continue,
                     _ => break,
                 }

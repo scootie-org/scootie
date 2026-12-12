@@ -14,14 +14,12 @@ name = "scootie-battery"
 path = "src/bin/scootie-battery.rs"
 
 [dependencies]
+libc.workspace = true
 scootie-bus = { workspace = true }
 scootie-pn7150 = { path = "../scootie-pn7150" }
 log = { workspace = true }
 parking_lot = { workspace = true }
 scootie-log = { workspace = true }
-
-[dev-dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true

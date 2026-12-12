@@ -72,13 +72,20 @@ pub fn scooter_id() -> String {
         .unwrap_or_default()
 }
 
+/// Minimum advance in seconds before `observe_time` persists `high_water_s`
+/// on its own (keeping flash wear negligible while preventing expired grants
+/// from resurrecting after a reboot with a stale clock).
+pub const HIGH_WATER_PERSIST_STEP_S: u64 = 60;
+
 /// The grant store on disk.
 pub struct GrantStore {
     path: PathBuf,
     grants: Vec<Grant>,
-    /// In-memory monotonic time floor (epoch seconds) so a wall-clock rollback
-    /// cannot extend or resurrect expiring grants.
+    /// Monotonic time floor (epoch seconds) so a wall-clock rollback cannot
+    /// extend or resurrect expiring grants (persisted in `grants.json`).
     high_water_s: u64,
+    /// Last `high_water_s` durably written to `grants.json`.
+    persisted_high_water_s: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +101,8 @@ struct StoredGrant {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Document {
+    #[serde(default)]
+    high_water_s: u64,
     grants: Vec<StoredGrant>,
 }
 
@@ -106,6 +115,7 @@ impl GrantStore {
             path,
             grants: Vec::new(),
             high_water_s: now_s,
+            persisted_high_water_s: 0,
         };
         match std::fs::read_to_string(&store.path) {
             Ok(text) => {
@@ -113,6 +123,8 @@ impl GrantStore {
                     log::warn!("grants file {} is malformed: {e}", store.path.display());
                     ShareError::INTERNAL
                 })?;
+                store.persisted_high_water_s = doc.high_water_s;
+                store.high_water_s = store.high_water_s.max(doc.high_water_s);
                 for raw in doc.grants {
                     let Some(id) = parse_fixed::<8>(&raw.id) else {
                         continue;
@@ -153,6 +165,35 @@ impl GrantStore {
     /// Monotonic time floor (epoch seconds) observed by this store.
     pub fn high_water_s(&self) -> u64 {
         self.high_water_s
+    }
+
+    /// Reset the volatile (unpersisted) clock floor for deterministic test
+    /// setups while preserving any persisted watermark or loaded grant
+    /// `created_at` timestamps.
+    #[doc(hidden)]
+    pub fn reset_volatile_floor(&mut self, initial_now_s: u64) {
+        let max_created = self.grants.iter().map(|g| g.created_at).max().unwrap_or(0);
+        self.high_water_s = initial_now_s
+            .max(self.persisted_high_water_s)
+            .max(max_created);
+    }
+
+    /// Advance the monotonic high-water mark and persist it atomically once it
+    /// moves at least [`HIGH_WATER_PERSIST_STEP_S`] past the last persisted
+    /// watermark (when grants or an existing grants file are present).
+    pub fn observe_time(&mut self, now_s: u64) {
+        let effective = self.effective_now(now_s);
+        if effective
+            >= self
+                .persisted_high_water_s
+                .saturating_add(HIGH_WATER_PERSIST_STEP_S)
+            && (!self.grants.is_empty() || self.persisted_high_water_s > 0 || self.path.exists())
+        {
+            let snapshot = self.grants.clone();
+            if let Err(e) = self.save_grants(&snapshot) {
+                log::warn!("persisting grant high-water mark failed: {e}");
+            }
+        }
     }
 
     fn effective_now(&mut self, now_s: u64) -> u64 {
@@ -233,6 +274,13 @@ impl GrantStore {
             return Err(ShareError::DENIED);
         }
         if effective >= grant.expires_at {
+            if self.high_water_s > self.persisted_high_water_s {
+                let mut next = self.grants.clone();
+                next.retain(|g| effective < g.expires_at && !g.revoked);
+                if let Err(e) = self.save_grants(&next) {
+                    log::warn!("persisting expired grant prune failed: {e}");
+                }
+            }
             return Err(ShareError::EXPIRED);
         }
         let expected = proof(&grant.secret, scooter_id, &grant.id, challenge);
@@ -247,7 +295,7 @@ impl GrantStore {
         self.grants.clone()
     }
 
-    fn save_grants(&self, grants: &[Grant]) -> Result<(), ShareError> {
+    fn save_grants(&mut self, grants: &[Grant]) -> Result<(), ShareError> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 log::warn!("creating grants dir {} failed: {e}", dir.display());
@@ -256,6 +304,7 @@ impl GrantStore {
             set_mode(dir, 0o700).map_err(|_| ShareError::INTERNAL)?;
         }
         let doc = Document {
+            high_water_s: self.high_water_s,
             grants: grants
                 .iter()
                 .map(|g| StoredGrant {
@@ -283,6 +332,7 @@ impl GrantStore {
                 .and_then(|d| d.sync_all())
                 .map_err(|_| ShareError::INTERNAL)?;
         }
+        self.persisted_high_water_s = self.high_water_s;
         Ok(())
     }
 }
@@ -498,5 +548,59 @@ mod tests {
             "prune must respect high_water_s floor"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persisted_high_water_s_keeps_expired_grant_rejected_after_stale_clock_reload() {
+        // Case 1: grant expires on redeem, which persists high_water_s and prunes on disk.
+        let (dir, mut store) = temp_store("persist-redeem");
+        let grant = store
+            .create(SCOPE_RIDE, 10, "short", 2_000, entropy(40))
+            .unwrap();
+        let p = proof(&grant.secret, "scooter", &grant.id, &[9u8; 32]);
+        assert_eq!(
+            store.redeem(&grant.id, &p, "scooter", &[9u8; 32], 2_010),
+            Err(ShareError::EXPIRED)
+        );
+        // Reload with a cold-boot 1970 clock (0) and earlier pre-expiry clock (2_005).
+        for stale_clock in [0u64, 2_005] {
+            let mut reloaded = GrantStore::load(store.path(), stale_clock).unwrap();
+            assert!(reloaded.high_water_s() >= 2_010);
+            assert!(reloaded.grants().is_empty());
+            assert!(
+                reloaded
+                    .redeem(&grant.id, &p, "scooter", &[9u8; 32], stale_clock)
+                    .is_err(),
+                "expired grant must stay rejected after reload with stale clock {stale_clock}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Case 2: grant expires without any redeem attempt, while observe_time advances >= 60 s.
+        let (dir2, mut store2) = temp_store("persist-observe");
+        let grant2 = store2
+            .create(SCOPE_RIDE, 30, "unredeemed", 2_000, entropy(50))
+            .unwrap();
+        let p2 = proof(&grant2.secret, "scooter", &grant2.id, &[3u8; 32]);
+        store2.observe_time(2_060);
+        // Reload with 1970 clock: persisted high_water_s = 2_060 prunes the expired grant.
+        let mut reloaded2 = GrantStore::load(store2.path(), 0).unwrap();
+        assert_eq!(reloaded2.high_water_s(), 2_060);
+        assert!(reloaded2.grants().is_empty());
+        assert!(
+            reloaded2
+                .redeem(&grant2.id, &p2, "scooter", &[3u8; 32], 2_005)
+                .is_err(),
+            "grant expired before reboot must not resurrect after stale-clock reload"
+        );
+        let _ = std::fs::remove_dir_all(dir2);
+
+        // Case 3: backwards-compatible load of an older grants.json without `high_water_s`.
+        let (dir3, store3) = temp_store("legacy-doc");
+        let path3 = store3.path().to_path_buf();
+        std::fs::write(&path3, r#"{"grants":[]}"#).unwrap();
+        let loaded3 = GrantStore::load(&path3, 5_000).unwrap();
+        assert_eq!(loaded3.high_water_s(), 5_000);
+        let _ = std::fs::remove_dir_all(dir3);
     }
 }

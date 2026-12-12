@@ -102,8 +102,20 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
     });
 
+    let stop = match scootie_bus::StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("scootie-alarm: cannot create stop handle: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let path = std::path::PathBuf::from(&socket);
-    let mut bus = match live_bus_builder().wake(mirror_wake).connect(&path) {
+    let mut bus = match live_bus_builder()
+        .wake(mirror_wake)
+        .stop(stop.clone())
+        .connect(&path)
+    {
         Ok(b) => b,
         Err(e) => {
             log::error!("scootie-alarm: cannot connect to {socket}: {e}");
@@ -139,13 +151,17 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     let (tx, rx) = mpsc::channel();
     let wake_for_reader = Arc::clone(&wake);
+    let stop_for_reader = stop.clone();
     thread::spawn(move || loop {
-        if SHUTDOWN.load(Ordering::SeqCst) {
+        if SHUTDOWN.load(Ordering::SeqCst) || stop_for_reader.is_stopped() {
             break;
         }
-        match reader.read() {
-            Ok(m) => {
-                if tx.send(m).is_err() {
+        match reader.next_notification_interruptible(stop_for_reader.raw_fd()) {
+            Ok(Some(n)) => {
+                if tx
+                    .send(scootie_bus::client::Inbound::Notification(n))
+                    .is_err()
+                {
                     break;
                 }
                 let (lock, cvar) = &*wake_for_reader;
@@ -154,11 +170,12 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                     cvar.notify_all();
                 }
             }
-            Err(scootie_bus::BusError::Idle | scootie_bus::BusError::WorkBudgetExhausted) => {
+            Ok(None) => break,
+            Err(scootie_bus::BusError::Idle) => {
                 continue;
             }
             Err(err) => {
-                if SHUTDOWN.load(Ordering::SeqCst) {
+                if SHUTDOWN.load(Ordering::SeqCst) || stop_for_reader.is_stopped() {
                     break;
                 }
                 log::warn!("scootie-alarm: reader error: {err}");
@@ -168,7 +185,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     });
 
     log::info!("scootie-alarm: running");
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::error!("scootie-alarm: could not install SIGTERM/SIGINT handlers");
     }
 

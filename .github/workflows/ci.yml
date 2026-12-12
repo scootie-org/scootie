@@ -158,6 +158,7 @@ jobs:
             ninja-build \
             pkg-config \
             e2fsprogs \
+            busybox \
             s6
 
       - name: Cache patched zchunk host binary
@@ -218,13 +219,7 @@ jobs:
 
       - name: Run meta-scootie and tooling host tests
         run: |
-          bash -n ./tools/ci-build.sh ./tools/build-version.sh
-          ./tools/check-s6-fragments.sh --self-test
-          python3 ./tools/test-build-version.py -v
-          python3 ./tools/test-mkfs-slot.py -v
-          python3 ./tools/test-update-release-index.py -v
-          python3 ./meta-scootie/recipes-support/chrony/tests/test_chrony_conf.py -v
-          python3 ./meta-scootie/recipes-support/swupdate/test-swupdate-config.py -v
+          ./tools/test-host.sh --strict
 
   build-images:
     name: Build Yocto images (${{ needs.prepare.outputs.version }})

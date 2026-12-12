@@ -1,8 +1,6 @@
 //! Request dispatch, state/queue/topic/set/fault handlers, and transactions.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use capnp::message::Reader;
@@ -10,8 +8,8 @@ use capnp::serialize::OwnedSegments;
 
 use super::settings_store::{intercept_settings_overlay, requires_durable_setting, stage_settings};
 use super::state::{
-    apply_push, topic_entry_msg, ConnId, Inner, QueueWaiter, StateWrite, Sub, MAX_PAYLOAD_BYTES,
-    QUEUE_MAX_ITEMS,
+    apply_push, error_response_msg, payload_response_msg, queue_ready_msg, topic_entry_msg, ConnId,
+    Inner, QueueWaiter, StateWrite, Sub, MAX_PAYLOAD_BYTES, QUEUE_MAX_ITEMS,
 };
 use super::value::{bytes_of, fill_hash, read_fields, set_val, text, Val};
 use super::Broker;
@@ -53,8 +51,10 @@ enum DecodedOp {
 }
 
 impl Broker {
-    /// Handle one inbound message on `conn`. Blocking operations (queue receive,
-    /// RPC) wait on per-call / per-waiter channels without holding the lock.
+    /// Handle one inbound message on `conn`. All operations complete without
+    /// blocking: bounded/unbounded `QueueReceive` and routed `RpcCall` register
+    /// async waiters resolved by `QueueSend`, `RpcReply`, disconnect, or the
+    /// reactor timer sweep.
     pub fn dispatch(&self, conn: ConnId, msg: &Reader<OwnedSegments>) {
         let root = match msg.get_root::<cap::envelope::Reader>() {
             Ok(r) => r,
@@ -152,22 +152,48 @@ impl Broker {
                 }
                 let queue_name = text(q.get_queue());
                 let mut inner = self.inner.lock();
+                if let Some(waiter) = inner.pop_live_queue_waiter(&queue_name, Instant::now()) {
+                    inner.send(waiter.conn, payload_response_msg(waiter.req_id, &payload));
+                    return self.reply_ok_locked(&inner, conn, id);
+                }
                 let queue = inner.queues.entry(queue_name.clone()).or_default();
                 if queue.len() >= QUEUE_MAX_ITEMS {
                     return self.reply_err_locked(&inner, conn, id, "queue full");
                 }
                 queue.push_back(payload);
-                inner.wake_queue_waiter(&queue_name);
+                inner.emit_queue_ready(&queue_name);
                 self.reply_ok_locked(&inner, conn, id);
             }
             Ok(cap::request::Which::QueueSend(Err(_))) => {
                 self.reply_err(conn, id, "bad queue send");
             }
             Ok(cap::request::Which::QueueReceive(Ok(q))) => {
-                self.on_queue_receive(conn, id, text(q.get_queue()), q.get_deadline_millis());
+                self.on_queue_receive(
+                    conn,
+                    id,
+                    text(q.get_queue()),
+                    q.get_deadline_millis(),
+                    q.get_try_once(),
+                );
             }
             Ok(cap::request::Which::QueueReceive(Err(_))) => {
                 self.reply_err(conn, id, "bad queue receive");
+            }
+            Ok(cap::request::Which::QueueSubscribe(q)) => {
+                let queue = text(q);
+                let mut inner = self.inner.lock();
+                inner.add_sub(Sub::Queue {
+                    conn,
+                    queue: queue.clone(),
+                });
+                self.reply_ok_locked(&inner, conn, id);
+                if inner
+                    .queues
+                    .get(&queue)
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    inner.send(conn, queue_ready_msg(&queue));
+                }
             }
             Ok(cap::request::Which::TopicPublish(Ok(t))) => {
                 self.on_topic_publish(conn, id, t);
@@ -274,12 +300,27 @@ impl Broker {
                 self.reply_err(conn, id, "rpcInvoke is broker->handler only")
             }
             Ok(cap::request::Which::RpcReply(Ok(rep))) => {
+                let call_id = rep.get_call_id();
                 let mut inner = self.inner.lock();
-                if let Some(p) = inner.pending.remove(&rep.get_call_id()) {
-                    let _ = p.tx.try_send((
-                        bytes_of(rep.get_payload().unwrap_or_default()),
-                        text(rep.get_error()),
-                    ));
+                if let Some(p) = inner.pending.get(&call_id) {
+                    if p.handler != conn {
+                        return self.reply_err_locked(
+                            &inner,
+                            conn,
+                            id,
+                            "rpc reply from non-handler connection",
+                        );
+                    }
+                }
+                if let Some(p) = inner.pending.remove(&call_id) {
+                    let payload = bytes_of(rep.get_payload().unwrap_or_default());
+                    let err = text(rep.get_error());
+                    let bytes = if err.is_empty() {
+                        payload_response_msg(p.req_id, &payload)
+                    } else {
+                        error_response_msg(p.req_id, &err)
+                    };
+                    inner.send(p.caller, bytes);
                 }
                 self.reply_ok_locked(&inner, conn, id);
             }
@@ -298,6 +339,9 @@ impl Broker {
                     st.set_seeded_fields(seeded);
                 });
                 inner.send(conn, bytes);
+            }
+            Ok(cap::request::Which::Reserved23(())) => {
+                self.reply_err(conn, id, "unknown request variant");
             }
         }
     }
@@ -397,97 +441,41 @@ impl Broker {
 
     // ------------------------------------------------------------------- queue
 
-    fn on_queue_receive(&self, conn: ConnId, id: u64, queue: String, deadline_ms: u64) {
+    fn on_queue_receive(
+        &self,
+        conn: ConnId,
+        id: u64,
+        queue: String,
+        deadline_ms: u64,
+        try_once: bool,
+    ) {
+        let mut inner = self.inner.lock();
+        if !inner.conns.contains_key(&conn) {
+            return;
+        }
+        if let Some(item) = inner.queues.get_mut(&queue).and_then(|q| q.pop_front()) {
+            if inner.queues.get(&queue).is_some_and(VecDeque::is_empty) {
+                inner.queues.remove(&queue);
+            }
+            return inner.send(conn, payload_response_msg(id, &item));
+        }
+        if try_once {
+            return inner.send(conn, error_response_msg(id, "queue empty"));
+        }
         let deadline = if deadline_ms == 0 {
             None
         } else {
             Some(Instant::now() + Duration::from_millis(deadline_ms))
         };
-        loop {
-            let (waiter_id, rx) = {
-                let mut inner = self.inner.lock();
-                if !inner.conns.contains_key(&conn) {
-                    if inner.queues.get(&queue).is_some_and(|q| !q.is_empty()) {
-                        inner.wake_queue_waiter(&queue);
-                    }
-                    return;
-                }
-                if let Some(item) = inner.queues.get_mut(&queue).and_then(|q| q.pop_front()) {
-                    if inner.queues.get(&queue).is_some_and(VecDeque::is_empty) {
-                        inner.queues.remove(&queue);
-                    }
-                    let bytes = wire::encode(|e| {
-                        let mut r = e.init_response();
-                        r.set_id(id);
-                        r.set_ok(true);
-                        r.reborrow().set_payload(item.as_slice());
-                    });
-                    return inner.send(conn, bytes);
-                }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    let bytes = wire::encode(|e| {
-                        let mut r = e.init_response();
-                        r.set_id(id);
-                        r.set_ok(false);
-                        r.set_error("queue receive deadline exceeded");
-                    });
-                    return inner.send(conn, bytes);
-                }
-                let waiter_id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = mpsc::sync_channel(1);
-                inner
-                    .queue_waiters
-                    .entry(queue.clone())
-                    .or_default()
-                    .push_back(QueueWaiter {
-                        id: waiter_id,
-                        conn,
-                        tx,
-                    });
-                (waiter_id, rx)
-            };
-
-            let wait_res = match deadline {
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        Err(RecvTimeoutError::Timeout)
-                    } else {
-                        rx.recv_timeout(d - now)
-                    }
-                }
-            };
-
-            match wait_res {
-                Ok(()) => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    let mut inner = self.inner.lock();
-                    inner.remove_queue_waiter(&queue, waiter_id);
-                    if inner.queues.get(&queue).is_some_and(|q| !q.is_empty()) {
-                        inner.wake_queue_waiter(&queue);
-                    }
-                    if !inner.conns.contains_key(&conn) {
-                        return;
-                    }
-                    let bytes = wire::encode(|e| {
-                        let mut r = e.init_response();
-                        r.set_id(id);
-                        r.set_ok(false);
-                        r.set_error("queue receive deadline exceeded");
-                    });
-                    return inner.send(conn, bytes);
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    let mut inner = self.inner.lock();
-                    inner.remove_queue_waiter(&queue, waiter_id);
-                    if inner.queues.get(&queue).is_some_and(|q| !q.is_empty()) {
-                        inner.wake_queue_waiter(&queue);
-                    }
-                    return;
-                }
-            }
-        }
+        inner
+            .queue_waiters
+            .entry(queue)
+            .or_default()
+            .push_back(QueueWaiter {
+                conn,
+                req_id: id,
+                deadline,
+            });
     }
 
     // ------------------------------------------------------------------- topic

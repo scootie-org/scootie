@@ -334,8 +334,11 @@ fn rejected_config_update_never_journals_secret_values() {
 #[test]
 fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_updates() {
     use scootie_bus::broker::Hash;
-    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
-    use std::sync::atomic::AtomicBool;
+    use scootie_bus::{
+        BrokerStatus, BusError, DisconnectPolicy, MirrorMeta, MirroredClient, QueueBus, StateBus,
+        StatusBus, StopHandle,
+    };
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -365,10 +368,12 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         inner: B,
         state_gets: usize,
     }
-    impl<B: Bus> Bus for CountingBus<B> {
-        fn status(&mut self) -> Result<(bool, u32), BusError> {
+    impl<B: StatusBus> StatusBus for CountingBus<B> {
+        fn status(&mut self) -> Result<BrokerStatus, BusError> {
             self.inner.status()
         }
+    }
+    impl<B: StateBus> StateBus for CountingBus<B> {
         fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
             self.state_gets += 1;
             self.inner.state_get(key)
@@ -380,10 +385,24 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         ) -> Result<Vec<String>, BusError> {
             self.inner.state_push(key, fields)
         }
+    }
+    impl<B: QueueBus> QueueBus for CountingBus<B> {
         fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
             self.inner.queue_send(queue, payload)
         }
-        fn mirror_generation(&self) -> Option<u64> {
+        fn queue_receive(
+            &mut self,
+            queue: &str,
+            deadline_ms: u64,
+        ) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_receive(queue, deadline_ms)
+        }
+    }
+    impl<B: MirrorMeta> MirrorMeta for CountingBus<B> {
+        fn take_dirty_states(&mut self) -> Option<BTreeSet<StateKey>> {
+            self.inner.take_dirty_states()
+        }
+        fn mirror_generation(&self) -> u64 {
             self.inner.mirror_generation()
         }
     }
@@ -417,10 +436,10 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         )
         .unwrap();
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = StopHandle::new().unwrap();
     let mirrored = MirroredClient::builder(bus::mirror_spec())
         .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .stop(Arc::clone(&stop))
+        .stop(stop)
         .connect(&socket)
         .unwrap();
     assert!(mirrored.is_mirror_connected());
@@ -530,5 +549,102 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
     assert_eq!(bus.state_gets, gets_after_update);
 
     bus.inner.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outbound_frames_use_wall_clock_utc_timestamps_while_timers_stay_monotonic() {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Link {
+        sent: Vec<String>,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for Link {
+        fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
+            Ok(())
+        }
+        fn send(&mut self, frame: &str) -> Result<(), crate::device::LinkError> {
+            self.sent.push(frame.to_string());
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {}
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-wall-ts-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut bus = Client::connect(&socket).unwrap();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        keepalive_ms: 5_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = Link {
+        sent: Vec::new(),
+        inbound: Vec::new(),
+    };
+
+    // 2026-04-12T16:00:00.000Z in Unix epoch milliseconds, while monotonic `now` starts at 0.
+    let wall_2026_ms: u64 = 1_776_009_600_000;
+    svc.set_wall_ms(wall_2026_ms);
+    svc.start(&mut bus).unwrap();
+
+    svc.advance_to(0, &mut bus, &mut link);
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.to_string());
+    link.inbound
+        .push(r#"{"type":"command","request_id":"req-1","command":"ping"}"#.to_string());
+    svc.topic_event("events:faults", b"+\t10\tengine");
+    svc.pump(&mut bus, &mut link);
+
+    // Advance monotonic clock to keepalive deadline (5_000 ms) and advance wall clock by 5 s.
+    svc.set_wall_ms(wall_2026_ms + 5_000);
+    svc.advance_to(5_000, &mut bus, &mut link);
+
+    assert!(
+        link.sent.len() >= 5,
+        "expected auth, state, event, command_response, keepalive; got: {:?}",
+        link.sent
+    );
+    for frame in &link.sent {
+        assert!(
+            frame.contains("\"timestamp\":\"2026-04-12T16:00:"),
+            "frame must carry real 2026 UTC timestamp, not 1970-01-01: {frame}"
+        );
+        assert!(
+            !frame.contains("1970-01-01"),
+            "frame leaked 1970 epoch timestamp: {frame}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

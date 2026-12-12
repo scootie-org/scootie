@@ -139,12 +139,24 @@ impl BoardHardware {
     /// Like [`BoardHardware::wait`], also waking immediately when `wake_fd`
     /// becomes readable (e.g., on push-based `StateMirror` notifications).
     pub fn wait_with_wake(&mut self, timeout_ms: u64, wake_fd: Option<libc::c_int>) {
+        self.wait_with_wake_and_stop(timeout_ms, wake_fd, None);
+    }
+
+    /// Like [`BoardHardware::wait_with_wake`], also waking immediately when
+    /// `stop_fd` (a [`scootie_bus::StopHandle`] `eventfd`) becomes readable.
+    pub fn wait_with_wake_and_stop(
+        &mut self,
+        timeout_ms: u64,
+        wake_fd: Option<libc::c_int>,
+        stop_fd: Option<libc::c_int>,
+    ) {
         let input_fd = self
             .inputs
             .as_ref()
             .and_then(InputReader::raw_fd)
             .unwrap_or(-1);
         let wake_fd = wake_fd.unwrap_or(-1);
+        let stop_fd = stop_fd.unwrap_or(-1);
         let mut pollfds = [
             libc::pollfd {
                 fd: input_fd,
@@ -153,6 +165,11 @@ impl BoardHardware {
             },
             libc::pollfd {
                 fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },

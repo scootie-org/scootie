@@ -93,91 +93,23 @@ pub const MODEM_ONLINE_STATES: &[&str] = &["parked", "ready-to-drive"];
 
 use std::path::Path;
 
-use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror};
+use scootie_bus::{
+    BusError, DisconnectPolicy, FaultBus, MirroredClient, QueueBus, SetBus, StateBus, StateMirror,
+    StatusBus, TopicBus,
+};
 
-/// Narrow bus surface used by the modem service.
-pub trait Bus {
-    fn status(&mut self) -> Result<(bool, u32), String>;
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String>;
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String>;
-    fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String>;
-    fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String>;
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String>;
-    fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String>;
-    fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String>;
-}
+/// Narrow bus surface used by the modem service: satisfied automatically by
+/// both synchronous `Client` and push-backed `MirroredClient`.
+pub trait Bus: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus {}
 
-macro_rules! impl_bus {
-    ($ty:ty) => {
-        impl Bus for $ty {
-            fn status(&mut self) -> Result<(bool, u32), String> {
-                Ok(<$ty>::status(self)?)
-            }
-
-            fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-                Ok(<$ty>::state_get(self, key)?)
-            }
-
-            fn state_push(
-                &mut self,
-                key: StateKey,
-                fields: &[(String, Val)],
-            ) -> Result<Vec<String>, String> {
-                Ok(<$ty>::state_push(self, key, fields)?)
-            }
-
-            fn queue_receive(
-                &mut self,
-                queue: &str,
-                deadline_ms: u64,
-            ) -> Result<Option<Vec<u8>>, String> {
-                Ok(<$ty>::queue_receive(self, queue, deadline_ms)?)
-            }
-
-            fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
-                Ok(<$ty>::set_add(self, set, member)?)
-            }
-
-            fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
-                Ok(<$ty>::set_remove(self, set, member)?)
-            }
-
-            fn topic_publish(
-                &mut self,
-                topic: &str,
-                payload: &[u8],
-                max_len: u32,
-            ) -> Result<u64, String> {
-                Ok(<$ty>::topic_publish(self, topic, payload, max_len)?)
-            }
-
-            fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, String> {
-                Ok(<$ty>::fault_raise(self, group, code, desc)?)
-            }
-
-            fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, String> {
-                Ok(<$ty>::fault_clear(self, group, code)?)
-            }
-        }
-    };
-}
-
-impl_bus!(Client);
-impl_bus!(MirroredClient);
+impl<T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + ?Sized> Bus for T {}
 
 /// Connect a [`MirroredClient`] to the broker at `socket`, mirroring the state
-/// keys read by the modem service (`Vehicle.state` and `Settings`).
+/// keys read by the modem service (`Vehicle` and `Settings`).
 pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
     let spec = StateMirror::builder()
-        .state(StateKey::Vehicle, "state")
+        .state_all(StateKey::Vehicle)
         .state_all(StateKey::Settings)
         .build();
     MirroredClient::builder(spec)
@@ -191,7 +123,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use scootie_bus::broker::{self, Broker};
+    use scootie_bus::broker::{self, Broker, Val};
+    use scootie_bus::client::Client;
     use scootie_bus::settings::Schema;
 
     #[test]
@@ -224,7 +157,7 @@ mod tests {
         let mut live = connect_mirrored(&sock).unwrap();
         assert!(live.is_mirror_connected());
 
-        let vehicle = Bus::state_get(&mut live, StateKey::Vehicle).unwrap();
+        let vehicle = StateBus::state_get(&mut live, StateKey::Vehicle).unwrap();
         assert_eq!(vehicle.get("state"), Some(&Val::Text("parked".into())));
 
         let mirror_gen = live.generation();
@@ -236,13 +169,13 @@ mod tests {
             .unwrap();
         assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
 
-        let vehicle = Bus::state_get(&mut live, StateKey::Vehicle).unwrap();
+        let vehicle = StateBus::state_get(&mut live, StateKey::Vehicle).unwrap();
         assert_eq!(
             vehicle.get("state"),
             Some(&Val::Text("ready-to-drive".into()))
         );
 
-        let settings = Bus::state_get(&mut live, StateKey::Settings).unwrap();
+        let settings = StateBus::state_get(&mut live, StateKey::Settings).unwrap();
         assert!(settings.contains_key(S_APN));
 
         drop(live);

@@ -1,8 +1,10 @@
 //! Retained-clock (nRF RTC), trusted-time monitor (GPS/NTP), system clock
 //! restoration, and synthetic `/data/scootie/hwclock` persistence.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
@@ -14,6 +16,11 @@ use crate::link::NrfLink;
 use crate::usock;
 
 use super::Service;
+
+/// Maximum backward clock correction (in seconds) permitted via owner-authenticated
+/// `system.time_set`. `GrantStore::high_water_s` is persisted monotonically, so
+/// bounded backward corrections cannot extend or resurrect expired share grants.
+pub const MAX_BACKWARD_CORRECTION_S: u64 = 3_600;
 
 pub(super) type ClockSetter = Box<dyn FnMut(i64) -> Result<(), String>>;
 
@@ -198,9 +205,21 @@ impl Service {
             return Err(format!("implausible timestamp {epoch}"));
         }
         if now >= RTC_PLAUSIBLE_FROM && epoch < now {
-            return Err(format!("refusing backward time jump from {now} to {epoch}"));
+            let rollback = now.saturating_sub(epoch) as u64;
+            if rollback > MAX_BACKWARD_CORRECTION_S {
+                return Err(format!(
+                    "refusing backward time jump of {rollback}s from {now} to {epoch} (max {MAX_BACKWARD_CORRECTION_S}s)"
+                ));
+            }
         }
+        // Latch the pre-correction effective wall time into the monotonic grant
+        // clock and grant store so a bounded backward correction never extends
+        // or resurrects an expired share grant.
+        let pre_s = self.effective_grant_now_s();
+        self.shares.observe_time(pre_s);
         self.set_clock(epoch)?;
+        let post_s = self.effective_grant_now_s();
+        self.shares.observe_time(post_s);
         let seeded = self.seed_trusted_clock(epoch, "explicit Bluetooth time", link);
         Ok((epoch, seeded))
     }
@@ -253,6 +272,8 @@ impl Service {
             return;
         }
         while self.now_ms >= next {
+            let now_s = self.effective_grant_now_s();
+            self.shares.observe_time(now_s);
             let gps_sync = self.gps_clock_sync(bus);
             let ntp_ok = (self.rtc.ntp_probe)();
             self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
@@ -360,8 +381,11 @@ fn ntp_trusted() -> bool {
 /// Run `<program> tracking` with a hard deadline and parse its output.
 #[doc(hidden)]
 pub fn ntp_trusted_with(program: &str, timeout: Duration) -> bool {
-    match scootie_bus::sys::chrony::run_tracking(program, timeout) {
-        Ok(stdout) => scootie_bus::sys::chrony::ntp_synced(&stdout),
+    match run_chrony_tracking(program, timeout) {
+        Ok(stdout) => {
+            let (ref_id, leap) = parse_ntp_tracking(&stdout);
+            leap == "Normal" && !pseudo_ntp_reference(&ref_id)
+        }
         Err(e) => {
             log::debug!("{e}");
             false
@@ -372,14 +396,103 @@ pub fn ntp_trusted_with(program: &str, timeout: Duration) -> bool {
 /// The `Reference ID` and `Leap status` lines of `chronyc tracking`.
 #[doc(hidden)]
 pub fn parse_ntp_tracking(out: &str) -> (String, String) {
-    scootie_bus::sys::chrony::parse_tracking(out)
+    let mut ref_id = String::new();
+    let mut leap = String::new();
+    for line in out.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "Reference ID" => {
+                ref_id = value.split_whitespace().next().unwrap_or("").to_string();
+            }
+            "Leap status" => leap = value.trim().to_string(),
+            _ => {}
+        }
+    }
+    (ref_id, leap)
 }
 
 /// `pseudoNTPReference`: an empty, loopback, unspecified, or `7F`-prefixed
 /// reference says the clock is not synchronised to a real server.
 #[doc(hidden)]
 pub fn pseudo_ntp_reference(ref_id: &str) -> bool {
-    scootie_bus::sys::chrony::is_pseudo_ref_id(ref_id)
+    let ref_id = ref_id.trim();
+    if ref_id.is_empty() {
+        return true;
+    }
+    let ip: Option<[u8; 4]> = if ref_id.contains('.') {
+        parse_ipv4(ref_id)
+    } else if ref_id.len() <= 8 {
+        u32::from_str_radix(ref_id, 16)
+            .ok()
+            .map(|v| v.to_be_bytes())
+    } else {
+        None
+    };
+    match ip {
+        None => false,
+        Some([127, _, _, _]) | Some([0, 0, 0, 0]) => true,
+        Some(_) => false,
+    }
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = 0;
+    for part in s.split('.') {
+        if parts == 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        out[parts] = part.parse::<u8>().ok()?;
+        parts += 1;
+    }
+    (parts == 4).then_some(out)
+}
+
+fn run_chrony_tracking(program: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .arg("tracking")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawning {program} tracking: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program} tracking timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} tracking wait failed: {e}"));
+            }
+        }
+    };
+
+    if !status.success() {
+        return Err(format!("{program} tracking exited with {status}"));
+    }
+
+    let mut buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("reading {program} tracking stdout: {e}"))?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// A fresh non-zero request token; zero is reserved for "no request".
@@ -409,6 +522,13 @@ fn set_system_clock(epoch: i64) -> Result<(), String> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
+}
+
+/// Read `/data/scootie/hwclock` (epoch seconds), returning `None` if absent or malformed.
+pub(super) fn read_hwclock_stamp(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let secs = text.trim().parse::<u64>().ok()?;
+    (secs > 0).then_some(secs)
 }
 
 /// Atomically advance the on-disk synthetic clock stamp (`/data/scootie/hwclock`)

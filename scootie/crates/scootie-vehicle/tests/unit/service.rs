@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use scootie_bus::client::Client;
+use scootie_bus::{SetBus, StateBus};
 use scootie_harness::broker_proc::{broker_binary, BrokerProc};
 use scootie_harness::{default_base_dir, unique_run_dir, Clock, Devices};
 
@@ -51,7 +52,7 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
         )
         .unwrap();
     r.svc.open_seatbox(&mut r.bus, &mut Hw::new(&r.dev));
-    assert!(r.svc.coil_maybe_high[0]);
+    assert!(r.svc.safety.coil_maybe_high[0]);
     assert_eq!(
         r.veh("seatbox:refused").as_deref(),
         Some(""),
@@ -67,13 +68,13 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
             fail: Some(OUT_SEATBOX_LOCK),
         },
     );
-    assert!(r.svc.coil_maybe_high[0]);
+    assert!(r.svc.safety.coil_maybe_high[0]);
     assert!(
         r.members().iter().any(|m| m == "vehicle-actuator"),
         "failed low must retain hold"
     );
     r.svc.pump(&mut r.bus, &mut Hw::new(&r.dev));
-    assert!(!r.svc.coil_maybe_high[0]);
+    assert!(!r.svc.safety.coil_maybe_high[0]);
     assert!(!r.members().iter().any(|m| m == "vehicle-actuator"));
 }
 
@@ -95,7 +96,7 @@ fn pulse_runs_when_the_hold_cannot_be_acquired() {
         r.svc.seatbox_pulse_off_at.is_some(),
         "an unavailable bus must not disable the seatbox"
     );
-    assert!(r.svc.coil_maybe_high[0]);
+    assert!(r.svc.safety.coil_maybe_high[0]);
 }
 
 struct Hw<'a> {
@@ -143,20 +144,20 @@ impl VehicleHardware for Hw<'_> {
 fn physical_timer_pass_releases_coils_without_running_trip_work() {
     let mut r = Rig::new();
     r.svc.use_realtime_clock();
-    r.svc.usb0_failsafe_at = None;
-    r.svc.usb0_resolve_at = None;
+    r.svc.usb0.failsafe_at = None;
+    r.svc.usb0.resolve_at = None;
     r.svc
         .write_output(&mut Hw::new(&r.dev), OUT_SEATBOX_LOCK, true);
     r.svc
         .write_output(&mut Hw::new(&r.dev), OUT_HANDLEBAR_LOCK_OPEN, true);
     r.svc.seatbox_pulse_off_at = Some(r.svc.now.saturating_sub(1));
-    r.svc.handlebar_coast_at = Some(r.svc.now.saturating_sub(1));
+    r.svc.steering.coast_at = Some(r.svc.now.saturating_sub(1));
     for _ in 0..10 {
         r.svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
     }
     assert!(r.svc.seatbox_pulse_off_at.is_none());
-    assert!(r.svc.handlebar_coast_at.is_none());
-    assert!(!r.svc.coil_maybe_high.iter().any(|high| *high));
+    assert!(r.svc.steering.coast_at.is_none());
+    assert!(!r.svc.safety.coil_maybe_high.iter().any(|high| *high));
     assert!(
         !r.svc.trip.started(),
         "timer checks never attempt optional trip RPC"
@@ -245,19 +246,19 @@ fn actual_trip_transport_failure_backs_off_even_after_broker_recovers() {
     });
     r.bus = Client::connect(&socket).unwrap();
     close.join().unwrap();
-    r.svc.pump_trip(&mut r.bus, None);
+    r.svc.pump_trip(&mut r.bus, None, None);
     assert!(r.svc.trip_work_failed);
     let retry_at = r.svc.trip_work_at;
     assert_eq!(retry_at, r.svc.now + 1_000);
     r.bus = Client::connect(r._broker.socket()).unwrap();
     r.svc.now = retry_at - 1;
-    r.svc.pump_trip(&mut r.bus, None);
+    r.svc.pump_trip(&mut r.bus, None, None);
     assert!(
         r.svc.trip_work_failed,
         "healthy broker still obeys retry backoff"
     );
     r.svc.now = retry_at;
-    r.svc.pump_trip(&mut r.bus, None);
+    r.svc.pump_trip(&mut r.bus, None, None);
     assert!(!r.svc.trip_work_failed);
 }
 
@@ -268,24 +269,24 @@ fn realtime_start_arms_boot_timeout_in_monotonic_domain() {
     svc.use_realtime_clock();
     let before = monotonic_ms();
     svc.start(&mut r.bus, &mut Hw::new(&r.dev)).unwrap();
-    assert!(svc.usb0_failsafe_at.unwrap() >= before + T_USB0_FAILSAFE);
+    assert!(svc.usb0.failsafe_at.unwrap() >= before + T_USB0_FAILSAFE);
     svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
-    assert!(svc.usb0_failsafe_at.unwrap() > monotonic_ms());
+    assert!(svc.usb0.failsafe_at.unwrap() > monotonic_ms());
 }
 
 #[test]
 fn realtime_scheduler_coalesces_overdue_blinkers_instead_of_replaying() {
     let mut r = Rig::new();
     r.svc.use_realtime_clock();
-    r.svc.usb0_failsafe_at = None;
-    r.svc.usb0_resolve_at = None;
-    r.svc.blinker = Blinker::Left;
-    r.svc.blinker_tick_at = Some(r.svc.now.saturating_sub(10_000));
+    r.svc.usb0.failsafe_at = None;
+    r.svc.usb0.resolve_at = None;
+    r.svc.blinker.blinker = Blinker::Left;
+    r.svc.blinker.tick_at = Some(r.svc.now.saturating_sub(10_000));
     let before = r.dev.recorded().iter().filter(|a| a.line == "cue").count();
     r.svc.advance_realtime(&mut r.bus, &mut Hw::new(&r.dev));
     let after = r.dev.recorded().iter().filter(|a| a.line == "cue").count();
     assert_eq!(after - before, 1);
-    assert!(r.svc.blinker_tick_at.unwrap() > monotonic_ms());
+    assert!(r.svc.blinker.tick_at.unwrap() > monotonic_ms());
 }
 
 #[test]
@@ -334,12 +335,12 @@ fn raw_steering_close_requires_fresh_stopped_proof_and_never_allows_drive() {
         (VehicleState::Standby, Some((1001, true))),
     ] {
         r.svc.state = state;
-        r.svc.motion_sample = sample;
+        r.svc.safety.motion_sample = sample;
         r.svc
             .hardware_request("handlebar:lock", &mut r.bus, &mut Hw::new(&r.dev));
         assert_ne!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
     }
-    r.svc.motion_sample = Some((1000, true));
+    r.svc.safety.motion_sample = Some((1000, true));
     r.svc
         .hardware_request("handlebar:lock", &mut r.bus, &mut Hw::new(&r.dev));
     assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
@@ -370,14 +371,14 @@ fn lost_motion_proof_coasts_an_already_active_closing_coil() {
     ] {
         r.dev.inject(&format!("in:{line}"), "1");
     }
-    r.svc.motion_sample = Some((0, true));
+    r.svc.safety.motion_sample = Some((0, true));
     assert!(r
         .svc
         .pulse_handlebar_lock(&mut r.bus, &mut Hw::new(&r.dev), true));
     // No ECU proof exists on the bus: the next pump must release the coil.
     r.svc.pump(&mut r.bus, &mut Hw::new(&r.dev));
     assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("0"));
-    assert_eq!(r.svc.handlebar_lock_verify_at, None);
+    assert_eq!(r.svc.steering.lock_verify_at, None);
 }
 
 #[test]
@@ -390,7 +391,7 @@ fn normal_shutdown_keeps_ecu_until_lock_is_confirmed_then_cuts_it() {
     ] {
         r.dev.inject(&format!("in:{line}"), "1");
     }
-    r.svc.motion_sample = Some((0, true));
+    r.svc.safety.motion_sample = Some((0, true));
     r.send(Q_STATE, "unlock");
     r.send(Q_STATE, "lock");
     assert_eq!(r.engine_rail().as_deref(), Some("1"));
@@ -952,7 +953,7 @@ fn can_abort_shutdown_guards_the_abort_transition() {
     r.send(Q_STATE, "lock");
     assert_eq!(r.state(), "shutting-down", "setup: not shutting down");
     assert!(
-        r.svc.dbc_poweroff_sent,
+        r.svc.dbc_ota.poweroff_sent,
         "the clean halt must have set the veto"
     );
 
@@ -964,7 +965,7 @@ fn can_abort_shutdown_guards_the_abort_transition() {
         "a halted DBC must block the abort"
     );
 
-    r.svc.dbc_poweroff_sent = false;
+    r.svc.dbc_ota.poweroff_sent = false;
     let mut hw = Hw::new(&r.dev);
     r.svc.dispatch(Event::Unlock, &mut r.bus, &mut hw);
     assert_eq!(
@@ -1151,7 +1152,7 @@ fn unlock_during_preparation_cancels_the_power_intent() {
         1,
         "the deferred unlock must cancel the hibernation request"
     );
-    assert!(!r.svc.hibernation_request && !r.svc.physical_hibernation_request);
+    assert!(!r.svc.hibernation.request && !r.svc.hibernation.physical_request);
 }
 
 /// A hibernation request drops a DBC-download hold so the poweroff proceeds
@@ -1378,7 +1379,7 @@ fn a_saved_shutting_down_is_handed_over_not_refused() {
         r.journal_has("queue:dbc:command=poweroff") && !r.journal_has("suppressed"),
         "the handover must ask the DBC for its clean halt"
     );
-    assert!(r.svc.dbc_poweroff_sent, "the DBC halt veto must be set");
+    assert!(r.svc.dbc_ota.poweroff_sent, "the DBC halt veto must be set");
     assert_eq!(
         r.svc.shutdown_at,
         Some(T_SHUTDOWN_TIMEOUT),
@@ -1429,7 +1430,7 @@ fn a_saved_shutting_down_during_a_dbc_update_suppresses_the_halt() {
         r.journal_has("queue:dbc:command=poweroff suppressed"),
         "an update in flight must suppress the clean halt"
     );
-    assert!(!r.svc.dbc_poweroff_sent);
+    assert!(!r.svc.dbc_ota.poweroff_sent);
     assert_eq!(r.svc.shutdown_at, Some(T_SHUTDOWN_TIMEOUT));
 }
 
@@ -1544,8 +1545,7 @@ fn a_clean_shutdown_drops_the_restore_marker() {
 #[test]
 fn a_clean_boot_clears_a_stale_restore_fault() {
     let mut r = Rig::with_peer(|peer| {
-        peer.fault_raise(FAULT_GROUP, "20", "stale refusal")
-            .expect("seed fault");
+        peer.fault_raise(FAULT_GROUP, "20").expect("seed fault");
     });
     assert!(
         !r.fault_active("20"),
@@ -1889,7 +1889,7 @@ fn ble_disconnect_arms_a_grace_countdown_and_reconnect_cancels_it() {
     r.write_setting(S_ONBOARDING_COMPLETED, "true");
     r.write_setting(S_LOCK_ON_BLE_DISCONNECT, "1");
     assert_eq!(
-        r.svc.lock_on_ble_disconnect_seconds, LOCK_ON_DISCONNECT_MIN_S,
+        r.svc.settings.lock_on_ble_disconnect_seconds, LOCK_ON_DISCONNECT_MIN_S,
         "1 s clamps up to 5"
     );
     r.send(Q_STATE, "unlock");
@@ -1934,7 +1934,7 @@ fn ble_disconnect_arms_a_grace_countdown_and_reconnect_cancels_it() {
 fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
     let mut r = Rig::new();
     r.dev.inject(&format!("in:{IN_KICKSTAND}"), "1");
-    r.svc.motion_sample = Some((0, true));
+    r.svc.safety.motion_sample = Some((0, true));
     r.input(IN_HANDLEBAR_LOCK_SENSOR, true);
     r.input(IN_SEATBOX_LOCK_SENSOR, true);
     r.send(Q_STATE, "unlock");
@@ -1955,7 +1955,7 @@ fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
 
     // After the 1100 ms pulse and 500 ms retry settle delay: still unlocked ->
     // retry; then the sensor confirms.
-    r.svc.motion_sample = Some((1_600, true));
+    r.svc.safety.motion_sample = Some((1_600, true));
     r.advance(1_600);
     assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
     r.dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "0");
@@ -2654,7 +2654,7 @@ fn seatbox_button_in_parked_pulses_the_lock_and_publishes_opened() {
     // The inhibit may still be held by the handlebar-unlock pulse enter_parked
     // starts when the lock reads engaged; the seatbox coil itself must be coasted.
     assert!(
-        !r.svc.coil_maybe_high[0],
+        !r.svc.safety.coil_maybe_high[0],
         "the seatbox coil must be coasted"
     );
 }
@@ -2721,4 +2721,139 @@ fn dashboard_power_off_removes_suffixed_dbc_download_inhibitor() {
         vec!["download-transfer:mdb:suspend-only".to_string()],
         "cutting dashboard power must clear download-transfer:dbc regardless of type suffix"
     );
+}
+
+#[test]
+fn led_ring_queue_drives_solid_blink_off_and_overrides_blinker_mirror() {
+    let mut r = Rig::new();
+    r.write_setting(S_DBC_BLINKER_LED, "enabled");
+    r.send(Q_STATE, "unlock");
+
+    // Start left blinker with DBC blinker LED mirror enabled.
+    r.send(Q_BLINKER, "left");
+    let before_override: Vec<String> = r
+        .dev
+        .recorded()
+        .into_iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value)
+        .collect();
+    assert!(
+        before_override
+            .iter()
+            .any(|v| v.starts_with("blinker_green:")),
+        "precondition: blinker mirror must drive LP5562: {before_override:?}"
+    );
+
+    // Solid ring override takes immediate priority over blinker mirroring.
+    let mark = r.dev.recorded().len();
+    r.send(Q_LED_RING, "rgb:amber");
+    r.advance(T_DBC_LED_SAMPLE * 3);
+    let during_solid: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert_eq!(
+        during_solid,
+        vec!["amber:255".to_string()],
+        "blinker mirror must not overwrite an active solid ring override"
+    );
+
+    // Explicit R,G,B triple is also supported.
+    let mark = r.dev.recorded().len();
+    r.send(Q_LED_RING, "rgb:255,0,0");
+    let rgb_writes: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert_eq!(rgb_writes, vec!["red:255".to_string()]);
+
+    // Blinking ring override toggles via `Service::next_deadline` with zero extra threads.
+    let mark = r.dev.recorded().len();
+    r.send(Q_LED_RING, "blink:red:200");
+    r.advance(200);
+    r.advance(200);
+    let during_blink: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert_eq!(
+        during_blink,
+        vec![
+            "red:255".to_string(),
+            "off:0".to_string(),
+            "red:255".to_string(),
+        ],
+        "blink must toggle on/off on deadline without blinker interference"
+    );
+
+    // Turning ring override off resumes blinker mirroring while blinker is still active.
+    let mark = r.dev.recorded().len();
+    r.send(Q_LED_RING, "off");
+    let after_off: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert!(
+        after_off.iter().any(|v| v.starts_with("blinker_green:")),
+        "releasing ring override must resume active blinker mirror: {after_off:?}"
+    );
+
+    // With blinker off, `off` drives LP5562 dark.
+    r.send(Q_BLINKER, "off");
+    r.send(Q_LED_RING, "rgb:green");
+    let mark = r.dev.recorded().len();
+    r.send(Q_LED_RING, "off");
+    let idle_off: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert_eq!(idle_off, vec!["off:0".to_string()]);
+}
+
+#[test]
+fn live_bus_queue_subscription_wakes_and_drains_burst_without_idle_polling() {
+    let mut r = Rig::new();
+    let mut live_bus = LiveBus::connect(r._broker.socket()).expect("connect LiveBus");
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.use_realtime_clock();
+    svc.start(&mut live_bus, &mut Hw::new(&r.dev))
+        .expect("start with LiveBus");
+
+    // Pump once to clear initial dirty sets/queues.
+    svc.pump(&mut live_bus, &mut Hw::new(&r.dev));
+    live_bus.drain_wake();
+
+    // Send a burst of ring commands from another client.
+    let gen0 = live_bus.generation();
+    r.peer.queue_send(Q_LED_RING, b"rgb:amber").unwrap();
+    r.peer.queue_send(Q_LED_RING, b"rgb:green").unwrap();
+    r.peer.queue_send(Q_LED_RING, b"off").unwrap();
+    assert!(
+        live_bus.wait_change(gen0, Duration::from_secs(2)) > gen0,
+        "LiveBus mirror must receive QueueReady push notification"
+    );
+
+    let mark = r.dev.recorded().len();
+    svc.pump(&mut live_bus, &mut Hw::new(&r.dev));
+    let ring_writes: Vec<String> = r.dev.recorded()[mark..]
+        .iter()
+        .filter(|a| a.line == "dbc_led")
+        .map(|a| a.value.clone())
+        .collect();
+    assert_eq!(
+        ring_writes,
+        vec![
+            "amber:255".to_string(),
+            "green:255".to_string(),
+            "off:0".to_string(),
+        ],
+        "entire burst on dirty queue must drain in a single pump"
+    );
+    live_bus.stop();
 }

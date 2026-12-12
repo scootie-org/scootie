@@ -13,29 +13,15 @@ inherit skarnet
 SKARNET_DEPENDS = "skalibs execline s6"
 SKARNET_SYSDEPS = "${STAGING_LIBDIR}/skalibs/sysdeps"
 
-# Hardcode the configured paths in the generated init so a stage-1 that runs
-# before any environment is set still finds its binaries. The skeleton lives
-# where OE puts configuration, so `s6-linux-init-maker` is usable on-device.
+# Hardcode absolute target paths for stage-1 before PATH is set.
 SKARNET_CONFIGURE_EXTRA = "--enable-absolute-paths --skeldir=${sysconfdir}/s6-linux-init/skel"
 
-# The maker is needed at build time, by the recipe that ships the basedir
-# (scootie-supervisor): the basedir it writes must be the one the *binary* on the
-# target reads, and only the maker knows what that is. A committed copy of the
-# maker's output would silently survive a version bump.
 BBCLASSEXTEND = "native"
 
-# The native build exists only to run the maker, and the maker bakes its
-# compiled-in paths into the scripts it writes (`#!/usr/bin/execlineb`, calls to
-# /usr/bin/s6-linux-init-*). Those paths are the target's, so the native build is
-# configured with the target's bindir — the same value the target build compiles
-# in — and the tools are therefore installed into ${D}/usr/bin.
+# Configure native s6-linux-init-maker with target /usr/bin so generated scripts
+# reference target paths, then copy the binary into ${D}${bindir} for native staging.
 SKARNET_CONFIGURE_EXTRA:append:class-native = " --bindir=/usr/bin"
 
-# ... which is not where the skarnet class stages native tools (it stages
-# ${D}${bindir}), so the one tool the build calls is put there too. Staging it at
-# ${D}/usr/bin instead moves it out of the native sysroot, and uninative's
-# relocatable preprocessing then cannot express its rpath as a short $ORIGIN path
-# — chrpath fails the task with "new rpath ... too large".
 do_install:append:class-native() {
     install -d ${D}${bindir}
     install -m 0755 ${D}/usr/bin/s6-linux-init-maker ${D}${bindir}/

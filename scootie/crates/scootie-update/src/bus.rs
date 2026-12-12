@@ -123,95 +123,47 @@ pub fn setting_last_check_time(component: Component) -> String {
 
 use std::path::Path;
 
-use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::{Client, Op};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{BusError, DisconnectPolicy, MirroredClient, StateMirror};
+use scootie_bus::{
+    BusError, DisconnectPolicy, MirroredClient, QueueBus, SetBus, StateBus, StateMirror,
+    StopHandle, TransactionBus,
+};
 
-/// Narrow bus surface used by the update service.
-pub trait Bus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String>;
-    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), String>;
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64) -> Result<Option<Vec<u8>>, String>;
-    fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String>;
-    fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String>;
-    fn set_has(&mut self, set: &str, member: &str) -> Result<bool, String>;
-    fn transaction(&mut self, ops: &[Op]) -> Result<(), String>;
-}
+/// Narrow bus surface used by the update service: satisfied automatically by
+/// both synchronous `Client` and push-backed `MirroredClient`.
+pub trait Bus: StateBus + QueueBus + SetBus + TransactionBus {}
 
-macro_rules! impl_bus {
-    ($ty:ty) => {
-        impl Bus for $ty {
-            fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
-                Ok(<$ty>::state_get(self, key)?)
-            }
-
-            fn state_push(
-                &mut self,
-                key: StateKey,
-                fields: &[(String, Val)],
-            ) -> Result<Vec<String>, String> {
-                Ok(<$ty>::state_push(self, key, fields)?)
-            }
-
-            fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), String> {
-                Ok(<$ty>::queue_send(self, queue, payload)?)
-            }
-
-            fn queue_receive(
-                &mut self,
-                queue: &str,
-                deadline_ms: u64,
-            ) -> Result<Option<Vec<u8>>, String> {
-                Ok(<$ty>::queue_receive(self, queue, deadline_ms)?)
-            }
-
-            fn set_add(&mut self, set: &str, member: &str) -> Result<bool, String> {
-                Ok(<$ty>::set_add(self, set, member)?)
-            }
-
-            fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, String> {
-                Ok(<$ty>::set_remove(self, set, member)?)
-            }
-
-            fn set_has(&mut self, set: &str, member: &str) -> Result<bool, String> {
-                Ok(<$ty>::set_has(self, set, member)?)
-            }
-
-            fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
-                Ok(<$ty>::transaction(self, ops)?)
-            }
-        }
-    };
-}
-
-impl_bus!(Client);
-impl_bus!(MirroredClient);
+impl<T: StateBus + QueueBus + SetBus + TransactionBus + ?Sized> Bus for T {}
 
 /// Connect a [`MirroredClient`] to the broker at `socket`, mirroring all state
-/// keys (`Settings`, `VersionMdb`, `VersionDbc`, `Vehicle.{state,dbc-updating}`,
-/// `Ota`, `PowerManager`, `PowerManagerBusy`) and sets (`power:inhibits`) read
+/// keys (`Settings`, `VersionMdb`, `VersionDbc`, `Vehicle`, `Ota`,
+/// `PowerManager`, `PowerManagerBusy`) and sets (`power:inhibits`) read
 /// by the update service.
 pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+    connect_mirrored_with_stop(socket, None)
+}
+
+/// Connect a [`MirroredClient`] with an optional external [`StopHandle`].
+pub fn connect_mirrored_with_stop(
+    socket: impl AsRef<Path>,
+    stop: Option<StopHandle>,
+) -> Result<MirroredClient, BusError> {
     let spec = StateMirror::builder()
         .state_all(StateKey::Settings)
         .state_all(StateKey::VersionMdb)
         .state_all(StateKey::VersionDbc)
-        .state(StateKey::Vehicle, "state")
-        .state(StateKey::Vehicle, "dbc-updating")
+        .state_all(StateKey::Vehicle)
         .state_all(StateKey::Ota)
         .state_all(StateKey::PowerManager)
         .state_all(StateKey::PowerManagerBusy)
         .set(SET_POWER_INHIBITS)
         .build();
-    MirroredClient::builder(spec)
-        .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .connect(socket)
+    let mut builder =
+        MirroredClient::builder(spec).disconnect_policy(DisconnectPolicy::FallbackToClient);
+    if let Some(handle) = stop {
+        builder = builder.stop(handle);
+    }
+    builder.connect(socket)
 }
 
 #[cfg(test)]
@@ -220,7 +172,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use scootie_bus::broker::{self, Broker};
+    use scootie_bus::broker::{self, Broker, Val};
+    use scootie_bus::client::Client;
     use scootie_bus::settings::Schema;
 
     #[test]
@@ -269,31 +222,31 @@ mod tests {
         assert!(live.is_mirror_connected());
 
         assert_eq!(
-            Bus::state_get(&mut live, StateKey::Vehicle)
+            StateBus::state_get(&mut live, StateKey::Vehicle)
                 .unwrap()
                 .get("state"),
             Some(&Val::Text("parked".into()))
         );
         assert_eq!(
-            Bus::state_get(&mut live, StateKey::PowerManager)
+            StateBus::state_get(&mut live, StateKey::PowerManager)
                 .unwrap()
                 .get("state"),
             Some(&Val::Text("running".into()))
         );
         assert_eq!(
-            Bus::state_get(&mut live, StateKey::VersionMdb)
+            StateBus::state_get(&mut live, StateKey::VersionMdb)
                 .unwrap()
                 .get("version_id"),
             Some(&Val::Text("1.2.3".into()))
         );
-        assert!(!Bus::set_has(&mut live, SET_POWER_INHIBITS, "install:mdb-boot").unwrap());
+        assert!(!SetBus::set_has(&mut live, SET_POWER_INHIBITS, "install:mdb-boot").unwrap());
 
         let mirror_gen = live.generation();
         writer
             .set_add(SET_POWER_INHIBITS, "install:mdb-boot")
             .unwrap();
         assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
-        assert!(Bus::set_has(&mut live, SET_POWER_INHIBITS, "install:mdb-boot").unwrap());
+        assert!(SetBus::set_has(&mut live, SET_POWER_INHIBITS, "install:mdb-boot").unwrap());
 
         let mirror_gen = live.generation();
         writer
@@ -304,7 +257,7 @@ mod tests {
             .unwrap();
         assert!(live.wait_change(mirror_gen, Duration::from_secs(2)) > mirror_gen);
         assert_eq!(
-            Bus::state_get(&mut live, StateKey::PowerManagerBusy)
+            StateBus::state_get(&mut live, StateKey::PowerManagerBusy)
                 .unwrap()
                 .get("install:mdb-boot"),
             Some(&Val::Text("block".into()))

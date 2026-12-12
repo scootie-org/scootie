@@ -33,10 +33,6 @@ pub const BLINK_MS: u64 = 500;
 
 /// The management-command queue name.
 pub const COMMAND_QUEUE: &str = "scooter:keycard";
-/// Queue poll budget per step. The broker's `deadline_ms == 0` means *block
-/// forever*, not "poll", so a bounded 1 ms budget drains whatever is already
-/// queued on each step.
-pub const QUEUE_POLL_MS: u64 = 1;
 
 /// The dashboard event stream and the retention bound of its topic.
 pub const EVENTS_TOPIC: &str = "keycard:events";
@@ -61,7 +57,8 @@ pub const FIELD_LAST_USED: &str = "keycard-last-used-uid";
 pub const FIELD_LEARN_STATE: &str = "keycard-learn-state";
 pub const LEARN_STATE_IDLE: &str = "idle";
 
-/// Learn-mode turn-signal indicators and the `ledcontrol.sh` linear on/off modes.
+/// Learn-mode turn-signal indicators and PWM fade modes sent over
+/// `scooter:led:fade`.
 pub const LED_3: u8 = 3;
 pub const LED_7: u8 = 7;
 pub const LED_MODE_LINEAR_ON: u8 = 2;
@@ -340,7 +337,7 @@ impl Service {
         }
         if let Err(error) = bus.state_push(StateKey::Settings, &fields) {
             self.store = Store::from_raw(&prev_m, &prev_a);
-            return Err(error);
+            return Err(error.to_string());
         }
         self.seen = Some((m, a));
         Ok(())
@@ -359,7 +356,8 @@ impl Service {
             bus.state_push(
                 StateKey::Settings,
                 &[(KEY_PHONES.to_string(), Val::Text(raw.clone()))],
-            )?;
+            )
+            .map_err(|e| e.to_string())?;
             self.seen_phones = Some(raw);
         }
         self.phones = next;
@@ -502,11 +500,7 @@ impl Service {
             "scootie-keycard: PN7150 reader unavailable; retrying every {} ms",
             self.open_backoff_ms
         );
-        let _ = bus.fault_raise(
-            FAULT_GROUP,
-            FAULT_NFC_UNAVAILABLE,
-            "PN7150 reader unavailable",
-        );
+        let _ = bus.fault_raise(FAULT_GROUP, FAULT_NFC_UNAVAILABLE);
         self.fault_active = true;
         led.set_rgb(Rgb::Red);
         led.start_blink(BLINK_MS);
@@ -893,7 +887,12 @@ impl Service {
     // ---------------------------------------------------------------- commands
 
     fn drain_commands(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
-        while let Ok(Some(payload)) = bus.queue_receive(COMMAND_QUEUE, QUEUE_POLL_MS) {
+        if let Some(dirty) = bus.take_dirty_queues() {
+            if !dirty.contains(COMMAND_QUEUE) {
+                return;
+            }
+        }
+        while let Ok(Some(payload)) = bus.queue_try_receive(COMMAND_QUEUE) {
             let cmd = String::from_utf8_lossy(&payload).trim().to_string();
             if cmd.is_empty() {
                 continue;

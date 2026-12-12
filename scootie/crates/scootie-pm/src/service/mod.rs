@@ -87,20 +87,12 @@ const PREP_TIMEOUT_REASON: &str = "vehicle preparation timed out";
 /// distinct from the timeout string so the two failure causes stay observable.
 const PREP_REJECTED_REASON: &str = "vehicle rejected hibernation preparation";
 
-pub struct Service {
-    cfg: ServiceConfig,
-
-    now_ms: u64,
-    wall_ms: i64,
-
-    // FSM
-    state: StateId,
-    queue: VecDeque<Event>,
-    timeout: Option<(u64, EventId)>,
-
-    // FSM data
+/// Active power-transition target, cached vehicle/battery states, modem
+/// disable handshake, abort retry backoff, and explicit hibernate preparation.
+struct TransitionState {
     target: String,
     vehicle: String,
+    vehicle_standby: bool,
     battery0: String,
     battery1: String,
     modem_disabled: bool,
@@ -109,35 +101,42 @@ pub struct Service {
     wakeup_seq: u64,
     abort_retry_at: Option<u64>,
     abort_retry_count: u32,
-    hibernate_for_wake_seconds: u32,
-    automatic_last_ditch: bool,
-    last_ditch_fallback: String,
     hibernate_request_id: String,
     /// Preparation timeout includes the bounded steering-position window when a
     /// parked `prepare-hibernate:<id>` push succeeded; `None` otherwise.
     prep_deadline_ms: Option<u64>,
     request_seq: u64,
+    pending_governor: Option<String>,
+    pending_disarm: bool,
+    rtc_wakealarm_armed: bool,
+}
 
-    inhibitors: Vec<Inhibitor>,
-    inhibitor_members: Vec<String>,
+impl TransitionState {
+    fn new(default_target: String) -> Self {
+        Self {
+            target: default_target,
+            vehicle: String::new(),
+            vehicle_standby: false,
+            battery0: String::new(),
+            battery1: String::new(),
+            modem_disabled: false,
+            modem_command_pending: None,
+            modem_wait_timed_out: false,
+            wakeup_seq: 0,
+            abort_retry_at: None,
+            abort_retry_count: 0,
+            hibernate_request_id: String::new(),
+            prep_deadline_ms: None,
+            request_seq: 0,
+            pending_governor: None,
+            pending_disarm: false,
+            rtc_wakealarm_armed: false,
+        }
+    }
+}
 
-    timer: Timer,
-    sched: Scheduler,
-
-    // Time-sync evidence and the boottime clock guard. The guard starts
-    // unmarked (invalid) until the first accepted time-sync evidence.
-    clock: ClockGuard,
-    clock_sources: ClockSources,
-    clock_floor: Option<i64>,
-    time_synced: bool,
-    ntp_ok: bool,
-    ntp_probed_at: Option<u64>,
-
-    seen: BTreeMap<String, String>,
-    suspend_when_online: bool,
-    wake_timer_max_override: u32,
-    wake_timer_ack_timeout_override_ms: u64,
-
+/// Main/CB/Aux battery telemetry and automatic last-ditch hibernation guard.
+struct BatteryGuardState {
     b0_present: bool,
     b1_present: bool,
     b0_charge: i32,
@@ -152,27 +151,144 @@ pub struct Service {
     /// became true *inside* the grace (or a boot with no telemetry at all) has
     /// no later event to wake it, so a dedicated recheck timer handles it.
     last_ditch_recheck_at: Option<u64>,
-    vehicle_standby: bool,
+    automatic_last_ditch: bool,
+    last_ditch_fallback: String,
+}
 
+impl Default for BatteryGuardState {
+    fn default() -> Self {
+        Self {
+            b0_present: true,
+            b1_present: true,
+            b0_charge: -1,
+            b1_charge: -1,
+            cb_present: true,
+            cb_charge: -1,
+            aux_low_latched: false,
+            last_ditch_enabled: true,
+            last_ditch_grace_until: 0,
+            last_ditch_recheck_at: None,
+            automatic_last_ditch: false,
+            last_ditch_fallback: String::new(),
+        }
+    }
+}
+
+/// nRF wake-timer request, ACK tracking, and runtime setting overrides.
+#[derive(Default)]
+struct WakeTimerState {
+    hibernate_for_wake_seconds: u32,
+    max_override: u32,
+    ack_timeout_override_ms: u64,
     ack_seconds: Option<u32>,
     ack_armed_flag: bool,
-    wake_timer_armed: bool,
-    awaiting_wake_timer: bool,
-    wake_timer_deadline: u64,
+    armed: bool,
+    awaiting: bool,
+    deadline: u64,
+}
 
-    // Bluetooth/nRF quiesce handshake; exclusive with the wake-timer wait above.
-    awaiting_quiesce: bool,
-    quiesce_acked: bool,
-    quiesce_deadline: u64,
-    quiesce_margin_until: Option<u64>,
-    quiesce_expected: String,
-    rtc_wakealarm_armed: bool,
+impl WakeTimerState {
+    fn ack_valid(&self) -> bool {
+        if let Some(n) = self.ack_seconds {
+            return n > 0 && n == self.hibernate_for_wake_seconds;
+        }
+        self.ack_armed_flag
+    }
+}
 
-    pending_governor: Option<String>,
-    pending_disarm: bool,
-    remote_providers: Vec<(String, String)>,
-    remote_grace_until: u64,
-    remote_grace_recheck_at: Option<u64>,
+/// Bluetooth/nRF quiesce handshake; exclusive with the wake-timer wait.
+#[derive(Default)]
+struct QuiesceState {
+    awaiting: bool,
+    acked: bool,
+    deadline: u64,
+    margin_until: Option<u64>,
+    expected: String,
+}
+
+impl QuiesceState {
+    fn clear(&mut self) {
+        self.awaiting = false;
+        self.margin_until = None;
+        self.expected.clear();
+    }
+}
+
+/// Time-sync evidence, NTP poll cache, plausibility floor, and boottime guard.
+/// The guard starts unmarked (invalid) until the first accepted time-sync evidence.
+struct ClockSyncState {
+    guard: ClockGuard,
+    sources: ClockSources,
+    floor: Option<i64>,
+    time_synced: bool,
+    ntp_ok: bool,
+    ntp_probed_at: Option<u64>,
+}
+
+impl ClockSyncState {
+    fn new(sources: ClockSources) -> Self {
+        Self {
+            guard: ClockGuard::new(),
+            sources,
+            floor: None,
+            time_synced: false,
+            ntp_ok: false,
+            ntp_probed_at: None,
+        }
+    }
+}
+
+/// Online-suspend gate (`pm.suspend-when-online`) and remote-access grace window.
+struct RemoteAccessState {
+    suspend_when_online: bool,
+    providers: Vec<(String, String)>,
+    grace_until: u64,
+    grace_recheck_at: Option<u64>,
+}
+
+impl Default for RemoteAccessState {
+    fn default() -> Self {
+        Self {
+            suspend_when_online: true,
+            providers: Vec::new(),
+            grace_until: 0,
+            grace_recheck_at: None,
+        }
+    }
+}
+
+impl RemoteAccessState {
+    fn is_connected(&self) -> bool {
+        self.providers
+            .iter()
+            .any(|(k, v)| k != "status" && v == "connected")
+    }
+}
+
+pub struct Service {
+    cfg: ServiceConfig,
+
+    now_ms: u64,
+    wall_ms: i64,
+
+    // FSM
+    state: StateId,
+    queue: VecDeque<Event>,
+    timeout: Option<(u64, EventId)>,
+
+    inhibitors: Vec<Inhibitor>,
+    inhibitor_members: Vec<String>,
+
+    timer: Timer,
+    sched: Scheduler,
+    seen: BTreeMap<String, String>,
+
+    transition: TransitionState,
+    battery_guard: BatteryGuardState,
+    wake_timer: WakeTimerState,
+    quiesce: QuiesceState,
+    clock_sync: ClockSyncState,
+    remote_access: RemoteAccessState,
 
     published_state: Option<String>,
     published_busy: Vec<String>,
@@ -197,63 +313,17 @@ impl Service {
             state: S_RUNNING,
             queue: VecDeque::new(),
             timeout: None,
-            target,
-            vehicle: String::new(),
-            battery0: String::new(),
-            battery1: String::new(),
-            modem_disabled: false,
-            modem_command_pending: None,
-            modem_wait_timed_out: false,
-            wakeup_seq: 0,
-            abort_retry_at: None,
-            abort_retry_count: 0,
-            hibernate_for_wake_seconds: 0,
-            automatic_last_ditch: false,
-            last_ditch_fallback: String::new(),
-            hibernate_request_id: String::new(),
-            prep_deadline_ms: None,
-            request_seq: 0,
             inhibitors: Vec::new(),
             inhibitor_members: Vec::new(),
             timer,
             sched,
-            clock: ClockGuard::new(),
-            clock_sources,
-            clock_floor: None,
-            time_synced: false,
-            ntp_ok: false,
-            ntp_probed_at: None,
             seen: BTreeMap::new(),
-            suspend_when_online: true,
-            wake_timer_max_override: 0,
-            wake_timer_ack_timeout_override_ms: 0,
-            b0_present: true,
-            b1_present: true,
-            b0_charge: -1,
-            b1_charge: -1,
-            cb_present: true,
-            cb_charge: -1,
-            aux_low_latched: false,
-            last_ditch_enabled: true,
-            last_ditch_grace_until: 0,
-            last_ditch_recheck_at: None,
-            vehicle_standby: false,
-            ack_seconds: None,
-            ack_armed_flag: false,
-            wake_timer_armed: false,
-            awaiting_wake_timer: false,
-            wake_timer_deadline: 0,
-            awaiting_quiesce: false,
-            quiesce_acked: false,
-            quiesce_deadline: 0,
-            quiesce_margin_until: None,
-            quiesce_expected: String::new(),
-            rtc_wakealarm_armed: false,
-            pending_governor: None,
-            pending_disarm: false,
-            remote_providers: Vec::new(),
-            remote_grace_until: 0,
-            remote_grace_recheck_at: None,
+            transition: TransitionState::new(target),
+            battery_guard: BatteryGuardState::default(),
+            wake_timer: WakeTimerState::default(),
+            quiesce: QuiesceState::default(),
+            clock_sync: ClockSyncState::new(clock_sources),
+            remote_access: RemoteAccessState::default(),
             published_state: None,
             published_busy: Vec::new(),
             #[cfg(test)]
@@ -270,11 +340,11 @@ impl Service {
     }
 
     pub fn target(&self) -> &str {
-        &self.target
+        &self.transition.target
     }
 
     pub fn wakeup_seq(&self) -> u64 {
-        self.wakeup_seq
+        self.transition.wakeup_seq
     }
 
     #[cfg(test)]
@@ -303,7 +373,7 @@ impl Service {
 
     /// Replace the time-sync probes (tests/harness); call before `start`.
     pub fn set_clock_sources(&mut self, sources: ClockSources) {
-        self.clock_sources = sources;
+        self.clock_sync.sources = sources;
     }
 
     fn log(&mut self, what: impl Into<String>) {
@@ -339,14 +409,15 @@ impl Service {
     }
 
     pub fn start(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) -> Result<(), String> {
-        self.last_ditch_grace_until = self.now_ms + self.cfg.last_ditch_boot_grace_ms;
-        self.last_ditch_recheck_at = Some(self.last_ditch_grace_until + 1_000);
-        self.remote_grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
-        self.remote_grace_recheck_at = Some(self.remote_grace_until);
+        self.battery_guard.last_ditch_grace_until = self.now_ms + self.cfg.last_ditch_boot_grace_ms;
+        self.battery_guard.last_ditch_recheck_at =
+            Some(self.battery_guard.last_ditch_grace_until + 1_000);
+        self.remote_access.grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
+        self.remote_access.grace_recheck_at = Some(self.remote_access.grace_until);
         self.seed(bus);
         self.load_settings(bus);
         // Apply persisted `pm.default-state` immediately on boot.
-        self.target = self.cfg.default_state.clone();
+        self.transition.target = self.cfg.default_state.clone();
         self.load_clock_floor();
         if let Some(irq) = dev.rtc_wakeup_irq() {
             log::info!("resolved {RTC_IRQ_NAME} wakeup IRQ={irq}");
@@ -377,7 +448,7 @@ impl Service {
                 .suppress_for(FIRE_COOLDOWN_MS as u64, self.now_ms);
         }
 
-        if self.vehicle != VEHICLE_READY {
+        if self.transition.vehicle != VEHICLE_READY {
             self.timer.reset(true, self.now_ms);
         }
 
@@ -393,7 +464,7 @@ impl Service {
         );
         self.set_state("running", true, bus);
         if self.cfg.default_state != T_RUN {
-            let v = self.vehicle.clone();
+            let v = self.transition.vehicle.clone();
             self.enqueue(Event::vehicle(v));
             self.drain(bus, dev);
         }
@@ -402,16 +473,16 @@ impl Service {
 
     fn seed(&mut self, bus: &mut dyn Bus) {
         if let Some(v) = get_field(bus, StateKey::Vehicle, F_STATE) {
-            self.vehicle = v.clone();
-            self.vehicle_standby = v == VEHICLE_STANDBY;
+            self.transition.vehicle = v.clone();
+            self.transition.vehicle_standby = v == VEHICLE_STANDBY;
             self.seen.insert("vehicle:state".into(), v);
         }
         if let Some(v) = get_field(bus, StateKey::Battery0, F_STATE) {
-            self.battery0 = v.clone();
+            self.transition.battery0 = v.clone();
             self.seen.insert("battery0:state".into(), v);
         }
         if let Some(v) = get_field(bus, StateKey::Battery1, F_STATE) {
-            self.battery1 = v.clone();
+            self.transition.battery1 = v.clone();
             self.seen.insert("battery1:state".into(), v);
         }
         for (key, seen_key) in [
@@ -420,9 +491,9 @@ impl Service {
         ] {
             if let Some(v) = get_field(bus, key, F_PRESENT) {
                 if seen_key == "battery0:present" {
-                    self.b0_present = parse_bool(&v);
+                    self.battery_guard.b0_present = parse_bool(&v);
                 } else {
-                    self.b1_present = parse_bool(&v);
+                    self.battery_guard.b1_present = parse_bool(&v);
                 }
                 self.seen.insert(seen_key.into(), v);
             }
@@ -441,19 +512,19 @@ impl Service {
         ] {
             if let Some(v) = get_field(bus, key, F_CHARGE) {
                 if seen_key == "battery0:charge" {
-                    self.b0_charge = parse_charge(&v);
+                    self.battery_guard.b0_charge = parse_charge(&v);
                 } else {
-                    self.b1_charge = parse_charge(&v);
+                    self.battery_guard.b1_charge = parse_charge(&v);
                 }
                 self.seen.insert(seen_key.into(), v);
             }
         }
         if let Some(v) = get_field(bus, StateKey::CbBattery, F_PRESENT) {
-            self.cb_present = parse_bool(&v);
+            self.battery_guard.cb_present = parse_bool(&v);
             self.seen.insert("cb:present".into(), v);
         }
         if let Some(v) = get_field(bus, StateKey::CbBattery, F_CHARGE) {
-            self.cb_charge = parse_charge(&v);
+            self.battery_guard.cb_charge = parse_charge(&v);
             self.seen.insert("cb:charge".into(), v);
         }
         if let Some(v) = get_field(bus, StateKey::AuxBattery, F_VOLTAGE) {
@@ -461,11 +532,12 @@ impl Service {
             self.seen.insert("aux:voltage".into(), v);
         }
         if let Ok(h) = bus.state_get(StateKey::RemoteAccess) {
-            self.remote_providers = h.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
+            self.remote_access.providers =
+                h.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
         }
         if let Some(v) = get_field(bus, StateKey::PowerManager, F_WAKEUP_SEQ) {
             if let Ok(n) = v.trim().parse::<u64>() {
-                self.wakeup_seq = n;
+                self.transition.wakeup_seq = n;
             }
         }
         if let Ok(h) = bus.state_get(StateKey::PowerManagerBusy) {
@@ -495,15 +567,16 @@ impl Service {
         [
             self.timeout.map(|(due, _)| due),
             self.timer.due(),
-            self.last_ditch_recheck_at,
-            (!self.suspend_when_online)
-                .then_some(self.remote_grace_recheck_at)
+            self.battery_guard.last_ditch_recheck_at,
+            (!self.remote_access.suspend_when_online)
+                .then_some(self.remote_access.grace_recheck_at)
                 .flatten(),
-            self.abort_retry_at,
-            self.prep_deadline_ms,
-            self.awaiting_wake_timer.then_some(self.wake_timer_deadline),
-            self.awaiting_quiesce
-                .then_some(self.quiesce_margin_until.unwrap_or(self.quiesce_deadline)),
+            self.transition.abort_retry_at,
+            self.transition.prep_deadline_ms,
+            self.wake_timer.awaiting.then_some(self.wake_timer.deadline),
+            self.quiesce
+                .awaiting
+                .then_some(self.quiesce.margin_until.unwrap_or(self.quiesce.deadline)),
         ]
         .into_iter()
         .flatten()
@@ -541,17 +614,17 @@ impl Service {
         // The boottime clock guard gates every scheduled fire: a wall clock
         // that lags CLOCK_BOOTTIME (a resume on which time froze) or an
         // unreadable probe suppresses dispatch. Unmarked means invalid.
-        let boot = self.clock_sources.boot_elapsed_ms();
+        let boot = self.clock_sync.sources.boot_elapsed_ms();
         let valid = boot
-            .map(|boot_ms| self.clock.valid(self.wall_ms, boot_ms))
+            .map(|boot_ms| self.clock_sync.guard.valid(self.wall_ms, boot_ms))
             .unwrap_or(false);
         self.sched.set_clock_valid(valid);
 
-        if self.pending_disarm {
-            self.pending_disarm = false;
+        if self.transition.pending_disarm {
+            self.transition.pending_disarm = false;
             self.publish(bus, StateKey::PowerManager, &[(F_WAKE_TIMER_SECONDS, "0")]);
         }
-        if let Some(gov) = self.pending_governor.take() {
+        if let Some(gov) = self.transition.pending_governor.take() {
             if dev.set_governor(&gov).is_ok() {
                 self.publish(bus, StateKey::System, &[(F_CPU_GOVERNOR, &gov)]);
                 self.log(format!("governor:{gov}"));
@@ -577,31 +650,36 @@ impl Service {
         }
         // Re-check the last-ditch condition once the boot grace expires,
         // refreshing live battery/voltage inputs first.
-        if self.last_ditch_recheck_at.map(|due| now_ms >= due) == Some(true) {
-            self.last_ditch_recheck_at = None;
+        if self
+            .battery_guard
+            .last_ditch_recheck_at
+            .map(|due| now_ms >= due)
+            == Some(true)
+        {
+            self.battery_guard.last_ditch_recheck_at = None;
             self.refresh_last_ditch(bus);
             self.send_last_ditch_check();
         }
-        if self.remote_grace_recheck_at.map(|due| now_ms >= due) == Some(true) {
-            self.remote_grace_recheck_at = None;
-            if !self.suspend_when_online && self.state == S_RUNNING {
+        if self.remote_access.grace_recheck_at.map(|due| now_ms >= due) == Some(true) {
+            self.remote_access.grace_recheck_at = None;
+            if !self.remote_access.suspend_when_online && self.state == S_RUNNING {
                 self.enqueue(Event::new(EV_REEVALUATE));
             }
         }
-        if self.abort_retry_at.map(|due| now_ms >= due) == Some(true) {
-            self.abort_retry_at = None;
-            if self.state == S_RUNNING && self.target != T_RUN {
+        if self.transition.abort_retry_at.map(|due| now_ms >= due) == Some(true) {
+            self.transition.abort_retry_at = None;
+            if self.state == S_RUNNING && self.transition.target != T_RUN {
                 self.enqueue(Event::new(EV_REEVALUATE));
             }
         }
         // A parked explicit request whose vehicle never reached stand-by fails
         // as a preparation timeout.
-        if self.prep_deadline_ms.map(|due| now_ms >= due) == Some(true) {
-            self.prep_deadline_ms = None;
+        if self.transition.prep_deadline_ms.map(|due| now_ms >= due) == Some(true) {
+            self.transition.prep_deadline_ms = None;
             self.enqueue(Event::with(
                 EV_HIBERNATE_PREPARATION_FAILED,
                 Payload::HibernatePrep {
-                    request_id: self.hibernate_request_id.clone(),
+                    request_id: self.transition.hibernate_request_id.clone(),
                     error: PREP_TIMEOUT_REASON.to_string(),
                 },
             ));
@@ -638,14 +716,14 @@ impl Service {
             return;
         };
         if on_exit(self.state) {
-            self.modem_wait_timed_out = false;
+            self.transition.modem_wait_timed_out = false;
         }
         log::info!(
             "power transition {} -> {} event={} target={}",
             self.state,
             tr.to,
             ev.id,
-            self.target
+            self.transition.target
         );
         self.action(tr.action, &ev, bus);
         self.state = tr.to;

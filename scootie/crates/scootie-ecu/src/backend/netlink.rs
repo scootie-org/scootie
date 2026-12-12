@@ -8,6 +8,7 @@
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use crate::can::{BerrCounter, DeviceStats, LinkCounters, LinkSample, LinkState};
 
@@ -36,106 +37,159 @@ const RECV_TIMEOUT_SECS: i64 = 2;
 /// Buffer size for one `RTM_NEWLINK` reply (a device without qdiscs is ~2 KB).
 const RECV_BUF_LEN: usize = 8192;
 
+/// Persistent rtnetlink reader for a single CAN interface.
+///
+/// Reuses one `AF_NETLINK` socket, increments `seq` on each `RTM_GETLINK`,
+/// and caches `ifindex`; any I/O or decode error resets the socket and cached
+/// index so the next sample reopens cleanly.
+pub struct NetlinkReader {
+    ifname: String,
+    fd: Option<OwnedFd>,
+    ifindex: Option<u32>,
+    seq: u32,
+}
+
+impl NetlinkReader {
+    pub fn new(ifname: impl Into<String>) -> Self {
+        Self {
+            ifname: ifname.into(),
+            fd: None,
+            ifindex: None,
+            seq: 0,
+        }
+    }
+
+    /// Close the cached netlink socket and drop the cached interface index.
+    pub fn reset(&mut self) {
+        self.fd = None;
+        self.ifindex = None;
+    }
+
+    /// Read the CAN link state and counters with one `RTM_GETLINK` round-trip.
+    pub fn read_link(&mut self) -> io::Result<LinkSample> {
+        let res = self.read_link_once();
+        if res.is_err() {
+            self.reset();
+        }
+        res
+    }
+
+    fn ensure_open(&mut self) -> io::Result<(libc::c_int, u32)> {
+        let ifindex = match self.ifindex {
+            Some(idx) => idx,
+            None => {
+                let name = CString::new(self.ifname.as_str()).map_err(|_| {
+                    invalid(format!("interface name {:?} contains a NUL", self.ifname))
+                })?;
+                // SAFETY: `name` is a valid NUL-terminated string for the call's duration.
+                let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if idx == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.ifindex = Some(idx);
+                idx
+            }
+        };
+
+        if self.fd.is_none() {
+            // SAFETY: plain socket(2); the returned fd is immediately wrapped in `OwnedFd`.
+            let raw = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_ROUTE,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `raw` is a newly created valid file descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+            // `time_t` is i32 on the 32-bit target and i64 on the host.
+            let timeout = libc::timeval {
+                tv_sec: RECV_TIMEOUT_SECS as libc::time_t,
+                tv_usec: 0,
+            };
+            // SAFETY: `timeout` outlives the call; SO_RCVTIMEO copies it into the socket.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    &timeout as *const libc::timeval as *const libc::c_void,
+                    size_of::<libc::timeval>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.fd = Some(fd);
+        }
+
+        let raw_fd = self.fd.as_ref().expect("opened above").as_raw_fd();
+        Ok((raw_fd, ifindex))
+    }
+
+    fn read_link_once(&mut self) -> io::Result<LinkSample> {
+        let (fd, ifindex) = self.ensure_open()?;
+
+        // nlmsghdr { len, type, flags, seq, pid } then ifinfomsg with the index set.
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        let seq = self.seq;
+        let mut req = [0u8; NLMSGHDR_LEN + IFINFOMSG_LEN];
+        let req_len = req.len() as u32;
+        req[0..4].copy_from_slice(&req_len.to_ne_bytes());
+        req[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+        req[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+        req[8..12].copy_from_slice(&seq.to_ne_bytes());
+        // ifinfomsg: family AF_UNSPEC (0), then the device index at offset 4.
+        req[NLMSGHDR_LEN + 4..NLMSGHDR_LEN + 8].copy_from_slice(&ifindex.to_ne_bytes());
+
+        // SAFETY: `sockaddr_nl` is a plain C struct; zero is a valid all-pad value.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as u16;
+        // SAFETY: `req` and `addr` are valid for the call; kernel copies the buffer.
+        let sent = unsafe {
+            libc::sendto(
+                fd,
+                req.as_ptr() as *const libc::c_void,
+                req.len(),
+                0,
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut buf = [0u8; RECV_BUF_LEN];
+        // SAFETY: `buf` is writable for its full length; no source address wanted.
+        let n = unsafe {
+            libc::recvfrom(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        parse_reply(&buf[..n as usize], seq, &self.ifname)
+    }
+}
+
 /// Read the CAN link state and counters for `ifname` with one `RTM_GETLINK`
 /// round-trip.
 pub fn read_link(ifname: &str) -> io::Result<LinkSample> {
-    let name = CString::new(ifname)
-        .map_err(|_| invalid(format!("interface name {ifname:?} contains a NUL")))?;
-    // SAFETY: `name` is a valid NUL-terminated string for the call's duration.
-    let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if ifindex == 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: plain socket(2); the returned fd is owned by `Fd`.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _fd = Fd(fd);
-
-    // `time_t` is i32 on the 32-bit target and i64 on the host.
-    let timeout = libc::timeval {
-        tv_sec: RECV_TIMEOUT_SECS as libc::time_t,
-        tv_usec: 0,
-    };
-    // SAFETY: `timeout` outlives the call; SO_RCVTIMEO copies it into the socket.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            &timeout as *const libc::timeval as *const libc::c_void,
-            size_of::<libc::timeval>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // nlmsghdr { len, type, flags, seq, pid } then ifinfomsg with the index set.
-    let seq = 1u32;
-    let mut req = [0u8; NLMSGHDR_LEN + IFINFOMSG_LEN];
-    let req_len = req.len() as u32;
-    req[0..4].copy_from_slice(&req_len.to_ne_bytes());
-    req[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
-    req[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
-    req[8..12].copy_from_slice(&seq.to_ne_bytes());
-    // ifinfomsg: family AF_UNSPEC (0), then the device index at offset 4.
-    req[NLMSGHDR_LEN + 4..NLMSGHDR_LEN + 8].copy_from_slice(&ifindex.to_ne_bytes());
-
-    // SAFETY: `sockaddr_nl` is a plain C struct; zero is a valid all-pad value.
-    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    addr.nl_family = libc::AF_NETLINK as u16;
-    // SAFETY: `req` and `addr` are valid for the call; kernel copies the buffer.
-    let sent = unsafe {
-        libc::sendto(
-            fd,
-            req.as_ptr() as *const libc::c_void,
-            req.len(),
-            0,
-            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut buf = [0u8; RECV_BUF_LEN];
-    // SAFETY: `buf` is writable for its full length; no source address wanted.
-    let n = unsafe {
-        libc::recvfrom(
-            fd,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    parse_reply(&buf[..n as usize], seq, ifname)
-}
-
-/// Owned netlink fd: closed however `read_link` returns.
-struct Fd(libc::c_int);
-
-impl Drop for Fd {
-    fn drop(&mut self) {
-        // SAFETY: the fd was returned by socket(2) and is closed exactly once.
-        unsafe {
-            libc::close(self.0);
-        }
-    }
+    NetlinkReader::new(ifname).read_link()
 }
 
 fn invalid(message: String) -> io::Error {

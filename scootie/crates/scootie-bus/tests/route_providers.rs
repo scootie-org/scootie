@@ -216,6 +216,18 @@ fn every_destination_method_round_trips_over_the_socket() {
         .unwrap_err(),
         "location id 30 out of range"
     );
+    // Out-of-range and missing coordinates must be rejected without mutating settings.
+    for bad in [
+        r#"{"latitude":91.0,"longitude":13.4}"#,
+        r#"{"latitude":-91.0,"longitude":13.4}"#,
+        r#"{"latitude":52.5,"longitude":181.0}"#,
+        r#"{"label":"missing-coords"}"#,
+    ] {
+        assert!(
+            rpc(&mut c, DEST_CHANNEL, "destination.save", bad).is_err(),
+            "expected destination.save rejection for {bad}"
+        );
+    }
 
     // A record's shortcut token is pruned with the record.
     c.state_push(

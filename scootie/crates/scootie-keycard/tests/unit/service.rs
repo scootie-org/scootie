@@ -2,6 +2,9 @@ use super::*;
 use crate::device::{NfcError, NfcTag, TagProtocol};
 use scootie_bus::broker::Hash;
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{
+    BusError, FaultBus, MirrorMeta, QueueBus, SetBus, StateBus, TopicBus, TransactionBus,
+};
 
 /// A recording bus double: enough for the reader-fault and expiry paths,
 /// which the harness scenarios cannot drive without real hardware/clock,
@@ -80,8 +83,8 @@ impl FakeBus {
     }
 }
 
-impl Bus for FakeBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
+impl StateBus for FakeBus {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
         let mut h = Hash::new();
         if key == StateKey::System {
             h.insert("settings-store-health".into(), Val::Text("healthy".into()));
@@ -96,13 +99,14 @@ impl Bus for FakeBus {
         }
         Ok(h)
     }
+
     fn state_push(
         &mut self,
         key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, BusError> {
         if key == StateKey::Settings && self.fail_settings_push {
-            return Err("settings write failed".to_string());
+            return Err(BusError::Broker("settings write failed".to_string()));
         }
         for (n, v) in fields {
             let val = match v {
@@ -127,26 +131,54 @@ impl Bus for FakeBus {
         }
         Ok(Vec::new())
     }
-    fn topic_publish(&mut self, topic: &str, payload: &[u8], max_len: u32) -> Result<u64, String> {
+}
+
+impl TopicBus for FakeBus {
+    fn topic_publish(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        max_len: u32,
+    ) -> Result<u64, BusError> {
         self.topics.push((
             topic.to_string(),
             String::from_utf8_lossy(payload).into_owned(),
             max_len,
         ));
         if self.fail_topic {
-            return Err("topic publish failed".to_string());
+            return Err(BusError::Broker("topic publish failed".to_string()));
         }
         Ok(self.topics.len() as u64)
     }
-    fn set_all(&mut self, set: &str) -> Result<Vec<String>, String> {
+}
+
+impl SetBus for FakeBus {
+    fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+        self.insert(set, member, true);
+        Ok(true)
+    }
+
+    fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+        self.insert(set, member, false);
+        Ok(true)
+    }
+
+    fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+        Ok(self.set_members(set).iter().any(|m| m == member))
+    }
+
+    fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
         if self.fail_set_all {
-            return Err("set_all failed".to_string());
+            return Err(BusError::Broker("set_all failed".to_string()));
         }
         Ok(self.set_members(set))
     }
-    fn transaction(&mut self, ops: &[Op]) -> Result<(), String> {
+}
+
+impl TransactionBus for FakeBus {
+    fn transaction(&mut self, ops: &[Op]) -> Result<(), BusError> {
         if self.fail_transaction {
-            return Err("transaction failed".to_string());
+            return Err(BusError::Broker("transaction failed".to_string()));
         }
         let mut record = Vec::new();
         for op in ops {
@@ -165,18 +197,31 @@ impl Bus for FakeBus {
         self.transactions.push(record);
         Ok(())
     }
-    fn queue_receive(&mut self, _q: &str, _d: u64) -> Result<Option<Vec<u8>>, String> {
+}
+
+impl QueueBus for FakeBus {
+    fn queue_send(&mut self, _q: &str, _payload: &[u8]) -> Result<(), BusError> {
+        Ok(())
+    }
+
+    fn queue_receive(&mut self, _q: &str, _d: u64) -> Result<Option<Vec<u8>>, BusError> {
         Ok(self.queued.pop_front())
     }
-    fn fault_raise(&mut self, g: &str, c: &str, _d: &str) -> Result<bool, String> {
+}
+
+impl FaultBus for FakeBus {
+    fn fault_raise(&mut self, g: &str, c: &str) -> Result<bool, BusError> {
         self.faults.push((true, g.to_string(), c.to_string()));
         Ok(true)
     }
-    fn fault_clear(&mut self, g: &str, c: &str) -> Result<bool, String> {
+
+    fn fault_clear(&mut self, g: &str, c: &str) -> Result<bool, BusError> {
         self.faults.push((false, g.to_string(), c.to_string()));
         Ok(true)
     }
 }
+
+impl MirrorMeta for FakeBus {}
 
 struct FakeNfc {
     up: bool,

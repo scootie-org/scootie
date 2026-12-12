@@ -1,15 +1,17 @@
 use super::*;
 
 #[test]
-fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Controller off with no timers armed: sleep up to the 500 ms idle cap.
-    assert_eq!(idle_sleep_ms(false, None, 1_000), 500);
+fn poll_timeout_respects_deadlines_retries_and_idle_cap() {
+    // No timers or retries armed: wait up to the 500 ms idle cap.
+    assert_eq!(poll_timeout_ms(None, None, 1_000), 500);
     // The 60 s summary does not pull the idle loop below the cap.
-    assert_eq!(idle_sleep_ms(false, Some(60_000), 1_000), 500);
+    assert_eq!(poll_timeout_ms(Some(60_000), None, 1_000), 500);
     // A fault debounce nearer than the cap still fires on time.
-    assert_eq!(idle_sleep_ms(false, Some(1_200), 1_000), 200);
-    // A powered ECU keeps the frame-drain cadence.
-    assert_eq!(idle_sleep_ms(true, None, 1_000), 20);
+    assert_eq!(poll_timeout_ms(Some(1_200), None, 1_000), 200);
+    // A pending CAN socket reopen wakes on its retry schedule.
+    assert_eq!(poll_timeout_ms(Some(60_000), Some(1_150), 1_000), 150);
+    // An already-due retry clamps to 1 ms instead of busy-spinning.
+    assert_eq!(poll_timeout_ms(None, Some(900), 1_000), 1);
 }
 
 fn argv(items: &[&str]) -> Vec<String> {

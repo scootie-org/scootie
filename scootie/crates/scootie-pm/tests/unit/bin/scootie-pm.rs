@@ -131,6 +131,21 @@ fn live_bus_mirrors_watched_state_and_inhibitors_and_fails_closed_when_stopped()
         Some("stand-by")
     );
 
+    // QueueSend on Q_POWER / Q_GOVERNOR wakes `wait_change` and marks dirty queues.
+    let gen1 = live.generation();
+    peer.queue_send(crate::bus::Q_POWER, b"run").unwrap();
+    let gen2 = live.wait_change(gen1, Duration::from_secs(2));
+    assert_ne!(gen2, gen1, "wait_change should wake on Q_POWER QueueReady");
+    let dirty_q = live.take_dirty_queues();
+    assert!(
+        dirty_q.contains(crate::bus::Q_POWER),
+        "Q_POWER must be in dirty queues: {dirty_q:?}"
+    );
+    assert_eq!(
+        live.queue_try_receive(crate::bus::Q_POWER).unwrap(),
+        Some(b"run".to_vec())
+    );
+
     // Stopping the mirror must fail closed on watched reads & inhibitors.
     live.stop();
     assert!(

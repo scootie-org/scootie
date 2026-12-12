@@ -219,46 +219,27 @@ impl Service {
         .min()
     }
 
-    fn note(&mut self, what: impl Into<String>) {
-        let what = what.into();
-        if let Some(kind) = what.strip_prefix("bus:motion:interrupt=") {
-            let kind = match kind {
-                "edge" => "edge",
-                "wake-hibernation" => "wake-hibernation",
-                _ => "unknown",
-            };
-            log::info!("alarm motion input kind={kind}");
-        } else if what.starts_with("command:") {
-            log::info!("alarm command received");
-        } else if what.starts_with("invalid alarm command") || what.contains("malformed=") {
-            log::warn!("invalid alarm input rejected");
-        } else if what.contains("failed:") || what.contains("failed at stop:") {
-            log::warn!(
-                "alarm operation failed: {}",
-                what.split(":").next().unwrap_or("unknown")
-            );
-        } else if what.starts_with("timer:")
-            || what.starts_with("settings:")
-            || what.starts_with("status:")
-            || what.contains("baseline=")
-            || what == "rpc:motion.prepare-hibernation"
-            || what == "inhibit:held (motion wake profile unverified)"
-        {
-            log::debug!("{what}");
-        } else if what.contains("unauthorized") {
-            log::warn!("{what}");
-        } else {
-            log::info!("{what}");
+    #[cfg(test)]
+    fn record_journal(&mut self, entry: impl Into<String>) {
+        const MAX: usize = 256;
+        if self.journal.len() == MAX {
+            self.journal.remove(0);
         }
-        #[cfg(test)]
-        {
-            const MAX: usize = 256;
-            if self.journal.len() == MAX {
-                self.journal.remove(0);
-            }
-            self.journal.push(what);
-        }
+        self.journal.push(entry.into());
     }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn record_journal(&mut self, _entry: &str) {}
+
+    #[cfg(test)]
+    fn record_journal_fmt(&mut self, build: impl FnOnce() -> String) {
+        self.record_journal(build());
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn record_journal_fmt(&mut self, _build: impl FnOnce() -> String) {}
 
     // ------------------------------------------------------------------ startup
 
@@ -278,7 +259,8 @@ impl Service {
         clear_stale_inhibitors(bus);
 
         if self.consume_wake_cause(bus, wall_now_ms)? {
-            self.note("wake:wake-cause consumed");
+            log::info!("wake:wake-cause consumed");
+            self.record_journal("wake:wake-cause consumed");
             self.events.push(Event::MotionInterrupt {
                 kind: "wake-hibernation".to_string(),
             });
@@ -324,13 +306,25 @@ impl Service {
             match topic.as_str() {
                 T_INTERRUPT => match parse_motion_interrupt(&text) {
                     Some(kind) => {
-                        self.note(format!("bus:motion:interrupt={kind}"));
+                        let label = match kind.as_str() {
+                            "edge" => "edge",
+                            "wake-hibernation" => "wake-hibernation",
+                            _ => "unknown",
+                        };
+                        log::info!("alarm motion input kind={label}");
+                        self.record_journal_fmt(|| format!("bus:motion:interrupt={kind}"));
                         self.send_event(Event::MotionInterrupt { kind }, bus);
                     }
-                    None => self.note(format!("bus:motion:interrupt malformed={text}")),
+                    None => {
+                        log::warn!("invalid alarm input rejected");
+                        self.record_journal_fmt(|| {
+                            format!("bus:motion:interrupt malformed={text}")
+                        });
+                    }
                 },
                 T_VEHICLE if text == MSG_SEATBOX_OPENED => {
-                    self.note("bus:vehicle seatbox:opened (authorized)");
+                    log::info!("bus:vehicle seatbox:opened (authorized)");
+                    self.record_journal("bus:vehicle seatbox:opened (authorized)");
                     self.authorized_seatbox_pending = true;
                     self.send_event(Event::SeatboxOpened, bus);
                 }
@@ -370,7 +364,8 @@ impl Service {
             self.seen_vehicle_state = vehicle_state.clone();
             if let Some(s) = &vehicle_state {
                 let st = VehicleState::parse(s);
-                self.note(format!("vehicle:state={s}"));
+                log::info!("vehicle:state={s}");
+                self.record_journal_fmt(|| format!("vehicle:state={s}"));
                 self.send_event(Event::VehicleStateChanged { state: st }, bus);
             }
         }
@@ -412,7 +407,8 @@ impl Service {
         if pm_state.is_some() && pm_state != self.seen_pm_state {
             self.seen_pm_state = pm_state.clone();
             if let Some(s) = pm_state {
-                self.note(format!("power-manager:state={s}"));
+                log::info!("power-manager:state={s}");
+                self.record_journal_fmt(|| format!("power-manager:state={s}"));
                 let imminent = is_hibernating_imminent(&s);
                 self.send_event(Event::HibernationImminent { imminent }, bus);
             }
@@ -465,7 +461,8 @@ impl Service {
                 },
                 S_SEATBOX_TRIGGER => {
                     self.seatbox_trigger_enabled = v == "true";
-                    self.note(format!("settings:alarm.seatbox-trigger={v}"));
+                    log::debug!("settings:alarm.seatbox-trigger={v}");
+                    self.record_journal_fmt(|| format!("settings:alarm.seatbox-trigger={v}"));
                     continue;
                 }
                 S_HAIRTRIGGER => Event::HairTriggerSettingChanged {
@@ -484,7 +481,8 @@ impl Service {
                 },
                 S_TRIGGER_HANDLEBAR => {
                     self.handlebar_trigger_enabled = v == "true";
-                    self.note(format!("settings:alarm.trigger.handlebar={v}"));
+                    log::debug!("settings:alarm.trigger.handlebar={v}");
+                    self.record_journal_fmt(|| format!("settings:alarm.trigger.handlebar={v}"));
                     continue;
                 }
                 _ => continue,
@@ -509,15 +507,18 @@ impl Service {
                 }
                 if let Some(at) = self.last_seatbox_close_at {
                     if self.now.saturating_sub(at) < self.cfg.seatbox_bounce_ms {
-                        self.note("seatbox:open ignored as sensor bounce");
+                        log::info!("seatbox:open ignored as sensor bounce");
+                        self.record_journal("seatbox:open ignored as sensor bounce");
                         return;
                     }
                 }
                 if !self.seatbox_trigger_enabled {
-                    self.note("seatbox:open treated as authorized (trigger disabled)");
+                    log::info!("seatbox:open treated as authorized (trigger disabled)");
+                    self.record_journal("seatbox:open treated as authorized (trigger disabled)");
                     self.send_event(Event::SeatboxOpened, bus);
                 } else {
-                    self.note("seatbox:open unauthorized");
+                    log::warn!("seatbox:open unauthorized");
+                    self.record_journal("seatbox:open unauthorized");
                     self.send_event(Event::UnauthorizedSeatbox, bus);
                 }
             }
@@ -528,7 +529,8 @@ impl Service {
     /// Only a post-baseline locked→unlocked transition is tampering.
     fn on_handlebar_lock(&mut self, prev: Option<&str>, lock_state: &str, bus: &mut dyn Bus) {
         if prev.is_none() {
-            self.note(format!("handlebar:lock-sensor baseline={lock_state}"));
+            log::debug!("handlebar:lock-sensor baseline={lock_state}");
+            self.record_journal_fmt(|| format!("handlebar:lock-sensor baseline={lock_state}"));
             return;
         }
         if lock_state != "unlocked" || prev == Some("unlocked") {
@@ -537,7 +539,8 @@ impl Service {
         if !self.handlebar_trigger_enabled {
             return;
         }
-        self.note("handlebar:lock-sensor locked→unlocked");
+        log::info!("handlebar:lock-sensor locked→unlocked");
+        self.record_journal("handlebar:lock-sensor locked→unlocked");
         self.send_event(
             Event::InputTrigger {
                 source: TriggerSource::HandlebarLock,
@@ -550,13 +553,15 @@ impl Service {
     /// restarts on each edge so chattering cannot accumulate a full dwell.
     fn on_handlebar_position(&mut self, prev: Option<&str>, position: &str) {
         if prev.is_none() {
-            self.note(format!("handlebar:position baseline={position}"));
+            log::debug!("handlebar:position baseline={position}");
+            self.record_journal_fmt(|| format!("handlebar:position baseline={position}"));
             return;
         }
         if position != "off-place" {
             if self.timers.deadline(Timer::HandlebarDwell).is_some() {
                 self.timers.stop(Timer::HandlebarDwell);
-                self.note("handlebar:position off-place returned within dwell");
+                log::info!("handlebar:position off-place returned within dwell");
+                self.record_journal("handlebar:position off-place returned within dwell");
             }
             return;
         }
@@ -568,17 +573,23 @@ impl Service {
         }
         let at = self.now + self.cfg.handlebar_position_dwell_ms;
         self.timers.start(Timer::HandlebarDwell, at);
-        self.note("handlebar:position on-place→off-place, dwell armed");
+        log::info!("handlebar:position on-place→off-place, dwell armed");
+        self.record_journal("handlebar:position on-place→off-place, dwell armed");
     }
 
     // ------------------------------------------------------------ commands
 
     /// Drain the `scooter:alarm` command queue non-blockingly.
     fn drain_commands(&mut self, bus: &mut dyn Bus) {
-        const NONBLOCKING_MS: u64 = 1;
-        while let Ok(Some(payload)) = bus.queue_receive(Q_ALARM, NONBLOCKING_MS) {
+        if let Some(dirty) = bus.take_dirty_queues() {
+            if !dirty.contains(Q_ALARM) {
+                return;
+            }
+        }
+        while let Ok(Some(payload)) = bus.queue_try_receive(Q_ALARM) {
             let text = String::from_utf8_lossy(&payload).into_owned();
-            self.note(format!("command:{text}"));
+            log::info!("alarm command received");
+            self.record_journal_fmt(|| format!("command:{text}"));
             self.handle_command(&text, bus);
         }
     }
@@ -601,7 +612,8 @@ impl Service {
                     StateKey::Settings,
                     &[(S_ENABLED.to_string(), Val::Text("false".to_string()))],
                 );
-                self.note("alarm disabled via command");
+                log::info!("alarm disabled via command");
+                self.record_journal("alarm disabled via command");
             }
             other => {
                 if let Some(rest) = other.strip_prefix("start:") {
@@ -609,7 +621,10 @@ impl Service {
                         Ok(seconds) => {
                             self.alarm_start(seconds * 1_000, bus);
                         }
-                        Err(_) => self.note(format!("invalid alarm command {other:?}")),
+                        Err(_) => {
+                            log::warn!("invalid alarm input rejected");
+                            self.record_journal_fmt(|| format!("invalid alarm command {other:?}"));
+                        }
                     }
                 }
             }
@@ -648,7 +663,8 @@ impl Service {
         let due = self.timers.due(d);
         for (_, t) in due {
             self.timers.stop(t);
-            self.note(format!("timer:{}", t.as_str()));
+            log::debug!("timer:{}", t.as_str());
+            self.record_journal_fmt(|| format!("timer:{}", t.as_str()));
             let ev = Timers::event_of(t);
             self.handle_event(ev, bus);
         }
@@ -691,7 +707,8 @@ impl Service {
             self.timers.stop(Timer::PostAlarmCooldown);
             self.timers
                 .start(Timer::RuntimeDisarm, self.now + RUNTIME_DISARM_MS);
-            self.note("runtime disarm started");
+            log::info!("runtime disarm started");
+            self.record_journal("runtime disarm started");
         }
 
         if let Event::AlarmModeChanged { enabled: false } = &ev {
@@ -836,7 +853,8 @@ impl Service {
         // Drop, rather than defer, stale edges from the vehicle's own lock cycle.
         if let Event::InputTrigger { source } = &ev {
             if source.is_handlebar() && !self.flags.handlebar_settled {
-                self.note("input trigger dropped (handlebar settling window)");
+                log::info!("input trigger dropped (handlebar settling window)");
+                self.record_journal("input trigger dropped (handlebar settling window)");
                 return;
             }
         }
@@ -851,17 +869,16 @@ impl Service {
         // emits `Q_BLINKER = "both"`. Emitting `blink_hazards` right before it
         // only double-queues `"both"` and races the blinker fade.
         if old == State::TriggerLevel1 && new == State::TriggerLevel2 && is_tamper(&ev) {
-            self.note("tampering during L1, escalating to L2 hazards");
+            log::info!("tampering during L1, escalating to L2 hazards");
+            self.record_journal("tampering during L1, escalating to L2 hazards");
         }
 
         self.exit_state(old, bus);
         self.state = new;
-        self.note(format!(
-            "state {}→{} ({})",
-            old.as_str(),
-            new.as_str(),
-            ev.name()
-        ));
+        log::info!("state {}→{} ({})", old.as_str(), new.as_str(), ev.name());
+        self.record_journal_fmt(|| {
+            format!("state {}→{} ({})", old.as_str(), new.as_str(), ev.name())
+        });
         self.enter_state(new, bus);
 
         // Publish provenance before status so observers see a matching source.
@@ -972,7 +989,8 @@ impl Service {
     fn trigger_level1_cue(&mut self, bus: &mut dyn Bus) {
         if self.flags.wake_from_hibernation {
             self.blink_hazards(bus);
-            self.note("hair trigger skipped on hibernation-wake edge");
+            log::info!("hair trigger skipped on hibernation-wake edge");
+            self.record_journal("hair trigger skipped on hibernation-wake edge");
         } else if self.flags.hair_trigger_enabled {
             self.alarm_start(self.flags.hair_trigger_duration * 1_000, bus);
         } else {
@@ -985,7 +1003,8 @@ impl Service {
         // The chip may take longer than PM's final ACK margin. Establish the
         // hold before waiting for the RPC, not just after a failed response.
         self.hold_unverified_profile(bus);
-        self.note("rpc:motion.prepare-hibernation");
+        log::debug!("rpc:motion.prepare-hibernation");
+        self.record_journal("rpc:motion.prepare-hibernation");
         let req = format!("{{\"profile\":\"{PROFILE_ARMED_HIBERNATION}\"}}");
         let ok = match bus.rpc_call(
             RPC_PREPARE_HIBERNATION,
@@ -994,12 +1013,14 @@ impl Service {
         ) {
             Ok(reply) => wake_profile_confirmed(&reply),
             Err(e) => {
-                self.note(format!("rpc prepare-hibernation failed: {e}"));
+                log::warn!("alarm operation failed: rpc prepare-hibernation failed");
+                self.record_journal_fmt(|| format!("rpc prepare-hibernation failed: {e}"));
                 false
             }
         };
         if ok {
-            self.note("motion-service confirmed armed-hibernation profile");
+            log::info!("motion-service confirmed armed-hibernation profile");
+            self.record_journal("motion-service confirmed armed-hibernation profile");
             if self.suspend_hold_until.is_some() {
                 if bus
                     .set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE)
@@ -1017,7 +1038,8 @@ impl Service {
 
     fn request_hibernate(&mut self, bus: &mut dyn Bus) {
         let _ = bus.queue_send(Q_POWER, b"hibernate-manual");
-        self.note("queue:scooter:power=hibernate-manual");
+        log::info!("queue:scooter:power=hibernate-manual");
+        self.record_journal("queue:scooter:power=hibernate-manual");
     }
 
     // -------------------------------------------------------------- publishing
@@ -1028,7 +1050,8 @@ impl Service {
             StateKey::Alarm,
             &[(F_STATUS.to_string(), Val::Text(status.to_string()))],
         );
-        self.note(format!("status:{status}"));
+        log::debug!("status:{status}");
+        self.record_journal_fmt(|| format!("status:{status}"));
     }
 
     fn publish_trigger(&mut self, source: &str, bus: &mut dyn Bus) {
@@ -1039,7 +1062,8 @@ impl Service {
                 (F_TRIGGER_TIMESTAMP.to_string(), Val::Int(self.now as i64)),
             ],
         );
-        self.note(format!("trigger:{source}"));
+        log::info!("trigger:{source}");
+        self.record_journal_fmt(|| format!("trigger:{source}"));
     }
 
     // -------------------------------------------------------------- inhibitor
@@ -1048,9 +1072,13 @@ impl Service {
         match bus.set_add(SET_POWER_INHIBITS, INHIBIT_ALARM) {
             Ok(_) => {
                 self.inhibitor_held = true;
-                self.note(format!("inhibit:held ({reason})"));
+                log::info!("inhibit:held ({reason})");
+                self.record_journal_fmt(|| format!("inhibit:held ({reason})"));
             }
-            Err(e) => self.note(format!("inhibit acquire failed: {e}")),
+            Err(e) => {
+                log::warn!("alarm operation failed: inhibit acquire failed");
+                self.record_journal_fmt(|| format!("inhibit acquire failed: {e}"));
+            }
         }
     }
 
@@ -1061,9 +1089,13 @@ impl Service {
         match bus.set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM) {
             Ok(_) => {
                 self.inhibitor_held = false;
-                self.note("inhibit:released");
+                log::info!("inhibit:released");
+                self.record_journal("inhibit:released");
             }
-            Err(e) => self.note(format!("inhibit release failed: {e}")),
+            Err(e) => {
+                log::warn!("alarm operation failed: inhibit release failed");
+                self.record_journal_fmt(|| format!("inhibit release failed: {e}"));
+            }
         }
     }
 
@@ -1071,9 +1103,11 @@ impl Service {
     fn hold_unverified_profile(&mut self, bus: &mut dyn Bus) {
         self.suspend_hold_until = Some(self.now + PREPARE_HIBERNATION_RETRY_MS);
         if let Err(e) = bus.set_add(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE) {
-            self.note(format!("inhibit acquire failed: {e}"));
+            log::warn!("alarm operation failed: inhibit acquire failed");
+            self.record_journal_fmt(|| format!("inhibit acquire failed: {e}"));
         }
-        self.note("inhibit:held (motion wake profile unverified)");
+        log::debug!("inhibit:held (motion wake profile unverified)");
+        self.record_journal("inhibit:held (motion wake profile unverified)");
     }
 
     fn retry_unverified_profile(&mut self, bus: &mut dyn Bus) {
@@ -1120,7 +1154,8 @@ impl Service {
         self.horn_ticks_left = (cycles * 2) as u32;
         self.horn_on_phase = false;
         self.horn_tick_at = Some(self.now + HORN_TICK_MS);
-        self.note(format!("alarm:start {duration_ms}ms ({cycles} cycles)"));
+        log::info!("alarm:start {duration_ms}ms ({cycles} cycles)");
+        self.record_journal_fmt(|| format!("alarm:start {duration_ms}ms ({cycles} cycles)"));
     }
 
     fn alarm_stop(&mut self, bus: &mut dyn Bus) {
@@ -1137,14 +1172,16 @@ impl Service {
         );
         self.alarm_active = false;
         self.horn_ticks_left = 0;
-        self.note("alarm:stop");
+        log::info!("alarm:stop");
+        self.record_journal("alarm:stop");
     }
 
     /// Graceful stop on SIGTERM: silence the horn, stop the hazard cue, retract
     /// `alarm-active`, and release both inhibitor members. A stopped alarm must
     /// not leave the horn energized or the vehicle held awake.
     pub fn stop(&mut self, bus: &mut dyn Bus) {
-        self.note("service:stop");
+        log::info!("service:stop");
+        self.record_journal("service:stop");
         // The horn and hazard cues are queues the vehicle drains; a stopped
         // alarm is the last writer, so send the explicit off even when no
         // pattern is active (a crashed predecessor may have left one on).
@@ -1165,9 +1202,11 @@ impl Service {
         self.inhibit_release(bus);
         if self.suspend_hold_until.take().is_some() {
             if let Err(e) = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE) {
-                self.note(format!("inhibit release failed at stop: {e}"));
+                log::warn!("alarm operation failed: inhibit release failed at stop");
+                self.record_journal_fmt(|| format!("inhibit release failed at stop: {e}"));
             } else {
-                self.note("inhibit:released (wake-profile hold at stop)");
+                log::info!("inhibit:released (wake-profile hold at stop)");
+                self.record_journal("inhibit:released (wake-profile hold at stop)");
             }
         }
     }
@@ -1189,7 +1228,8 @@ impl Service {
     /// Asynchronous, latest-wins; never overlays an active alarm's hazards.
     fn blink_hazards(&mut self, bus: &mut dyn Bus) {
         if self.alarm_active {
-            self.note("blink hazards skipped: alarm already active");
+            log::info!("blink hazards skipped: alarm already active");
+            self.record_journal("blink hazards skipped: alarm already active");
             return;
         }
         self.cancel_blink();

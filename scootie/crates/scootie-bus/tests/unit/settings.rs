@@ -383,3 +383,24 @@ fn non_finite_floats_are_rejected_by_schema_and_client_validation() {
     assert!(s.validate(lat_key, "52.52").is_ok());
     assert!(client_value_error(lat_def, "52.52").is_none());
 }
+
+#[test]
+fn every_writable_default_passes_schema_validation() {
+    let s = Schema::load();
+    let mut checked = 0;
+    for (key, def) in s.defs() {
+        if def.has_default && !def.read_only {
+            assert!(
+                s.validate(key, &def.default).is_ok(),
+                "{key} default {:?} failed validation: {:?}",
+                def.default,
+                s.validate(key, &def.default)
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 55,
+        "expected >= 55 writable defaults, checked {checked}"
+    );
+}

@@ -5,7 +5,6 @@
 
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_motion::bus::Bus;
 use scootie_motion::consts::{
     engine_for_status, status_latched, ACCEL_INT_STATUS_SLOPE, ACCEL_INT_STATUS_SLOW_NO_MOT,
 };
@@ -271,8 +270,8 @@ struct FakeBus {
     wakeup_seq: Option<String>,
 }
 
-impl Bus for FakeBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, String> {
+impl scootie_bus::StateBus for FakeBus {
+    fn state_get(&mut self, key: StateKey) -> Result<Hash, scootie_bus::BusError> {
         Ok(match key {
             StateKey::Alarm => [("status".into(), Val::Text(self.alarm.clone()))].into(),
             StateKey::PowerManager => {
@@ -290,30 +289,66 @@ impl Bus for FakeBus {
         &mut self,
         _key: StateKey,
         fields: &[(String, Val)],
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, scootie_bus::BusError> {
         for (k, v) in fields {
             self.pushes.push((k.clone(), format!("{v:?}")));
         }
         Ok(Vec::new())
     }
+}
+
+impl scootie_bus::TopicBus for FakeBus {
     fn topic_publish(
         &mut self,
         _topic: &str,
         _payload: &[u8],
         _max_len: u32,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, scootie_bus::BusError> {
         Ok(0)
     }
-    fn rpc_register(&mut self, method: &str) -> Result<(), String> {
+}
+
+impl scootie_bus::RpcBus for FakeBus {
+    fn rpc_call(
+        &mut self,
+        _method: &str,
+        _payload: &[u8],
+        _deadline_ms: u64,
+    ) -> Result<Vec<u8>, scootie_bus::BusError> {
+        Err(scootie_bus::BusError::Idle)
+    }
+    fn rpc_register(&mut self, method: &str) -> Result<(), scootie_bus::BusError> {
         self.registered.push(method.to_string());
         Ok(())
     }
-    fn next_invoke(&mut self) -> Result<(u64, String, Vec<u8>), String> {
+    fn next_invoke(&mut self) -> Result<scootie_bus::client::Invoke, scootie_bus::BusError> {
         self.invoke
             .take()
-            .ok_or_else(|| "no invoke queued".to_string())
+            .map(|(call_id, method, payload)| scootie_bus::client::Invoke {
+                call_id,
+                method,
+                payload,
+            })
+            .ok_or_else(|| scootie_bus::BusError::Broker("no invoke queued".to_string()))
     }
-    fn rpc_reply(&mut self, call_id: u64, payload: &[u8], _error: &str) -> Result<(), String> {
+    fn try_next_invoke(
+        &mut self,
+    ) -> Result<Option<scootie_bus::client::Invoke>, scootie_bus::BusError> {
+        Ok(self
+            .invoke
+            .take()
+            .map(|(call_id, method, payload)| scootie_bus::client::Invoke {
+                call_id,
+                method,
+                payload,
+            }))
+    }
+    fn rpc_reply(
+        &mut self,
+        call_id: u64,
+        payload: &[u8],
+        _error: &str,
+    ) -> Result<(), scootie_bus::BusError> {
         self.replies
             .push((call_id, String::from_utf8_lossy(payload).into_owned()));
         Ok(())

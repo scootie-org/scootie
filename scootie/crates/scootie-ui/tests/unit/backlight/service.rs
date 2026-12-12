@@ -385,3 +385,35 @@ fn stop_without_a_disable_does_not_touch_the_panel() {
     svc.stop();
     assert!(writes.borrow().is_empty(), "writes: {:?}", writes.borrow());
 }
+
+#[test]
+fn next_deadline_is_none_when_settled_manual_or_converged_auto() {
+    // Settled manual mode -> None (0 Hz idle).
+    let mut bus = FakeBus::default();
+    bus.put(StateKey::Settings, S_BACKLIGHT_MODE, "high");
+    let mut svc = service(None);
+    svc.tick(&mut bus);
+    assert_eq!(svc.manager().output(), 10240);
+    assert_eq!(svc.next_deadline(1_000), None);
+
+    // Auto mode: initial tick snaps -> converged -> None.
+    bus.put(StateKey::Settings, S_BACKLIGHT_MODE, "auto");
+    bus.put(StateKey::Dashboard, F_BRIGHTNESS, "0.0");
+    let mut auto_svc = service(None);
+    auto_svc.tick(&mut bus);
+    assert_eq!(auto_svc.next_deadline(1_000), None);
+
+    // Step lux up -> ramping & EMA converging -> active 50 ms deadline.
+    bus.put(StateKey::Dashboard, F_BRIGHTNESS, "10.0");
+    auto_svc.tick(&mut bus);
+    assert_eq!(auto_svc.next_deadline(1_000), Some(1_050));
+
+    // Advance until settled -> returns to None (0 Hz idle).
+    for _ in 0..300 {
+        auto_svc.tick(&mut bus);
+        if auto_svc.next_deadline(1_000).is_none() {
+            break;
+        }
+    }
+    assert_eq!(auto_svc.next_deadline(1_000), None);
+}

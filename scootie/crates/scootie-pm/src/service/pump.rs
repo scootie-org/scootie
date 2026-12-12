@@ -99,7 +99,7 @@ impl Service {
     /// Resolve the plausibility floor: the configured override wins, else the
     /// newest of `/etc/build-timestamp` and `/data/scootie/hwclock` under `clock_root`.
     pub(super) fn load_clock_floor(&mut self) {
-        self.clock_floor = self
+        self.clock_sync.floor = self
             .cfg
             .clock_floor_ms
             .or_else(|| clock::load_floor(&self.cfg.clock_root));
@@ -131,13 +131,13 @@ impl Service {
         self.pump_battery(bus, 1, StateKey::Battery1);
         if let Some(v) = get_field(bus, StateKey::CbBattery, F_PRESENT) {
             if self.changed("cb:present", &v) {
-                self.cb_present = parse_bool(&v);
+                self.battery_guard.cb_present = parse_bool(&v);
                 self.send_last_ditch_check();
             }
         }
         if let Some(v) = get_field(bus, StateKey::CbBattery, F_CHARGE) {
             if self.changed("cb:charge", &v) {
-                self.cb_charge = parse_charge(&v);
+                self.battery_guard.cb_charge = parse_charge(&v);
                 self.send_last_ditch_check();
             }
         }
@@ -185,32 +185,33 @@ impl Service {
         if let Some(v) = get_field(bus, StateKey::PowerManager, F_WAKE_TIMER_ACK_SECONDS) {
             let trimmed = v.trim();
             if trimmed.is_empty() {
-                self.ack_seconds = None;
+                self.wake_timer.ack_seconds = None;
             } else if let Ok(n) = trimmed.parse::<u32>() {
                 if n > 0 {
-                    self.ack_seconds = Some(n);
+                    self.wake_timer.ack_seconds = Some(n);
                 }
             }
         }
         if let Some(v) = get_field(bus, StateKey::PowerManager, F_WAKE_TIMER_ARMED) {
-            self.ack_armed_flag = parse_bool(&v);
+            self.wake_timer.ack_armed_flag = parse_bool(&v);
         }
         // Read the nRF quiesce ack as live state rather than a delta:
         // `begin_issue` / `start_hibernate_quiesce` clears the field before
         // announcing, so every round is a fresh transition and a repeat ack is
         // visible without the `changed` tracker.
-        if self.awaiting_quiesce && !self.quiesce_expected.is_empty() {
+        if self.quiesce.awaiting && !self.quiesce.expected.is_empty() {
             if let Some(v) = get_field(bus, StateKey::PowerManager, F_POWER_STATE_SENT) {
-                if v.trim() == self.quiesce_expected {
-                    self.quiesce_acked = true;
+                if v.trim() == self.quiesce.expected {
+                    self.quiesce.acked = true;
                 }
             }
         }
         if let Ok(h) = bus.state_get(StateKey::RemoteAccess) {
             let was_connected = self.remote_connected();
-            self.remote_providers = h.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
+            self.remote_access.providers =
+                h.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
             let now_connected = self.remote_connected();
-            if was_connected && !now_connected && !self.suspend_when_online {
+            if was_connected && !now_connected && !self.remote_access.suspend_when_online {
                 self.enqueue(Event::new(EV_REEVALUATE));
             }
         }
@@ -229,7 +230,7 @@ impl Service {
             self.inhibitors = inhibitor::decode(&members);
             self.publish_inhibitors(bus);
             let has_modem = self.inhibitors.iter().any(|i| i.who == INHIBIT_MODEM);
-            if has_modem && !had_modem && self.modem_disabled {
+            if has_modem && !had_modem && self.transition.modem_disabled {
                 // scootie-modem restarted and re-acquired its inhibitor while
                 // PM still wants it disabled: re-send `disable`.
                 self.resend_disable_modem(bus);
@@ -253,7 +254,7 @@ impl Service {
     }
 
     fn accept_time_sync_from(&mut self, bus_source: Option<&'static str>) -> Option<u32> {
-        if self.time_synced {
+        if self.clock_sync.time_synced {
             return None;
         }
         let bus_synced = bus_source.is_some();
@@ -262,18 +263,18 @@ impl Service {
         } else {
             self.ntp_evidence(self.now_ms)
         };
-        if !clock::time_sync_evidence(self.wall_ms, self.clock_floor, bus_synced, ntp) {
+        if !clock::time_sync_evidence(self.wall_ms, self.clock_sync.floor, bus_synced, ntp) {
             return None;
         }
-        let boot = self.clock_sources.boot_elapsed_ms();
+        let boot = self.clock_sync.sources.boot_elapsed_ms();
         if let Some(boot_ms) = boot {
-            self.clock.mark(self.wall_ms, boot_ms);
+            self.clock_sync.guard.mark(self.wall_ms, boot_ms);
         }
         let valid = boot
-            .map(|boot_ms| self.clock.valid(self.wall_ms, boot_ms))
+            .map(|boot_ms| self.clock_sync.guard.valid(self.wall_ms, boot_ms))
             .unwrap_or(false);
         self.sched.set_clock_valid(valid);
-        self.time_synced = true;
+        self.clock_sync.time_synced = true;
         self.log(match bus_source {
             Some("gps") => "clock:validated-gps",
             Some("ble") => "clock:validated-ble",
@@ -291,18 +292,19 @@ impl Service {
     /// must not be executed every pump. A new result is taken only when the
     /// previous probe is older than the poll interval.
     pub(super) fn ntp_evidence(&mut self, now: u64) -> bool {
-        if let Some(at) = self.ntp_probed_at {
+        if let Some(at) = self.clock_sync.ntp_probed_at {
             if now < at.saturating_add(NTP_POLL_INTERVAL_MS) {
-                return self.ntp_ok;
+                return self.clock_sync.ntp_ok;
             }
         }
-        self.ntp_probed_at = Some(now);
-        self.ntp_ok = self
-            .clock_sources
+        self.clock_sync.ntp_probed_at = Some(now);
+        self.clock_sync.ntp_ok = self
+            .clock_sync
+            .sources
             .chrony_tracking()
             .map(|out| clock::ntp_synced(&out))
             .unwrap_or(false);
-        self.ntp_ok
+        self.clock_sync.ntp_ok
     }
 
     fn pump_battery(&mut self, bus: &mut dyn Bus, slot: u8, key: StateKey) {
@@ -311,9 +313,9 @@ impl Service {
         if let Some(v) = get_field(bus, key, F_STATE) {
             if self.changed(&format!("{prefix}:state"), &v) {
                 if slot == 0 {
-                    self.battery0 = v.clone();
+                    self.transition.battery0 = v.clone();
                 } else {
-                    self.battery1 = v.clone();
+                    self.transition.battery1 = v.clone();
                 }
                 let id = if v == "active" {
                     EV_BATTERY_BECAME_ACTIVE
@@ -334,15 +336,15 @@ impl Service {
             if self.changed(&format!("{prefix}:present"), &v) {
                 let b = parse_bool(&v);
                 if slot == 0 {
-                    self.b0_present = b;
+                    self.battery_guard.b0_present = b;
                 } else {
-                    self.b1_present = b;
+                    self.battery_guard.b1_present = b;
                 }
                 self.send_last_ditch_check();
                 let slot_state = if slot == 0 {
-                    &self.battery0
+                    &self.transition.battery0
                 } else {
-                    &self.battery1
+                    &self.transition.battery1
                 };
                 if !b && !emitted_inactive && slot_state != "active" {
                     emitted_inactive = true;
@@ -353,9 +355,9 @@ impl Service {
         if let Some(v) = get_field(bus, key, F_POWER_CONFIRMED_OFF) {
             if self.changed(&format!("{prefix}:power-confirmed-off"), &v) {
                 let slot_state = if slot == 0 {
-                    &self.battery0
+                    &self.transition.battery0
                 } else {
-                    &self.battery1
+                    &self.transition.battery1
                 };
                 if v == "true" && !emitted_inactive && slot_state != "active" {
                     self.enqueue(Event::new(EV_BATTERY_BECAME_INACTIVE));
@@ -366,9 +368,9 @@ impl Service {
             if self.changed(&format!("{prefix}:charge"), &v) {
                 let c = parse_charge(&v);
                 if slot == 0 {
-                    self.b0_charge = c;
+                    self.battery_guard.b0_charge = c;
                 } else {
-                    self.b1_charge = c;
+                    self.battery_guard.b1_charge = c;
                 }
                 self.send_last_ditch_check();
             }
@@ -387,10 +389,11 @@ impl Service {
 
     pub(super) fn on_vehicle_input(&mut self, state: &str, dev: &mut dyn PmDevice) {
         // `vehicle_standby` mirrors the live state for the last-ditch
-        // pre-filter, while `self.vehicle` is only advanced by the FSM action —
-        // so the action still sees the previous state when it manages the idle
-        // timer (and the guards read the payload, not the cache).
-        self.vehicle_standby = state == VEHICLE_STANDBY;
+        // pre-filter, while `self.transition.vehicle` is only advanced by the
+        // FSM action — so the action still sees the previous state when it
+        // manages the idle timer (and the guards read the payload, not the
+        // cache).
+        self.transition.vehicle_standby = state == VEHICLE_STANDBY;
         self.enqueue(Event::vehicle(state));
         if let Some(secs) = self.sched.on_vehicle_state(state, self.wall_ms) {
             self.dispatch_scheduled_hibernate(secs, dev);
@@ -426,16 +429,20 @@ impl Service {
                 }
             }
             S_SUSPEND_WHEN_ONLINE => {
-                let was = self.suspend_when_online;
-                self.suspend_when_online = parse_bool(value);
-                if runtime && !was && self.suspend_when_online && self.state == S_RUNNING {
+                let was = self.remote_access.suspend_when_online;
+                self.remote_access.suspend_when_online = parse_bool(value);
+                if runtime
+                    && !was
+                    && self.remote_access.suspend_when_online
+                    && self.state == S_RUNNING
+                {
                     self.enqueue(Event::new(EV_REEVALUATE));
                 }
             }
             S_LAST_DITCH_ENABLED => {
                 let enabled = value != "false";
-                let changed = self.last_ditch_enabled != enabled;
-                self.last_ditch_enabled = enabled;
+                let changed = self.battery_guard.last_ditch_enabled != enabled;
+                self.battery_guard.last_ditch_enabled = enabled;
                 if runtime && changed {
                     if enabled {
                         self.send_last_ditch_check();
@@ -447,7 +454,7 @@ impl Service {
             S_WAKE_TIMER_MAX_SECONDS => {
                 if let Ok(v) = value.trim().parse::<u32>() {
                     if v >= 60 {
-                        self.wake_timer_max_override = v;
+                        self.wake_timer.max_override = v;
                         self.sched.set_max_seconds(v);
                     }
                 }
@@ -455,7 +462,7 @@ impl Service {
             S_WAKE_TIMER_ACK_TIMEOUT => {
                 if let Some(ms) = parse_duration_ms(value) {
                     if ms >= 1000 {
-                        self.wake_timer_ack_timeout_override_ms = ms as u64;
+                        self.wake_timer.ack_timeout_override_ms = ms as u64;
                     }
                 }
             }
@@ -475,14 +482,19 @@ impl Service {
     }
 
     fn drain_commands(&mut self, bus: &mut dyn Bus) {
-        while let Ok(Some(payload)) = bus.queue_receive(Q_POWER, 1) {
-            let cmd = String::from_utf8_lossy(&payload).trim().to_string();
-            self.on_power_command(&cmd);
+        let dirty = bus.take_dirty_queues();
+        if dirty.as_ref().is_none_or(|q| q.contains(Q_POWER)) {
+            while let Ok(Some(payload)) = bus.queue_try_receive(Q_POWER) {
+                let cmd = String::from_utf8_lossy(&payload).trim().to_string();
+                self.on_power_command(&cmd);
+            }
         }
-        while let Ok(Some(payload)) = bus.queue_receive(Q_GOVERNOR, 1) {
-            let gov = String::from_utf8_lossy(&payload).trim().to_string();
-            if matches!(gov.as_str(), "ondemand" | "powersave" | "performance") {
-                self.pending_governor = Some(gov);
+        if dirty.as_ref().is_none_or(|q| q.contains(Q_GOVERNOR)) {
+            while let Ok(Some(payload)) = bus.queue_try_receive(Q_GOVERNOR) {
+                let gov = String::from_utf8_lossy(&payload).trim().to_string();
+                if matches!(gov.as_str(), "ondemand" | "powersave" | "performance") {
+                    self.transition.pending_governor = Some(gov);
+                }
             }
         }
     }
@@ -540,7 +552,7 @@ impl Service {
             return;
         }
         if command == "hibernate-cancel" {
-            self.pending_disarm = true;
+            self.transition.pending_disarm = true;
             self.enqueue(Event::power(EV_POWER_RUN, T_RUN, false, 0));
             return;
         }

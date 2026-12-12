@@ -9,8 +9,9 @@
 
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -22,8 +23,6 @@ use crate::device::{CloudLink, LinkError};
 
 /// Bound the TCP dial + TLS/websocket handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one `recv` may wait for bytes before reporting "none pending".
-const READ_TIMEOUT: Duration = Duration::from_millis(20);
 /// Cap inbound WebSocket messages and frames so a malicious or misbehaving
 /// peer cannot exhaust the service cgroup (tungstenite defaults to 64 MiB).
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
@@ -33,7 +32,6 @@ const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
 pub struct WsCloud {
     socket: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
     connect_timeout: Duration,
-    read_timeout: Duration,
 }
 
 impl Default for WsCloud {
@@ -47,17 +45,27 @@ impl WsCloud {
         WsCloud {
             socket: None,
             connect_timeout: CONNECT_TIMEOUT,
-            read_timeout: READ_TIMEOUT,
         }
     }
 
-    /// Test/dev seam: shorten both timeouts so a loopback test is quick.
-    pub fn with_timeouts(connect: Duration, read: Duration) -> WsCloud {
+    /// Test/dev seam: shorten the connect timeout so a loopback test is quick.
+    pub fn with_timeouts(connect: Duration, _read: Duration) -> WsCloud {
         WsCloud {
             socket: None,
             connect_timeout: connect,
-            read_timeout: read,
         }
+    }
+
+    /// Raw file descriptor of the connected WebSocket TCP stream for `poll(2)`.
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        self.socket
+            .as_ref()
+            .map(|ws| match ws.get_ref() {
+                MaybeTlsStream::Plain(s) => s.as_raw_fd(),
+                MaybeTlsStream::Rustls(s) => s.get_ref().as_raw_fd(),
+                _ => -1,
+            })
+            .filter(|&fd| fd >= 0)
     }
 
     fn server_url_ok(url: &Url) -> Result<(), LinkError> {
@@ -147,23 +155,59 @@ impl CloudLink for WsCloud {
         let (socket, _response) =
             tungstenite::client::client_with_config(request, stream, Some(ws_config))
                 .map_err(|e| LinkError::Offline(format!("websocket handshake: {e}")))?;
-        // The clone shares socket options with the plain/TLS transport.
-        // Only an established session uses the short nonblocking poll budget.
+        // Switch the established session to non-blocking mode so `recv()`
+        // drains immediately and the main loop can wait in `poll(2)`.
         timeout_socket
-            .set_read_timeout(Some(self.read_timeout))
-            .map_err(|e| LinkError::Offline(format!("read timeout: {e}")))?;
+            .set_nonblocking(true)
+            .map_err(|e| LinkError::Offline(format!("set_nonblocking: {e}")))?;
         self.socket = Some(socket);
         Ok(())
     }
 
     fn send(&mut self, frame: &str) -> Result<(), LinkError> {
+        let fd = self.raw_fd();
         let socket = self
             .socket
             .as_mut()
             .ok_or_else(|| LinkError::Offline("no cloud connection".to_string()))?;
-        socket
-            .send(Message::Text(frame.to_string().into()))
-            .map_err(|e| LinkError::Io(format!("websocket send: {e}")))
+        let deadline = Instant::now() + self.connect_timeout;
+        match socket.send(Message::Text(frame.to_string().into())) {
+            Ok(()) => Ok(()),
+            Err(WsError::Io(ref e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                // Flush the partially buffered write with bounded POLLOUT waits.
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(LinkError::Io("websocket send timed out".to_string()));
+                    }
+                    if let Some(raw_fd) = fd {
+                        let mut pfd = libc::pollfd {
+                            fd: raw_fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                        // SAFETY: `pfd` is a valid single-element pollfd.
+                        let _ = unsafe { libc::poll(&mut pfd, 1, ms) };
+                    }
+                    match socket.flush() {
+                        Ok(()) => return Ok(()),
+                        Err(WsError::Io(ref e))
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(e) => return Err(LinkError::Io(format!("websocket send: {e}"))),
+                    }
+                }
+            }
+            Err(e) => Err(LinkError::Io(format!("websocket send: {e}"))),
+        }
     }
 
     fn recv(&mut self) -> Result<Option<String>, LinkError> {

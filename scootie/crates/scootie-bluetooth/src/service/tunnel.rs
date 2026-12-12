@@ -282,7 +282,7 @@ impl Service {
         let queue = ota::handoff::range_req_queue(component);
         let mut emitted = false;
         while self.ota_tunnel.receiver.range_slots_available() > 0 {
-            let payload = match bus.queue_receive(&queue, 1) {
+            let payload = match bus.queue_try_receive(&queue) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
                 Err(e) => {
@@ -769,7 +769,7 @@ impl Service {
         } else {
             self.session.role = mux::Role::Anonymous;
             self.session.scopes = 0;
-            Some(Self::random32())
+            Some(Self::random32()?)
         };
         self.session.challenge = challenge;
         self.session.hello_received = true;
@@ -1012,11 +1012,11 @@ impl Service {
     /// Advances by monotonic `self.now_ms` elapsed seconds even if
     /// `epoch_source()` stalls or jumps backwards, and never falls below
     /// `self.shares.high_water_s()`.
-    fn effective_grant_now_s(&mut self) -> u64 {
+    pub(super) fn effective_grant_now_s(&mut self) -> u64 {
         let wall_s = (self.rtc.epoch_source)().max(0) as u64;
         let floor_s = self.shares.high_water_s();
         let now_ms = self.now_ms;
-        match self.grant_clock {
+        let effective = match self.grant_clock {
             Some((last_s, last_ms)) => {
                 let elapsed_s = now_ms.saturating_sub(last_ms) / 1_000;
                 let mono_s = last_s.saturating_add(elapsed_s);
@@ -1035,7 +1035,9 @@ impl Service {
                 self.grant_clock = Some((initial, now_ms));
                 initial
             }
-        }
+        };
+        self.shares.observe_time(effective);
+        effective
     }
 
     /// Clear every session-scoped thing at `DISCONNECTED`/`TX_DISABLED`/timeout.
@@ -1064,29 +1066,10 @@ impl Service {
         let _ = link;
     }
 
-    fn random32() -> [u8; 32] {
-        use std::io::Read;
+    fn random32() -> Result<[u8; 32], u16> {
         let mut out = [0u8; 32];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut out).is_ok() {
-                return out;
-            }
-        }
-        // A share challenge only needs to be fresh per session; without
-        // /dev/urandom the clock and pid still differ between sessions.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut seed = nanos ^ ((std::process::id() as u128) << 64);
-        log::error!("no /dev/urandom: share challenge entropy is weak");
-        for byte in out.iter_mut() {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *byte = (seed >> 64) as u8;
-        }
-        out
+        crate::rpc::fill_os_random(&mut out)?;
+        Ok(out)
     }
 }
 
@@ -1185,10 +1168,6 @@ mod confirm_read_tests {
     #[test]
     fn a_confirm_read_that_ran_out_of_time_answers_timeout() {
         assert_eq!(confirm_read_error_code(&BusError::Timeout), E_TIMEOUT);
-        assert_eq!(
-            confirm_read_error_code(&BusError::WorkBudgetExhausted),
-            E_TIMEOUT
-        );
     }
 
     #[test]

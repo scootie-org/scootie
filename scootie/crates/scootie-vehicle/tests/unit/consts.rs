@@ -24,3 +24,25 @@ fn the_dbc_install_hold_is_matched_by_who_and_only_by_who() {
         "an unknown-suffix `who` keeps its colons"
     );
 }
+
+#[test]
+fn hardware_queue_maps_only_dashboard_on_and_off_remotely() {
+    assert_eq!(command_method(Q_HARDWARE, "dashboard:on"), Some(0x0807));
+    assert_eq!(command_method(Q_HARDWARE, "dashboard:off"), Some(0x0807));
+    for local_only in [
+        "engine:on",
+        "engine:off",
+        "handlebar:lock",
+        "handlebar:unlock",
+        "dashboard:off:force",
+    ] {
+        assert_eq!(
+            command_method(Q_HARDWARE, local_only),
+            None,
+            "{local_only} must be local-only"
+        );
+    }
+    assert_eq!(command_method(Q_LED_RING, "rgb:red"), None);
+    assert_eq!(command_method(Q_LED_RING, "blink:amber:500"), None);
+    assert_eq!(command_method(Q_LED_RING, "off"), None);
+}

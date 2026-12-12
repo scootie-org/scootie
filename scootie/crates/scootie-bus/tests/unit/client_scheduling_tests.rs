@@ -16,43 +16,7 @@ fn client() -> (Client, UnixStream) {
 }
 
 #[test]
-fn consumed_delayed_expiry_ack_preserves_initial_intent_time() {
-    let (mut client, _peer) = client();
-    let initial = Instant::now() - Duration::from_millis(80);
-    let ttl = 100;
-    let ops = vec![Op::Expire(StateKey::Trip, ttl)];
-    client.remember_ops(&ops, initial);
-    let fingerprint = wire::encode(|e| {
-        let mut request = e.init_request();
-        request.set_id(0);
-        let mut expiry = request.init_state_expire();
-        expiry.set_key(StateKey::Trip);
-        expiry.set_ttl_millis(ttl);
-    });
-    client.completed.push_back(CompletedExchange {
-        fingerprint,
-        purpose: ExchangePurpose::Owned(ops, initial),
-        response: Response {
-            id: 1,
-            ok: true,
-            error: String::new(),
-            body: Body::Empty,
-            generations: BTreeMap::new(),
-        },
-        expires: Instant::now() + Duration::from_millis(100),
-        size: 128,
-    });
-    client.state_expire(StateKey::Trip, ttl).unwrap();
-    assert_eq!(
-        client.expiries.get(&(StateKey::Trip as u16)),
-        Some(&(initial + Duration::from_millis(ttl))),
-        "cached ACK invented a new TTL"
-    );
-    assert!(client.completed.is_empty());
-}
-
-#[test]
-fn buffered_complete_frames_still_obey_work_and_frame_deadlines() {
+fn buffered_complete_frames_obey_expired_receive_deadline() {
     let (mut client, _peer) = client();
     client.receive_bytes = wire::encode(|e| {
         let mut response = e.init_response();
@@ -60,15 +24,6 @@ fn buffered_complete_frames_still_obey_work_and_frame_deadlines() {
         response.set_ok(true);
     });
     let initial = client.receive_bytes.clone();
-    client.set_work_deadline(Some(Instant::now()));
-    assert_eq!(
-        client
-            .read_frame(Instant::now() + Duration::from_secs(1))
-            .unwrap_err(),
-        BusError::WorkBudgetExhausted
-    );
-    assert_eq!(client.receive_bytes, initial);
-    client.set_work_deadline(None);
     client.receive_deadline = Some(Instant::now() - Duration::from_millis(1));
     assert_eq!(
         client
@@ -80,47 +35,66 @@ fn buffered_complete_frames_still_obey_work_and_frame_deadlines() {
 }
 
 #[test]
-fn idle_subscription_read_returns_bus_error_idle_without_disconnecting() {
-    let (mut client, _peer) = client();
-    client.set_work_deadline(Some(Instant::now() + Duration::from_millis(20)));
-    assert_eq!(client.next_notification().unwrap_err(), BusError::Idle);
-    assert_eq!(client.generation(), 1);
+fn pipelined_frames_clear_receive_deadline_between_frames() {
+    let (mut client, mut peer) = client();
+    client.set_io_timeout(Duration::from_millis(30));
+
+    let frame1 = wire::encode(|e| {
+        let mut s = e.init_notify().init_set_change();
+        s.set_set("pipe");
+        s.set_member("first");
+        s.set_added(true);
+    });
+    let frame2 = wire::encode(|e| {
+        let mut s = e.init_notify().init_set_change();
+        s.set_set("pipe");
+        s.set_member("second");
+        s.set_added(true);
+    });
+    let mut burst = Vec::with_capacity(frame1.len() + frame2.len());
+    burst.extend_from_slice(&frame1);
+    burst.extend_from_slice(&frame2);
+    peer.write_all(&burst).unwrap();
+
+    // First frame arrives together with frame2 in `receive_bytes`, yet clearing
+    // `receive_deadline` must prevent frame2 from inheriting frame1's deadline.
+    assert_eq!(
+        client.try_next_notification(),
+        Ok(Some(Notification::SetChange {
+            set: "pipe".into(),
+            member: "first".into(),
+            added: true,
+        }))
+    );
+    assert!(
+        client.receive_deadline.is_none(),
+        "receive_deadline must be cleared after draining a complete frame"
+    );
+
+    // Wait well past io_timeout (30 ms); frame2 must still read cleanly without
+    // a spurious Timeout/disconnect.
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        client.try_next_notification(),
+        Ok(Some(Notification::SetChange {
+            set: "pipe".into(),
+            member: "second".into(),
+            added: true,
+        }))
+    );
     assert!(client.connected);
+    assert_eq!(client.generation(), 1);
 }
 
 #[test]
-fn bus_error_classification_and_display_round_trip() {
+fn bus_error_classification_and_display() {
     assert!(BusError::Idle.is_idle());
     assert!(!BusError::Idle.is_timeout());
     assert!(BusError::Timeout.is_timeout());
-    assert!(!BusError::Timeout.is_work_budget_exhausted());
-    assert!(BusError::WorkBudgetExhausted.is_timeout());
-    assert!(BusError::WorkBudgetExhausted.is_work_budget_exhausted());
-
-    assert_eq!(
-        BusError::from_wire_str(&BusError::Idle.to_string()),
-        BusError::Idle
-    );
-    assert_eq!(
-        BusError::from_wire_str(&BusError::Timeout.to_string()),
-        BusError::Timeout
-    );
-    assert_eq!(
-        BusError::from_wire_str(&BusError::WorkBudgetExhausted.to_string()),
-        BusError::WorkBudgetExhausted
-    );
-    assert!(matches!(
-        BusError::from_wire_str("broker closed the connection"),
-        BusError::Disconnected(_)
-    ));
-    assert!(matches!(
-        BusError::from_wire_str("unexpected message while awaiting a notification"),
-        BusError::Protocol(_)
-    ));
-    assert!(matches!(
-        BusError::from_wire_str("unknown settings key: foo"),
-        BusError::Broker(_)
-    ));
+    assert!(!BusError::Timeout.is_disconnected());
+    assert!(BusError::Disconnected("eof".into()).is_disconnected());
+    assert!(Client::is_timeout(&BusError::Timeout.to_string()));
+    assert!(!Client::is_timeout(&BusError::Idle.to_string()));
     let as_string: String = BusError::Idle.into();
     assert_eq!(as_string, "broker idle");
 }
@@ -128,6 +102,7 @@ fn bus_error_classification_and_display_round_trip() {
 #[test]
 fn try_next_notification_returns_none_without_blocking_and_some_immediately_on_arrival() {
     let (mut client, mut peer) = client();
+    assert!(client.raw_fd().is_some());
 
     // Nothing pending -> returns Ok(None) immediately (no blocking wait).
     let started = Instant::now();
@@ -147,10 +122,7 @@ fn try_next_notification_returns_none_without_blocking_and_some_immediately_on_a
         s.set_added(true);
     });
     let frame2 = wire::encode(|e| {
-        let mut s = e.init_notify().init_set_change();
-        s.set_set("faults");
-        s.set_member("b");
-        s.set_added(false);
+        e.init_notify().set_queue_ready("scooter:state");
     });
     let mut burst = Vec::with_capacity(frame1.len() + frame2.len());
     burst.extend_from_slice(&frame1);
@@ -167,16 +139,14 @@ fn try_next_notification_returns_none_without_blocking_and_some_immediately_on_a
     );
     assert_eq!(
         client.try_next_notification(),
-        Ok(Some(Notification::SetChange {
-            set: "faults".into(),
-            member: "b".into(),
-            added: false,
+        Ok(Some(Notification::QueueReady {
+            queue: "scooter:state".into(),
         }))
     );
     assert_eq!(client.try_next_notification(), Ok(None));
 
     // Buffered notification in `queued` is returned immediately.
-    client.queued.push(Notification::SetChange {
+    client.queued.push_back(Notification::SetChange {
         set: "buffered".into(),
         member: "m".into(),
         added: true,
@@ -190,8 +160,50 @@ fn try_next_notification_returns_none_without_blocking_and_some_immediately_on_a
         }))
     );
 
-    // Peer EOF surfaces as Disconnected.
+    // Peer EOF surfaces as Disconnected and clears raw_fd().
     drop(peer);
     let err = client.try_next_notification().unwrap_err();
     assert!(err.is_disconnected(), "expected Disconnected, got {err:?}");
+    assert!(client.raw_fd().is_none());
+}
+
+#[test]
+fn try_next_invoke_is_non_blocking_and_buffers_interleaved_notifications() {
+    let (mut client, mut peer) = client();
+
+    assert_eq!(client.try_next_invoke(), Ok(None));
+
+    // Interleave a notification ahead of an RpcInvoke in one burst.
+    let note = wire::encode(|e| {
+        e.init_notify().set_queue_ready("q:notify");
+    });
+    let inv = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(77);
+        let mut i = r.init_rpc_invoke();
+        i.set_call_id(77);
+        i.set_method("motion.prepare-hibernation");
+        i.set_payload(b"now");
+    });
+    let mut burst = Vec::new();
+    burst.extend_from_slice(&note);
+    burst.extend_from_slice(&inv);
+    peer.write_all(&burst).unwrap();
+
+    assert_eq!(
+        client.try_next_invoke(),
+        Ok(Some(Invoke {
+            call_id: 77,
+            method: "motion.prepare-hibernation".into(),
+            payload: b"now".to_vec(),
+        }))
+    );
+    // The interleaved notification was preserved in `queued`.
+    assert_eq!(
+        client.try_next_notification(),
+        Ok(Some(Notification::QueueReady {
+            queue: "q:notify".into(),
+        }))
+    );
+    assert_eq!(client.try_next_invoke(), Ok(None));
 }

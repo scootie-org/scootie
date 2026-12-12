@@ -1,19 +1,6 @@
 #!/bin/sh
-# check-bootstrap-images.sh — the recipe-level assertion for the bootstrap
-# (installer) images, runnable on the host with no bitbake.
-#
-# It checks the two properties the bootstrap image must hold:
-#   * common-only placement — a bootstrap image carries the common set
-#     (`packagegroup-scootie-base`), never unrelated board-specific services; and
-#   * the recipes still hold together structurally (the variables the image
-#     class and the mender class read are set, the shared includes are present,
-#     and the double-quoted strings are balanced).
-#
-# It is not a substitute for bitbake's own parse of the resolved recipe graph —
-# that runs at image build and is recorded OPEN with its exact command. This is
-# the check that can run beside the code, on any host, in a second.
-#
-# Run:  sh files/check-bootstrap-images.sh [repo-root]
+# Host-runnable structural check for the MDB/DBC bootstrap image recipes.
+# Usage: sh files/check-bootstrap-images.sh [repo-root]
 set -u
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

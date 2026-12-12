@@ -250,3 +250,99 @@ fn a_local_horn_and_lock_hibernate_still_reach_their_handlers() {
         "local commands are never refused"
     );
 }
+
+/// Remote `SCOPE_CONTROL` principals (and even remote owners) must be rejected
+/// for `engine:on`, `engine:off`, `handlebar:lock`, `handlebar:unlock`, and
+/// `dashboard:off:force`, while `dashboard:on` / `dashboard:off` and local
+/// callers remain allowed.
+#[test]
+fn remote_control_cannot_drive_local_only_hardware_verbs() {
+    for (origin, label) in [
+        (remote(GUEST, SCOPE_CONTROL), "guest(CONTROL)"),
+        (remote(OWNER, SCOPE_CONTROL), "owner"),
+    ] {
+        for payload in [
+            "engine:on",
+            "engine:off",
+            "handlebar:lock",
+            "handlebar:unlock",
+            "dashboard:off:force",
+        ] {
+            let mut r = Rig::new();
+            let before = r.dev.recorded().len();
+            r.send(Q_HARDWARE, origin, payload);
+            assert!(
+                r.journaled(&format!(
+                    "command refused (unknown verb): {Q_HARDWARE}={payload}"
+                )),
+                "{label} must be refused for {payload}: {:?}",
+                r.svc.journal()
+            );
+            assert_eq!(
+                r.dev.recorded().len(),
+                before,
+                "{label} refused {payload} must not touch any GPIO output"
+            );
+        }
+    }
+
+    // Remote `SCOPE_CONTROL` IS still allowed for `dashboard:on` and `dashboard:off`.
+    let mut r = Rig::new();
+    r.send(Q_HARDWARE, remote(GUEST, SCOPE_CONTROL), "dashboard:on");
+    assert!(
+        !r.journaled("command refused"),
+        "dashboard:on must be allowed for SCOPE_CONTROL: {:?}",
+        r.svc.journal()
+    );
+    assert!(
+        r.dev
+            .recorded()
+            .iter()
+            .any(|a| a.line == format!("out:{OUT_DASHBOARD_POWER}") && a.value == "1"),
+        "dashboard:on must assert dashboard power"
+    );
+    r.send(Q_HARDWARE, remote(GUEST, SCOPE_CONTROL), "dashboard:off");
+    assert!(
+        !r.journaled("command refused"),
+        "dashboard:off must be allowed for SCOPE_CONTROL: {:?}",
+        r.svc.journal()
+    );
+
+    // Local callers retain full access to engine/handlebar/force hardware verbs
+    // and to the local-only `scooter:led:ring` queue.
+    let mut local = Rig::new();
+    local.send(Q_HARDWARE, Origin::Local, "engine:on");
+    local.send(Q_HARDWARE, Origin::Local, "handlebar:unlock");
+    local.send(Q_HARDWARE, Origin::Local, "dashboard:off:force");
+    local.send(Q_LED_RING, Origin::Local, "rgb:green");
+    assert!(
+        !local.journaled("command refused"),
+        "local commands must not be refused: {:?}",
+        local.svc.journal()
+    );
+    assert!(
+        local
+            .dev
+            .recorded()
+            .iter()
+            .any(|a| a.line == format!("out:{OUT_ENGINE_POWER}") && a.value == "1"),
+        "local engine:on must drive engine power"
+    );
+    assert!(
+        local
+            .dev
+            .recorded()
+            .iter()
+            .any(|a| a.line == "dbc_led" && a.value == "green:255"),
+        "local scooter:led:ring must drive LP5562"
+    );
+
+    // Remote callers cannot drive `scooter:led:ring`.
+    let mut rem_ring = Rig::new();
+    rem_ring.send(Q_LED_RING, remote(OWNER, SCOPE_CONTROL), "rgb:red");
+    assert!(rem_ring.journaled("command refused (unknown verb)"));
+    assert!(
+        !rem_ring.dev.recorded().iter().any(|a| a.line == "dbc_led"),
+        "remote scooter:led:ring must not touch LP5562"
+    );
+}

@@ -4,13 +4,15 @@
 //! production runs make zero polling `state_get` / `state_get_gen` / `set_all`
 //! broker RPCs on their timer loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::{BusError, Client};
 use scootie_bus::mirror::{MirrorSpec, StateMirror};
 use scootie_bus::state_keys_capnp::StateKey;
+
+use crate::consts::Q_BLUETOOTH;
 
 /// Every [`StateKey`] mirrored in memory for `scootie-bluetooth`.
 ///
@@ -40,6 +42,9 @@ pub const MIRRORED_KEYS: &[StateKey] = &[
 /// Every broker set mirrored in memory for `scootie-bluetooth`.
 pub const MIRRORED_SETS: &[&str] = &["power:inhibits"];
 
+/// Every broker command queue subscribed for push readiness (`QueueReady`).
+pub const MIRRORED_QUEUES: &[&str] = &[Q_BLUETOOTH];
+
 /// Build the [`MirrorSpec`] for `scootie-bluetooth`.
 pub fn mirror_spec() -> MirrorSpec {
     let mut builder = StateMirror::builder();
@@ -48,6 +53,9 @@ pub fn mirror_spec() -> MirrorSpec {
     }
     for &set in MIRRORED_SETS {
         builder = builder.set(set);
+    }
+    for &queue in MIRRORED_QUEUES {
+        builder = builder.queue(queue);
     }
     builder.build()
 }
@@ -60,14 +68,6 @@ pub(super) fn is_mirrored_set(set: &str) -> bool {
     MIRRORED_SETS.contains(&set)
 }
 
-fn mirror_hash(mirror: &StateMirror, key: StateKey) -> Hash {
-    mirror
-        .get_state(key)
-        .into_iter()
-        .map(|(k, v)| (k, Val::Text(v)))
-        .collect()
-}
-
 /// Read `key` from `mirror` in memory when connected and mirrored, otherwise
 /// fall back to `bus.state_get(key)`.
 pub(super) fn mirror_state_get(
@@ -77,7 +77,7 @@ pub(super) fn mirror_state_get(
 ) -> Result<Hash, BusError> {
     if let Some(m) = mirror {
         if m.is_connected() && is_mirrored_key(key) {
-            return Ok(mirror_hash(m, key));
+            return Ok(m.get_hash(key));
         }
     }
     bus.state_get(key)
@@ -103,7 +103,7 @@ pub(super) fn mirror_set_all(
 /// updates never trigger false re-emits in `forward_watched`.
 pub(super) struct MirrorCache {
     mirror: StateMirror,
-    field_gens: BTreeMap<(StateKey, String), (String, u64)>,
+    field_gens: BTreeMap<(StateKey, String), (Val, u64)>,
 }
 
 impl MirrorCache {
@@ -126,9 +126,14 @@ impl MirrorCache {
         self.mirror.wait_change(since_gen, timeout)
     }
 
+    pub(super) fn take_dirty_queues(&self) -> Option<BTreeSet<String>> {
+        (self.mirror.is_connected() && self.mirror.watches_any_queue())
+            .then(|| self.mirror.take_dirty_queues())
+    }
+
     pub(super) fn state_get(&self, key: StateKey) -> Option<Hash> {
         if self.mirror.is_connected() && is_mirrored_key(key) {
-            Some(mirror_hash(&self.mirror, key))
+            Some(self.mirror.get_hash(key))
         } else {
             None
         }
@@ -139,25 +144,23 @@ impl MirrorCache {
             return None;
         }
         let mgen = self.mirror.generation();
-        let fields = self.mirror.get_state(key);
+        let hash = self.mirror.get_hash(key);
         // Drop fields that disappeared from the mirrored hash so a later
         // re-appearance receives a fresh generation.
         self.field_gens
-            .retain(|(k, f), _| *k != key || fields.contains_key(f));
+            .retain(|(k, f), _| *k != key || hash.contains_key(f));
 
-        let mut hash = Hash::new();
         let mut gens = BTreeMap::new();
-        for (field, val) in fields {
+        for (field, val) in &hash {
             let gen = match self.field_gens.get(&(key, field.clone())) {
-                Some((prev_val, prev_gen)) if *prev_val == val => *prev_gen,
+                Some((prev_val, prev_gen)) if prev_val == val => *prev_gen,
                 _ => {
                     self.field_gens
                         .insert((key, field.clone()), (val.clone(), mgen));
                     mgen
                 }
             };
-            hash.insert(field.clone(), Val::Text(val));
-            gens.insert(field, gen);
+            gens.insert(field.clone(), gen);
         }
         Some((hash, gens))
     }
@@ -169,8 +172,9 @@ mod tests {
     use crate::service::outbound::WATCH;
     use scootie_bus::broker::Broker;
     use scootie_bus::settings::Schema;
+    use scootie_bus::StopHandle;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -210,6 +214,10 @@ mod tests {
             spec.sets.iter().any(|s| s == "power:inhibits"),
             "power:inhibits missing from mirror_spec"
         );
+        assert!(
+            spec.queues.iter().any(|q| q == Q_BLUETOOTH),
+            "Q_BLUETOOTH missing from mirror_spec"
+        );
     }
 
     #[test]
@@ -243,10 +251,9 @@ mod tests {
             .unwrap();
         writer.set_add("power:inhibits", "ble-ota").unwrap();
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let mirror = StateMirror::start(&socket, mirror_spec(), Arc::clone(&stop));
-        let g1 = mirror.wait_change(0, Duration::from_secs(2));
-        assert!(g1 > 0 && mirror.is_connected());
+        let stop = StopHandle::new().unwrap();
+        let mirror = StateMirror::start(&socket, mirror_spec(), stop.clone());
+        assert!(mirror.wait_connected(Duration::from_secs(2)));
 
         let mut cache = MirrorCache::new(mirror);
         let (v_hash, v_gens) = cache.state_get_gen(StateKey::Vehicle).unwrap();
@@ -295,7 +302,7 @@ mod tests {
             "changed field must advance its generation"
         );
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -365,9 +372,9 @@ mod tests {
             .unwrap();
 
         let mut bus = Client::connect(&socket).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mirror = StateMirror::start(&socket, mirror_spec(), Arc::clone(&stop));
-        assert!(mirror.wait_change(0, Duration::from_secs(2)) > 0);
+        let stop = StopHandle::new().unwrap();
+        let mirror = StateMirror::start(&socket, mirror_spec(), stop.clone());
+        assert!(mirror.wait_connected(Duration::from_secs(2)));
 
         let mut svc = Service::new(Config::default());
         svc.attach_mirror(mirror);
@@ -417,7 +424,7 @@ mod tests {
         );
         assert_eq!(charge_emits, 1, "changed Battery0.charge must emit");
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         svc.detach_mirror();
         let _ = std::fs::remove_dir_all(&dir);
     }

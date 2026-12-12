@@ -44,21 +44,21 @@ impl Service {
             Action::OnLastDitchDisabled => self.on_last_ditch_disabled(bus),
             Action::OnLastDitchDefaultStateChanged => {
                 if let Payload::Power { target, .. } = &ev.payload {
-                    self.last_ditch_fallback = target.clone();
+                    self.battery_guard.last_ditch_fallback = target.clone();
                 }
             }
             Action::OnDefaultStateChanged => {
                 if let Payload::Power { target, .. } = &ev.payload {
-                    self.target = target.clone();
+                    self.transition.target = target.clone();
                     self.clear_automatic_last_ditch();
-                    self.hibernate_for_wake_seconds = 0;
-                    self.wake_timer_armed = false;
+                    self.wake_timer.hibernate_for_wake_seconds = 0;
+                    self.wake_timer.armed = false;
                 }
             }
             Action::OnDisableModem => self.disable_modem(bus),
             Action::OnLowPowerAborted => self.on_low_power_aborted(bus),
             Action::OnProceedPastModemWait => {
-                self.modem_wait_timed_out = true;
+                self.transition.modem_wait_timed_out = true;
                 self.log("modem inhibitor wait timed out; proceeding without waiting for modem");
             }
         }
@@ -73,8 +73,8 @@ impl Service {
         else {
             return;
         };
-        self.abort_retry_at = None;
-        self.abort_retry_count = 0;
+        self.transition.abort_retry_at = None;
+        self.transition.abort_retry_count = 0;
         if *explicit {
             let state = match self.explicit_hibernate_state(target, bus) {
                 Ok(s) => s,
@@ -84,20 +84,20 @@ impl Service {
                     // unreachable; if it is reached it must not publish a
                     // second, contradictory status.
                     self.clear_hibernate_request("cancelled", "request replaced", bus);
-                    self.target = T_RUN.to_string();
+                    self.transition.target = T_RUN.to_string();
                     return;
                 }
             };
             self.clear_hibernate_request("cancelled", "request replaced", bus);
-            self.target = target.clone();
+            self.transition.target = target.clone();
             self.clear_automatic_last_ditch();
-            self.hibernate_for_wake_seconds = if target == T_HIBERNATE_FOR {
+            self.wake_timer.hibernate_for_wake_seconds = if target == T_HIBERNATE_FOR {
                 *wake_seconds
             } else {
                 0
             };
-            self.wake_timer_armed = false;
-            self.vehicle = state.clone();
+            self.wake_timer.armed = false;
+            self.transition.vehicle = state.clone();
             self.prepare_explicit_hibernate(&state, bus);
             if state == VEHICLE_STANDBY {
                 self.enqueue(Event::vehicle(state));
@@ -105,36 +105,36 @@ impl Service {
             return;
         }
         self.clear_hibernate_request("cancelled", "request replaced", bus);
-        self.target = target.clone();
+        self.transition.target = target.clone();
         self.clear_automatic_last_ditch();
         if target == T_RUN {
             self.enable_modem(bus);
         }
-        self.hibernate_for_wake_seconds = if target == T_HIBERNATE_FOR {
+        self.wake_timer.hibernate_for_wake_seconds = if target == T_HIBERNATE_FOR {
             *wake_seconds
         } else {
             0
         };
-        self.wake_timer_armed = false;
+        self.wake_timer.armed = false;
     }
 
     fn on_vehicle_state_action(&mut self, ev: &Event, bus: &mut dyn Bus) {
         let Payload::Vehicle(state) = &ev.payload else {
             return;
         };
-        let old = self.vehicle.clone();
+        let old = self.transition.vehicle.clone();
         let new = state.clone();
-        self.vehicle = new.clone();
-        self.vehicle_standby = new == VEHICLE_STANDBY;
+        self.transition.vehicle = new.clone();
+        self.transition.vehicle_standby = new == VEHICLE_STANDBY;
         if old != new {
-            self.abort_retry_at = None;
-            self.abort_retry_count = 0;
+            self.transition.abort_retry_at = None;
+            self.transition.abort_retry_count = 0;
         }
 
         if new == VEHICLE_STANDBY {
             // The vehicle accepted the preparation; stop the 70 s timeout.
-            self.prep_deadline_ms = None;
-            if !self.hibernate_request_id.is_empty() {
+            self.transition.prep_deadline_ms = None;
+            if !self.transition.hibernate_request_id.is_empty() {
                 self.publish(
                     bus,
                     StateKey::PowerManager,
@@ -144,13 +144,13 @@ impl Service {
                     ],
                 );
             }
-        } else if !self.hibernate_request_id.is_empty()
+        } else if !self.transition.hibernate_request_id.is_empty()
             && (new == VEHICLE_READY
                 || old == VEHICLE_STANDBY
                 || (old == VEHICLE_SHUTTING_DOWN && new != VEHICLE_SHUTTING_DOWN))
         {
             self.clear_hibernate_request("cancelled", "vehicle shutdown interrupted", bus);
-            self.target = T_RUN.to_string();
+            self.transition.target = T_RUN.to_string();
         }
         let is_active = new == VEHICLE_READY;
         let was_active = old == VEHICLE_READY;
@@ -160,7 +160,7 @@ impl Service {
             self.timer.reset(false, self.now_ms);
         }
         if (old == VEHICLE_STANDBY && new != VEHICLE_STANDBY) || new == VEHICLE_READY {
-            self.target = self.cfg.default_state.clone();
+            self.transition.target = self.cfg.default_state.clone();
             self.clear_automatic_last_ditch();
             self.enable_modem(bus);
         }
@@ -169,9 +169,9 @@ impl Service {
     fn on_vehicle_left_low_power(&mut self, ev: &Event, bus: &mut dyn Bus) {
         self.clear_hibernate_request("cancelled", "vehicle left stand-by", bus);
         if let Payload::Vehicle(state) = &ev.payload {
-            let old = self.vehicle.clone();
-            self.vehicle = state.clone();
-            self.vehicle_standby = state == VEHICLE_STANDBY;
+            let old = self.transition.vehicle.clone();
+            self.transition.vehicle = state.clone();
+            self.transition.vehicle_standby = state == VEHICLE_STANDBY;
             let is_active = state == VEHICLE_READY;
             let was_active = old == VEHICLE_READY;
             if was_active && !is_active {
@@ -180,28 +180,28 @@ impl Service {
                 self.timer.reset(false, self.now_ms);
             }
         }
-        self.target = self.cfg.default_state.clone();
+        self.transition.target = self.cfg.default_state.clone();
         self.clear_automatic_last_ditch();
         self.enable_modem(bus);
-        self.abort_retry_at = None;
-        self.abort_retry_count = 0;
+        self.transition.abort_retry_at = None;
+        self.transition.abort_retry_count = 0;
     }
 
     fn on_battery_state(&mut self, ev: &Event) {
         if let Payload::Battery { slot, state } = &ev.payload {
             match slot.as_str() {
-                "0" => self.battery0 = state.clone(),
-                "1" => self.battery1 = state.clone(),
+                "0" => self.transition.battery0 = state.clone(),
+                "1" => self.transition.battery1 = state.clone(),
                 _ => {}
             }
         }
     }
 
     fn on_wakeup(&mut self, ev: &Event, bus: &mut dyn Bus) {
-        self.abort_retry_at = None;
-        self.abort_retry_count = 0;
-        self.wakeup_seq = self.wakeup_seq.saturating_add(1);
-        let seq = self.wakeup_seq.to_string();
+        self.transition.abort_retry_at = None;
+        self.transition.abort_retry_count = 0;
+        self.transition.wakeup_seq = self.transition.wakeup_seq.saturating_add(1);
+        let seq = self.transition.wakeup_seq.to_string();
         let reason = match &ev.payload {
             Payload::Wakeup { reason } => reason.clone(),
             _ => String::new(),
@@ -215,31 +215,29 @@ impl Service {
     }
 
     fn on_low_power_aborted(&mut self, bus: &mut dyn Bus) {
-        self.awaiting_quiesce = false;
-        self.quiesce_margin_until = None;
-        self.quiesce_expected.clear();
-        self.awaiting_wake_timer = false;
-        self.modem_wait_timed_out = false;
+        self.quiesce.clear();
+        self.wake_timer.awaiting = false;
+        self.transition.modem_wait_timed_out = false;
         self.clear_hibernate_request("cancelled", "low power aborted", bus);
-        self.target = self.cfg.default_state.clone();
+        self.transition.target = self.cfg.default_state.clone();
         self.clear_automatic_last_ditch();
         self.enable_modem(bus);
         if self.cfg.default_state != T_RUN {
-            let shift = self.abort_retry_count.min(5);
+            let shift = self.transition.abort_retry_count.min(5);
             let delay = ABORT_RETRY_BASE_MS
                 .saturating_mul(1u64 << shift)
                 .min(ABORT_RETRY_MAX_MS);
-            self.abort_retry_count = self.abort_retry_count.saturating_add(1);
-            self.abort_retry_at = Some(self.now_ms + delay);
+            self.transition.abort_retry_count = self.transition.abort_retry_count.saturating_add(1);
+            self.transition.abort_retry_at = Some(self.now_ms + delay);
         } else {
-            self.abort_retry_at = None;
-            self.abort_retry_count = 0;
+            self.transition.abort_retry_at = None;
+            self.transition.abort_retry_count = 0;
         }
     }
 
     fn on_hibernate_prep_failed(&mut self, ev: &Event, bus: &mut dyn Bus) {
         if let Payload::HibernatePrep { request_id, error } = &ev.payload {
-            if request_id.is_empty() || *request_id != self.hibernate_request_id {
+            if request_id.is_empty() || *request_id != self.transition.hibernate_request_id {
                 return;
             }
             // The producer's error is published verbatim (the timeout and the
@@ -247,34 +245,34 @@ impl Service {
             // back to the default rejection reason.
             let reason = prep_failure_reason(error);
             self.clear_hibernate_request("failed", reason, bus);
-            self.target = T_RUN.to_string();
+            self.transition.target = T_RUN.to_string();
         }
     }
 
     fn begin_automatic_last_ditch(&mut self) {
-        if !self.automatic_last_ditch {
-            self.last_ditch_fallback = self.target.clone();
+        if !self.battery_guard.automatic_last_ditch {
+            self.battery_guard.last_ditch_fallback = self.transition.target.clone();
         }
-        self.automatic_last_ditch = true;
-        self.target = T_HIBERNATE.to_string();
-        self.hibernate_for_wake_seconds = 0;
-        self.wake_timer_armed = false;
+        self.battery_guard.automatic_last_ditch = true;
+        self.transition.target = T_HIBERNATE.to_string();
+        self.wake_timer.hibernate_for_wake_seconds = 0;
+        self.wake_timer.armed = false;
     }
 
     fn clear_automatic_last_ditch(&mut self) {
-        self.automatic_last_ditch = false;
-        self.last_ditch_fallback.clear();
+        self.battery_guard.automatic_last_ditch = false;
+        self.battery_guard.last_ditch_fallback.clear();
     }
 
     fn on_last_ditch_disabled(&mut self, bus: &mut dyn Bus) {
-        let fallback = if self.last_ditch_fallback.is_empty() {
+        let fallback = if self.battery_guard.last_ditch_fallback.is_empty() {
             self.cfg.default_state.clone()
         } else {
-            self.last_ditch_fallback.clone()
+            self.battery_guard.last_ditch_fallback.clone()
         };
-        self.target = fallback.clone();
-        self.hibernate_for_wake_seconds = 0;
-        self.wake_timer_armed = false;
+        self.transition.target = fallback.clone();
+        self.wake_timer.hibernate_for_wake_seconds = 0;
+        self.wake_timer.armed = false;
         self.clear_automatic_last_ditch();
         if fallback == T_RUN {
             self.enable_modem(bus);

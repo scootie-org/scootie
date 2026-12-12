@@ -61,14 +61,15 @@ impl Rgb {
     }
 }
 
-/// The card-feedback LED plus the learn-mode turn-signal indicators (PWM LEDs 3
-/// and 7 via `ledcontrol.sh`). A cue that fails must not change what the
-/// vehicle does about the card in front of it, so these calls have no error.
+/// The card-feedback ring LED plus the learn-mode turn-signal indicators
+/// (routed over `scooter:led:ring` and `scooter:led:fade` to `scootie-vehicle`
+/// on target). A cue that fails must not change what the vehicle does about
+/// the card in front of it, so these calls have no error.
 pub trait LedDevice {
     fn set_rgb(&mut self, color: Rgb);
     /// Blink the RGB LED at `interval_ms` until stopped (master learning).
     fn start_blink(&mut self, interval_ms: u64);
     fn stop_blink(&mut self);
-    /// PWM pattern for one indicator LED (`ledcontrol.sh <led> <mode>`).
+    /// PWM pattern for one indicator LED (`<led>:<mode>` on `scooter:led:fade`).
     fn pattern(&mut self, led: u8, mode: u8);
 }

@@ -1,9 +1,16 @@
 //! Shared OS helpers for scootie services: shutdown signal handlers,
-//! monotonic/boottime clocks, and bounded `chronyc tracking` parsing/execution.
+//! `eventfd`/`StopHandle`, and monotonic/boottime clocks.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
 
 static SHUTDOWN_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+static SHUTDOWN_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
     let ptr = SHUTDOWN_FLAG.load(Ordering::Acquire);
@@ -11,6 +18,14 @@ extern "C" fn on_shutdown_signal(_: libc::c_int) {
         // SAFETY: `install_shutdown_handlers` only ever stores `&'static AtomicBool`
         // pointers; atomic load + atomic store are async-signal-safe.
         unsafe { &*ptr }.store(true, Ordering::SeqCst);
+    }
+    let fd = SHUTDOWN_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let val: u64 = 1;
+        // SAFETY: `write(2)` on a non-blocking eventfd is async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, (&val as *const u64).cast(), 8);
+        }
     }
 }
 
@@ -32,6 +47,138 @@ pub fn install_shutdown_handlers(flag: &'static AtomicBool) -> bool {
         let term = libc::signal(libc::SIGTERM, handler) != libc::SIG_ERR;
         let int = libc::signal(libc::SIGINT, handler) != libc::SIG_ERR;
         term && int
+    }
+}
+
+/// RAII guard that disarms the signal-handler `eventfd` before the owning
+/// [`StopHandle`] is dropped.
+pub struct ShutdownFdGuard {
+    _stop: StopHandle,
+}
+
+impl Drop for ShutdownFdGuard {
+    fn drop(&mut self) {
+        SHUTDOWN_FD.store(-1, Ordering::Release);
+    }
+}
+
+/// Install `SIGTERM` and `SIGINT` handlers that both set `flag` and signal
+/// `stop`'s `eventfd` so a blocking `poll(2)` / `epoll_wait(2)` wakes
+/// immediately. Hold the returned [`ShutdownFdGuard`] for the lifetime of the
+/// event loop.
+pub fn install_shutdown_stop(
+    flag: &'static AtomicBool,
+    stop: &StopHandle,
+) -> (bool, ShutdownFdGuard) {
+    SHUTDOWN_FD.store(stop.raw_fd(), Ordering::Release);
+    let ok = install_shutdown_handlers(flag);
+    (
+        ok,
+        ShutdownFdGuard {
+            _stop: stop.clone(),
+        },
+    )
+}
+
+/// Create a non-blocking, close-on-exec Linux `eventfd(2)`.
+pub(crate) fn create_eventfd() -> io::Result<OwnedFd> {
+    // SAFETY: valid flags for eventfd(2).
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly created valid descriptor owned by this struct.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Increment a non-blocking `eventfd(2)` so any `poll`/`epoll` waiter wakes.
+pub(crate) fn signal_eventfd(fd: RawFd) {
+    let val: u64 = 1;
+    // SAFETY: writing an 8-byte u64 counter increment to a non-blocking eventfd.
+    // EAGAIN means the counter is already non-zero (readable).
+    unsafe {
+        let _ = libc::write(fd, (&val as *const u64).cast(), 8);
+    }
+}
+
+/// Drain a non-blocking `eventfd(2)` counter back to zero.
+pub(crate) fn drain_eventfd(fd: RawFd) {
+    let mut val: u64 = 0;
+    // SAFETY: reading an 8-byte u64 counter from a non-blocking eventfd.
+    unsafe {
+        let _ = libc::read(fd, (&mut val as *mut u64).cast(), 8);
+    }
+}
+
+struct StopInner {
+    stopped: AtomicBool,
+    wake_fd: OwnedFd,
+    mutex: Mutex<()>,
+    cvar: Condvar,
+}
+
+/// Cloneable cooperative shutdown handle backed by an `AtomicBool`, a Linux
+/// `eventfd` (for immediate `poll(2)` / `epoll_wait(2)` wakeups), and a
+/// `Condvar` (for immediate sleep/backoff wakeups).
+#[derive(Clone)]
+pub struct StopHandle {
+    inner: Arc<StopInner>,
+}
+
+impl std::fmt::Debug for StopHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopHandle")
+            .field("stopped", &self.is_stopped())
+            .field("wake_fd", &self.raw_fd())
+            .finish()
+    }
+}
+
+impl StopHandle {
+    /// Create a new unstopped [`StopHandle`].
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            inner: Arc::new(StopInner {
+                stopped: AtomicBool::new(false),
+                wake_fd: create_eventfd()?,
+                mutex: Mutex::new(()),
+                cvar: Condvar::new(),
+            }),
+        })
+    }
+
+    /// Signal stop, waking every `poll`/`epoll` waiter via `eventfd` and every
+    /// condvar waiter immediately.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        {
+            let _guard = self.inner.mutex.lock();
+        }
+        signal_eventfd(self.inner.wake_fd.as_raw_fd());
+        self.inner.cvar.notify_all();
+    }
+
+    /// Whether [`StopHandle::stop`] has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Raw `eventfd` descriptor suitable for `poll(2)` / `epoll(2)` with `POLLIN`/`EPOLLIN`.
+    pub fn raw_fd(&self) -> RawFd {
+        self.inner.wake_fd.as_raw_fd()
+    }
+
+    /// Sleep up to `dur`, returning early (`true`) as soon as [`StopHandle::stop`]
+    /// is called. Returns `false` if `dur` elapsed while still running.
+    pub fn wait_timeout(&self, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let mut g = self.inner.mutex.lock();
+        while !self.inner.stopped.load(Ordering::Acquire) {
+            if self.inner.cvar.wait_until(&mut g, deadline).timed_out() {
+                break;
+            }
+        }
+        self.inner.stopped.load(Ordering::Acquire)
     }
 }
 
@@ -75,129 +222,6 @@ pub fn monotonic_ms() -> u64 {
     try_monotonic_ms().expect("CLOCK_MONOTONIC unavailable")
 }
 
-/// `chronyc tracking` execution and NTP-trust parsing helpers.
-pub mod chrony {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    /// Extract the `Reference ID` (first whitespace-delimited token) and
-    /// `Leap status` fields from `chronyc tracking` output.
-    pub fn parse_tracking(out: &str) -> (String, String) {
-        let mut ref_id = String::new();
-        let mut leap = String::new();
-        for line in out.lines() {
-            let Some((key, value)) = line.split_once(':') else {
-                continue;
-            };
-            match key.trim() {
-                "Reference ID" => {
-                    ref_id = value.split_whitespace().next().unwrap_or("").to_string();
-                }
-                "Leap status" => leap = value.trim().to_string(),
-                _ => {}
-            }
-        }
-        (ref_id, leap)
-    }
-
-    /// Whether a chrony reference ID is a local pseudo-source (empty, dotted
-    /// IPv4 loopback `127.0.0.0/8` or unspecified `0.0.0.0`, or `<=8`-char hex
-    /// `7f...` / `00000000`) rather than a real external reference. A bare
-    /// hostname is treated as real.
-    pub fn is_pseudo_ref_id(ref_id: &str) -> bool {
-        let ref_id = ref_id.trim();
-        if ref_id.is_empty() {
-            return true;
-        }
-        let ip: Option<[u8; 4]> = if ref_id.contains('.') {
-            parse_ipv4(ref_id)
-        } else if ref_id.len() <= 8 {
-            u32::from_str_radix(ref_id, 16)
-                .ok()
-                .map(|v| v.to_be_bytes())
-        } else {
-            None
-        };
-        match ip {
-            // chrony prints IPv4 reference IDs as hex; an unknown token (hostname)
-            // is a real source.
-            None => false,
-            Some([127, _, _, _]) => true,
-            Some([0, 0, 0, 0]) => true,
-            Some(_) => false,
-        }
-    }
-
-    fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-        let mut out = [0u8; 4];
-        let mut parts = 0;
-        for part in s.split('.') {
-            if parts == 4 || part.is_empty() || part.len() > 3 {
-                return None;
-            }
-            out[parts] = part.parse::<u8>().ok()?;
-            parts += 1;
-        }
-        (parts == 4).then_some(out)
-    }
-
-    /// `true` when `chronyc tracking` reports `Leap status: Normal` with a real
-    /// external reference.
-    pub fn ntp_synced(tracking: &str) -> bool {
-        let (ref_id, leap) = parse_tracking(tracking);
-        leap == "Normal" && !is_pseudo_ref_id(&ref_id)
-    }
-
-    /// Run `<cmd> tracking` with a hard `timeout`. Polls `try_wait` in 15 ms
-    /// intervals, killing and reaping the child both on timeout and on
-    /// `try_wait` error.
-    pub fn run_tracking(cmd: &str, timeout: Duration) -> Result<String, String> {
-        let mut child = Command::new(cmd)
-            .arg("tracking")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawning {cmd} tracking: {e}"))?;
-
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "{cmd} tracking timed out after {} ms",
-                            timeout.as_millis()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{cmd} tracking wait failed: {e}"));
-                }
-            }
-        };
-
-        if !status.success() {
-            return Err(format!("{cmd} tracking exited with {status}"));
-        }
-
-        let mut buf = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            stdout
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("reading {cmd} tracking stdout: {e}"))?;
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,112 +238,5 @@ mod tests {
         let m2 = monotonic_ms();
         assert!(b2 >= b1, "boottime went backwards: {b1} -> {b2}");
         assert!(m2 >= m1, "monotonic went backwards: {m1} -> {m2}");
-    }
-
-    #[test]
-    fn chrony_parse_tracking_extracts_ref_id_and_leap_status() {
-        let sample = "\
-Reference ID    : C0A80001 (ntp.example.org)
-Stratum         : 2
-Leap status     : Normal
-";
-        let (ref_id, leap) = chrony::parse_tracking(sample);
-        assert_eq!(ref_id, "C0A80001");
-        assert_eq!(leap, "Normal");
-
-        let (empty_ref, empty_leap) = chrony::parse_tracking("unrelated line\n");
-        assert_eq!(empty_ref, "");
-        assert_eq!(empty_leap, "");
-    }
-
-    #[test]
-    fn chrony_is_pseudo_ref_id_rejects_local_and_unspecified_refs() {
-        for pseudo in [
-            "",
-            "   ",
-            "127.0.0.1",
-            "127.127.1.1",
-            "0.0.0.0",
-            "7F7F0101",
-            "7f7f0101",
-            "7f000001",
-            "7F000001",
-            "00000000",
-            "0",
-        ] {
-            assert!(
-                chrony::is_pseudo_ref_id(pseudo),
-                "expected {pseudo:?} to be rejected as pseudo ref id"
-            );
-        }
-
-        for real in [
-            "C0A80001",
-            "c0a80001",
-            "192.168.0.1",
-            "10.0.0.1",
-            "ntp.example",
-        ] {
-            assert!(
-                !chrony::is_pseudo_ref_id(real),
-                "expected {real:?} to be accepted as real ref id"
-            );
-        }
-    }
-
-    #[test]
-    fn chrony_ntp_synced_requires_normal_leap_and_real_reference() {
-        let mk = |ref_id: &str, leap: &str| {
-            format!("Reference ID    : {ref_id}\nLeap status     : {leap}\n")
-        };
-        assert!(chrony::ntp_synced(&mk("C0A80001 (ntp.example)", "Normal")));
-        assert!(chrony::ntp_synced(&mk("192.168.1.1", "Normal")));
-        assert!(chrony::ntp_synced(&mk("ntp.example", "Normal")));
-        assert!(!chrony::ntp_synced(&mk("C0A80001", "Not synchronised")));
-        assert!(!chrony::ntp_synced(&mk("7f7f0101", "Normal")));
-        assert!(!chrony::ntp_synced(&mk("00000000", "Normal")));
-        assert!(!chrony::ntp_synced(&mk("0.0.0.0", "Normal")));
-        assert!(!chrony::ntp_synced(&mk("127.127.1.1", "Normal")));
-        assert!(!chrony::ntp_synced(&mk("", "Normal")));
-    }
-
-    #[test]
-    fn chrony_run_tracking_handles_success_timeout_and_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("scootie-sys-chrony-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let fast = dir.join("fast-chronyc");
-        std::fs::write(
-            &fast,
-            "#!/bin/sh\necho 'Reference ID    : C0A80001 (ntp.example)'\necho 'Leap status     : Normal'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let out = chrony::run_tracking(fast.to_str().unwrap(), Duration::from_secs(2))
-            .expect("fast script should succeed");
-        assert!(chrony::ntp_synced(&out), "unexpected output: {out:?}");
-
-        let slow = dir.join("slow-chronyc");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let started = std::time::Instant::now();
-        let err = chrony::run_tracking(slow.to_str().unwrap(), Duration::from_millis(80))
-            .expect_err("slow script must time out");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout took too long: {:?}",
-            started.elapsed()
-        );
-
-        let err = chrony::run_tracking("/nonexistent/scootie-chronyc", Duration::from_millis(100))
-            .expect_err("missing binary must error");
-        assert!(err.contains("spawning"), "unexpected error: {err}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

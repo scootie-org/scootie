@@ -249,6 +249,9 @@ pub const Q_GOVERNOR: &str = "scooter:governor";
 /// `scooter:led:cue` / `scooter:led:fade` — diagnostic LED playback commands.
 pub const Q_LED_CUE: &str = "scooter:led:cue";
 pub const Q_LED_FADE: &str = "scooter:led:fade";
+/// `scooter:led:ring` — local-only LP5562 ring LED override (`rgb:...`,
+/// `blink:...`, `off`), owned exclusively by `scootie-vehicle`.
+pub const Q_LED_RING: &str = "scooter:led:ring";
 /// The DBC OTA lifecycle queue (`scooter:update`). The DBC's `scootie-update`
 /// announces `start-dbc` / `complete-dbc` here (`scootie-update/src/bus.rs`
 /// `Q_UPDATE`), and `scootie-vehicle` holds dashboard power for the duration.
@@ -269,6 +272,7 @@ pub const CMD_UPDATE_COMPLETE_DBC: &str = "complete-dbc";
 /// Every command queue the service drains, in order.
 pub const COMMAND_QUEUES: &[&str] = &[
     Q_STATE, Q_SEATBOX, Q_BLINKER, Q_HOP_ON, Q_HORN, Q_HARDWARE, Q_UPDATE, Q_LED_CUE, Q_LED_FADE,
+    Q_LED_RING,
 ];
 
 /// On-wire role codes carried in `scootie_bus::Origin::Remote::role`:
@@ -284,14 +288,15 @@ pub const ORIGIN_ROLE_GUEST: u8 = 2;
 /// **local-only**: `Origin::Local` may run it, a remote tag is refused. That is
 /// the deny-by-default rule for verbs the tunnel has no method for.
 pub const COMMAND_METHODS: &[(&str, Option<&str>, u16)] = &[
-    (Q_STATE, Some("unlock"), 0x0201),         // vehicle.unlock (RIDE)
-    (Q_STATE, Some("lock"), 0x0200),           // vehicle.lock (RIDE)
-    (Q_STATE, Some("force-lock"), 0x0200),     // vehicle.lock (RIDE)
-    (Q_STATE, Some("lock-hibernate"), 0x0205), // vehicle.hibernate (CONTROL)
-    (Q_SEATBOX, Some("open"), 0x0202),         // vehicle.seatbox_open (RIDE)
-    (Q_BLINKER, None, 0x0203),                 // vehicle.blinker (RIDE)
-    (Q_HORN, None, 0x0204),                    // vehicle.alarm (RIDE)
-    (Q_HARDWARE, None, 0x0807),                // system.dbc_power (CONTROL)
+    (Q_STATE, Some("unlock"), 0x0201),          // vehicle.unlock (RIDE)
+    (Q_STATE, Some("lock"), 0x0200),            // vehicle.lock (RIDE)
+    (Q_STATE, Some("force-lock"), 0x0200),      // vehicle.lock (RIDE)
+    (Q_STATE, Some("lock-hibernate"), 0x0205),  // vehicle.hibernate (CONTROL)
+    (Q_SEATBOX, Some("open"), 0x0202),          // vehicle.seatbox_open (RIDE)
+    (Q_BLINKER, None, 0x0203),                  // vehicle.blinker (RIDE)
+    (Q_HORN, None, 0x0204),                     // vehicle.alarm (RIDE)
+    (Q_HARDWARE, Some("dashboard:on"), 0x0807), // system.dbc_power (CONTROL)
+    (Q_HARDWARE, Some("dashboard:off"), 0x0807), // system.dbc_power (CONTROL)
 ];
 
 /// The method a queue command requires, or `None` when it is local-only.

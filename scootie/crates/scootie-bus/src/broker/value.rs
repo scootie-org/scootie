@@ -35,7 +35,7 @@ pub type Hash = BTreeMap<String, Val>;
 /// `k` as an integer: a typed int, a decimal text value, or a bool (`1`/`0`).
 pub fn field_u64(h: &Hash, k: &str) -> Option<u64> {
     match h.get(k) {
-        Some(Val::Int(i)) => Some(*i as u64),
+        Some(Val::Int(i)) => u64::try_from(*i).ok(),
         Some(Val::Text(t)) => t.parse::<u64>().ok(),
         Some(Val::Bool(b)) => Some(*b as u64),
         _ => None,

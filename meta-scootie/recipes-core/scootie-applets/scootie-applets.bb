@@ -16,10 +16,8 @@ LIC_FILES_CHKSUM = "file://${SCOOTIE_LAYERDIR}/files/common-licenses/CC-BY-NC-SA
 # parse fails when a selected name is absent from the manifest or when a
 # manifest feature is not `applet-<name>`.
 #
-# The override is the board-role alias `mdb`/`dbc`, which each machine conf puts
-# in MACHINEOVERRIDES (`scootie-dbc-rpi4` is a DBC board). A build that matches
-# neither leaves SCOOTIE_APPLETS empty, which the parse turns into a fatal
-# error instead of an empty binary.
+# Selected via board-role override (`mdb`/`dbc` in MACHINEOVERRIDES).
+# Empty default fails validation rather than building an empty binary.
 SCOOTIE_APPLETS:mdb ?= "broker cli link update alarm battery bluetooth ecu keycard modem motion pm uplink vehicle"
 SCOOTIE_APPLETS:dbc ?= "broker cli link update ui"
 SCOOTIE_APPLETS ?= ""

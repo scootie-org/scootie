@@ -79,10 +79,20 @@ impl<R: Runner, F: Fs> Netdev<R, F> {
     }
 
     /// `ip route replace default ...`: via the gateway when the bearer gave
-    /// one, otherwise a device route (point-to-point bearer).
+    /// one, otherwise a device route (point-to-point bearer). Both carry
+    /// `ROUTE_METRIC` (700).
     fn route_default(&mut self, iface: &str, gateway: &str) -> Result<(), ModemError> {
         if gateway.is_empty() {
-            self.run_ok(&["ip", "route", "replace", "default", "dev", iface])?;
+            self.run_ok(&[
+                "ip",
+                "route",
+                "replace",
+                "default",
+                "dev",
+                iface,
+                "metric",
+                ROUTE_METRIC,
+            ])?;
         } else {
             self.run_ok(&[
                 "ip",

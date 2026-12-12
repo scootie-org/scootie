@@ -6,8 +6,10 @@
 # fragment invariants cannot be proven here by compiling. This script proves
 # them from the source tree instead, and is cheap enough for CI:
 #
-#   1. every longrun ships a `finish` (restart pacing: s6-supervise restarts
-#      immediately, so a failing service must be slowed by its finish);
+#   1. every longrun gets restart pacing via either a custom `finish` or the
+#      default `scootie-restart-delay` finish synthesized by
+#      `scootie-s6-service.bbclass` / `scootie-s6-rc.inc` (no duplicate 51-byte
+#      boilerplate `finish` files);
 #   2. every bus client names `scootie-bus-ready` (readiness: a longrun is "up"
 #      when spawned, before the broker has bound the socket);
 #   3. every `#!/bin/sh` fragment script parses (`sh -n`);
@@ -84,9 +86,24 @@ for typefile in $(find "$meta/recipes-core" -type f -name type -path '*/files/s6
         deps=$(cat "$dir/dependencies")
     fi
 
-    # 1. restart pacing: every longrun must have a finish.
-    if [ "$type" = longrun ] && [ ! -f "$dir/finish" ]; then
-        fail "$name: longrun has no finish (s6-supervise would hot-loop on a startup failure)"
+    # 1. restart pacing: longruns either ship a custom `finish` or rely on the
+    #    default `scootie-restart-delay` synthesized by scootie-s6-service.bbclass
+    #    (or the recipe's own do_install) and scootie-s6-rc.inc.
+    if [ "$type" = longrun ]; then
+        recipe_dir=${dir%/files/s6-rc/*}
+        recipe_bb="$recipe_dir/${recipe_dir##*/}.bb"
+        if [ -f "$dir/finish" ]; then
+            canonical=$(printf '#!/bin/sh\nexec /usr/bin/scootie-restart-delay "$@"')
+            if [ "$(cat "$dir/finish")" = "$canonical" ]; then
+                fail "$name: redundant default finish script (synthesized automatically; remove $dir/finish)"
+            fi
+        elif [ -f "$recipe_bb" ]; then
+            if ! grep -qE 'inherit[[:space:]].*scootie-s6-service|scootie-restart-delay' "$recipe_bb"; then
+                fail "$name: longrun has no finish and $recipe_bb neither inherits scootie-s6-service nor synthesizes scootie-restart-delay"
+            fi
+        else
+            fail "$name: longrun has no finish and no matching recipe $recipe_bb"
+        fi
     fi
 
     # 2. readiness: every bus client waits for the barrier.
@@ -145,6 +162,10 @@ grep -qx 'scootie-early' "$meta/recipes-core/scootie-supervisor/files/s6-rc/sour
     fail "the broker fragment must still depend on scootie-early (the /data mount)"
 [ -x "$meta/recipes-core/scootie-supervisor/files/bin/scootie-restart-delay" ] ||
     fail "the shared finish helper is missing or not executable"
+grep -q 'scootie-restart-delay' "$meta/classes/scootie-s6-service.bbclass" 2>/dev/null ||
+    fail "scootie-s6-service.bbclass does not synthesize the default scootie-restart-delay finish"
+grep -q 'scootie-restart-delay' "$meta/recipes-core/images/scootie-s6-rc.inc" 2>/dev/null ||
+    fail "scootie-s6-rc.inc does not synthesize the default scootie-restart-delay finish"
 [ -x "$meta/recipes-core/scootie-supervisor/files/bin/scootie-bus-ready" ] ||
     fail "the bus-readiness helper is missing or not executable (its up wrapper execs it)"
 

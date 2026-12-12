@@ -2010,9 +2010,8 @@ fn saturated_can_drain_is_bounded_and_cannot_prove_stationary() {
 #[test]
 fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_pushes() {
     use scootie_bus::broker::Hash;
-    use scootie_bus::{BusError, DisconnectPolicy, MirroredClient};
-    use scootie_ecu::bus::{mirror_spec, Bus};
-    use std::sync::atomic::AtomicBool;
+    use scootie_bus::{BusError, DisconnectPolicy, FaultBus, MirroredClient, StateBus, StopHandle};
+    use scootie_ecu::bus::mirror_spec;
     use std::sync::Arc;
 
     struct CountingBus<B> {
@@ -2020,7 +2019,7 @@ fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_push
         motion_pushes: usize,
     }
 
-    impl<B: Bus> Bus for CountingBus<B> {
+    impl<B: StateBus> StateBus for CountingBus<B> {
         fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
             self.inner.state_get(key)
         }
@@ -2034,8 +2033,14 @@ fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_push
             }
             self.inner.state_push(key, fields)
         }
-        fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, BusError> {
-            self.inner.fault_raise(group, code, desc)
+        fn get_field(&mut self, key: StateKey, field: &str) -> Result<Option<String>, BusError> {
+            self.inner.get_field(key, field)
+        }
+    }
+
+    impl<B: FaultBus> FaultBus for CountingBus<B> {
+        fn fault_raise(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
+            self.inner.fault_raise(group, code)
         }
         fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
             self.inner.fault_clear(group, code)
@@ -2056,10 +2061,10 @@ fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_push
     });
 
     let mut writer = Client::connect(&socket).expect("connect writer");
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = StopHandle::new().expect("stop handle");
     let mirrored = MirroredClient::builder(mirror_spec())
         .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .stop(Arc::clone(&stop))
+        .stop(stop.clone())
         .connect(&socket)
         .expect("connect mirrored client");
     assert!(

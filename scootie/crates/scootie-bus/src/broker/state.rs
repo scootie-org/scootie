@@ -1,9 +1,9 @@
 //! Core broker state, outbound per-connection queues, subscriptions, and
-//! targeted queue/RPC waiter structures.
+//! non-blocking queue/RPC waiter structures.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use super::value::{is_absent_or_empty, set_val, Hash, Val};
 use crate::settings::Schema;
 use crate::state_keys_capnp::StateKey;
+use crate::sys::{create_eventfd, drain_eventfd, signal_eventfd};
 use crate::wire;
 
 pub type ConnId = u64;
@@ -39,28 +40,39 @@ pub(super) const TOPIC_MAX_LEN: u32 = 4096;
 pub(super) const DATA_STORE_GROUP: &str = "system";
 pub(super) const DATA_STORE_CODE: &str = "data-store-unwritable";
 
-fn create_eventfd() -> OwnedFd {
-    // SAFETY: valid flags for eventfd(2).
-    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    assert!(fd >= 0, "eventfd failed: {}", io::Error::last_os_error());
-    // SAFETY: `fd` is a newly created valid descriptor owned by this struct.
-    unsafe { OwnedFd::from_raw_fd(fd) }
+/// Shared wakeup channel from the broker state machine to an `epoll` reactor:
+/// records which connections gained outbound bytes (or closed/overflowed) and
+/// signals a single `eventfd`.
+pub(super) struct ReactorWake {
+    wake_fd: OwnedFd,
+    dirty: Mutex<Vec<ConnId>>,
 }
 
-pub(super) fn signal_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: writing an 8-byte u64 counter increment to a non-blocking eventfd.
-    // EAGAIN means the counter is already non-zero (readable).
-    unsafe {
-        let _ = libc::write(fd, (&val as *const u64).cast(), 8);
+impl ReactorWake {
+    pub(super) fn new() -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            wake_fd: create_eventfd()?,
+            dirty: Mutex::new(Vec::new()),
+        }))
     }
-}
 
-pub(super) fn drain_eventfd(fd: RawFd) {
-    let mut val: u64 = 0;
-    // SAFETY: reading an 8-byte u64 counter from a non-blocking eventfd.
-    unsafe {
-        let _ = libc::read(fd, (&mut val as *mut u64).cast(), 8);
+    pub(super) fn raw_fd(&self) -> RawFd {
+        self.wake_fd.as_raw_fd()
+    }
+
+    pub(super) fn notify(&self, conn: ConnId) {
+        let mut g = self.dirty.lock();
+        let was_empty = g.is_empty();
+        g.push(conn);
+        if was_empty {
+            signal_eventfd(self.wake_fd.as_raw_fd());
+        }
+    }
+
+    pub(super) fn take_dirty(&self) -> Vec<ConnId> {
+        let mut g = self.dirty.lock();
+        drain_eventfd(self.wake_fd.as_raw_fd());
+        std::mem::take(&mut *g)
     }
 }
 
@@ -71,27 +83,27 @@ pub(super) struct OutboundInner {
     pub(super) closed: bool,
 }
 
-/// Shared outbound queue between the broker state machine and a connection's
-/// socket writer thread (woken via `eventfd`) or in-process test reader
+/// Shared outbound queue between the broker state machine and either the
+/// `epoll` reactor (woken via [`ReactorWake`]) or an in-process test reader
 /// (woken via `Condvar`).
 pub(super) struct OutboundState {
     pub(super) inner: Mutex<OutboundInner>,
-    pub(super) wake_fd: OwnedFd,
+    reactor_wake: Option<Arc<ReactorWake>>,
     pub(super) cv: Condvar,
 }
 
 impl OutboundState {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) fn new(reactor_wake: Option<Arc<ReactorWake>>) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
             inner: Mutex::new(OutboundInner {
                 queue: VecDeque::new(),
                 pending_bytes: 0,
                 overflowed: false,
                 closed: false,
             }),
-            wake_fd: create_eventfd(),
+            reactor_wake,
             cv: Condvar::new(),
-        })
+        }))
     }
 
     pub(super) fn push(&self, conn: ConnId, bytes: Vec<u8>) {
@@ -107,41 +119,47 @@ impl OutboundState {
             log::warn!(
                 "scootie-broker: connection {conn} outbound queue over {OUTBOUND_MAX_BYTES} bytes / {OUTBOUND_MAX_MESSAGES} messages; disconnecting slow client"
             );
-            signal_eventfd(self.wake_fd.as_raw_fd());
+            drop(g);
+            if let Some(wake) = &self.reactor_wake {
+                wake.notify(conn);
+            }
             self.cv.notify_all();
             return;
         }
         let was_empty = g.queue.is_empty();
         g.pending_bytes += n;
         g.queue.push_back(bytes);
+        drop(g);
         if was_empty {
-            signal_eventfd(self.wake_fd.as_raw_fd());
+            if let Some(wake) = &self.reactor_wake {
+                wake.notify(conn);
+            }
         }
         self.cv.notify_one();
     }
 
-    pub(super) fn close(&self) {
+    pub(super) fn close(&self, conn: ConnId) {
         let mut g = self.inner.lock();
         if !g.closed {
             g.closed = true;
-            signal_eventfd(self.wake_fd.as_raw_fd());
+            drop(g);
+            if let Some(wake) = &self.reactor_wake {
+                wake.notify(conn);
+            }
             self.cv.notify_all();
         }
-    }
-
-    pub(super) fn wake_raw_fd(&self) -> RawFd {
-        self.wake_fd.as_raw_fd()
     }
 }
 
 /// One connected client's outbound side.
 pub(super) struct Conn {
+    pub(super) id: ConnId,
     pub(super) outbound: Arc<OutboundState>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        self.outbound.close();
+        self.outbound.close(self.id);
     }
 }
 
@@ -218,27 +236,36 @@ pub(super) enum Sub {
         conn: ConnId,
         set: String,
     },
+    Queue {
+        conn: ConnId,
+        queue: String,
+    },
 }
 
 pub(super) fn sub_conn(s: &Sub) -> ConnId {
     match s {
-        Sub::State { conn, .. } | Sub::Topic { conn, .. } | Sub::Set { conn, .. } => *conn,
+        Sub::State { conn, .. }
+        | Sub::Topic { conn, .. }
+        | Sub::Set { conn, .. }
+        | Sub::Queue { conn, .. } => *conn,
     }
 }
 
-/// One in-flight routed RPC call with a one-shot reply channel waking only its
-/// caller thread.
+/// One in-flight routed RPC call resolved asynchronously by `RpcReply`,
+/// handler disconnect, or reactor deadline sweep.
 pub(super) struct PendingCall {
     pub(super) caller: ConnId,
+    pub(super) req_id: u64,
     pub(super) handler: ConnId,
-    pub(super) tx: mpsc::SyncSender<(Vec<u8>, String)>,
+    pub(super) deadline: Option<Instant>,
 }
 
-/// One blocked `QueueReceive` caller registered on a named queue.
+/// One waiting `QueueReceive` caller registered on a named queue and resolved
+/// asynchronously by `QueueSend`, disconnect, or reactor deadline sweep.
 pub(super) struct QueueWaiter {
-    pub(super) id: u64,
     pub(super) conn: ConnId,
-    pub(super) tx: mpsc::SyncSender<()>,
+    pub(super) req_id: u64,
+    pub(super) deadline: Option<Instant>,
 }
 
 /// Captured pre-overlay values of the service-mode keys. `None` means the key
@@ -330,11 +357,41 @@ pub(super) fn topic_entry_msg(topic: &str, seq: u64, payload: &[u8]) -> Vec<u8> 
     })
 }
 
+pub(super) fn queue_ready_msg(queue: &str) -> Vec<u8> {
+    wire::encode(|e| {
+        e.init_notify().set_queue_ready(queue);
+    })
+}
+
+pub(super) fn payload_response_msg(id: u64, payload: &[u8]) -> Vec<u8> {
+    wire::encode(|e| {
+        let mut r = e.init_response();
+        r.set_id(id);
+        r.set_ok(true);
+        r.reborrow().set_payload(payload);
+    })
+}
+
+pub(super) fn error_response_msg(id: u64, msg: &str) -> Vec<u8> {
+    wire::encode(|e| {
+        let mut r = e.init_response();
+        r.set_id(id);
+        r.set_ok(false);
+        r.set_error(msg);
+    })
+}
+
+fn min_instant(acc: Option<Instant>, candidate: Instant) -> Option<Instant> {
+    Some(match acc {
+        Some(prev) => prev.min(candidate),
+        None => candidate,
+    })
+}
+
 impl Inner {
     /// Queue one outbound message. The queue is bounded by both bytes and
     /// messages; a client that overruns it is flagged for disconnect and
-    /// receives nothing further. Its writer thread wakes via `eventfd`, closes
-    /// the socket, and the reader side tears the connection down.
+    /// receives nothing further.
     pub(super) fn send(&self, conn: ConnId, bytes: Vec<u8>) {
         let Some(c) = self.conns.get(&conn) else {
             return;
@@ -343,10 +400,32 @@ impl Inner {
     }
 
     pub(super) fn expire_now(&mut self, key: StateKey) {
+        self.expire_now_at(key, Instant::now());
+    }
+
+    pub(super) fn expire_now_at(&mut self, key: StateKey, now: Instant) {
         if let Some(at) = self.expiry.get(&key) {
-            if Instant::now() >= *at {
+            if now >= *at {
                 self.expiry.remove(&key);
-                self.state.remove(&key);
+                let removed = self.state.remove(&key);
+                self.gens.remove(&key);
+                if let Some(fields) = removed {
+                    if !fields.is_empty() {
+                        let delta: Vec<StateWrite> = fields
+                            .into_keys()
+                            .map(|name| {
+                                self.next_generation += 1;
+                                StateWrite {
+                                    name,
+                                    val: Val::Absent,
+                                    generation: self.next_generation,
+                                    value_changed: true,
+                                }
+                            })
+                            .collect();
+                        self.emit_state_delta(key, &delta);
+                    }
+                }
             }
         }
     }
@@ -464,33 +543,112 @@ impl Inner {
         }
     }
 
-    /// Pop and signal only the head waiter registered on `queue`. Skips waiters
-    /// whose receivers have already dropped.
-    pub(super) fn wake_queue_waiter(&mut self, queue: &str) {
-        while let Some(waiters) = self.queue_waiters.get_mut(queue) {
-            let Some(waiter) = waiters.pop_front() else {
-                self.queue_waiters.remove(queue);
-                break;
-            };
-            if waiters.is_empty() {
-                self.queue_waiters.remove(queue);
-            }
-            match waiter.tx.try_send(()) {
-                Ok(()) | Err(mpsc::TrySendError::Full(())) => break,
-                Err(mpsc::TrySendError::Disconnected(())) => continue,
+    pub(super) fn emit_queue_ready(&self, queue: &str) {
+        let mut msg: Option<Vec<u8>> = None;
+        for sub in &self.subs {
+            if let Sub::Queue { conn, queue: q } = sub {
+                if q == queue {
+                    let bytes = msg.get_or_insert_with(|| queue_ready_msg(queue)).clone();
+                    self.send(*conn, bytes);
+                }
             }
         }
     }
 
-    /// Remove a specific waiter entry by `waiter_id` (used on timeout or
-    /// disconnect cleanup).
-    pub(super) fn remove_queue_waiter(&mut self, queue: &str, waiter_id: u64) {
+    /// Pop the head live, non-expired `QueueWaiter` on `queue`, sending timeout
+    /// replies to any expired waiters encountered along the way.
+    pub(super) fn pop_live_queue_waiter(
+        &mut self,
+        queue: &str,
+        now: Instant,
+    ) -> Option<QueueWaiter> {
+        let mut expired = Vec::new();
+        let mut found = None;
         if let Some(waiters) = self.queue_waiters.get_mut(queue) {
-            waiters.retain(|w| w.id != waiter_id);
+            while let Some(w) = waiters.pop_front() {
+                if !self.conns.contains_key(&w.conn) {
+                    continue;
+                }
+                if w.deadline.is_some_and(|d| now >= d) {
+                    expired.push((w.conn, w.req_id));
+                    continue;
+                }
+                found = Some(w);
+                break;
+            }
             if waiters.is_empty() {
                 self.queue_waiters.remove(queue);
             }
         }
+        for (conn, req_id) in expired {
+            self.send(
+                conn,
+                error_response_msg(req_id, "queue receive deadline exceeded"),
+            );
+        }
+        found
+    }
+
+    /// Sweep expired state keys, timed-out queue waiters, and timed-out RPC
+    /// calls at `now`. Returns the earliest remaining deadline across all three
+    /// timer tables (`None` when idle -> 0 Hz wakeups).
+    pub(super) fn sweep_timers_at(&mut self, now: Instant) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+
+        // 1. Proactive StateKey TTL expiry.
+        let mut expired_keys = Vec::new();
+        for (&key, &at) in &self.expiry {
+            if at <= now {
+                expired_keys.push(key);
+            } else {
+                next = min_instant(next, at);
+            }
+        }
+        for key in expired_keys {
+            self.expire_now_at(key, now);
+        }
+
+        // 2. QueueReceive deadlines.
+        let mut timed_out_waiters = Vec::new();
+        self.queue_waiters.retain(|_, waiters| {
+            waiters.retain(|w| {
+                if w.deadline.is_some_and(|d| d <= now) {
+                    timed_out_waiters.push((w.conn, w.req_id));
+                    false
+                } else {
+                    if let Some(d) = w.deadline {
+                        next = min_instant(next, d);
+                    }
+                    true
+                }
+            });
+            !waiters.is_empty()
+        });
+        for (conn, req_id) in timed_out_waiters {
+            self.send(
+                conn,
+                error_response_msg(req_id, "queue receive deadline exceeded"),
+            );
+        }
+
+        // 3. Routed RPC deadlines.
+        let mut timed_out_rpcs = Vec::new();
+        self.pending.retain(|_, p| {
+            if p.deadline.is_some_and(|d| d <= now) {
+                timed_out_rpcs.push((p.caller, p.req_id));
+                false
+            } else {
+                if let Some(d) = p.deadline {
+                    next = min_instant(next, d);
+                }
+                true
+            }
+        });
+        for (caller, req_id) in timed_out_rpcs {
+            self.send(caller, error_response_msg(req_id, "rpc deadline exceeded"));
+        }
+
+        next
     }
 
     /// The fault-script semantics: mutate the set, and only when it actually

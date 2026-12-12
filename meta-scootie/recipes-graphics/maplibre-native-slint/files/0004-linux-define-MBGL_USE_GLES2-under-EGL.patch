@@ -22,12 +22,12 @@ Linux EGL branch the same switch — a PUBLIC define on `mbgl-core`, so
 
 Upstream-Status: Inappropriate [configuration-specific: affects a desktop-GL-over-EGL EGL build]
 ---
- vendor/maplibre-native/platform/linux/linux.cmake | 4 ++++
+ platform/linux/linux.cmake | 4 ++++
  1 file changed, 4 insertions(+)
 
-diff --git a/vendor/maplibre-native/platform/linux/linux.cmake b/vendor/maplibre-native/platform/linux/linux.cmake
---- a/vendor/maplibre-native/platform/linux/linux.cmake
-+++ b/vendor/maplibre-native/platform/linux/linux.cmake
+diff --git a/platform/linux/linux.cmake b/platform/linux/linux.cmake
+--- a/platform/linux/linux.cmake
++++ b/platform/linux/linux.cmake
 @@ -62,5 +62,9 @@
  if(MLN_WITH_EGL)
      find_package(OpenGL REQUIRED EGL)

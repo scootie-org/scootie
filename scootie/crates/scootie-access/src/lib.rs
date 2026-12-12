@@ -1,10 +1,9 @@
-//! Pure role-based access control for the BLE tunnel.
+//! Pure zero-dependency role-based access control for the BLE tunnel.
 //!
 //! This crate is the only place in the tree that decides whether a method id is
-//! permitted for a principal. It performs no I/O, has no clock and no session
-//! type: the caller supplies the principal and (for a grant re-check) the time.
-//! The single dependency is `scootie-bus`, and only for the opaque
-//! [`scootie_bus::LocalToken`] seal.
+//! permitted for a principal. It performs no I/O, has no clock, no dependencies,
+//! and no session type: the caller supplies the principal and (for a grant
+//! re-check) the time.
 //!
 //! # The one entry point
 //!
@@ -14,24 +13,20 @@
 //!    deny-by-default, and it never returns `Ok` for such an id;
 //! 2. an id present but outside the principal's scopes is [`E_DENIED`] (`e=3`).
 //!
-//! # Local is sealed
+//! # Paths
 //!
-//! [`Principal`] is bond-free and lifetime-free. Its fields are private and it
-//! is `#[non_exhaustive]`; `Path` is a private enum, so no `Path::Local` name
-//! exists outside this crate. The only route to the local path is
-//! [`Principal::local`], and its argument — [`scootie_bus::LocalToken`] — can
-//! only be minted by a live local bus client (`scootie_bus::client::Client::connect`).
-//! A remote principal, which never holds one, therefore cannot be mistaken for
-//! local at any point in the tree.
+//! [`Principal`] is bond-free and lifetime-free. Its fields are private and
+//! constructed exclusively via [`Principal::local`], [`Principal::owner_path`],
+//! [`Principal::share_path`], or [`Principal::anonymous`].
 //!
 //! # Grant re-checks
 //!
 //! [`check_grant`] maps a grant's state to the wire code: expiry is
 //! [`E_EXPIRED`] (`e=13`), revocation is [`E_DENIED`] (`e=3`). A revoked grant
-//! demotes its session to the anonymous VIEW principal
-//! ([`Principal::anonymous`]) and the service emits [`SESSION_REVOKED_EVENT`];
-//! the crate owns the name so no caller re-spells it. Repeated failed redeems
-//! are counted by [`FailureCounter`], whose `true` verdict ends the session.
+//! demotes its session to the anonymous principal ([`Principal::anonymous`])
+//! and the service emits [`SESSION_REVOKED_EVENT`]; the crate owns the name so
+//! no caller re-spells it. Repeated failed redeems are counted by
+//! [`FailureCounter`], whose `true` verdict ends the session.
 
 /// An RPC error code (`ctrl-response` `"e"`), as defined by the CDDL.
 pub type Code = u16;
@@ -57,20 +52,7 @@ pub const MAX_REDEEM_FAILURES: u8 = 5;
 /// The `ctrl-event` name emitted when a grant ends a session.
 pub const SESSION_REVOKED_EVENT: &str = "session.revoked";
 
-/// Who a principal is, for authorization purposes.
-///
-/// Distinct from the tunnel's on-wire role code serialization: `authorize` reads
-/// the scope mask, which already encodes the role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Owner,
-    Guest,
-    Anonymous,
-}
-
 /// Where the principal came from.
-///
-/// Deliberately private: `Path::Local` must not be nameable outside this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Path {
     Owner,
@@ -79,34 +61,10 @@ enum Path {
 }
 
 /// The authority a request is made under.
-///
-/// Bond-free and lifetime-free (no bond id exists on a `Session`, so none is
-/// carried here) and non-mintable outside this crate:
-///
-/// * fields are private and the struct is `#[non_exhaustive]` — no literal;
-/// * `Path::Local` is unnameable — private enum;
-/// * `Path::Local` is reachable only through [`Principal::local`], whose
-///   argument only `scootie_bus::client::Client` can mint.
-///
-/// ```compile_fail
-/// // Fields are private: no struct literal outside the crate.
-/// let _ = scootie_access::Principal { path: todo!(), role: todo!(), scopes: 0 };
-/// ```
-///
-/// ```compile_fail
-/// // `Path` is private: the local variant has no name outside the crate.
-/// let _ = scootie_access::Path::Local;
-/// ```
-///
-/// ```compile_fail
-/// // The seal itself has a private field: only a bus client can mint one.
-/// let _ = scootie_bus::LocalToken { _private: () };
-/// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Principal {
     path: Path,
-    role: Role,
     scopes: u16,
 }
 
@@ -115,17 +73,15 @@ impl Principal {
     pub fn owner_path() -> Self {
         Principal {
             path: Path::Owner,
-            role: Role::Owner,
             scopes: SCOPE_ALL,
         }
     }
 
-    /// The share path. `role` and `scopes` are the session's HELLO/redeem
-    /// verdict; the caller cannot widen them here without holding MANAGE.
-    pub fn share_path(role: Role, scopes: u16) -> Self {
+    /// The share path. `scopes` is the session's HELLO/redeem verdict; the
+    /// caller cannot widen it here without holding MANAGE.
+    pub fn share_path(scopes: u16) -> Self {
         Principal {
             path: Path::Share,
-            role,
             scopes,
         }
     }
@@ -135,17 +91,14 @@ impl Principal {
     pub fn anonymous() -> Self {
         Principal {
             path: Path::Share,
-            role: Role::Anonymous,
             scopes: 0,
         }
     }
 
-    /// A local bus client. The token is the proof; the local path resolves to
-    /// every scope by construction.
-    pub fn local(_token: scootie_bus::LocalToken) -> Self {
+    /// A local bus client: every scope by construction.
+    pub fn local() -> Self {
         Principal {
             path: Path::Local,
-            role: Role::Owner,
             scopes: SCOPE_ALL,
         }
     }
@@ -439,9 +392,9 @@ mod tests {
         let principals = [
             Principal::anonymous(),
             Principal::owner_path(),
-            Principal::share_path(Role::Owner, SCOPE_ALL),
-            Principal::share_path(Role::Guest, SCOPE_ALL),
-            Principal::share_path(Role::Anonymous, SCOPE_ALL),
+            Principal::local(),
+            Principal::share_path(SCOPE_ALL),
+            Principal::share_path(0),
         ];
         for p in principals {
             assert_eq!(authorize(&p, MethodId(0x7FFF)), Err(E_UNKNOWN_METHOD));
@@ -486,7 +439,7 @@ mod tests {
         }
 
         // A redeemed guest with VIEW|RIDE: telemetry and ride rows pass, nothing more.
-        let guest = Principal::share_path(Role::Guest, SCOPE_VIEW | SCOPE_RIDE);
+        let guest = Principal::share_path(SCOPE_VIEW | SCOPE_RIDE);
         for (id, _, s) in METHOD_SCOPES {
             match *s {
                 SCOPE_VIEW | SCOPE_RIDE | 0 => assert_eq!(authorize(&guest, MethodId(*id)), Ok(())),
@@ -501,7 +454,7 @@ mod tests {
             );
         }
         // RIDE does not imply CONTROL, and CONTROL does not imply RIDE.
-        let control_only = Principal::share_path(Role::Guest, SCOPE_CONTROL);
+        let control_only = Principal::share_path(SCOPE_CONTROL);
         let ride_row = METHOD_SCOPES
             .iter()
             .find(|(_, _, s)| *s == SCOPE_RIDE)
@@ -514,7 +467,7 @@ mod tests {
             .0;
         assert_eq!(authorize(&control_only, MethodId(ride_row)), Err(E_DENIED));
         assert_eq!(authorize(&control_only, MethodId(control_row)), Ok(()));
-        let dis_principal = Principal::share_path(Role::Guest, SCOPE_DIAG);
+        let dis_principal = Principal::share_path(SCOPE_DIAG);
         let diag_row = METHOD_SCOPES
             .iter()
             .find(|(_, _, s)| *s == SCOPE_DIAG)
@@ -535,10 +488,12 @@ mod tests {
     #[test]
     fn owner_path_is_local_or_owner() {
         assert!(Principal::owner_path().is_owner_path());
+        assert!(Principal::local().is_owner_path());
+        assert!(Principal::local().is_local());
         assert_eq!(authorize_owner_path(&Principal::owner_path()), Ok(()));
-        // Owner *role* on the share path, holding every scope, is still not
-        // owner path.
-        let share = Principal::share_path(Role::Owner, SCOPE_ALL);
+        assert_eq!(authorize_owner_path(&Principal::local()), Ok(()));
+        // Share path holding every scope is still not owner path.
+        let share = Principal::share_path(SCOPE_ALL);
         assert!(!share.is_owner_path());
         assert_eq!(authorize_owner_path(&share), Err(E_DENIED));
         assert_eq!(authorize_owner_path(&Principal::anonymous()), Err(E_DENIED));
@@ -546,35 +501,25 @@ mod tests {
 
     #[test]
     fn remote_principal_is_never_local() {
-        // `Path::Local` has no constructor reachable from a session: every
-        // remote shape — including one claiming owner role and all scopes —
-        // stays non-local and non-owner-path.
-        for role in [Role::Owner, Role::Guest, Role::Anonymous] {
-            for scopes in [
-                0,
-                SCOPE_VIEW,
-                SCOPE_RIDE,
-                SCOPE_VIEW | SCOPE_RIDE,
-                SCOPE_ALL,
-            ] {
-                let remote = Principal::share_path(role, scopes);
-                assert!(
-                    !remote.is_local(),
-                    "{role:?} {scopes:#06x} must not be local"
-                );
-                assert!(
-                    !remote.is_owner_path(),
-                    "{role:?} {scopes:#06x} must not be owner path"
-                );
-                assert_eq!(authorize_owner_path(&remote), Err(E_DENIED));
-            }
+        for scopes in [
+            0,
+            SCOPE_VIEW,
+            SCOPE_RIDE,
+            SCOPE_VIEW | SCOPE_RIDE,
+            SCOPE_ALL,
+        ] {
+            let remote = Principal::share_path(scopes);
+            assert!(!remote.is_local(), "{scopes:#06x} must not be local");
+            assert!(
+                !remote.is_owner_path(),
+                "{scopes:#06x} must not be owner path"
+            );
+            assert_eq!(authorize_owner_path(&remote), Err(E_DENIED));
         }
         assert!(!Principal::anonymous().is_local());
         assert!(!Principal::owner_path().is_local());
-        // Local resolves to all scopes by construction (no token can be minted
-        // in a unit test, so the scopes invariant is asserted on the shape).
         for (id, _, _) in METHOD_SCOPES {
-            // `owner_path` shares the invariant local is built with.
+            assert_eq!(authorize(&Principal::local(), MethodId(*id)), Ok(()));
             assert_eq!(authorize(&Principal::owner_path(), MethodId(*id)), Ok(()));
         }
     }
@@ -614,7 +559,6 @@ mod tests {
         // handshake/redeem/logout rows pass; VIEW and all other scopes are denied.
         let demoted = Principal::anonymous();
         assert_eq!(demoted.path, Path::Share);
-        assert_eq!(demoted.role, Role::Anonymous);
         assert_eq!(demoted.scopes, 0);
         for (id, _, scope) in METHOD_SCOPES {
             let want = if *scope == 0 { Ok(()) } else { Err(E_DENIED) };
@@ -638,11 +582,7 @@ mod tests {
     #[test]
     fn unscoped_rows_are_ok_for_everyone() {
         for (id, _, _) in METHOD_SCOPES.iter().filter(|(_, _, s)| *s == 0) {
-            for p in [
-                Principal::anonymous(),
-                Principal::share_path(Role::Guest, 0),
-                Principal::share_path(Role::Anonymous, 0),
-            ] {
+            for p in [Principal::anonymous(), Principal::share_path(0)] {
                 assert_eq!(authorize(&p, MethodId(*id)), Ok(()));
             }
         }
@@ -650,7 +590,7 @@ mod tests {
 
     #[test]
     fn navigation_saved_methods_require_manage() {
-        let guest = Principal::share_path(Role::Guest, SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL);
+        let guest = Principal::share_path(SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL);
         for (id, name) in [
             (0x0402u16, "navigation.saved_list"),
             (0x0403, "navigation.saved_save"),
@@ -816,16 +756,34 @@ mod tests {
             );
         }
 
-        let schema = scootie_bus::settings::Schema::load();
-        for key in schema.defs().keys() {
+        use std::collections::BTreeSet;
+
+        let capnp = include_str!("../../../schema/settings.capnp");
+        let mut schema_keys = BTreeSet::new();
+        for line in capnp.lines() {
+            if let Some(rest) = line.trim().strip_prefix("(key = \"") {
+                if let Some((key, _)) = rest.split_once('"') {
+                    assert!(
+                        schema_keys.insert(key),
+                        "duplicate key in settings.capnp: {key}"
+                    );
+                }
+            }
+        }
+        assert!(
+            schema_keys.len() >= 65,
+            "parsed only {} keys from settings.capnp",
+            schema_keys.len()
+        );
+        for key in &schema_keys {
             assert!(
-                classified.contains_key(key.as_str()),
+                classified.contains_key(*key),
                 "settings.capnp key {key:?} is missing from RBAC CLASSIFIED table"
             );
         }
         for key in classified.keys() {
             assert!(
-                schema.defs().contains_key(*key),
+                schema_keys.contains(*key),
                 "stale key {key:?} in RBAC CLASSIFIED table is absent from settings.capnp"
             );
         }

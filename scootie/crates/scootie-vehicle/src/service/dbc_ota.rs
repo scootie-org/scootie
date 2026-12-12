@@ -17,12 +17,12 @@ impl Service {
     /// inhibitor so the MDB stays awake, hold the dashboard rail powered, and
     /// arm the watchdog. State-agnostic — the FSM state is not touched.
     pub(super) fn dbc_update_start(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
-        self.dbc_updating = true;
+        self.dbc_ota.updating = true;
         // A fresh update starts with the long timeout until its own heartbeat
         // arrives.
-        self.dbc_heartbeat_seen = false;
+        self.dbc_ota.heartbeat_seen = false;
         self.publish_dbc_updating(bus, true);
-        self.note(format!("bus:set:{SET_POWER_INHIBITS}={INHIBIT_DBC_UPDATE}"));
+        self.record_journal_fmt(|| format!("bus:set:{SET_POWER_INHIBITS}={INHIBIT_DBC_UPDATE}"));
         let _ = bus.set_add(SET_POWER_INHIBITS, INHIBIT_DBC_UPDATE);
         // Ensure the dashboard is powered on for the duration.
         self.set_power(bus, dev, OUT_DASHBOARD_POWER, true);
@@ -35,22 +35,22 @@ impl Service {
     /// stays on.
     pub(super) fn dbc_update_complete(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.stop_dbc_watchdog();
-        self.dbc_updating = false;
+        self.dbc_ota.updating = false;
         self.publish_dbc_updating(bus, false);
-        self.note(format!(
-            "bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_UPDATE}"
-        ));
+        self.record_journal_fmt(|| {
+            format!("bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_UPDATE}")
+        });
         let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_DBC_UPDATE);
         // The install-time reboot block belongs to the installer, but it is
         // cleared here once the install is over — whether it succeeded or
         // failed.
-        self.note(format!(
-            "bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_INSTALL}"
-        ));
+        self.record_journal_fmt(|| {
+            format!("bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_INSTALL}")
+        });
         remove_inhibitors_by_who(bus, INHIBIT_DBC_INSTALL);
 
         if self.state == VehicleState::Standby {
-            self.note("fsm:dbc-update-complete in stand-by");
+            self.record_journal("fsm:dbc-update-complete in stand-by");
             self.dispatch(Event::DbcUpdateComplete, bus, dev);
         }
     }
@@ -61,24 +61,24 @@ impl Service {
     /// instead of cutting immediately so the wedged DBC gets the same grace as
     /// a clean shutdown.
     pub(super) fn on_dbc_watchdog_expired(&mut self, bus: &mut dyn Bus) {
-        if !self.dbc_updating {
+        if !self.dbc_ota.updating {
             return;
         }
-        self.dbc_updating = false;
+        self.dbc_ota.updating = false;
         self.publish_dbc_updating(bus, false);
-        self.note(format!(
-            "bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_UPDATE}"
-        ));
+        self.record_journal_fmt(|| {
+            format!("bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_UPDATE}")
+        });
         let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_DBC_UPDATE);
-        self.note(format!(
-            "bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_INSTALL}"
-        ));
+        self.record_journal_fmt(|| {
+            format!("bus:set:{SET_POWER_INHIBITS} remove {INHIBIT_DBC_INSTALL}")
+        });
         remove_inhibitors_by_who(bus, INHIBIT_DBC_INSTALL);
 
         if self.should_power_off_after_watchdog(self.state) {
             let at = self.now + T_DASHBOARD_CUT_DELAY;
-            self.dashboard_cut_at = Some(at);
-            self.note(format!("timer:dashboard-cut={at}"));
+            self.dbc_ota.dashboard_cut_at = Some(at);
+            self.record_journal_fmt(|| format!("timer:dashboard-cut={at}"));
         }
     }
 
@@ -93,21 +93,21 @@ impl Service {
     /// current heartbeat knowledge.
     fn arm_dbc_watchdog(&mut self) {
         let deadline = self.now + self.dbc_watchdog_duration();
-        self.dbc_watchdog_at = Some(deadline);
-        self.note(format!("timer:dbc-watchdog={deadline}"));
+        self.dbc_ota.watchdog_at = Some(deadline);
+        self.record_journal_fmt(|| format!("timer:dbc-watchdog={deadline}"));
     }
 
     fn stop_dbc_watchdog(&mut self) {
-        if self.dbc_watchdog_at.is_some() {
-            self.dbc_watchdog_at = None;
-            self.note("timer:dbc-watchdog=cancelled");
+        if self.dbc_ota.watchdog_at.is_some() {
+            self.dbc_ota.watchdog_at = None;
+            self.record_journal("timer:dbc-watchdog=cancelled");
         }
     }
 
     /// Return the DBC watchdog timeout: three minutes once a DBC heartbeat has
     /// been seen, fifteen minutes otherwise.
     fn dbc_watchdog_duration(&self) -> u64 {
-        if self.dbc_heartbeat_seen {
+        if self.dbc_ota.heartbeat_seen {
             T_DBC_HEARTBEAT
         } else {
             T_DBC_WATCHDOG
@@ -118,9 +118,9 @@ impl Service {
     /// heartbeat knowledge and re-arm the watchdog timer.
     pub(super) fn reset_dbc_watchdog(&mut self, field: &str) {
         if field == OTA_HEARTBEAT_DBC {
-            self.dbc_heartbeat_seen = true;
+            self.dbc_ota.heartbeat_seen = true;
         }
-        if self.dbc_watchdog_at.is_some() {
+        if self.dbc_ota.watchdog_at.is_some() {
             self.arm_dbc_watchdog();
         }
     }
@@ -148,28 +148,28 @@ impl Service {
             // Not restoring: clean up any stale lifecycle inhibitor and
             // install-time reboot block so a crash mid-install cannot leave the
             // MDB unable to reboot.
-            self.note(format!(
-                "bus:set:{SET_POWER_INHIBITS} remove stale {INHIBIT_DBC_UPDATE}"
-            ));
+            self.record_journal_fmt(|| {
+                format!("bus:set:{SET_POWER_INHIBITS} remove stale {INHIBIT_DBC_UPDATE}")
+            });
             let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_DBC_UPDATE);
-            self.note(format!(
-                "bus:set:{SET_POWER_INHIBITS} remove stale {INHIBIT_DBC_INSTALL}"
-            ));
+            self.record_journal_fmt(|| {
+                format!("bus:set:{SET_POWER_INHIBITS} remove stale {INHIBIT_DBC_INSTALL}")
+            });
             remove_inhibitors_by_who(bus, INHIBIT_DBC_INSTALL);
             return;
         }
         // Seed the heartbeat-seen flag from the stored heartbeat: the watcher
         // never replays past field values, so without this a restart mid-update
         // would silently fall back to the long timeout.
-        self.dbc_heartbeat_seen = ota
+        self.dbc_ota.heartbeat_seen = ota
             .as_ref()
             .and_then(|h| field_text(h, OTA_HEARTBEAT_DBC))
             .map(|hb| !hb.is_empty())
             .unwrap_or(false);
-        self.dbc_updating = true;
-        self.note(format!("restore:dbc-updating status={status:?}"));
+        self.dbc_ota.updating = true;
+        self.log_info(&format!("restore:dbc-updating status={status:?}"));
         self.publish_dbc_updating(bus, true);
-        self.note(format!("bus:set:{SET_POWER_INHIBITS}={INHIBIT_DBC_UPDATE}"));
+        self.record_journal_fmt(|| format!("bus:set:{SET_POWER_INHIBITS}={INHIBIT_DBC_UPDATE}"));
         let _ = bus.set_add(SET_POWER_INHIBITS, INHIBIT_DBC_UPDATE);
         // Keep the dashboard powered for the restored update.
         self.set_power(bus, dev, OUT_DASHBOARD_POWER, true);
@@ -178,7 +178,7 @@ impl Service {
 
     fn publish_dbc_updating(&mut self, bus: &mut dyn Bus, updating: bool) {
         let wire = if updating { "true" } else { "false" };
-        self.note(format!("bus:vehicle.{F_DBC_UPDATING}={wire}"));
+        self.record_journal_fmt(|| format!("bus:vehicle.{F_DBC_UPDATING}={wire}"));
         let _ = bus.state_push(
             StateKey::Vehicle,
             &[(F_DBC_UPDATING.to_string(), Val::Text(wire.to_string()))],

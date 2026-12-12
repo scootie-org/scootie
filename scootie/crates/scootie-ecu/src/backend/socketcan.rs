@@ -11,7 +11,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::unix::io::RawFd;
 
-use crate::backend::netlink;
+use crate::backend::netlink::NetlinkReader;
 use crate::can::{CanDevice, Frame, LinkSample};
 
 /// `CAN_EFF_FLAG`: 29-bit extended identifier.
@@ -65,6 +65,7 @@ struct SockaddrCan {
 pub struct SocketCanDevice {
     fd: RawFd,
     ifname: String,
+    netlink: NetlinkReader,
 }
 
 impl SocketCanDevice {
@@ -99,6 +100,7 @@ impl SocketCanDevice {
         let dev = SocketCanDevice {
             fd,
             ifname: ifname.to_string(),
+            netlink: NetlinkReader::new(ifname),
         };
 
         let zero: libc::c_int = 0;
@@ -137,6 +139,11 @@ impl SocketCanDevice {
         }
 
         Ok(dev)
+    }
+
+    /// Raw file descriptor of the non-blocking `CAN_RAW` socket for `poll(2)`.
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd
     }
 
     /// Read one frame; `Ok(None)` is "nothing pending" or a non-data frame.
@@ -248,7 +255,7 @@ impl CanDevice for SocketCanDevice {
     }
 
     fn link_sample(&mut self) -> Option<LinkSample> {
-        netlink::read_link(&self.ifname).ok()
+        self.netlink.read_link().ok()
     }
 }
 

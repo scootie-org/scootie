@@ -1,7 +1,6 @@
 // Secondary content screens and state overlays, unified to the bespoke cluster
 // automotive design language (`design/tokens.slint` + `design/chrome.slint`).
 
-import { DesignCluster } from "design/cluster.slint";
 import { DesignTokens as T } from "design/tokens.slint";
 import {
     BrakeFooter,
@@ -860,8 +859,6 @@ export component HopOnLearnOverlay inherits Rectangle {
     private property <float> sec-frac: clamp(SecondaryScreens.learn-seconds / 5.0, 0.0, 1.0);
     private property <bool> ready-to-save: SecondaryScreens.learn-tokens >= 2;
 
-    DesignCluster {}
-
     Rectangle {
         x: 0px;
         y: 0px;
@@ -1021,8 +1018,6 @@ export component BluetoothPinOverlay inherits Rectangle {
     background: transparent;
 
     private property <bool> has-pin: SecondaryScreens.bt-pin != "";
-
-    DesignCluster {}
 
     Rectangle {
         x: 0px;

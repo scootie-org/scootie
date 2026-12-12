@@ -159,3 +159,49 @@ fn uuid_shape_matches_canonical_v4_form() {
     assert!(!valid_uuid("not-a-uuid"));
     assert!(valid_uuid("3FA85F64-5717-4562-B3FC-2C963F66AFA6"));
 }
+
+#[test]
+fn destination_save_rejects_missing_non_finite_and_out_of_range_coordinates() {
+    let mut settings = Hash::new();
+    // Missing latitude/longitude must fail decode rather than defaulting to 0.0.
+    assert!(save(&mut settings, r#"{"label":"Nowhere"}"#).is_err());
+    assert!(save(&mut settings, r#"{"latitude":52.5}"#).is_err());
+    assert!(save(&mut settings, r#"{"longitude":13.4}"#).is_err());
+    // Out-of-range coordinates must be rejected.
+    for bad in [
+        r#"{"latitude":90.1,"longitude":13.4}"#,
+        r#"{"latitude":-90.1,"longitude":13.4}"#,
+        r#"{"latitude":52.5,"longitude":180.1}"#,
+        r#"{"latitude":52.5,"longitude":-180.1}"#,
+    ] {
+        assert_eq!(
+            save(&mut settings, bad).unwrap_err(),
+            "invalid destination coordinates",
+            "expected rejection for {bad}"
+        );
+    }
+    // Non-finite floats constructed directly via SaveRequest must be rejected too.
+    for (lat, lon) in [
+        (f64::NAN, 13.4),
+        (52.5, f64::NAN),
+        (f64::INFINITY, 13.4),
+        (52.5, f64::NEG_INFINITY),
+    ] {
+        let err = super::save(
+            &mut settings,
+            SaveRequest {
+                id: None,
+                latitude: lat,
+                longitude: lon,
+                label: "Bad".into(),
+            },
+        )
+        .err()
+        .expect("non-finite coordinates must fail");
+        assert_eq!(err, "invalid destination coordinates");
+    }
+    assert!(
+        settings.is_empty(),
+        "rejected saves must not mutate settings"
+    );
+}

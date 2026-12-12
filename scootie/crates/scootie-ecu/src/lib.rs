@@ -90,11 +90,11 @@ pub use watchdog::{CommLostWatcher, WatchdogEvent};
 // `#[ignore]`d because that link is created by the host owner. Bus timing,
 // ACK/bus-off, controller cold start and the suspend path stay board-only.
 
+use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use scootie_bus::{DisconnectPolicy, MirroredClient};
+use scootie_bus::{DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
 
 use crate::backend::reconnect::{ReconnectingCanDevice, SocketCanTransport};
 use crate::odometer::DEFAULT_ODOMETER_FILE;
@@ -103,21 +103,49 @@ use crate::odometer::DEFAULT_ODOMETER_FILE;
 /// checks it on its next iteration.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Frame-drain cadence while the controller is powered and streaming CAN.
-const ACTIVE_POLL_MS: u64 = 20;
 /// Idle cap: the 500 ms power/watchdog tick and 1 s link sample bound the
-/// quiet case, and the bus `vehicle` rails are polled at this cadence.
+/// quiet case, while incoming CAN frames and bus mirror updates wake `poll(2)`
+/// immediately.
 const IDLE_CAP_MS: u64 = 500;
 
-/// Sleep before the next loop pass. Powered ⇒ keep draining frames; otherwise
-/// sleep to the earliest armed timer, never past the idle cap.
-fn idle_sleep_ms(powered: bool, next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    if powered {
-        return ACTIVE_POLL_MS;
-    }
-    next_deadline
+/// Compute the `poll(2)` timeout until the earliest armed timer or CAN socket
+/// reconnect retry, capped at `IDLE_CAP_MS`.
+fn poll_timeout_ms(next_deadline: Option<u64>, retry_at: Option<u64>, now_ms: u64) -> u64 {
+    [next_deadline, retry_at]
+        .into_iter()
+        .flatten()
+        .min()
         .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
         .unwrap_or(IDLE_CAP_MS)
+}
+
+/// Wait for an incoming CAN frame, a mirrored bus update, a shutdown signal, or
+/// the next service deadline without busy-polling.
+fn poll_wait(can_fd: Option<RawFd>, wake: &WakePipe, stop_fd: RawFd, timeout_ms: u64) {
+    let mut fds = [
+        libc::pollfd {
+            fd: wake.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: can_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if can_fd.is_some() { 3 } else { 2 };
+    let timeout = timeout_ms.min(i32::MAX as u64) as libc::c_int;
+    // SAFETY: `fds[..nfds]` is a valid array of `pollfd` structs.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
+    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        wake.drain();
+    }
 }
 
 /// Write the comm-lost lines the watchdog decided on: E20 raises warn, clears
@@ -230,10 +258,24 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         gear_ratios,
     };
     let mut service = Service::new(cfg, Box::new(FileStore::new(odometer_file)));
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("failed to create shutdown handle: {e}");
+            std::process::exit(1);
+        }
+    };
+    let wake = match WakePipe::new() {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("failed to create wake pipe: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut bus = match MirroredClient::builder(crate::bus::mirror_spec())
         .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .stop(Arc::clone(&stop))
+        .wake(wake.wake_callback())
+        .stop(stop.clone())
         .connect(&socket)
     {
         Ok(c) => c,
@@ -255,7 +297,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     let start = Instant::now();
     service.start(&mut bus, &mut dev, 0);
     log::info!("ECU service running");
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
+    if !sig_ok {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
 
@@ -263,6 +306,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             log::info!("shutting down ECU service");
             service.stop(&mut bus, &mut dev);
+            stop.stop();
             bus.stop();
             break;
         }
@@ -297,13 +341,15 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         for line in service.drain_frame_summaries() {
             log::debug!("{line}");
         }
-        let sleep = idle_sleep_ms(
-            service.powered(),
+        let wait_ms = poll_timeout_ms(
             service.next_deadline(),
+            dev.retry_at_ms(),
             start.elapsed().as_millis() as u64,
         );
-        std::thread::sleep(Duration::from_millis(sleep));
+        poll_wait(dev.raw_fd(), &wake, stop.raw_fd(), wait_ms);
     }
+    drop(bus);
+    drop(wake);
     0
 }
 

@@ -168,27 +168,12 @@ impl FemtoVGRendererAdapter {
         let size = i_slint_core::api::PhysicalSize::new(width, height);
 
         let egl_context = GlContextWrapper::new(&egl_display)?;
-        // Startup split marker (ADR-0044 bring-up): EGL display/config/context
-        // are up; what follows is the femtovg renderer (its own GL state, not
-        // the context) and "Using FemtoVG" below.
-        eprintln!(
-            "scootie-ui: egl context after {} ms (since exec)",
-            crate::ms_since_exec()
-        );
 
         let renderer = Box::new(Self {
             renderer: i_slint_renderer_femtovg::FemtoVGRenderer::new(egl_context)?,
             gbm_display: egl_display,
             size,
         });
-
-        // Startup split marker: the femtovg renderer exists (its own GL state,
-        // glyph cache and path tessellator). The delta from `egl context after`
-        // is the renderer's construction, not EGL.
-        eprintln!(
-            "scootie-ui: renderer ready after {} ms (since exec)",
-            crate::ms_since_exec()
-        );
 
         eprintln!("Using FemtoVG OpenGL renderer");
 
@@ -214,31 +199,8 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for FemtoVGRendererAdapt
                 draw_mouse_cursor_callback(item_renderer);
             }),
         )?;
-        // The startup split's third marker: the frame has been rendered (the
-        // draw itself, including layout and the first glyph rasterisation).
-        // Printed before `present` so a presentation failure still measures the
-        // draw. Once only.
-        static FIRST_DRAW: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        static FIRST_PAINT: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if !FIRST_DRAW.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "scootie-ui: first draw after {} ms (since exec)",
-                crate::ms_since_exec()
-            );
-        }
         if matches!(outcome, DrawOutcome::Success) {
             self.gbm_display.present()?;
-            // The stopwatch's end: the frame is on the panel, not merely drawn.
-            // Printed after `present` so the boot number is "painted", and once
-            // only (`FIRST_DRAW` above already made this frame the first).
-            if !FIRST_PAINT.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "scootie-ui: first paint after {} ms (since exec)",
-                    crate::ms_since_exec()
-                );
-            }
         }
         Ok(outcome)
     }

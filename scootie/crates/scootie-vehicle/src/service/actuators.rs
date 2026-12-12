@@ -33,7 +33,7 @@ impl Service {
         // The invariant is at the common actuator boundary, including restore,
         // maintenance requests and every retry, rather than only FSM commands.
         if line == OUT_HANDLEBAR_LOCK_CLOSE && value && !self.steering_close_allowed(dev) {
-            self.note(
+            self.log_refusal(
                 "handlebar:close refused (ride, motion unknown/moving, or unsafe physical position)",
             );
             return false;
@@ -47,14 +47,14 @@ impl Service {
         .position(|candidate| *candidate == line);
         if value {
             if let Some(index) = coil {
-                if !self.pulse_permitted {
+                if !self.safety.pulse_permitted {
                     return false;
                 }
-                self.pulse_permitted = false;
-                self.coil_maybe_high[index] = true;
+                self.safety.pulse_permitted = false;
+                self.safety.coil_maybe_high[index] = true;
             }
         }
-        self.note(format!("gpio:{line}={}", u8::from(value)));
+        self.record_journal_fmt(|| format!("gpio:{line}={}", u8::from(value)));
         let value = if line == OUT_ENGINE_BRAKE && !dev.ready() {
             true
         } else {
@@ -66,11 +66,11 @@ impl Service {
         }
         if let Some(index) = coil {
             if ok {
-                self.coil_maybe_high[index] = value;
+                self.safety.coil_maybe_high[index] = value;
             }
         }
         if line == OUT_HANDLEBAR_LOCK_CLOSE && ok {
-            self.lock_close_active = value;
+            self.safety.lock_close_active = value;
         }
         self.refresh_clock(); // dwell starts after the completed GPIO operation
         ok
@@ -94,11 +94,7 @@ impl Service {
                 if ok {
                     let _ = bus.fault_clear(FAULT_GROUP, &code.to_string());
                 } else {
-                    let _ = bus.fault_raise(
-                        FAULT_GROUP,
-                        &code.to_string(),
-                        &format!("{line} output write failed"),
-                    );
+                    let _ = bus.fault_raise(FAULT_GROUP, &code.to_string());
                 }
             }
         }
@@ -112,7 +108,7 @@ impl Service {
     ) {
         // Sensor true = unlocked; the latch stores locked.
         let unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
-        self.handlebar_unlocked = unlocked;
+        self.steering.unlocked = unlocked;
         self.set_handlebar_latch(bus, !unlocked);
     }
 
@@ -125,10 +121,10 @@ impl Service {
     // would stay energised across the suspend; the caller publishes that reason
     // so a refused press is never silent.
     fn permit_pulse(&mut self, bus: &mut dyn Bus) -> Result<(), &'static str> {
-        self.pulse_permitted = false;
-        self.pulse_inhibit_owned = true; // even a failed call may have been applied/cached
+        self.safety.pulse_permitted = false;
+        self.safety.pulse_inhibit_owned = true; // even a failed call may have been applied/cached
         if bus.set_add(SET_POWER_INHIBITS, "vehicle-actuator").is_err() {
-            self.note(
+            self.record_journal(
                 "power:inhibits: vehicle-actuator not acquired (bus error); pulsing without the hold",
             );
         }
@@ -137,7 +133,9 @@ impl Service {
             Err(_) => {
                 // Unknown is not sleeping: a failed read must not disable a
                 // user-facing button.
-                self.note("power-manager state unreadable; pulsing without the sleep check");
+                self.record_journal(
+                    "power-manager state unreadable; pulsing without the sleep check",
+                );
                 String::new()
             }
         };
@@ -152,7 +150,7 @@ impl Service {
         if let Some(reason) = reason {
             return Err(reason);
         }
-        self.pulse_permitted = true;
+        self.safety.pulse_permitted = true;
         Ok(())
     }
 
@@ -172,19 +170,20 @@ impl Service {
             let pulse_pending = if i == 0 {
                 self.seatbox_pulse_off_at.is_some()
             } else {
-                self.handlebar_coast_at.is_some()
+                self.steering.coast_at.is_some()
             };
-            if self.coil_maybe_high[i] && !pulse_pending {
+            if self.safety.coil_maybe_high[i] && !pulse_pending {
                 self.write_output(dev, line, false);
             }
         }
-        if self.pulse_inhibit_owned && !self.coil_maybe_high.iter().any(|high| *high) {
-            self.pulse_permitted = false;
+        if self.safety.pulse_inhibit_owned && !self.safety.coil_maybe_high.iter().any(|high| *high)
+        {
+            self.safety.pulse_permitted = false;
             if bus
                 .set_remove(SET_POWER_INHIBITS, "vehicle-actuator")
                 .is_ok()
             {
-                self.pulse_inhibit_owned = false;
+                self.safety.pulse_inhibit_owned = false;
             }
         }
     }
@@ -193,7 +192,7 @@ impl Service {
         if let Err(reason) = self.permit_pulse(bus) {
             // The rider pressed a physical button: say why nothing happens, in
             // the log and on the bus, instead of a silent no-op.
-            self.note(format!("seatbox pulse refused: power-manager={reason}"));
+            self.log_refusal(&format!("seatbox pulse refused: power-manager={reason}"));
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[(
@@ -208,7 +207,7 @@ impl Service {
             StateKey::Vehicle,
             &[("seatbox:refused".into(), Val::Text(String::new()))],
         );
-        self.note("bus:topic:vehicle=seatbox:opened");
+        self.record_journal("bus:topic:vehicle=seatbox:opened");
         let _ = bus.topic_publish(TOPIC_VEHICLE, b"seatbox:opened", TOPIC_MAX_LEN);
         self.write_output(dev, OUT_SEATBOX_LOCK, true);
         self.seatbox_pulse_off_at = Some(self.now + self.cfg.seatbox_pulse_ms);
@@ -222,8 +221,8 @@ impl Service {
         dev: &mut dyn VehicleHardware,
     ) {
         self.cancel_handlebar_lock();
-        self.handlebar_unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
-        if !self.handlebar_unlocked {
+        self.steering.unlocked = self.read(dev, IN_HANDLEBAR_LOCK_SENSOR);
+        if !self.steering.unlocked {
             self.unlock_handlebar(bus, dev);
         }
     }
@@ -238,11 +237,11 @@ impl Service {
     ) -> bool {
         self.refresh_clock();
         if lock && !self.steering_close_allowed(dev) {
-            self.note("handlebar:lock refused (no fresh stopped proof or unsafe state)");
+            self.log_refusal("handlebar:lock refused (no fresh stopped proof or unsafe state)");
             return false;
         }
         if let Err(reason) = self.permit_pulse(bus) {
-            self.note(format!("steering pulse refused: power-manager={reason}"));
+            self.log_refusal(&format!("steering pulse refused: power-manager={reason}"));
             return false;
         }
         // Complementary coil goes low before energizing the requested side.
@@ -255,7 +254,7 @@ impl Service {
             },
             false,
         ) {
-            self.pulse_permitted = false;
+            self.safety.pulse_permitted = false;
             return false;
         }
         let ok = self.write_output(
@@ -267,7 +266,7 @@ impl Service {
             },
             true,
         );
-        self.handlebar_coast_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms);
+        self.steering.coast_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms);
         ok
     }
 
@@ -284,7 +283,7 @@ impl Service {
                 | VehicleState::HibernationAwaitingConfirm
                 | VehicleState::HibernationSeatbox
                 | VehicleState::HibernationConfirm
-        ) && self.motion_sample.is_some_and(|(sample, stopped)| {
+        ) && self.safety.motion_sample.is_some_and(|(sample, stopped)| {
             stopped && sample <= motion_now && motion_now - sample <= 500
         }) && dev.read_input(IN_KICKSTAND) == Ok(true)
             && dev.read_input(IN_HANDLEBAR_POSITION) == Ok(true)
@@ -292,17 +291,13 @@ impl Service {
 
     pub(super) fn cancel_unsafe_close(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.write_output(dev, OUT_HANDLEBAR_LOCK_CLOSE, false);
-        if self.handlebar_lock_window_at.is_some() && self.state != VehicleState::ReadyToDrive {
-            self.handlebar_lock_verify_at = Some(self.now + 100);
+        if self.steering.lock_window_at.is_some() && self.state != VehicleState::ReadyToDrive {
+            self.steering.lock_verify_at = Some(self.now + 100);
         } else {
             self.cancel_handlebar_lock();
         }
-        let _ = bus.fault_raise(
-            FAULT_GROUP,
-            &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
-            "steering close cancelled: stopped proof lost",
-        );
-        self.note("handlebar:close cancelled (stopped proof lost)");
+        let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
+        self.log_refusal("handlebar:close cancelled (stopped proof lost)");
     }
 
     pub(super) fn finish_engine_poweroff(
@@ -310,19 +305,19 @@ impl Service {
         bus: &mut dyn Bus,
         dev: &mut dyn VehicleHardware,
     ) {
-        if self.pending_engine_poweroff
-            && self.handlebar_lock_window_at.is_none()
-            && self.handlebar_lock_verify_at.is_none()
-            && self.handlebar_coast_at.is_none()
+        if self.safety.pending_engine_poweroff
+            && self.steering.lock_window_at.is_none()
+            && self.steering.lock_verify_at.is_none()
+            && self.steering.coast_at.is_none()
         {
-            self.pending_engine_poweroff = false;
+            self.safety.pending_engine_poweroff = false;
             self.set_power(bus, dev, OUT_ENGINE_POWER, false);
         }
     }
 
     pub(super) fn observe_motion(&mut self, bus: &mut dyn Bus) {
         let Ok(h) = bus.state_get(StateKey::EngineEcu) else {
-            self.motion_sample = None;
+            self.safety.motion_sample = None;
             return;
         };
         let source = field_text(&h, "motion:source").filter(|s| !s.is_empty());
@@ -331,39 +326,39 @@ impl Service {
             field_text(&h, "motion:sample-boottime-ms").and_then(|v| v.parse::<u64>().ok());
         let stopped = field_text(&h, "motion:stopped").as_deref() == Some("true");
         if source.is_none() || sample.is_none() || sequence.is_none() {
-            self.motion_sample = None;
+            self.safety.motion_sample = None;
             return;
         }
         let sequence = sequence.unwrap();
-        if source != self.motion_source {
-            self.motion_source = source;
-            self.motion_sequence = sequence;
-            self.motion_sample = None; // first observation after restart is not continuity proof
+        if source != self.safety.motion_source {
+            self.safety.motion_source = source;
+            self.safety.motion_sequence = sequence;
+            self.safety.motion_sample = None; // first observation after restart is not continuity proof
             return;
         }
-        if sequence < self.motion_sequence {
-            self.motion_sample = None;
+        if sequence < self.safety.motion_sequence {
+            self.safety.motion_sample = None;
             return;
         }
-        if sequence == self.motion_sequence && self.motion_sample.is_none() {
+        if sequence == self.safety.motion_sequence && self.safety.motion_sample.is_none() {
             return;
         }
-        self.motion_sequence = sequence;
-        self.motion_sample = Some((sample.unwrap(), stopped));
+        self.safety.motion_sequence = sequence;
+        self.safety.motion_sample = Some((sample.unwrap(), stopped));
     }
 
     /// Drop any active handlebar positioning window and pending lock
     /// verification.
     pub(super) fn cancel_handlebar_lock(&mut self) {
-        self.handlebar_lock_window_at = None;
-        self.handlebar_lock_verify_at = None;
-        self.handlebar_lock_attempts = 0;
+        self.steering.lock_window_at = None;
+        self.steering.lock_verify_at = None;
+        self.steering.lock_attempts = 0;
     }
 
     /// Cancel any pending handlebar unlock verification and retry counter.
     pub(super) fn cancel_handlebar_unlock(&mut self) {
-        self.handlebar_unlock_at = None;
-        self.handlebar_unlock_attempts = 0;
+        self.steering.unlock_at = None;
+        self.steering.unlock_attempts = 0;
     }
 
     /// Lock the handlebar immediately when the bars are in the detent,
@@ -374,14 +369,14 @@ impl Service {
         if self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) == Some(false) {
             return;
         }
-        self.handlebar_lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
+        self.steering.lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
         match self.read_opt(dev, IN_HANDLEBAR_POSITION) {
             Some(true) => self.lock_handlebar_attempt(bus, dev),
             Some(false) => {
-                self.note("handlebar:lock window armed (bars out of position)");
-                self.handlebar_lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
+                self.log_info("handlebar:lock window armed (bars out of position)");
+                self.steering.lock_window_at = Some(self.now + T_HANDLEBAR_LOCK_WINDOW);
             }
-            None => self.note("handlebar:lock skipped (position read failed)"),
+            None => self.log_refusal("handlebar:lock skipped (position read failed)"),
         }
     }
 
@@ -396,16 +391,16 @@ impl Service {
         if !self.steering_close_allowed(dev) {
             // Await fresh proof without spending an actuator attempt. The
             // initial positioning deadline still bounds this wait.
-            self.handlebar_lock_verify_at = Some(self.now + 100);
+            self.steering.lock_verify_at = Some(self.now + 100);
             return;
         }
-        self.handlebar_lock_attempts += 1;
-        self.note(format!(
-            "handlebar:lock attempt {}/{}",
-            self.handlebar_lock_attempts, HANDLEBAR_LOCK_RETRIES
+        self.steering.lock_attempts += 1;
+        let attempts = self.steering.lock_attempts;
+        self.log_info(&format!(
+            "handlebar:lock attempt {attempts}/{HANDLEBAR_LOCK_RETRIES}"
         ));
         self.pulse_handlebar_lock(bus, dev, true);
-        self.handlebar_lock_verify_at =
+        self.steering.lock_verify_at =
             Some(self.now + self.cfg.handlebar_lock_pulse_ms + T_HANDLEBAR_RETRY_DELAY);
     }
 
@@ -416,33 +411,25 @@ impl Service {
         dev: &mut dyn VehicleHardware,
     ) {
         let Some(unlocked) = self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) else {
-            self.note("handlebar:lock verify skipped (sensor read failed)");
-            let _ = bus.fault_raise(
-                FAULT_GROUP,
-                &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
-                "steering lock sensor unavailable",
-            );
+            self.log_refusal("handlebar:lock verify skipped (sensor read failed)");
+            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.cancel_handlebar_lock();
             return;
         };
-        self.handlebar_unlocked = unlocked;
+        self.steering.unlocked = unlocked;
         if !unlocked {
-            self.note("handlebar:locked (sensor confirmed)");
+            self.log_info("handlebar:locked (sensor confirmed)");
             let _ = bus.fault_clear(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.set_handlebar_latch(bus, true);
             if self.state == VehicleState::HopOn || self.state == VehicleState::HopOnLearning {
-                self.hop_on_lock_owned = true;
+                self.steering.hop_on_lock_owned = true;
             }
             self.cancel_handlebar_lock();
-        } else if self.handlebar_lock_attempts < HANDLEBAR_LOCK_RETRIES {
+        } else if self.steering.lock_attempts < HANDLEBAR_LOCK_RETRIES {
             self.lock_handlebar_attempt(bus, dev);
         } else {
-            let _ = bus.fault_raise(
-                FAULT_GROUP,
-                &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
-                "steering lock not confirmed",
-            );
-            self.note("handlebar:lock failed (sensor still unlocked)");
+            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
+            self.log_refusal("handlebar:lock failed (sensor still unlocked)");
             self.cancel_handlebar_lock();
         }
     }
@@ -453,10 +440,10 @@ impl Service {
     /// ready-to-drive.
     pub(super) fn unlock_handlebar(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.cancel_handlebar_unlock();
-        self.note("handlebar:unlock");
-        self.handlebar_unlock_attempts = 1;
+        self.log_info("handlebar:unlock");
+        self.steering.unlock_attempts = 1;
         self.pulse_handlebar_lock(bus, dev, false);
-        self.handlebar_unlock_at =
+        self.steering.unlock_at =
             Some(self.now + self.cfg.handlebar_lock_pulse_ms + T_HANDLEBAR_UNLOCK_DELAY);
     }
 
@@ -466,13 +453,13 @@ impl Service {
         dev: &mut dyn VehicleHardware,
     ) {
         let Some(unlocked) = self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) else {
-            self.note("handlebar:unlock verify skipped (sensor read failed)");
+            self.log_refusal("handlebar:unlock verify skipped (sensor read failed)");
             self.cancel_handlebar_unlock();
             return;
         };
-        self.handlebar_unlocked = unlocked;
+        self.steering.unlocked = unlocked;
         if unlocked {
-            self.note("handlebar:unlocked (sensor confirmed)");
+            self.log_info("handlebar:unlocked (sensor confirmed)");
             self.set_handlebar_latch(bus, false);
             self.cancel_handlebar_unlock();
             return;
@@ -481,32 +468,31 @@ impl Service {
             self.state,
             VehicleState::Parked | VehicleState::ReadyToDrive
         ) {
-            self.note("handlebar:unlock stopped (state changed)");
+            self.log_info("handlebar:unlock stopped (state changed)");
             self.cancel_handlebar_unlock();
             return;
         }
-        let delay = if self.handlebar_unlock_attempts <= HANDLEBAR_UNLOCK_RETRIES {
+        let delay = if self.steering.unlock_attempts <= HANDLEBAR_UNLOCK_RETRIES {
             T_HANDLEBAR_UNLOCK_DELAY
         } else {
-            (u64::from(self.handlebar_unlock_attempts - HANDLEBAR_UNLOCK_RETRIES) * 1_000)
-                .min(5_000)
+            (u64::from(self.steering.unlock_attempts - HANDLEBAR_UNLOCK_RETRIES) * 1_000).min(5_000)
         };
-        self.handlebar_unlock_attempts += 1;
-        self.note(format!(
-            "handlebar:unlock retry {} in {delay} ms",
-            self.handlebar_unlock_attempts
-        ));
+        self.steering.unlock_attempts += 1;
+        let attempts = self.steering.unlock_attempts;
+        self.log_info(&format!("handlebar:unlock retry {attempts} in {delay} ms"));
         self.pulse_handlebar_lock(bus, dev, false);
-        self.handlebar_unlock_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms + delay);
+        self.steering.unlock_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms + delay);
     }
 
     /// Publish the latched (commanded/confirmed) handlebar lock state.
     pub(super) fn set_handlebar_latch(&mut self, bus: &mut dyn Bus, locked: bool) {
-        self.handlebar_latched_locked = locked;
-        self.note(format!(
-            "bus:vehicle.handlebar.lock-state={}",
-            if locked { "locked" } else { "unlocked" }
-        ));
+        self.steering.latched_locked = locked;
+        self.record_journal_fmt(|| {
+            format!(
+                "bus:vehicle.handlebar.lock-state={}",
+                if locked { "locked" } else { "unlocked" }
+            )
+        });
         let _ = bus.state_push(
             StateKey::Vehicle,
             &[(
@@ -519,7 +505,7 @@ impl Service {
     /// Check whether the horn is enabled under the current `scooter.enable-horn`
     /// mode.
     pub(super) fn horn_allowed(&self) -> bool {
-        match self.horn_enable_mode.as_str() {
+        match self.settings.horn_enable_mode.as_str() {
             "false" => false,
             "in-drive" => self.state == VehicleState::ReadyToDrive,
             _ => true,
@@ -528,7 +514,7 @@ impl Service {
 
     /// Check whether an open seatbox lid mutes the manual horn while unlocked.
     pub(super) fn seatbox_blocks_horn(&mut self, dev: &mut dyn VehicleHardware) -> bool {
-        if self.horn_when_seatbox_open || self.read(dev, IN_SEATBOX_LOCK_SENSOR) {
+        if self.settings.horn_when_seatbox_open || self.read(dev, IN_SEATBOX_LOCK_SENSOR) {
             return false;
         }
         self.state != VehicleState::Standby
@@ -542,14 +528,14 @@ impl Service {
         dev: &mut dyn VehicleHardware,
         unlock: bool,
     ) {
-        self.handlebar_unlocked_override = unlock;
+        self.settings.handlebar_unlocked_override = unlock;
         if unlock {
-            self.note("service-mode: handlebar stays unlocked");
+            self.log_info("service-mode: handlebar stays unlocked");
             self.cancel_handlebar_lock();
             self.pulse_handlebar_lock(bus, dev, false);
             self.set_handlebar_latch(bus, false);
         } else if self.state == VehicleState::Standby {
-            self.note("service-mode off: re-locking in stand-by");
+            self.log_info("service-mode off: re-locking in stand-by");
             self.lock_handlebar(bus, dev);
         }
     }
@@ -576,15 +562,15 @@ impl Service {
     ) -> bool {
         // An update in progress holds the dashboard rail for both shutdown and
         // manual `dashboard:off`; only `:force` overrides it.
-        if component == OUT_DASHBOARD_POWER && !enabled && !force && self.dbc_updating {
-            self.note("bus:dashboard-power=held (update in progress)");
+        if component == OUT_DASHBOARD_POWER && !enabled && !force && self.dbc_ota.updating {
+            self.record_journal("bus:dashboard-power=held (update in progress)");
             return true;
         }
 
         if component == OUT_DASHBOARD_POWER && !enabled && self.dashboard_ready {
             // The dashboard cannot clear its own flag before losing power.
             self.dashboard_ready = false;
-            self.note("bus:dashboard.ready=false");
+            self.record_journal("bus:dashboard.ready=false");
             let _ = bus.state_push(StateKey::Dashboard, &[("ready".into(), Val::Bool(false))]);
         }
 
@@ -595,22 +581,22 @@ impl Service {
         // DBC's transfer inhibitor: its owner dies with this cut and its deferred
         // removal never runs.
         if component == OUT_DASHBOARD_POWER && !enabled {
-            self.note(format!(
-                "bus:set:{SET_POWER_INHIBITS} remove download-transfer:dbc"
-            ));
+            self.record_journal_fmt(|| {
+                format!("bus:set:{SET_POWER_INHIBITS} remove download-transfer:dbc")
+            });
             remove_inhibitors_by_who(bus, "download-transfer:dbc");
         }
 
         if component == OUT_DASHBOARD_POWER {
             let wire = on_off(enabled);
-            self.note(format!("bus:vehicle.dashboard:power={wire}"));
+            self.record_journal_fmt(|| format!("bus:vehicle.dashboard:power={wire}"));
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[("dashboard:power".into(), Val::Text(wire.into()))],
             );
             // Publish dashboard power on `system` so the PPP link manager can
             // slave the link to the dashboard rail.
-            self.note(format!("bus:system.dashboard-power={wire}"));
+            self.record_journal_fmt(|| format!("bus:system.dashboard-power={wire}"));
             let _ = bus.state_push(
                 StateKey::System,
                 &[("dashboard-power".into(), Val::Text(wire.into()))],
@@ -618,10 +604,12 @@ impl Service {
 
             // An open gate keeps usb0 up regardless of dashboard power.
             if self.usb0_gate_state() == Usb0Gate::Open {
-                self.note("usb0:link=up (gate open)");
+                self.record_journal("usb0:link=up (gate open)");
                 let _ = dev.set_usb0(true);
             } else {
-                self.note(format!("usb0:link={}", if enabled { "up" } else { "down" }));
+                self.record_journal_fmt(|| {
+                    format!("usb0:link={}", if enabled { "up" } else { "down" })
+                });
                 let _ = dev.set_usb0(enabled);
             }
             self.record_usb0_gate(bus, self.usb0_gate_state());
@@ -629,7 +617,7 @@ impl Service {
 
         if component == OUT_ENGINE_POWER {
             let wire = on_off(enabled);
-            self.note(format!("bus:vehicle.engine-power={wire}"));
+            self.record_journal_fmt(|| format!("bus:vehicle.engine-power={wire}"));
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[("engine-power".into(), Val::Text(wire.into()))],
@@ -657,11 +645,11 @@ impl Service {
         let mut parts = payload.split(':');
         let (Some(component), Some(action), third) = (parts.next(), parts.next(), parts.next())
         else {
-            self.note(format!("hardware:invalid command format {payload:?}"));
+            self.record_journal_fmt(|| format!("hardware:invalid command format {payload:?}"));
             return;
         };
         if parts.next().is_some() {
-            self.note(format!("hardware:invalid command format {payload:?}"));
+            self.record_journal_fmt(|| format!("hardware:invalid command format {payload:?}"));
             return;
         }
         let force = third == Some("force");
@@ -670,8 +658,8 @@ impl Service {
                 self.set_power(bus, dev, OUT_DASHBOARD_POWER, true);
             }
             ("dashboard", "off") => {
-                if !force && self.dbc_updating {
-                    self.note(
+                if !force && self.dbc_ota.updating {
+                    self.record_journal(
                         "hardware:dashboard:off refused (DBC update in progress; use :force)",
                     );
                     return;
@@ -679,11 +667,11 @@ impl Service {
                 if !force {
                     // Ask the DBC to halt cleanly and give it the grace window
                     // before cutting the rail; `:force` skips both.
-                    self.note("queue:dbc:command=poweroff");
+                    self.record_journal("queue:dbc:command=poweroff");
                     let _ = bus.queue_send(Q_DBC_COMMAND, b"poweroff");
                     let at = self.now + T_DBC_POWEROFF_GRACE;
-                    self.dashboard_cut_at = Some(at);
-                    self.note(format!("timer:dashboard-cut={at}"));
+                    self.dbc_ota.dashboard_cut_at = Some(at);
+                    self.record_journal_fmt(|| format!("timer:dashboard-cut={at}"));
                     return;
                 }
                 self.set_power_ex(bus, dev, OUT_DASHBOARD_POWER, false, force);
@@ -698,7 +686,7 @@ impl Service {
                 if self.steering_close_allowed(dev) {
                     self.lock_handlebar(bus, dev);
                 } else {
-                    self.note("hardware:handlebar lock refused (unsafe state or motion)");
+                    self.record_journal("hardware:handlebar lock refused (unsafe state or motion)");
                 }
             }
             ("handlebar", "unlock") => {
@@ -710,12 +698,12 @@ impl Service {
 
     pub(super) fn maintain_hardware(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.refresh_clock();
-        if self.lock_close_active && !self.steering_close_allowed(dev) {
+        if self.safety.lock_close_active && !self.steering_close_allowed(dev) {
             self.cancel_unsafe_close(bus, dev);
         }
         let ready = dev.ready();
-        if self.hardware_ready != Some(ready) {
-            self.hardware_ready = Some(ready);
+        if self.safety.hardware_ready != Some(ready) {
+            self.safety.hardware_ready = Some(ready);
             if ready {
                 log::info!("mandatory vehicle hardware ready");
             } else {
@@ -727,7 +715,7 @@ impl Service {
             );
             if !ready {
                 self.write_output(dev, OUT_ENGINE_BRAKE, true);
-                let _ = bus.fault_raise(FAULT_GROUP, "9", "mandatory vehicle hardware unavailable");
+                let _ = bus.fault_raise(FAULT_GROUP, "9");
             } else {
                 let _ = bus.fault_clear(FAULT_GROUP, "9");
             }

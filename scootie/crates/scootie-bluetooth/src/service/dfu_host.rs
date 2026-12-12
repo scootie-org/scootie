@@ -258,11 +258,11 @@ impl DfuBus for ServiceDfuBus<'_> {
         Ok(hash.get("state").map(|v| v.to_string()).unwrap_or_default())
     }
 
-    fn raise_fault(&mut self, message: &str) {
+    fn raise_fault(&mut self, _message: &str) {
         let code = crate::firmware_update::FAULT_FIRMWARE_UPDATE.to_string();
         if let Err(e) = self
             .bus
-            .fault_raise(crate::firmware_update::FAULT_GROUP, &code, message)
+            .fault_raise(crate::firmware_update::FAULT_GROUP, &code)
         {
             log::warn!("raising the firmware-update fault failed: {e}");
         }

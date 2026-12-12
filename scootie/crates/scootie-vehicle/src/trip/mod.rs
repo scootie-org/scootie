@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::{BusError, Client};
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{MirrorMeta, QueueBus, StateBus};
 
 use command::{
     bounded_error, expired_command_deadline, valid_command_deadline, ResetRequest, OP_COUNTER_RESET,
@@ -41,65 +41,11 @@ pub const COUNTER: StateKey = StateKey::TripCounter;
 pub const TRIP: StateKey = StateKey::Trip;
 pub const COMMAND_RESULT: StateKey = StateKey::TripCommandResult;
 
-/// The narrow bus slice the counter uses, so its unit tests can drive a
-/// recording double instead of a broker.
-pub trait Bus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError>;
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError>;
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError>;
-    fn queue_receive(&mut self, queue: &str, deadline_ms: u64)
-        -> Result<Option<Vec<u8>>, BusError>;
-}
+/// The narrow bus slice the counter uses, composed from `scootie-bus`
+/// capability traits.
+pub trait Bus: StateBus + QueueBus + MirrorMeta {}
 
-impl Bus for Client {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        Client::state_get(self, key)
-    }
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        Client::state_push(self, key, fields)
-    }
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
-        Client::state_expire(self, key, ttl_ms)
-    }
-    fn queue_receive(
-        &mut self,
-        queue: &str,
-        deadline_ms: u64,
-    ) -> Result<Option<Vec<u8>>, BusError> {
-        Client::queue_receive(self, queue, deadline_ms)
-    }
-}
-
-impl Bus for crate::bus::LiveBus {
-    fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        crate::bus::Bus::state_get(self, key)
-    }
-    fn state_push(
-        &mut self,
-        key: StateKey,
-        fields: &[(String, Val)],
-    ) -> Result<Vec<String>, BusError> {
-        crate::bus::Bus::state_push(self, key, fields)
-    }
-    fn state_expire(&mut self, key: StateKey, ttl_ms: u64) -> Result<(), BusError> {
-        crate::bus::Bus::state_expire(self, key, ttl_ms)
-    }
-    fn queue_receive(
-        &mut self,
-        queue: &str,
-        deadline_ms: u64,
-    ) -> Result<Option<Vec<u8>>, BusError> {
-        crate::bus::Bus::queue_receive(self, queue, deadline_ms)
-    }
-}
+impl<T> Bus for T where T: StateBus + QueueBus + MirrorMeta {}
 
 const WATCH: &[(StateKey, &[&str])] = &[
     (StateKey::Battery0, &["present", "serial-number"]),
@@ -256,15 +202,18 @@ impl Trip {
     /// Diff all watched hashes, flush any newly durable reset results, and
     /// drain the `scooter:trip` command queue.
     pub fn pump(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        self.pump_dirty(bus, None)
+        let dirty_queues = bus.take_dirty_queues();
+        self.pump_dirty(bus, None, dirty_queues.as_ref())
     }
 
-    /// Like [`Trip::pump`], inspecting only keys listed in `dirty_keys` when
-    /// backed by a push-based [`scootie_bus::StateMirror`].
+    /// Like [`Trip::pump`], inspecting only keys listed in `dirty_keys` and
+    /// draining `scooter:trip` only when listed in `dirty_queues` (when backed
+    /// by a push-based [`scootie_bus::StateMirror`]).
     pub(crate) fn pump_dirty(
         &mut self,
         bus: &mut dyn Bus,
         dirty_keys: Option<&BTreeSet<StateKey>>,
+        dirty_queues: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
         if !self.started {
             return Ok(());
@@ -319,7 +268,7 @@ impl Trip {
                 self.publish_result(bus, &result.id, &result.op, &result.status, &result.error)?;
             }
         }
-        self.drain_commands(bus)
+        self.drain_commands(bus, dirty_queues)
     }
 
     fn apply(&mut self, key: &StateKey, field: &str, value: &str) -> Result<bool, String> {
@@ -374,8 +323,15 @@ impl Trip {
         Ok(())
     }
 
-    fn drain_commands(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        if let Ok(Some(payload)) = bus.queue_receive(Q_TRIP, 1) {
+    fn drain_commands(
+        &mut self,
+        bus: &mut dyn Bus,
+        dirty_queues: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
+        if dirty_queues.is_some_and(|qs| !qs.contains(Q_TRIP)) {
+            return Ok(());
+        }
+        while let Ok(Some(payload)) = bus.queue_try_receive(Q_TRIP) {
             let raw = String::from_utf8_lossy(&payload).to_string();
             self.handle_command(&raw, bus)?;
         }

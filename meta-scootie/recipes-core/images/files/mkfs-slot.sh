@@ -1,48 +1,14 @@
 #!/bin/sh
-# Deterministic A/B slot ext4 — the single builder the image recipe uses.
+# Deterministic A/B slot ext4 builder.
 #
 #   mkfs-slot.sh --staging DIR --output FILE --dtb NAME [--kernel NAME]
 #                [--size-kb N|auto] [--max-size-kb N] [--step-kb N]
 #                [--uuid UUID] [--hash-seed UUID] [--fake-time EPOCH]
 #
-# The staging tree is the slot's whole listing: boot/<kernel>,
-# boot/<dtb>, boot/ramdisk.cpio and os.squashfs. They are written in that
-# order, which is the layout rule: the kernel is the one file large enough to
-# risk a group-metadata split, so it goes first; each boot file is fed through
-# slot-ext4-mark.py so it lands as one extent (U-Boot walks an extent tree
-# otherwise); os.squashfs is last, unmarked. That is byte-for-byte the
-# construction the recipe used inline before this helper; only the inputs that
-# were random are now pinned.
-#
-# Reproducibility (byte-identical rebuilds) — the inputs that used to vary per build:
-#
-#   * the filesystem UUID: -U below (journal UUID, checksum keys and the
-#     fstab-independent identity all derive from it).
-#   * the directory hash seed: -E hash_seed=. Without it mke2fs invents one
-#     per run, and every htree index and directory checkpoint differs.
-#   * the metadata checksum seed. With the `metadata_csum_seed` feature
-#     (e2fsprogs >= 1.47, on by default on many distributions) mke2fs stores a
-#     *random* seed in the superblock, and it has no option to set it — `mke2fs
-#     -E help` lists hash_seed but no checksum seed. Pinning it therefore means
-#     dropping the feature, which makes the seed the CRC32c of the pinned UUID:
-#     a pure function of an input we control. The flag is used only when this
-#     e2fsprogs knows the feature name, so an older tool (which never stores a
-#     random seed) builds the same bytes too.
-#   * every timestamp: E2FSPROGS_FAKE_TIME is exported for mkfs, debugfs and
-#     e2fsck. debugfs honours it for the inodes it creates, so directory and
-#     file mtimes are the pinned value, not the build clock — this is what makes
-#     the image independent of when its staging tree was written.
-#
-# Inode numbers and block allocation then follow from a fixed mkfs image and a
-# fixed command order, which is why two runs over the same staging tree are
-# byte-identical (tools/test-mkfs-slot.py measures it) and a release delta can
-# reuse the previous slot's chunks.
-#
-# When --size-kb is `auto` (the default), the filesystem size is computed from
-# the staging tree payload plus ext4 metadata headroom, rounded up to --step-kb
-# (16 MiB by default) and capped at --max-size-kb (the 256 MiB A/B partition).
-# Coarse steps keep ext4 geometry identical across consecutive builds while
-# avoiding ~200 MiB of trailing empty zero blocks during delta OTA installs.
+# Writes /boot/{<kernel>,<dtb>,ramdisk.cpio} first (via slot-ext4-mark.py so
+# each lands as a single inline extent for U-Boot) and /os.squashfs last,
+# pinning UUID, hash_seed, metadata_csum_seed, and E2FSPROGS_FAKE_TIME for
+# byte-identical rebuilds.
 set -eu
 
 SIZE_KB=auto
@@ -122,9 +88,8 @@ trap 'rm -rf "$tmpd"' EXIT INT TERM
 
 export E2FSPROGS_FAKE_TIME="$FAKE_TIME"
 
-# Does this e2fsprogs know the feature we must switch off (see the header)?
-# Probing with the real tool on a throwaway 1 MiB file, because a feature name
-# is accepted or rejected by mke2fs itself, not by any query option.
+# Disable metadata_csum_seed when supported so mke2fs derives the checksum seed
+# deterministically from the pinned UUID instead of generating a random seed.
 probe="$tmpd/probe.img"
 dd if=/dev/zero of="$probe" bs=1024 count=0 seek=1024 2>/dev/null
 if mkfs.ext4 -q -F -O ^metadata_csum_seed "$probe" >/dev/null 2>&1; then
@@ -136,15 +101,10 @@ else
 fi
 rm -f "$probe"
 
-# Sparse image of exactly the partition size; the same construction oe-core's
-# oe_mkext234fs uses, and nothing here reads ROOTFS_SIZE.
 rm -f "$OUTPUT"
 dd if=/dev/zero of="$OUTPUT" bs=1024 seek="$SIZE_KB" count=0 2>/dev/null
 
-# Pinned 4 KiB block size, UUID and hash seed; `metadata_csum_seed` off when
-# the tool has it. Pinning `-b 4096` avoids mke2fs's `small` 1 KiB block size
-# below 512 MiB so every stepped slot size keeps 128 MiB block groups and
-# single-extent boot files.
+# Pin 4 KiB blocks to keep 128 MiB block groups and single-extent boot files below 512 MiB.
 # shellcheck disable=SC2086
 mkfs.ext4 -q -F -b 4096 -U "$SLOT_UUID" -E "hash_seed=$HASH_SEED" $no_csum_seed "$OUTPUT" \
     || die "mkfs.ext4 failed"
@@ -152,9 +112,7 @@ mkfs.ext4 -q -F -b 4096 -U "$SLOT_UUID" -E "hash_seed=$HASH_SEED" $no_csum_seed 
 block_size=$(dumpe2fs -h "$OUTPUT" 2>/dev/null | sed -n 's/^Block size: *//p')
 [ -n "$block_size" ] || die "cannot read the block size from $OUTPUT"
 
-# Explicit creation order is the layout (see the header). debugfs states no
-# failure through its exit status, so each file is checked against its source
-# below; mkdir is checked the same way.
+# debugfs does not report errors via exit code; verify files and extents below.
 debugfs -w -R "mkdir /boot" "$OUTPUT" >/dev/null 2>&1
 debugfs -R "stat /boot" "$OUTPUT" 2>/dev/null | grep -q '^Inode:' \
     || die "could not create /boot in $OUTPUT"
@@ -188,12 +146,7 @@ slot_check "$STAGING/boot/$DTB" "/boot/$DTB" 1
 slot_check "$STAGING/boot/$RAMDISK" "/boot/ramdisk.cpio" 1
 slot_check "$STAGING/os.squashfs" "/os.squashfs" 0
 
-# Read-only filesystem check. The historical recipe ran `fsck.ext4 -pvfD`,
-# which writes: e2fsck stamps s_wtime/s_lastcheck from the wall clock even
-# under E2FSPROGS_FAKE_TIME (measured, e2fsprogs 1.47 — one job that made two
-# otherwise identical builds differ in block 0), and tallies s_kbytes_written.
-# A build must also not ship a filesystem it has just repaired, so the check
-# runs with -n: any inconsistency is a build failure, not a silent fix.
+# Read-only fsck (-n) so e2fsck cannot stamp wall-clock s_wtime/s_lastcheck.
 if fsck.ext4 -fn "$OUTPUT" > "$tmpd/fsck.log" 2>&1; then
     :
 else

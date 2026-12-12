@@ -50,6 +50,18 @@ fn theme_switch_returns_final_colors_before_the_worker_goes_idle() {
             &frame.rgba[..4]
         );
     }
+    let mut wrong_len = vec![0u8; 32 * 32 * 4 - 4];
+    assert!(matches!(
+        renderer.render_into(&urls[0], camera, 0, &mut wrong_len),
+        Err(MapError::BadArgs(-1))
+    ));
+    let mut direct = vec![0u8; 32 * 32 * 4];
+    renderer
+        .render_into(&urls[1], camera, 1, &mut direct)
+        .unwrap();
+    assert!(direct
+        .chunks_exact(4)
+        .all(|pixel| pixel == [237, 240, 242, 255]));
     drop(renderer);
     std::fs::remove_dir_all(directory).unwrap();
 }

@@ -1,96 +1,180 @@
 use super::*;
+use scootie_bus::broker::{Hash, Val};
+use scootie_bus::client::Op;
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{
+    BusError, FaultBus, MirrorMeta, QueueBus, SetBus, StateBus, TopicBus, TransactionBus,
+};
 
-/// A pipe standing in for the i²c descriptor: `write_reg` writes `(reg,
-/// value)` pairs, which the test reads back.
-fn pipe_led() -> (Lp5562Led, libc::c_int) {
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    let inner = Lp5562Inner {
-        fd: write_fd,
-        restore: COLOR_GREEN,
-    };
-    (
-        Lp5562Led {
-            inner: Some(Arc::new(Mutex::new(inner))),
-            blink: None,
-        },
-        read_fd,
-    )
+#[derive(Default)]
+struct QueueRecorder {
+    sent: Vec<(String, String)>,
 }
 
-/// Read `(reg, value)` pairs until a colour frame completes (apply-config
-/// writes the PWM registers 0x02/0x03/0x04 last), and return its
-/// `(amber, green, red)`.
-fn next_color_frame(read_fd: libc::c_int) -> (u8, u8, u8) {
-    let mut seen: Vec<(u8, u8)> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        let mut pair = [0u8; 2];
-        let mut got = 0;
-        while got < 2 {
-            let n = unsafe {
-                libc::read(
-                    read_fd,
-                    pair[got..].as_mut_ptr() as *mut libc::c_void,
-                    2 - got,
-                )
-            };
-            assert!(n > 0, "LP5562 register stream ended early");
-            got += n as usize;
-        }
-        seen.push((pair[0], pair[1]));
-        let n = seen.len();
-        if n >= 3
-            && seen[n - 3].0 == REG_PWM_BASE
-            && seen[n - 2].0 == REG_PWM_BASE + 1
-            && seen[n - 1].0 == REG_PWM_BASE + 2
-        {
-            return (seen[n - 3].1, seen[n - 2].1, seen[n - 1].1);
-        }
+impl StateBus for QueueRecorder {
+    fn state_get(&mut self, _key: StateKey) -> Result<Hash, BusError> {
+        Ok(Hash::new())
     }
-    panic!("no complete colour frame was written");
+    fn state_push(
+        &mut self,
+        _key: StateKey,
+        _fields: &[(String, Val)],
+    ) -> Result<Vec<String>, BusError> {
+        Ok(Vec::new())
+    }
 }
+impl QueueBus for QueueRecorder {
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+        self.sent.push((
+            queue.to_string(),
+            String::from_utf8_lossy(payload).into_owned(),
+        ));
+        Ok(())
+    }
+    fn queue_receive(
+        &mut self,
+        _queue: &str,
+        _deadline_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BusError> {
+        Ok(None)
+    }
+}
+impl SetBus for QueueRecorder {
+    fn set_add(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Ok(true)
+    }
+    fn set_remove(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Ok(true)
+    }
+    fn set_has(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
+        Ok(false)
+    }
+    fn set_all(&mut self, _set: &str) -> Result<Vec<String>, BusError> {
+        Ok(Vec::new())
+    }
+}
+impl TopicBus for QueueRecorder {
+    fn topic_publish(
+        &mut self,
+        _topic: &str,
+        _payload: &[u8],
+        _max_len: u32,
+    ) -> Result<u64, BusError> {
+        Ok(1)
+    }
+}
+impl FaultBus for QueueRecorder {
+    fn fault_raise(&mut self, _group: &str, _code: &str) -> Result<bool, BusError> {
+        Ok(true)
+    }
+    fn fault_clear(&mut self, _group: &str, _code: &str) -> Result<bool, BusError> {
+        Ok(true)
+    }
+}
+impl TransactionBus for QueueRecorder {
+    fn transaction(&mut self, _ops: &[Op]) -> Result<(), BusError> {
+        Ok(())
+    }
+}
+impl MirrorMeta for QueueRecorder {}
 
-/// Blinking must show the colour that was set before it (`restore` tracks the
-/// preceding `set_rgb`).
+/// Blinking must emit the colour that was set before `start_blink` and turn off
+/// on `stop_blink`.
 #[test]
-fn blink_shows_the_colour_that_was_set() {
-    let (mut led, read_fd) = pipe_led();
-    led.set_rgb(Rgb::Red);
-    assert_eq!(next_color_frame(read_fd), (0, 0, 255), "set itself is red");
+fn bus_led_blink_uses_set_colour_and_stops_cleanly() {
+    let mut led = BusLed::new();
+    let mut bus = QueueRecorder::default();
 
-    led.start_blink(1);
-    let frame = next_color_frame(read_fd);
+    led.set_rgb(Rgb::Red);
+    led.start_blink(500);
+    // Repeated start_blink while already blinking is ignored.
+    led.start_blink(500);
     led.stop_blink();
-    unsafe { libc::close(read_fd) };
+    // Repeated stop_blink when not blinking is ignored.
+    led.stop_blink();
+    led.flush(&mut bus);
+
     assert_eq!(
-        frame,
-        (0, 0, 255),
-        "blink must show the colour set before StartBlink"
+        bus.sent,
+        vec![
+            (Q_LED_RING.to_string(), "rgb:red".to_string()),
+            (Q_LED_RING.to_string(), "blink:red:500".to_string()),
+            (Q_LED_RING.to_string(), "off".to_string()),
+        ]
     );
 }
 
-/// Positive control: with no colour set, a blink defaults to green. Runs the
-/// same mechanism as the test above, so it shows that test is not vacuous.
+/// Positive control: with no colour set, a blink defaults to green.
 #[test]
-fn blink_defaults_to_green_before_any_colour_is_set() {
-    let (mut led, read_fd) = pipe_led();
-    led.start_blink(1);
-    let frame = next_color_frame(read_fd);
-    led.stop_blink();
-    unsafe { libc::close(read_fd) };
-    assert_eq!(frame, (0, 255, 0));
+fn bus_led_blink_defaults_to_green_before_any_colour_is_set() {
+    let mut led = BusLed::new();
+    let mut bus = QueueRecorder::default();
+
+    led.start_blink(250);
+    led.flush(&mut bus);
+
+    assert_eq!(
+        bus.sent,
+        vec![(Q_LED_RING.to_string(), "blink:green:250".to_string())]
+    );
+}
+
+/// Turn-signal learn cues route over `scooter:led:fade` as `<led>:<mode>`.
+#[test]
+fn bus_led_routes_patterns_to_led_fade_queue() {
+    let mut led = BusLed::new();
+    let mut bus = QueueRecorder::default();
+
+    led.pattern(3, 2);
+    led.pattern(7, 3);
+    led.set_rgb(Rgb::Off);
+    led.flush(&mut bus);
+
+    assert_eq!(
+        bus.sent,
+        vec![
+            (Q_LED_FADE.to_string(), "3:2".to_string()),
+            (Q_LED_FADE.to_string(), "7:3".to_string()),
+            (Q_LED_RING.to_string(), "off".to_string()),
+        ]
+    );
 }
 
 #[test]
-fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Reader down, nothing armed: sleep up to the 500 ms idle cap.
-    assert_eq!(sleep_budget(None, 1_000, false), 500);
-    assert_eq!(sleep_budget(Some(60_000), 1_000, false), 500);
-    // Reader up: the presence probe is the real 100 ms cadence.
+fn idle_loop_sleeps_up_to_60s_without_tag_and_probes_at_100ms_while_present() {
+    // No tag present and no deadline: sleep up to the 60 s idle cap (IRQ/wake
+    // pipe/stop handle interrupt `poll(2)` immediately).
+    assert_eq!(sleep_budget(None, 1_000, false), 60_000);
+    assert_eq!(sleep_budget(Some(120_000), 1_000, false), 60_000);
+    // Tag actively present: 100 ms presence probe cap for departure detection.
     assert_eq!(sleep_budget(None, 1_000, true), 100);
-    // LED/auth timers still fire on time.
+    // LED/auth/reopen deadlines still fire on time.
     assert_eq!(sleep_budget(Some(1_030), 1_000, true), 30);
+    assert_eq!(sleep_budget(Some(6_000), 1_000, false), 5_000);
     assert_eq!(sleep_budget(Some(900), 1_000, false), 1);
+}
+
+#[test]
+fn poll_wait_wakes_immediately_on_stop_handle_and_wake_pipe() {
+    let wake = WakePipe::new().unwrap();
+    let stop = StopHandle::new().unwrap();
+
+    let started = Instant::now();
+    stop.stop();
+    poll_wait(None, wake.raw_fd(), stop.raw_fd(), 5_000);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "poll_wait must wake immediately on StopHandle"
+    );
+
+    let stop2 = StopHandle::new().unwrap();
+    let cb = wake.wake_callback();
+    let started = Instant::now();
+    cb();
+    poll_wait(None, wake.raw_fd(), stop2.raw_fd(), 5_000);
+    wake.drain();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "poll_wait must wake immediately on WakePipe"
+    );
 }

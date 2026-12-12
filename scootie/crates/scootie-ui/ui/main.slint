@@ -79,46 +79,47 @@ export component Dashboard inherits Window {
     // (`Theme`/`Cluster` singletons): the theme comes from `dashboard.theme`,
     // the cluster fields from the bus (see `service.rs`).
 
-    // The live cluster dial.
+    // Cluster-backed modal overlays share the single persistent `DesignCluster`
+    // and `DesignChrome` underneath their scrims instead of instantiating
+    // private cluster/chrome trees.
+    private property <bool> cluster-overlay:
+        root.screen == 3 || root.screen == 10 || root.screen == 11
+        || root.screen == 12 || root.screen == 20 || root.screen == 24;
+
+    // The live cluster dial (persistent so dial/menu/overlay transitions avoid
+    // rebuilding vector paths).
     DesignCluster {
         shared-chrome: true;
-        visible: root.screen == 1 || (root.screen == 2 && Menu.background-screen != 8);
+        visible: root.screen == 1
+            || (root.screen == 2 && Menu.background-screen != 8)
+            || root.cluster-overlay;
     }
-
-    LockScreen { visible: root.screen == 3; }
 
     // Shutdown blackout: the panel is blacked out and stays black until the
     // vehicle cuts the display rail.
-    Rectangle { visible: root.screen == 4; background: #000000; }
+    if root.screen == 4: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+    }
 
     // The read-only screens reached from the menu / gestures.
-    AboutScreen { visible: root.screen == 5; }
-    SystemInfoScreen { visible: root.screen == 6; }
+    if root.screen == 5: AboutScreen {}
+    if root.screen == 6: SystemInfoScreen {}
 
     // The map screen. Its surface is a MapLibre frame handed in through the
     // `Map` global (see `mapstate.rs` / `scootie-map`).
-    MapScreen {
+    if root.screen == 8 || (root.screen == 2 && Menu.background-screen == 8): MapScreen {
         shared-chrome: true;
-        visible: root.screen == 8 || (root.screen == 2 && Menu.background-screen == 8);
     }
 
-    // State-driven overlays and the maintenance screen. In the app they appear
-    // from vehicle state, not navigation.
-    MaintenanceScreen { visible: root.screen == 9; }
-    VersionOverlay { visible: root.screen == 10; }
-    HibernationOverlay { visible: root.screen == 11; }
-    AutoLockCountdownOverlay { visible: root.screen == 12; }
-
-    // Secondary content screens, reached from the menu and handlebar gestures.
-    FaultsScreen { visible: root.screen == 13; }
-    AddressSelectionScreen { visible: root.screen == 15; }
-    KeycardEnrollScreen { visible: root.screen == 18; }
-    HopOnInfoScreen { visible: root.screen == 19; }
-
-    // State/modal overlays over the cluster.
-    HopOnLearnOverlay { visible: root.screen == 20; }
-    BluetoothPinOverlay { visible: root.screen == 24; }
-    OnboardingScreen { visible: root.screen == 28; }
+    // Standalone maintenance screen and secondary content screens.
+    if root.screen == 9: MaintenanceScreen {}
+    if root.screen == 13: FaultsScreen {}
+    if root.screen == 15: AddressSelectionScreen {}
+    if root.screen == 18: KeycardEnrollScreen {}
+    if root.screen == 19: HopOnInfoScreen {}
+    if root.screen == 28: OnboardingScreen {}
 
     MenuScreen {
         shared-chrome: true;
@@ -126,10 +127,10 @@ export component Dashboard inherits Window {
         fade-close: root.screen == 1 || root.screen == 8;
     }
 
-    // One instance changes geometry between main views. Its visibility is
-    // immediate so a lock, shutdown or maintenance screen always takes over.
+    // One persistent instance morphs geometry between Cluster, Map, and Menu,
+    // and stays visible behind the cluster-backed modal overlays.
     DesignChrome {
-        visible: root.screen == 1 || root.screen == 2 || root.screen == 8;
+        visible: root.screen == 1 || root.screen == 2 || root.screen == 8 || root.cluster-overlay;
         mode: root.screen == 2 ? 2 : root.screen == 8 ? 1 : 0;
         menu-root: Menu.parent-title == "";
         menu-index: Menu.selected;
@@ -137,20 +138,26 @@ export component Dashboard inherits Window {
         animate: Menu.animate;
     }
 
+    // Cluster-backed modal overlays sit above the shared `DesignCluster` + `DesignChrome`.
+    if root.screen == 3: LockScreen {}
+    if root.screen == 10: VersionOverlay {}
+    if root.screen == 11: HibernationOverlay {}
+    if root.screen == 12: AutoLockCountdownOverlay {}
+    if root.screen == 20: HopOnLearnOverlay {}
+    if root.screen == 24: BluetoothPinOverlay {}
+
     // The shortcut menu overlay floats above whichever screen is showing.
-    ShortcutMenuOverlay {
-        visible: root.shortcut-visible;
+    if root.shortcut-visible: ShortcutMenuOverlay {
         view-is-cluster: root.screen != 8;
     }
 
     // The attention dock sits on the cluster screen at y=40, above the dial
     // and below the top status bar.
-    NotificationDock {
-        visible: root.screen == 1 && root.notification-visible;
+    if root.screen == 1 && root.notification-visible: NotificationDock {
         x: 0;
         y: 40px;
         width: parent.width;
-        shown: root.notification-visible;
+        shown: true;
         title: root.notification-title;
         body: root.notification-body;
         priority: root.notification-priority;
@@ -161,7 +168,5 @@ export component Dashboard inherits Window {
     // Yields to hardware shutdown (`screen == 4`), live Bluetooth pairing PIN
     // (`screen == 24`), and onboarding (`screen == 28`) so background map
     // updates finish silently while the rider completes first-time setup.
-    MessageOverlayScreen {
-        visible: MessageOverlay.visible && root.screen != 4 && root.screen != 24 && root.screen != 28;
-    }
+    if MessageOverlay.visible && root.screen != 4 && root.screen != 24 && root.screen != 28: MessageOverlayScreen {}
 }

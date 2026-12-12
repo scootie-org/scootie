@@ -54,8 +54,9 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use scootie_bus::{StopHandle, WakePipe};
 
 use crate::firmware_update::DFU_BAUD;
 use crate::link::{LinkError, NrfLink};
@@ -72,6 +73,32 @@ fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
     next_deadline
         .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
         .unwrap_or(IDLE_CAP_MS)
+}
+
+/// Block in `poll(2)` until the nRF52 UART has inbound bytes, the bus mirror
+/// [`WakePipe`] fires, shutdown is signaled, or `timeout_ms` elapses.
+fn poll_wait(uart_fd: Option<RawFd>, wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) {
+    let mut fds = [
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: uart_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if uart_fd.is_some() { 3 } else { 2 };
+    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+    // SAFETY: `fds` holds `nfds` valid pollfd entries.
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
 }
 
 /// The on-target UART backend: `/dev/ttymxc1`, 8N1 raw, no flow control.
@@ -169,6 +196,10 @@ impl Ttymxc1 {
         self.clear_attributes()?;
         self.fd = Some(self.open_fd(baud)?);
         Ok(())
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.fd
     }
 }
 
@@ -418,6 +449,23 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         grants_file: grants_file.map(Into::into),
         root_password: crate::root_password::RootPasswordPaths::default(),
     };
+    // Declared before `service` so any attached mirror thread drops before the
+    // wake pipe's read end closes.
+    let wake_pipe = match WakePipe::new() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("FATAL: failed to create wake pipe: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mirror_stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("FATAL: failed to create stop handle: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let mut service = Service::new(cfg);
     let mut link = Ttymxc1 {
         device: device.clone(),
@@ -435,29 +483,30 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
     };
 
-    // Push-based state mirror: serves watched state keys and sets in memory so
-    // the timer loop makes zero polling `state_get`/`set_all` broker RPCs.
-    let mirror_stop = Arc::new(AtomicBool::new(false));
+    // Push-based state mirror: serves watched state keys, sets, and Q_BLUETOOTH
+    // readiness in memory so the event loop makes zero polling broker RPCs.
     let mirror = scootie_bus::StateMirror::start(
         socket_path,
-        crate::service::mirror_spec(),
-        Arc::clone(&mirror_stop),
+        crate::service::mirror_spec().with_wake(wake_pipe.wake_callback()),
+        mirror_stop.clone(),
     );
-    let _ = mirror.wait_change(0, Duration::from_millis(200));
+    let _ = mirror.wait_connected(Duration::from_secs(2));
     service.attach_mirror(mirror);
 
     // SIGINT and SIGTERM run the shutdown sequence; s6's `s6-svc -d` sends
-    // SIGTERM. The handler only records the signal so the UART teardown stays
-    // in normal (non-async-signal) context. Installed before `start` so a stop
-    // request during initialisation is not lost.
-    if !scootie_bus::sys::install_shutdown_handlers(&SHUTDOWN) {
+    // SIGTERM. The handler records the signal and pokes `mirror_stop`'s
+    // eventfd so `poll_wait` wakes immediately while UART teardown stays in
+    // normal (non-async-signal) context.
+    let (sig_ok, _shutdown_guard) =
+        scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &mirror_stop);
+    if !sig_ok {
         log::warn!("failed to install SIGTERM/SIGINT shutdown handlers");
     }
 
     let start = Instant::now();
     if let Err(e) = service.start(0, &mut bus, &mut link) {
         log::error!("FATAL: {e}");
-        mirror_stop.store(true, Ordering::SeqCst);
+        mirror_stop.stop();
         service.detach_mirror();
         std::process::exit(1);
     }
@@ -469,13 +518,21 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             service.shutdown(&mut bus, &mut link);
             break;
         }
-        let mirror_gen = service.mirror_generation();
+        wake_pipe.drain();
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus, &mut link);
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            continue;
+        }
         let sleep = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        service.wait_for_mirror_change(mirror_gen, Duration::from_millis(sleep));
+        poll_wait(
+            link.raw_fd(),
+            wake_pipe.raw_fd(),
+            mirror_stop.raw_fd(),
+            sleep,
+        );
     }
-    mirror_stop.store(true, Ordering::SeqCst);
+    mirror_stop.stop();
     service.detach_mirror();
     0
 }

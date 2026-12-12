@@ -31,10 +31,8 @@ enum PageFlipState {
     NoFrameBufferPosted,
     InitialBufferPosted,
     WaitingForPageFlip {
-        // `None` when the flip must not keep a previous front alive: the
-        // mode-adoption flip (ADR-0044) replaces the kernel's fbcon
-        // framebuffer, which is not one of ours, and the new front stays
-        // alive in `last_buffer`.
+        // `None` when the flip replaces the kernel's fbcon framebuffer during
+        // initial CRTC mode adoption; the new front stays alive in `last_buffer`.
         _buffer_to_keep_alive_until_flip: Option<Box<dyn Buffer>>,
     },
     ReadyForNextBuffer,
@@ -217,37 +215,15 @@ impl DrmOutput {
         front_buffer: impl Buffer + 'static,
         framebuffer_handle: drm::control::framebuffer::Handle,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // ADR-0044: adopt the mode the kernel already programmed instead of
-        // doing a fresh modeset. This mirrors the legacy Qt/EGLFS session
-        // (`scootui-qt.service` with `scootui-qt-kms.json` pinning DPI-1
-        // 480x480): EGLFS adopted the existing mode, while this backend's
-        // first `set_crtc` disables, reprograms and re-enables the CRTC —
-        // the DBC panel loses sync across that and the handover shows a
-        // blink. When the CRTC already runs the mode we would set, a page
-        // flip changes only the scanned-out framebuffer; the CRTC is never
-        // disabled.
-        //
-        // The unpatched path below is kept verbatim and is still the
-        // fallback whenever the current mode cannot be adopted (different
-        // mode, no framebuffer, a different framebuffer format, or a flip
-        // the driver rejects). The format half is not optional: the legacy
-        // ioctl rejects a FOURCC change with -EINVAL, so the kernel must have
-        // created fbcon's framebuffer in XRGB8888 — the DBC cmdline carries
-        // `imxdrm.legacyfb_depth=32` for exactly that reason.
-        // `take` rather than `get`: the stored buffer is a Box and not Copy.
+        // Adopt the active CRTC mode via page-flip when its mode and pixel
+        // format already match (e.g. XRGB8888 with `imxdrm.legacyfb_depth=32`),
+        // avoiding a modeset that drops panel sync. Falls back to `set_crtc`
+        // whenever the mode, framebuffer, or format does not match.
         let previous = self.last_buffer.take();
         if previous.is_none() {
             let current = self.drm_device.get_crtc(self.crtc).ok();
             let current_mode = current.as_ref().and_then(|crtc| crtc.mode());
             let current_fb = current.as_ref().and_then(|crtc| crtc.framebuffer());
-            // The legacy page-flip ioctl refuses to change the FOURCC of the
-            // scanned-out buffer (`drm_mode_page_flip_ioctl`: "Page flip is not
-            // allowed to change frame buffer format", -EINVAL). fbcon's
-            // framebuffer is only XRGB8888 when the kernel's imx-drm is told
-            // `imxdrm.legacyfb_depth=32` (the driver's default is 16 → RGB565,
-            // and the DBC cmdline sets 32); our GBM surface is XRGB8888. Ask
-            // before flipping, so a format mismatch is a stated reason on one
-            // line, never an ioctl error that reads like a driver fault.
             let current_fb_info = current_fb.and_then(|fb| self.drm_device.get_framebuffer(fb).ok());
             let new_fb_info = self.drm_device.get_framebuffer(framebuffer_handle).ok();
             let same_format = match (current_fb_info, new_fb_info) {
@@ -262,11 +238,6 @@ impl DrmOutput {
                     None,
                 ) {
                     Ok(()) => {
-                        eprintln!(
-                            "linuxkms: adopting the current DRM mode {}x{} — no modeset (ADR-0044)",
-                            self.mode.size().0,
-                            self.mode.size().1
-                        );
                         self.last_buffer.set(Some(Box::new(front_buffer)));
                         *self.page_flip_state.borrow_mut() =
                             PageFlipState::WaitingForPageFlip {
@@ -275,28 +246,10 @@ impl DrmOutput {
                         return Ok(());
                     }
                     Err(e) => {
-                        // Adoption is an optimisation, never a boot risk:
-                        // fall through to the modeset this backend always did.
                         eprintln!(
                             "linuxkms: could not adopt the current DRM mode ({e}); falling back to a modeset"
                         );
                     }
-                }
-            } else if current_mode == Some(self.mode) && current_fb.is_some() {
-                // One line, once (this only runs on the first present): why the
-                // mode was not adopted. Not an error - the modeset below is the
-                // path this backend always had.
-                match (current_fb_info, new_fb_info) {
-                    (Some(old), Some(new)) => eprintln!(
-                        "linuxkms: not adopting the current DRM mode: the existing framebuffer is {}bpp/{} and ours {}bpp/{} (the flip ioctl cannot change format); doing the modeset",
-                        old.bpp(),
-                        old.depth(),
-                        new.bpp(),
-                        new.depth()
-                    ),
-                    _ => eprintln!(
-                        "linuxkms: not adopting the current DRM mode: framebuffer format could not be read; doing the modeset"
-                    ),
                 }
             }
         }

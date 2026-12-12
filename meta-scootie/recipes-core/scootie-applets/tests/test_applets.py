@@ -191,12 +191,11 @@ class ManifestTests(unittest.TestCase):
             self.assertNotIn(name, self.presets["dbc"],
                              f"DBC must not select {name}")
 
-    def test_all_three_machines_carry_their_role_override(self):
+    def test_machines_carry_their_role_override(self):
         machines = LAYER / "conf" / "machine"
         expected = {
             "scootie-mdb.conf": "mdb",
             "scootie-dbc.conf": "dbc",
-            "scootie-dbc-rpi4.conf": "dbc",
         }
         for filename, role in expected.items():
             path = machines / filename

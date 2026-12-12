@@ -3,12 +3,12 @@
 //! once); the memory queue is deliberately bounded and reports overflow.
 use scootie_bus::client::{Client, Notification};
 use scootie_bus::mirror::WakeCallback;
-use scootie_bus::WakePipe;
+use scootie_bus::StopHandle;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, TrySendError},
-    Arc, Condvar, Mutex,
+    Arc,
 };
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -25,43 +25,51 @@ pub struct TopicEvent {
 
 pub struct TopicReader {
     events: Receiver<TopicEvent>,
-    stop: Arc<AtomicBool>,
-    wake: WakeCallback,
-    backoff: Arc<(Mutex<bool>, Condvar)>,
+    stop: StopHandle,
     dropped: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl TopicReader {
     pub fn start(socket: PathBuf) -> Self {
+        Self::start_with_wake(socket, None)
+    }
+
+    pub fn start_with_wake(socket: PathBuf, notify: Option<WakeCallback>) -> Self {
         let (tx, events) = mpsc::sync_channel(QUEUE_LIMIT);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = StopHandle::new().expect("create TopicReader stop handle");
         let dropped = Arc::new(AtomicU64::new(0));
-        let wake_pipe = WakePipe::new().expect("create TopicReader wake pipe");
-        let wake = wake_pipe.wake_callback();
-        let backoff = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_thread = stop.clone();
-        let backoff_thread = backoff.clone();
         let dropped_thread = dropped.clone();
         let worker = std::thread::spawn(move || {
-            let stop_fd = wake_pipe.raw_fd();
-            while !stop_thread.load(Ordering::Relaxed) {
+            let stop_fd = stop_thread.raw_fd();
+            while !stop_thread.is_stopped() {
                 let session = (|| -> Result<(), String> {
                     let mut bus = Client::connect(&socket).map_err(|e| e.to_string())?;
                     for topic in TOPICS {
                         bus.topic_subscribe(topic, 0)?;
                     }
-                    while !stop_thread.load(Ordering::Relaxed) {
+                    while !stop_thread.is_stopped() {
                         match bus.next_notification_interruptible(stop_fd) {
                             Ok(Some(Notification::TopicEntry { topic, payload, .. })) => {
                                 if payload.len() > PAYLOAD_LIMIT {
                                     dropped_thread.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(cb) = &notify {
+                                        cb();
+                                    }
                                     continue;
                                 }
                                 match tx.try_send(TopicEvent { topic, payload }) {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        if let Some(cb) = &notify {
+                                            cb();
+                                        }
+                                    }
                                     Err(TrySendError::Full(_)) => {
                                         dropped_thread.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(cb) = &notify {
+                                            cb();
+                                        }
                                     }
                                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                                 }
@@ -73,21 +81,14 @@ impl TopicReader {
                     }
                     Ok(())
                 })();
-                if session.is_err() && !stop_thread.load(Ordering::Relaxed) {
-                    let (lock, cvar) = &*backoff_thread;
-                    let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !*stopped {
-                        let _ = cvar.wait_timeout(stopped, RECONNECT_BACKOFF);
-                    }
+                if session.is_err() && !stop_thread.is_stopped() {
+                    let _ = stop_thread.wait_timeout(RECONNECT_BACKOFF);
                 }
             }
-            drop(wake_pipe);
         });
         Self {
             events,
             stop,
-            wake,
-            backoff,
             dropped,
             worker: Some(worker),
         }
@@ -105,14 +106,7 @@ impl TopicReader {
     /// Signal the background topic reader to exit immediately and wait for it
     /// to join. Safe to call more than once.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        {
-            let (lock, cvar) = &*self.backoff;
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *stopped = true;
-            cvar.notify_all();
-        }
-        (self.wake)();
+        self.stop.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

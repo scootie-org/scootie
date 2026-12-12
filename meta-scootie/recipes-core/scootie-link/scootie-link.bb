@@ -3,48 +3,26 @@ DESCRIPTION = "Configures board networking, firewall rules, and WireGuard \
 profiles; manages the PPP backup link and route failover; publishes firmware \
 version metadata; and handles board-to-board SSH file transfers from a single \
 applet with multiple entry points."
-HOMEPAGE = ""
-LICENSE = "CC-BY-NC-SA-4.0"
-LIC_FILES_CHKSUM = "file://${SCOOTIE_LAYERDIR}/files/common-licenses/CC-BY-NC-SA-4.0;md5=8d649ac9d684ced179cbad40ff105852"
 
-# The applet is compiled into the multicall binary by scootie-applets (the set
-# comes from scootie/applets.toml); this recipe ships only the supervision
-# contract, the PPP/udev tooling and the runtime dependencies.
+inherit scootie-s6-service
+
 SRC_URI += " \
-    file://s6-rc \
     file://ppp \
     file://udev \
 "
 
-# iproute2 for `ip`, busybox for `udhcpd`/`ping`, iptables for the router step,
-# ppp for `pppd`, dropbear for the `ssh` the transfer path uses (the trampoline
-# already reaches the DBC that way), scootie-supervisor for `/etc/scootie/netcfg`
-# (the board's role, read by the steps) and the run-limits wrapper.
-RDEPENDS:${PN} = "iproute2 busybox iptables ppp dropbear scootie-supervisor execline"
-# These are required by the authoritative restore files even when image
-# recommendations are disabled. Do not depend on iptables' optional all-module
-# recommendation to provide essential firewall parsing.
-RDEPENDS:${PN}:append = " iptables-module-xt-conntrack iptables-module-xt-nat iptables-module-xt-udp iptables-module-ipt-icmp iptables-module-ip6t-icmp6"
-# The multicall binary and this applet's /usr/bin/scootie-link symlink.
-RDEPENDS:${PN}:append = " scootie-applets"
+RDEPENDS:${PN} += "iproute2 busybox ppp dropbear"
+# NAT/firewall rules only run on MDB; DBC does not need iptables.
+RDEPENDS:${PN}:append:mdb = " \
+    iptables \
+    iptables-module-xt-conntrack \
+    iptables-module-xt-nat \
+    iptables-module-xt-udp \
+    iptables-module-ipt-icmp \
+    iptables-module-ip6t-icmp6 \
+"
 
 do_install:append() {
-    # The s6 service directories. They are the reviewable contract of how each
-    # step is supervised; the compiled database the init reads is compiled at
-    # image build time (scootie-s6-rc.inc) from every installed unit's
-    # fragment.
-    install -d ${D}${sysconfdir}/s6-rc/source
-    cp -a ${UNPACKDIR}/s6-rc/. ${D}${sysconfdir}/s6-rc/source/
-    # The unpack tree carries the build host uid/gid, and `cp -a` preserves it.
-    # The target password database has no entry for it, so do_package dies in its
-    # ownership walk with `getpwuid(): uid not found`. Everything installed here
-    # belongs to root.
-    chown -R root:root ${D}
-    chmod 0755 ${D}${sysconfdir}/s6-rc/source/*/run ${D}${sysconfdir}/s6-rc/source/*/up 2>/dev/null || true
-
-    # The PPP peer and the two hooks pppd calls. `uart-link` is the peer name
-    # pppd is started with; the board's end of the link is baked per machine,
-    # the same way the role is.
     install -d ${D}${sysconfdir}/ppp/peers
     install -d ${D}${sysconfdir}/ppp/ip-up.d
     install -d ${D}${sysconfdir}/ppp/ip-down.d
@@ -58,24 +36,16 @@ do_install:append() {
         *)      install -m 0644 ${UNPACKDIR}/ppp/peers/uart-link-mdb ${D}${sysconfdir}/ppp/peers/uart-link ;;
     esac
 
-    # usb0 interfaces appearing after boot are configured by udev via
-    # `scootie-link netcfg-iface`. DBC only: on the MDB usb0 is the server side.
-    # The DBC resolves names over the link; on the read-only rootfs the resolver
-    # lives in /run, where scootie-link (DBC) and scootie-modem (MDB) write it.
-    # One convention on both machines: /etc/resolv.conf -> /run/resolv.conf.
+    # Both boards use a read-only rootfs, so /etc/resolv.conf points into /run.
     ln -sf /run/resolv.conf ${D}${sysconfdir}/resolv.conf
 
+    install -d ${D}${sysconfdir}/udev/rules.d
     case "${MACHINE}" in
         *-dbc*)
-            install -d ${D}${sysconfdir}/udev/rules.d
             install -m 0644 ${UNPACKDIR}/udev/90-scootie-usb0.rules \
                             ${D}${sysconfdir}/udev/rules.d/90-scootie-usb0.rules
             ;;
         *)
-            # The MDB re-adds the server addresses after a gadget re-bind. The
-            # DBC rule is not installed here: on the MDB usb0 is the server
-            # side, and it would duplicate the DBC plan.
-            install -d ${D}${sysconfdir}/udev/rules.d
             install -m 0644 ${UNPACKDIR}/udev/91-scootie-usb0-mdb.rules \
                             ${D}${sysconfdir}/udev/rules.d/91-scootie-usb0-mdb.rules
             ;;
@@ -91,10 +61,4 @@ FILES:${PN} = " \
     ${sysconfdir}/udev/rules.d/91-scootie-usb0-mdb.rules \
     ${sysconfdir}/resolv.conf \
 "
-# The DBC udev rule exists only on the DBC (MACHINE-gated install above). Both
-# DBC machines must carry it: `scootie-dbc-rpi4` has the `scootie-rpi4`
-# override, not `scootie-dbc`, so one append would leave the file unowned. The
-# overrides are disjoint, so no file is packaged twice. The resolver symlink is
-# unconditional: its convention is identical on both boards.
 FILES:${PN}:append:scootie-dbc = " ${sysconfdir}/udev/rules.d/90-scootie-usb0.rules"
-FILES:${PN}:append:scootie-rpi4 = " ${sysconfdir}/udev/rules.d/90-scootie-usb0.rules"

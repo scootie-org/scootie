@@ -32,7 +32,7 @@ use crate::fsm::Event;
 use crate::led_curves;
 use crate::trip::Trip;
 
-use blinker::Blinker;
+use blinker::{Blinker, RingOverride};
 use input::Gesture;
 pub use usb0::Usb0Gate;
 
@@ -69,10 +69,11 @@ impl Default for ServiceConfig {
     }
 }
 
-pub struct Service {
-    cfg: ServiceConfig,
-    now: u64,
-    realtime: bool,
+/// Actuator safety interlocks: ECU stopped proof, coil energization tracking,
+/// pulse suspend-inhibit ownership, hardware readiness, and deduplicated
+/// refusal warnings.
+#[derive(Default)]
+struct ActuatorSafetyState {
     motion_sample: Option<(u64, bool)>,
     motion_source: Option<String>,
     motion_sequence: u64,
@@ -83,13 +84,10 @@ pub struct Service {
     pulse_inhibit_owned: bool,
     pulse_permitted: bool,
     coil_maybe_high: [bool; 3],
+}
 
-    state: VehicleState,
-    dashboard_ready: bool,
-    handlebar_unlocked: bool,
-    handlebar_latched_locked: bool,
-
-    // settings (never read before the broker's state-ready barrier)
+/// Cached broker settings (never read before the broker's state-ready barrier).
+struct SettingsCache {
     auto_standby_seconds: u32,
     open_seatbox_on_unlock: bool,
     onboarding_completed: bool,
@@ -103,117 +101,202 @@ pub struct Service {
     horn_when_seatbox_open: bool,
     /// `scooter.handlebar-unlocked` service mode: suppress auto re-lock.
     handlebar_unlocked_override: bool,
+    /// `scooter.brake-hibernation` setting.
+    brake_hibernation_enabled: bool,
+    /// `scooter.dbc-blinker-led`: mirror active blinker fade on the DBC LP5562.
+    dbc_blinker_led: bool,
+}
 
-    // usb0 gate
-    usb0_gate: Usb0Gate,
-    usb0_resolve_at: Option<u64>,
-    usb0_hard_deadline: Option<u64>,
+impl Default for SettingsCache {
+    fn default() -> Self {
+        Self {
+            auto_standby_seconds: AUTO_STANDBY_DEFAULT_S,
+            open_seatbox_on_unlock: false,
+            onboarding_completed: false,
+            usb0_policy: "auto".to_string(),
+            lock_on_ble_disconnect_seconds: 0,
+            horn_enable_mode: "true".to_string(),
+            horn_when_seatbox_open: false,
+            handlebar_unlocked_override: false,
+            brake_hibernation_enabled: true,
+            dbc_blinker_led: false,
+        }
+    }
+}
+
+/// `usb0` recovery gate state, polling deadlines, boot failsafe, and observed
+/// keycard pairing counts.
+struct Usb0GateState {
+    gate: Usb0Gate,
+    resolve_at: Option<u64>,
+    hard_deadline: Option<u64>,
     /// The boot failsafe (`T_USB0_FAILSAFE` after `start`): fires unless a
     /// gate decision has been recorded on the bus by then.
-    usb0_failsafe_at: Option<u64>,
+    failsafe_at: Option<u64>,
     keycard_master_count: Option<i64>,
     keycard_authorized_count: Option<i64>,
+}
 
-    // shutdown bookkeeping
-    dbc_poweroff_sent: bool,
-    pending_unlock: bool,
+impl Default for Usb0GateState {
+    fn default() -> Self {
+        Self {
+            gate: Usb0Gate::Unknown,
+            resolve_at: None,
+            hard_deadline: None,
+            failsafe_at: None,
+            keycard_master_count: None,
+            keycard_authorized_count: None,
+        }
+    }
+}
 
-    // Hibernation: `scooter.brake-hibernation` setting and request flags.
-    // `physical_hibernation_request` is only ever set by the brake-hold
-    // confirm; a PM-originated preparation leaves it false so the vehicle does
-    // not overwrite pm's own timed intent at standby.
-    brake_hibernation_enabled: bool,
-    hibernation_request: bool,
-    physical_hibernation_request: bool,
-
-    // OTA / DBC-update seam: `vehicle.dbc-updating` flag, two-timeout watchdog,
-    // and whether a DBC OTA heartbeat has been seen.
-    dbc_updating: bool,
-    dbc_heartbeat_seen: bool,
-    dbc_watchdog_at: Option<u64>,
-    /// The watchdog's dashboard cut is scheduled rather than synchronous: this
-    /// stores the deadline it fires at.
+/// DBC OTA lifecycle seam: `vehicle.dbc-updating`, two-timeout watchdog,
+/// deferred dashboard cut, and clean poweroff tracking.
+#[derive(Default)]
+struct DbcOtaState {
+    updating: bool,
+    heartbeat_seen: bool,
+    watchdog_at: Option<u64>,
+    /// The watchdog's or `dashboard:off`'s scheduled dashboard cut deadline.
     dashboard_cut_at: Option<u64>,
+    poweroff_sent: bool,
+}
 
-    // park debounce
+/// Hibernation request flags and state-scoped timers.
+#[derive(Default)]
+struct HibernationState {
+    request: bool,
+    /// Set only by physical brake-hold confirm so PM-originated preparations do
+    /// not overwrite PM's timed intent at standby.
+    physical_request: bool,
+    initial_at: Option<u64>,
+    confirm_at: Option<u64>,
+    force_at: Option<u64>,
+    final_at: Option<u64>,
+}
+
+/// Steering lock sensor latch, positioning window, and lock/unlock retry loops.
+struct SteeringLockState {
+    unlocked: bool,
+    latched_locked: bool,
+    coast_at: Option<u64>,
+    /// 60 s positioning window while bars are out of the lock detent.
+    lock_window_at: Option<u64>,
+    /// Sensor-verification deadline of the current lock attempt.
+    lock_verify_at: Option<u64>,
+    lock_attempts: u32,
+    /// Hop-on lock ownership: set when confirmed, consumed on hop-on exit.
+    hop_on_lock_owned: bool,
+    /// Unlock retry loop's next verification deadline.
+    unlock_at: Option<u64>,
+    unlock_attempts: u32,
+}
+
+impl Default for SteeringLockState {
+    fn default() -> Self {
+        Self {
+            unlocked: false,
+            latched_locked: true,
+            coast_at: None,
+            lock_window_at: None,
+            lock_verify_at: None,
+            lock_attempts: 0,
+            hop_on_lock_owned: false,
+            unlock_at: None,
+            unlock_attempts: 0,
+        }
+    }
+}
+
+/// Blinker cadence, DBC LP5562 30 Hz blinker mirror, and local-only ring LED
+/// override (`scooter:led:ring`).
+struct BlinkerMirrorState {
+    blinker: Blinker,
+    start_ms: u64,
+    tick_at: Option<u64>,
+    /// Loaded fade/cue set for the blinker mirror; empty falls back to 50% square.
+    led_curves: led_curves::CurveLibrary,
+    /// A DBC blinker mirror run is live.
+    dbc_led_run: bool,
+    /// 30 Hz mirror sample deadline while a run is live.
+    dbc_led_at: Option<u64>,
+    /// Last brightness written in this run; writes only on change.
+    dbc_led_last: Option<u8>,
+    /// Run colour: `blinker_green` for one side, `blinker_red` for both.
+    dbc_led_color: &'static str,
+    /// Fade behind the run's cue, resolved once at start.
+    dbc_led_fade: Option<led_curves::Fade>,
+    /// Missing-i²c warning logged once per process.
+    dbc_led_warned: bool,
+    /// Active ring LED override from `scooter:led:ring` (takes priority over
+    /// blinker mirroring while present).
+    ring_override: Option<RingOverride>,
+}
+
+impl Default for BlinkerMirrorState {
+    fn default() -> Self {
+        Self {
+            blinker: Blinker::Off,
+            start_ms: 0,
+            tick_at: None,
+            led_curves: led_curves::CurveLibrary::default(),
+            dbc_led_run: false,
+            dbc_led_at: None,
+            dbc_led_last: None,
+            dbc_led_color: "blinker_green",
+            dbc_led_fade: None,
+            dbc_led_warned: false,
+            ring_override: None,
+        }
+    }
+}
+
+/// Keycard multi-tap sequence state (3 taps + brake = force-standby).
+#[derive(Default)]
+struct KeycardTapState {
+    taps: u32,
+    last_tap_ms: u64,
+    /// Whether any tap has occurred yet (`now == 0` is a valid virtual-clock time).
+    tapped: bool,
+}
+
+pub struct Service {
+    cfg: ServiceConfig,
+    now: u64,
+    realtime: bool,
+
+    state: VehicleState,
+    dashboard_ready: bool,
+    pending_unlock: bool,
+    menu_open: bool,
+    last_ble_status: Option<String>,
+    keyless_countdown_active: bool,
+
+    // Core FSM / actuator timers
     rtd_entry_ms: Option<u64>,
     park_debounce_at: Option<u64>,
-
-    // timers
     shutdown_at: Option<u64>,
     waiting_seatbox_at: Option<u64>,
     auto_standby_at: Option<u64>,
     seatbox_pulse_off_at: Option<u64>,
-    handlebar_coast_at: Option<u64>,
-    /// The steering lock's 60 s positioning window: armed when the bars are out
-    /// of the detent, cancelled when they arrive.
-    handlebar_lock_window_at: Option<u64>,
-    /// The sensor-verification deadline of the current lock attempt.
-    handlebar_lock_verify_at: Option<u64>,
-    handlebar_lock_attempts: u32,
-    /// Hop-on's lock ownership: set when its positioning window confirms the
-    /// lock, consumed on hop-on exit to release only what hop-on engaged.
-    hop_on_lock_owned: bool,
-    /// The unlock retry loop's next action (pulse or verify).
-    handlebar_unlock_at: Option<u64>,
-    handlebar_unlock_attempts: u32,
-    /// The DBC LED sync flag (`scooter.dbc-blinker-led`): when enabled, mirrors
-    /// the active blinker fade on the DBC's LP5562 via `dev.set_dbc_led`.
-    dbc_blinker_led: bool,
-    /// The loaded fade/cue set for the blinker mirror; empty on a host without
-    /// `/usr/share/led-curves` (the square fallback then applies).
-    led_curves: led_curves::CurveLibrary,
-    /// `dashboard.menu-open` (scootie-ui): brake-lever taps navigate the menu,
-    /// so the on-cue is suppressed while parked (see [`Service::input`]).
-    menu_open: bool,
-    /// The last published `ble.status`, for the disconnect edge detector.
-    last_ble_status: Option<String>,
-    /// A lock-on-BLE-disconnect countdown is armed.
-    keyless_countdown_active: bool,
+
+    // Decomposed subsystem state
+    safety: ActuatorSafetyState,
+    settings: SettingsCache,
+    usb0: Usb0GateState,
+    dbc_ota: DbcOtaState,
+    hibernation: HibernationState,
+    steering: SteeringLockState,
+    blinker: BlinkerMirrorState,
+    keycard: KeycardTapState,
+
     /// Synthesized gesture state per input source.
     gestures: BTreeMap<String, Gesture>,
-    /// The hibernation family's state-scoped timers: the silent hold, the
-    /// awaiting-confirm window, the force window (both levers held) and the
-    /// final confirm dwell. Each is armed on entry to its state and cleared on
-    /// any transition out.
-    hibernation_initial_at: Option<u64>,
-    hibernation_confirm_at: Option<u64>,
-    hibernation_force_at: Option<u64>,
-    hibernation_final_at: Option<u64>,
-
-    // blinker
-    blinker: Blinker,
-    blinker_start_ms: u64,
-    blinker_tick_at: Option<u64>,
-    /// A DBC mirror run is live. Captured when the blinker starts so a mid-run
-    /// settings change does not start or stop the current run's writes.
-    dbc_led_run: bool,
-    /// The 30 Hz mirror sample deadline while a run is live.
-    dbc_led_at: Option<u64>,
-    /// The last brightness written in this run; the service writes only on
-    /// change.
-    dbc_led_last: Option<u8>,
-    /// The run's colour: `blinker_green` for one side, `blinker_red` for both.
-    dbc_led_color: &'static str,
-    /// The fade behind the run's cue, resolved once at start.
-    dbc_led_fade: Option<led_curves::Fade>,
-    /// The missing-i²c warning is logged once, not per sample.
-    dbc_led_warned: bool,
-
-    // keycard tap sequence
-    keycard_taps: u32,
-    keycard_last_tap_ms: u64,
-    /// Whether any tap has occurred yet (`now == 0` is a valid timestamp on a
-    /// virtual clock, so `keycard_last_tap_ms == 0` cannot be a sentinel).
-    keycard_tapped: bool,
-
-    // watcher diffs (the hash-watcher's "already delivered" memory)
+    /// Watcher diff baselines (the hash-watcher's "already delivered" memory).
     seen: BTreeMap<String, String>,
 
     /// Ordered, human-readable record of everything the service *did* — device
-    /// writes, bus publishes, transitions. It makes ordering guarantees
-    /// (such as driving GPIO before publishing bus state) observable from tests
-    /// without a second clock.
+    /// writes, bus publishes, transitions. Compiled only for tests.
     #[cfg(any(test, feature = "test-support"))]
     journal: Vec<String>,
 
@@ -233,78 +316,27 @@ impl Service {
             cfg,
             now: 0,
             realtime: false,
-            motion_sample: None,
-            motion_source: None,
-            motion_sequence: 0,
-            pending_engine_poweroff: false,
-            lock_close_active: false,
-            hardware_ready: None,
-            last_logged_refusal: None,
-            pulse_inhibit_owned: false,
-            pulse_permitted: false,
-            coil_maybe_high: [false; 3],
             state: VehicleState::Standby,
             dashboard_ready: false,
-            handlebar_unlocked: false,
-            handlebar_latched_locked: true,
-            auto_standby_seconds: AUTO_STANDBY_DEFAULT_S,
-            open_seatbox_on_unlock: false,
-            onboarding_completed: false,
-            usb0_policy: "auto".to_string(),
-            lock_on_ble_disconnect_seconds: 0,
-            horn_enable_mode: "true".to_string(),
-            horn_when_seatbox_open: false,
-            handlebar_unlocked_override: false,
-            usb0_gate: Usb0Gate::Unknown,
-            usb0_resolve_at: None,
-            usb0_hard_deadline: None,
-            usb0_failsafe_at: None,
-            keycard_master_count: None,
-            keycard_authorized_count: None,
-            dbc_poweroff_sent: false,
             pending_unlock: false,
-            brake_hibernation_enabled: true,
-            hibernation_request: false,
-            physical_hibernation_request: false,
-            dbc_updating: false,
-            dbc_heartbeat_seen: false,
-            dbc_watchdog_at: None,
-            dashboard_cut_at: None,
+            menu_open: false,
+            last_ble_status: None,
+            keyless_countdown_active: false,
             rtd_entry_ms: None,
             park_debounce_at: None,
             shutdown_at: None,
             waiting_seatbox_at: None,
             auto_standby_at: None,
             seatbox_pulse_off_at: None,
-            handlebar_coast_at: None,
-            handlebar_lock_window_at: None,
-            handlebar_lock_verify_at: None,
-            handlebar_lock_attempts: 0,
-            hop_on_lock_owned: false,
-            handlebar_unlock_at: None,
-            handlebar_unlock_attempts: 0,
-            dbc_blinker_led: false,
-            led_curves: led_curves::CurveLibrary::default(),
-            menu_open: false,
-            last_ble_status: None,
-            keyless_countdown_active: false,
+            safety: ActuatorSafetyState::default(),
+            settings: SettingsCache::default(),
+            usb0: Usb0GateState::default(),
+            dbc_ota: DbcOtaState::default(),
+            hibernation: HibernationState::default(),
+            steering: SteeringLockState::default(),
+            blinker: BlinkerMirrorState::default(),
+            keycard: KeycardTapState::default(),
             gestures: BTreeMap::new(),
-            hibernation_initial_at: None,
-            hibernation_confirm_at: None,
-            hibernation_force_at: None,
-            hibernation_final_at: None,
-            blinker: Blinker::Off,
-            blinker_start_ms: 0,
-            blinker_tick_at: None,
-            dbc_led_run: false,
-            dbc_led_at: None,
-            dbc_led_last: None,
-            dbc_led_color: "blinker_green",
-            dbc_led_fade: None,
-            dbc_led_warned: false,
-            keycard_taps: 0,
-            keycard_last_tap_ms: 0,
-            keycard_tapped: false,
             seen: BTreeMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             journal: Vec::new(),
@@ -341,7 +373,7 @@ impl Service {
 
     pub fn hardware_setup_allowed(&self) -> bool {
         self.state != VehicleState::ReadyToDrive
-            && self.handlebar_coast_at.is_none()
+            && self.steering.coast_at.is_none()
             && self.seatbox_pulse_off_at.is_none()
     }
 
@@ -384,20 +416,21 @@ impl Service {
             self.waiting_seatbox_at,
             self.auto_standby_at,
             self.seatbox_pulse_off_at,
-            self.handlebar_coast_at,
-            self.handlebar_lock_window_at,
-            self.handlebar_lock_verify_at,
-            self.handlebar_unlock_at,
-            self.hibernation_initial_at,
-            self.hibernation_confirm_at,
-            self.hibernation_force_at,
-            self.hibernation_final_at,
-            self.blinker_tick_at,
-            self.dbc_led_at,
-            self.usb0_resolve_at,
-            self.usb0_failsafe_at,
-            self.dbc_watchdog_at,
-            self.dashboard_cut_at,
+            self.steering.coast_at,
+            self.steering.lock_window_at,
+            self.steering.lock_verify_at,
+            self.steering.unlock_at,
+            self.hibernation.initial_at,
+            self.hibernation.confirm_at,
+            self.hibernation.force_at,
+            self.hibernation.final_at,
+            self.blinker.tick_at,
+            self.blinker.dbc_led_at,
+            self.blinker.ring_next_deadline(),
+            self.usb0.resolve_at,
+            self.usb0.failsafe_at,
+            self.dbc_ota.watchdog_at,
+            self.dbc_ota.dashboard_cut_at,
             gesture,
         ]
         .into_iter()
@@ -407,45 +440,53 @@ impl Service {
 
     // ------------------------------------------------------------------- output
 
-    pub(super) fn note(&mut self, what: impl Into<String>) {
-        let what = what.into();
-        // Export operational decisions, not per-tick GPIO/cue/bus journals.
-        if what.starts_with("handlebar:")
-            || what.starts_with("seatbox pulse")
-            || what.starts_with("steering pulse")
-            || what.starts_with("drive refused:")
-            || what.starts_with("restore:")
-            || what.starts_with("service-mode:")
-            || what.starts_with("update:")
-            || what.starts_with("hibernate:")
-        {
-            if what.contains("failed")
-                || what.contains("refused")
-                || what.contains("cancelled")
-                || what.contains("timed out")
-                || what.contains("expired")
-            {
-                if self.last_logged_refusal.as_deref() != Some(what.as_str()) {
-                    log::warn!("{what}");
-                    self.last_logged_refusal = Some(what.clone());
-                }
-            } else {
-                self.last_logged_refusal = None;
-                log::info!("{what}");
-            }
+    /// Record a test-only journal entry without formatting or allocating in
+    /// production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn record_journal(&mut self, entry: &str) {
+        const JOURNAL_CAP: usize = 4096;
+        if self.journal.len() >= JOURNAL_CAP {
+            self.journal.drain(..JOURNAL_CAP / 2);
         }
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            const JOURNAL_CAP: usize = 4096;
-            if self.journal.len() >= JOURNAL_CAP {
-                self.journal.drain(..JOURNAL_CAP / 2);
-            }
-            self.journal.push(format!("{}@{}", what, self.now));
+        self.journal.push(format!("{entry}@{}", self.now));
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline]
+    pub(super) fn record_journal(&mut self, _entry: &str) {}
+
+    /// Lazily format and record a test-only journal entry (zero cost in
+    /// production builds).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn record_journal_fmt(&mut self, build: impl FnOnce() -> String) {
+        let entry = build();
+        self.record_journal(&entry);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline]
+    pub(super) fn record_journal_fmt(&mut self, _build: impl FnOnce() -> String) {}
+
+    /// Log an operational decision at `info`, clearing any repeated-refusal
+    /// deduplication memory, and mirror it to the test journal.
+    pub(super) fn log_info(&mut self, msg: &str) {
+        self.safety.last_logged_refusal = None;
+        log::info!("{msg}");
+        self.record_journal(msg);
+    }
+
+    /// Log a deduplicated operational warning/refusal at `warn`, suppressing
+    /// consecutive identical messages, and mirror it to the test journal.
+    pub(super) fn log_refusal(&mut self, msg: &str) {
+        if self.safety.last_logged_refusal.as_deref() != Some(msg) {
+            log::warn!("{msg}");
+            self.safety.last_logged_refusal = Some(msg.to_string());
         }
+        self.record_journal(msg);
     }
 
     pub(super) fn cue(&mut self, dev: &mut dyn VehicleHardware, cue: u8) {
-        self.note(format!("cue:{cue}"));
+        self.record_journal_fmt(|| format!("cue:{cue}"));
         let _ = dev.play_cue(cue);
         self.refresh_clock();
     }
@@ -474,8 +515,8 @@ impl Service {
         dev: &mut dyn VehicleHardware,
     ) -> Result<u32, String> {
         log::info!("vehicle service starting");
-        self.coil_maybe_high = [true; 3];
-        self.pulse_inhibit_owned = true;
+        self.safety.coil_maybe_high = [true; 3];
+        self.safety.pulse_inhibit_owned = true;
         self.reconcile_pulse_hold(bus, dev);
         let (ready, seeded) = bus.status()?;
         if !ready {
@@ -483,7 +524,7 @@ impl Service {
             // a live broker — which is exactly the guarantee being asserted.
             return Err("broker settings capability not ready".to_string());
         }
-        self.note(format!("barrier:settings-ready seeded={seeded}"));
+        self.record_journal_fmt(|| format!("barrier:settings-ready seeded={seeded}"));
         // Read the saved FSM state *before* anything publishes over
         // `vehicle.state`, so the restore below has the value the previous
         // session left. It is read back from the bus rather than persisted
@@ -504,7 +545,7 @@ impl Service {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(VehicleState::Standby.wire());
-            self.note(format!("bus:vehicle.state={early} (early)"));
+            self.record_journal_fmt(|| format!("bus:vehicle.state={early} (early)"));
             let _ = bus.state_push(
                 StateKey::Vehicle,
                 &[("state".into(), Val::Text(early.to_string()))],
@@ -525,11 +566,9 @@ impl Service {
         // The 120 s boot failsafe is armed before the gate resolver and stays
         // armed independently of the 30 s count wait and any later rail
         // transitions.
-        self.usb0_failsafe_at = Some(self.now + T_USB0_FAILSAFE);
-        self.note(format!(
-            "timer:usb0-failsafe={}",
-            self.now + T_USB0_FAILSAFE
-        ));
+        let failsafe_at = self.now + T_USB0_FAILSAFE;
+        self.usb0.failsafe_at = Some(failsafe_at);
+        self.record_journal_fmt(|| format!("timer:usb0-failsafe={failsafe_at}"));
         self.resolve_usb0_from_policy(bus, dev);
 
         // Re-seed the handlebar latch from the raw sensor, then publish
@@ -619,8 +658,9 @@ impl Service {
     /// * the usb0 boot failsafe and gate resolver are cancelled, so nothing
     ///   raises the link after the service is gone.
     pub fn stop(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
-        self.note("service:stop");
+        self.record_journal("service:stop");
         // Durable counter checkpoint + `trip:ready=0` before anything else.
+        self.blinker.ring_override = None;
         self.blinker_off(dev, bus);
         self.dbc_led_stop(dev);
         // A mirror that was armed has already written its 0; an armed blinker
@@ -632,21 +672,21 @@ impl Service {
         self.waiting_seatbox_at = None;
         self.auto_standby_at = None;
         self.seatbox_pulse_off_at = None;
-        self.handlebar_coast_at = None;
-        self.handlebar_lock_window_at = None;
-        self.handlebar_lock_verify_at = None;
-        self.handlebar_unlock_at = None;
-        self.hibernation_initial_at = None;
-        self.hibernation_confirm_at = None;
-        self.hibernation_force_at = None;
-        self.hibernation_final_at = None;
-        self.usb0_resolve_at = None;
-        self.usb0_hard_deadline = None;
-        self.usb0_failsafe_at = None;
-        self.dbc_watchdog_at = None;
-        self.dashboard_cut_at = None;
-        self.blinker_tick_at = None;
-        self.dbc_led_at = None;
+        self.steering.coast_at = None;
+        self.steering.lock_window_at = None;
+        self.steering.lock_verify_at = None;
+        self.steering.unlock_at = None;
+        self.hibernation.initial_at = None;
+        self.hibernation.confirm_at = None;
+        self.hibernation.force_at = None;
+        self.hibernation.final_at = None;
+        self.usb0.resolve_at = None;
+        self.usb0.hard_deadline = None;
+        self.usb0.failsafe_at = None;
+        self.dbc_ota.watchdog_at = None;
+        self.dbc_ota.dashboard_cut_at = None;
+        self.blinker.tick_at = None;
+        self.blinker.dbc_led_at = None;
 
         // Coils are outputs, not timers: drive them low explicitly.
         self.write_output(dev, OUT_SEATBOX_LOCK, false);
@@ -702,7 +742,7 @@ impl Service {
                 .map(|v| v == "on")
                 .unwrap_or(false),
             Err(_) => powered,
-        } || self.dbc_updating;
+        } || self.dbc_ota.updating;
 
         // Dashboard first, then the engine; the ppp link follows the dashboard
         // rail inside `set_power`.
@@ -771,7 +811,7 @@ impl Service {
             return;
         }
 
-        self.note(format!("restore:{saved}"));
+        self.log_info(&format!("restore:{saved}"));
         self.set_restore_attempt(bus, saved);
         self.force_state(target, bus, dev);
 
@@ -811,7 +851,7 @@ impl Service {
         bus: &mut dyn Bus,
         dev: &mut dyn VehicleHardware,
     ) {
-        self.note(format!("restore:declined {description}"));
+        self.log_info(&format!("restore:declined {description}"));
 
         // Assert motor-safe outputs: brake before power cut, matching the
         // ordering used in `enter_parked`. A declined restore means the machine
@@ -823,8 +863,8 @@ impl Service {
         // `start()` entered stand-by with no prior state, so `enter_standby`'s
         // from-parked lock arm never ran; lock steering inline if the freshly
         // seeded sensor still reads unlocked.
-        if self.handlebar_unlocked {
-            self.note("handlebar:lock (declined restore left the steering unlocked)");
+        if self.steering.unlocked {
+            self.log_info("handlebar:lock (declined restore left the steering unlocked)");
             self.pulse_handlebar_lock(bus, dev, true);
         }
 
@@ -834,11 +874,7 @@ impl Service {
         // dashboard polls `vehicle:fault` every 5 s and needs roughly 8 s from
         // power-on, so the transition that would clear it is the same one that
         // powers the dashboard.
-        let _ = bus.fault_raise(
-            FAULT_GROUP,
-            &FAULT_STATE_RESTORE_REFUSED.to_string(),
-            description,
-        );
+        let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STATE_RESTORE_REFUSED.to_string());
     }
 
     fn publish_initial_sensors(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
@@ -897,16 +933,16 @@ impl Service {
         for (k, v) in &fields {
             self.seen.insert(format!("vehicle:{k}"), v.to_string());
         }
-        self.note("bus:vehicle.sensors=initial");
+        self.record_journal("bus:vehicle.sensors=initial");
         let _ = bus.state_push(StateKey::Vehicle, &fields);
 
-        self.note("bus:vehicle.handlebar.lock-state=latched");
+        self.record_journal("bus:vehicle.handlebar.lock-state=latched");
         let _ = bus.state_push(
             StateKey::Vehicle,
             &[(
                 "handlebar:lock-state".into(),
                 Val::Text(
-                    if self.handlebar_latched_locked {
+                    if self.steering.latched_locked {
                         "locked"
                     } else {
                         "unlocked"
@@ -943,7 +979,7 @@ impl Service {
     /// time. Periodic work schedules from now, never from an obsolete deadline.
     pub fn advance_realtime(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.refresh_clock();
-        if self.lock_close_active && !self.steering_close_allowed(dev) {
+        if self.safety.lock_close_active && !self.steering_close_allowed(dev) {
             self.cancel_unsafe_close(bus, dev);
         }
         while let Some(due) = self.next_deadline() {
@@ -958,7 +994,12 @@ impl Service {
         // Optional trip work runs in `pump`, never in the timer/coil pass.
     }
 
-    pub(super) fn pump_trip(&mut self, bus: &mut dyn Bus, dirty: Option<&BTreeSet<StateKey>>) {
+    pub(super) fn pump_trip(
+        &mut self,
+        bus: &mut dyn Bus,
+        dirty: Option<&BTreeSet<StateKey>>,
+        dirty_queues: Option<&BTreeSet<String>>,
+    ) {
         if self.now < self.trip_work_at {
             return;
         }
@@ -967,7 +1008,7 @@ impl Service {
             self.trip.start(wall, &mut TripBus(bus))
         } else {
             self.trip.advance_to(wall, &mut TripBus(bus));
-            self.trip.pump_dirty(&mut TripBus(bus), dirty)
+            self.trip.pump_dirty(&mut TripBus(bus), dirty, dirty_queues)
         };
         match result {
             Ok(()) => self.trip_work_failed = false,
@@ -998,72 +1039,71 @@ impl Service {
             self.seatbox_pulse_off_at = None;
             self.write_output(dev, OUT_SEATBOX_LOCK, false);
         }
-        if self.handlebar_coast_at == Some(due) {
-            self.handlebar_coast_at = None;
+        if self.steering.coast_at == Some(due) {
+            self.steering.coast_at = None;
             self.write_output(dev, OUT_HANDLEBAR_LOCK_CLOSE, false);
             self.write_output(dev, OUT_HANDLEBAR_LOCK_OPEN, false);
         }
-        if self.handlebar_lock_window_at == Some(due) {
+        if self.steering.lock_window_at == Some(due) {
             self.cancel_handlebar_lock();
-            let _ = bus.fault_raise(
-                FAULT_GROUP,
-                &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string(),
-                "steering lock timed out: position or stopped proof unavailable",
-            );
-            self.note("handlebar:lock window expired (position/motion proof unavailable)");
+            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
+            self.log_refusal("handlebar:lock window expired (position/motion proof unavailable)");
         }
-        if self.handlebar_lock_verify_at == Some(due) {
-            self.handlebar_lock_verify_at = None;
+        if self.steering.lock_verify_at == Some(due) {
+            self.steering.lock_verify_at = None;
             self.verify_handlebar_lock(bus, dev);
         }
-        if self.handlebar_unlock_at == Some(due) {
-            self.handlebar_unlock_at = None;
+        if self.steering.unlock_at == Some(due) {
+            self.steering.unlock_at = None;
             self.verify_handlebar_unlock(bus, dev);
         }
         self.fire_gestures(due, bus);
-        if self.blinker_tick_at == Some(due) {
-            self.blinker_tick_at = None;
-            if self.blinker != Blinker::Off {
-                let cue = match self.blinker {
+        if self.blinker.tick_at == Some(due) {
+            self.blinker.tick_at = None;
+            if self.blinker.blinker != Blinker::Off {
+                let cue = match self.blinker.blinker {
                     Blinker::Left => CUE_BLINK_LEFT,
                     Blinker::Right => CUE_BLINK_RIGHT,
                     Blinker::Both => CUE_BLINK_BOTH,
                     Blinker::Off => CUE_BLINK_NONE,
                 };
-                self.blinker_start_ms = self.now;
+                self.blinker.start_ms = self.now;
                 self.cue(dev, cue);
-                self.blinker_tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
+                self.blinker.tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
             }
         }
-        if self.dbc_led_at == Some(due) {
-            self.dbc_led_at = None;
-            if self.dbc_led_run && self.blinker != Blinker::Off {
+        if self.blinker.dbc_led_at == Some(due) {
+            self.blinker.dbc_led_at = None;
+            if self.blinker.dbc_led_run && self.blinker.blinker != Blinker::Off {
                 let brightness = self.dbc_led_brightness();
-                if self.dbc_led_last != Some(brightness) {
+                if self.blinker.dbc_led_last != Some(brightness) {
                     self.dbc_led_write(dev, brightness);
                 }
                 self.refresh_clock();
-                self.dbc_led_at = Some(self.now + T_DBC_LED_SAMPLE);
+                self.blinker.dbc_led_at = Some(self.now + T_DBC_LED_SAMPLE);
             } else {
-                self.dbc_led_run = false;
+                self.blinker.dbc_led_run = false;
             }
+        }
+        if self.blinker.ring_next_deadline() == Some(due) {
+            self.ring_led_tick(dev);
         }
         if self.park_debounce_at == Some(due) {
             self.park_debounce_at = None;
             // Re-read the line: a kickstand flipped back up cancels the park.
             let still_down = self.read(dev, IN_KICKSTAND);
             if still_down {
-                self.note("park-debounce:confirmed down");
+                self.record_journal("park-debounce:confirmed down");
                 self.dispatch(Event::KickstandDown, bus, dev);
             } else {
-                self.note("park-debounce:cancelled (kickstand is up)");
+                self.record_journal("park-debounce:cancelled (kickstand is up)");
             }
         }
         if self.shutdown_at == Some(due) {
             self.shutdown_at = None;
             self.reconcile_pulse_hold(bus, dev);
             self.finish_engine_poweroff(bus, dev);
-            if self.pending_engine_poweroff {
+            if self.safety.pending_engine_poweroff {
                 self.shutdown_at = Some(self.now + 100);
             } else {
                 self.dispatch(Event::ShutdownTimeout, bus, dev);
@@ -1077,52 +1117,53 @@ impl Service {
             self.auto_standby_at = None;
             self.dispatch(Event::AutoStandbyTimeout, bus, dev);
         }
-        if self.hibernation_initial_at == Some(due) {
-            self.hibernation_initial_at = None;
+        if self.hibernation.initial_at == Some(due) {
+            self.hibernation.initial_at = None;
             self.dispatch(Event::HibernationInitialTimeout, bus, dev);
         }
-        if self.hibernation_confirm_at == Some(due) {
-            self.hibernation_confirm_at = None;
+        if self.hibernation.confirm_at == Some(due) {
+            self.hibernation.confirm_at = None;
             self.dispatch(Event::HibernationConfirmTimeout, bus, dev);
         }
-        if self.hibernation_force_at == Some(due) {
-            self.hibernation_force_at = None;
+        if self.hibernation.force_at == Some(due) {
+            self.hibernation.force_at = None;
             // Guarded on the brakes in the FSM, so a force expiry with the
             // levers released is a no-op and the confirm window runs on.
             self.dispatch(Event::HibernationForceTimeout, bus, dev);
         }
-        if self.hibernation_final_at == Some(due) {
-            self.hibernation_final_at = None;
+        if self.hibernation.final_at == Some(due) {
+            self.hibernation.final_at = None;
             self.dispatch(Event::HibernationFinalTimeout, bus, dev);
         }
-        if self.dbc_watchdog_at == Some(due) {
-            self.dbc_watchdog_at = None;
-            self.note("dbc-watchdog: expired");
+        if self.dbc_ota.watchdog_at == Some(due) {
+            self.dbc_ota.watchdog_at = None;
+            self.record_journal("dbc-watchdog: expired");
             self.on_dbc_watchdog_expired(bus);
         }
-        if self.dashboard_cut_at == Some(due) {
-            self.dashboard_cut_at = None;
-            self.note("dashboard-cut: fired (deferred)");
+        if self.dbc_ota.dashboard_cut_at == Some(due) {
+            self.dbc_ota.dashboard_cut_at = None;
+            self.record_journal("dashboard-cut: fired (deferred)");
             self.set_power(bus, dev, OUT_DASHBOARD_POWER, false);
         }
-        if self.usb0_failsafe_at == Some(due) {
-            self.usb0_failsafe_at = None;
+        if self.usb0.failsafe_at == Some(due) {
+            self.usb0.failsafe_at = None;
             self.on_usb0_failsafe(bus, dev);
         }
-        if self.usb0_resolve_at == Some(due) {
-            self.usb0_resolve_at = None;
+        if self.usb0.resolve_at == Some(due) {
+            self.usb0.resolve_at = None;
             let gate = self.usb0_gate_state();
             if gate != Usb0Gate::Unknown {
                 self.apply_usb0_gate(bus, dev, gate);
             } else if self
-                .usb0_hard_deadline
+                .usb0
+                .hard_deadline
                 .map(|d| self.now >= d)
                 .unwrap_or(false)
             {
-                self.note("usb0:counts never appeared, opening the gate");
+                self.record_journal("usb0:counts never appeared, opening the gate");
                 self.apply_usb0_gate(bus, dev, Usb0Gate::Open);
             } else {
-                self.usb0_resolve_at = Some(self.now + self.cfg.usb0_gate_poll_ms);
+                self.usb0.resolve_at = Some(self.now + self.cfg.usb0_gate_poll_ms);
             }
         }
     }

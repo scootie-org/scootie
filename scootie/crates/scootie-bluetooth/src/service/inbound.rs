@@ -418,13 +418,13 @@ impl Service {
         let bits = bits as u64;
         let mask = ALERTS.iter().fold(0, |m, (bit, _, _)| m | bit);
         match ALERTS.iter().find(|(bit, _, _)| bits & bit != 0) {
-            Some((_, code, message)) => {
+            Some((_, code, _message)) => {
                 if self.cb_alert != Some(*code) {
                     if let Some(old) = self.cb_alert.take() {
                         let _ = bus.fault_clear(CB_BATTERY_FAULT_GROUP, old);
                     }
                 }
-                match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code, message) {
+                match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code) {
                     Ok(_) => self.cb_alert = Some(*code),
                     Err(e) => log::warn!("cb-battery alert {code} not raised: {e}"),
                 }
@@ -471,13 +471,13 @@ impl Service {
         }
     }
 
-    fn raise_cb_fault(&mut self, code: &'static str, message: &str, bus: &mut Client) {
+    fn raise_cb_fault(&mut self, code: &'static str, _message: &str, bus: &mut Client) {
         if self.cb_fault != Some(code) {
             if let Some(old) = self.cb_fault.take() {
                 let _ = bus.fault_clear(CB_BATTERY_FAULT_GROUP, old);
             }
         }
-        match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code, message) {
+        match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code) {
             Ok(_) => self.cb_fault = Some(code),
             Err(e) => log::warn!("cb-battery fault {code} not raised: {e}"),
         }

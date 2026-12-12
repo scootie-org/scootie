@@ -144,6 +144,8 @@ pub struct Service {
     manager: Manager,
     last_published_brightness: Option<i32>,
     last_published_lux: Option<f64>,
+    last_lux: Option<f64>,
+    manual_settled: Option<i32>,
     backlight_disabled: bool,
     mode: String,
     /// Latest illuminance sample, filled by the sampler thread.
@@ -165,6 +167,8 @@ impl Service {
             manager,
             last_published_brightness: None,
             last_published_lux: None,
+            last_lux: None,
+            manual_settled: None,
             backlight_disabled: false,
             mode: "auto".to_string(),
             sample: Arc::new(Mutex::new(None)),
@@ -184,6 +188,13 @@ impl Service {
     /// Measured on the DBC: 2.06 s → 0.17 s. A failed write (absent or
     /// read-only node) costs power only, never correctness, so it is ignored.
     pub fn start_sensor_sampler(&self) {
+        self.start_sensor_sampler_with_wake(None);
+    }
+
+    /// Start the off-loop illuminance sampler, invoking `wake` whenever a new
+    /// sample differs noticeably from the previous reading so an idle worker
+    /// wakes only when ambient light changes.
+    pub fn start_sensor_sampler_with_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         let Some(path) = self.config.sensor_path.clone() else {
             return;
         };
@@ -194,12 +205,23 @@ impl Service {
         let slot = Arc::clone(&self.sample);
         let spawned = std::thread::Builder::new()
             .name("illuminance-sampler".to_string())
-            .spawn(move || loop {
-                match read_sensor(&path) {
-                    Ok(lux) => store_sample(&slot, lux),
-                    Err(e) => crate::ui_log!("failed to read illuminance: {e}"),
+            .spawn(move || {
+                let mut last_notified: Option<f64> = None;
+                loop {
+                    match read_sensor(&path) {
+                        Ok(lux) => {
+                            store_sample(&slot, lux);
+                            if let Some(ref cb) = wake {
+                                if last_notified.is_none_or(|prev| (lux - prev).abs() >= 0.05) {
+                                    last_notified = Some(lux);
+                                    cb();
+                                }
+                            }
+                        }
+                        Err(e) => crate::ui_log!("failed to read illuminance: {e}"),
+                    }
+                    std::thread::sleep(SAMPLE_INTERVAL);
                 }
-                std::thread::sleep(SAMPLE_INTERVAL);
             });
         if let Err(e) = spawned {
             crate::ui_log!("failed to start the illuminance sampler: {e}");
@@ -225,15 +247,37 @@ impl Service {
         self.config.poll_ms
     }
 
-    /// Next control-loop deadline. A disabled panel has no sensor/ramp work, so
-    /// the bin may idle on its cap instead of polling every `poll_ms` (the
-    /// ramp and override checks still need the 50 ms cadence while enabled).
+    /// Next control-loop deadline.
+    ///
+    /// Returns `Some(now_ms + poll_ms)` only while brightness is actively
+    /// ramping or auto-EMA smoothing is still converging. Disabled panels,
+    /// settled manual modes, and converged auto modes return `None` so the
+    /// caller can sleep at 0 Hz until a bus or illuminance change wakes it.
     pub fn next_deadline(&self, now_ms: u64) -> Option<u64> {
         if self.backlight_disabled {
-            None
-        } else {
-            Some(now_ms.saturating_add(self.config.poll_ms))
+            return None;
         }
+        let manual = match self.mode.as_str() {
+            "low" => Some(1300),
+            "medium" => Some(4000),
+            "high" => Some(10240),
+            _ => None,
+        };
+        if let Some(level) = manual {
+            if self.manual_settled == Some(level) && self.manager.output() == level {
+                return None;
+            }
+            return Some(now_ms.saturating_add(self.config.poll_ms));
+        }
+        if self.manager.is_ramping() {
+            return Some(now_ms.saturating_add(self.config.poll_ms));
+        }
+        if let Some(lux) = self.last_lux {
+            if (lux - self.manager.smoothed_lux()).abs() > 0.01 {
+                return Some(now_ms.saturating_add(self.config.poll_ms));
+            }
+        }
+        None
     }
 
     pub fn manager(&self) -> &Manager {
@@ -268,6 +312,8 @@ impl Service {
         self.check_override(bus);
         self.refresh_mode(bus);
         if self.backlight_disabled {
+            self.last_lux = None;
+            self.manual_settled = None;
             return;
         }
 
@@ -293,10 +339,23 @@ impl Service {
         };
 
         let result = match manual {
-            Some(level) => self.manager.apply_manual(level),
-            None => self
-                .manager
-                .adjust_backlight(lux.expect("auto mode read lux").value),
+            Some(level) => {
+                self.last_lux = None;
+                let r = self.manager.apply_manual(level);
+                if r.is_ok() {
+                    self.manual_settled = Some(level);
+                }
+                r
+            }
+            None => {
+                self.manual_settled = None;
+                let value = lux.expect("auto mode read lux").value;
+                let r = self.manager.adjust_backlight(value);
+                if r.is_ok() {
+                    self.last_lux = Some(value);
+                }
+                r
+            }
         };
         if let Err(e) = result {
             crate::ui_log!("failed to set backlight: {e}");

@@ -84,12 +84,13 @@ pub fn projection(destination: Option<&Destination>) -> Vec<(String, Val)> {
 
 // ------------------------------------------------------------ destinations --
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Deserialize)]
 pub struct SaveRequest {
+    #[serde(default)]
     pub id: Option<i64>,
     pub latitude: f64,
     pub longitude: f64,
+    #[serde(default)]
     pub label: String,
 }
 
@@ -135,6 +136,13 @@ pub fn destination_call(
 }
 
 fn save(settings: &mut Hash, req: SaveRequest) -> Result<SaveResponse, String> {
+    if !req.latitude.is_finite()
+        || !req.longitude.is_finite()
+        || !(-90.0..=90.0).contains(&req.latitude)
+        || !(-180.0..=180.0).contains(&req.longitude)
+    {
+        return Err("invalid destination coordinates".into());
+    }
     let mut slot = -1;
     if let Some(id) = req.id {
         slot = id;

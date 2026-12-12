@@ -10,9 +10,9 @@ The pinned engine already uses coarse distant tile LOD above 60 degrees.
 
 Upstream-Status: Inappropriate [dashboard native backend integration]
 
-diff --git a/vendor/maplibre-native/include/mbgl/util/constants.hpp b/vendor/maplibre-native/include/mbgl/util/constants.hpp
---- a/vendor/maplibre-native/include/mbgl/util/constants.hpp
-+++ b/vendor/maplibre-native/include/mbgl/util/constants.hpp
+diff --git a/include/mbgl/util/constants.hpp b/include/mbgl/util/constants.hpp
+--- a/include/mbgl/util/constants.hpp
++++ b/include/mbgl/util/constants.hpp
 @@ -36,7 +36,7 @@
  constexpr double LONGITUDE_MAX = 180;
  constexpr double DEGREES_MAX = 360;
@@ -22,9 +22,9 @@ diff --git a/vendor/maplibre-native/include/mbgl/util/constants.hpp b/vendor/map
  constexpr double MIN_ZOOM = 0.0;
  constexpr double MAX_ZOOM = 25.5;
  constexpr float MIN_ZOOM_F = MIN_ZOOM;
-diff --git a/vendor/maplibre-native/src/mbgl/map/transform_state.cpp b/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
---- a/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
-+++ b/vendor/maplibre-native/src/mbgl/map/transform_state.cpp
+diff --git a/src/mbgl/map/transform_state.cpp b/src/mbgl/map/transform_state.cpp
+--- a/src/mbgl/map/transform_state.cpp
++++ b/src/mbgl/map/transform_state.cpp
 @@ -116,7 +116,9 @@
      // See https://github.com/mapbox/mapbox-gl-native/pull/15195 for details.
      // See TransformState::fov description: fov = 2 * arctan((height / 2) / (height * 1.5)).
@@ -36,9 +36,9 @@ diff --git a/vendor/maplibre-native/src/mbgl/map/transform_state.cpp b/vendor/ma
      assert(tanMultiple < 1);
      // Calculate z distance of the farthest fragment that should be rendered.
      const double furthestDistance = cameraToCenterDistance / (1 - tanMultiple);
-diff --git a/vendor/maplibre-native/src/mbgl/map/transform.cpp b/vendor/maplibre-native/src/mbgl/map/transform.cpp
---- a/vendor/maplibre-native/src/mbgl/map/transform.cpp
-+++ b/vendor/maplibre-native/src/mbgl/map/transform.cpp
+diff --git a/src/mbgl/map/transform.cpp b/src/mbgl/map/transform.cpp
+--- a/src/mbgl/map/transform.cpp
++++ b/src/mbgl/map/transform.cpp
 @@ -629,20 +629,11 @@
      return state.screenCoordinateToLatLng(flippedPoint, wrapMode);
  }
@@ -65,9 +65,9 @@ diff --git a/vendor/maplibre-native/src/mbgl/map/transform.cpp b/vendor/maplibre
  }
 
  FreeCameraOptions Transform::getFreeCameraOptions() const {
-diff --git a/vendor/maplibre-native/test/map/transform.test.cpp b/vendor/maplibre-native/test/map/transform.test.cpp
---- a/vendor/maplibre-native/test/map/transform.test.cpp
-+++ b/vendor/maplibre-native/test/map/transform.test.cpp
+diff --git a/test/map/transform.test.cpp b/test/map/transform.test.cpp
+--- a/test/map/transform.test.cpp
++++ b/test/map/transform.test.cpp
 @@ -5,6 +5,8 @@
  #include <mbgl/map/transform.hpp>
  #include <mbgl/util/geo.hpp>

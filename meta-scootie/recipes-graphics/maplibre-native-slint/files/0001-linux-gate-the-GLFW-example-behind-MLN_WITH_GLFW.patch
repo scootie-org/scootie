@@ -15,12 +15,12 @@ windowing stack into the image.
 
 Upstream-Status: Backport
 ---
- vendor/maplibre-native/platform/linux/linux.cmake | 4 +++-
+ platform/linux/linux.cmake | 4 +++-
  1 file changed, 3 insertions(+), 1 deletion(-)
 
-diff --git a/vendor/maplibre-native/platform/linux/linux.cmake b/vendor/maplibre-native/platform/linux/linux.cmake
---- a/vendor/maplibre-native/platform/linux/linux.cmake
-+++ b/vendor/maplibre-native/platform/linux/linux.cmake
+diff --git a/platform/linux/linux.cmake b/platform/linux/linux.cmake
+--- a/platform/linux/linux.cmake
++++ b/platform/linux/linux.cmake
 @@ -141,7 +141,9 @@
  add_subdirectory(${PROJECT_SOURCE_DIR}/bin)
  add_subdirectory(${PROJECT_SOURCE_DIR}/expression-test)

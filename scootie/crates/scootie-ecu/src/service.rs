@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use scootie_bus::broker::{field_text, Val};
 use scootie_bus::sys::boottime_ms;
+use scootie_bus::BusError;
 
 use crate::bus::{Bus, FAULT_GROUP};
 use crate::can::{CanDevice, Frame, LinkEvent, LinkWatcher, ID_STATUS1, ID_STATUS3};
@@ -549,7 +550,7 @@ impl Service {
     // ------------------------------------------------------------------- publish
 
     /// Publish changed `engine-ecu` state fields; the first call writes all fields.
-    fn send_status(&mut self, bus: &mut impl Bus, s: &Status) -> Result<(), String> {
+    fn send_status(&mut self, bus: &mut impl Bus, s: &Status) -> Result<(), BusError> {
         let first = !self.tx_has_last;
         let l = &self.tx_last;
         let mut fields: Vec<(String, Val)> = Vec::new();
@@ -789,7 +790,7 @@ impl Service {
     /// Publish ECU config fields: any group whose canonical value is zero is
     /// published as `Absent`, so callers can distinguish "not reported" from a
     /// real zero.
-    fn send_ecu_config(&mut self, bus: &mut impl Bus, c: EcuConfigStatus) -> Result<(), String> {
+    fn send_ecu_config(&mut self, bus: &mut impl Bus, c: EcuConfigStatus) -> Result<(), BusError> {
         let mut fields: Vec<(String, Val)> = Vec::new();
         let absent = Val::Absent;
         if c.over_voltage_threshold_mv != 0 {
@@ -842,7 +843,7 @@ impl Service {
     }
 
     /// Store the KERS inhibit reason; `Unknown` reports as `none` on the wire.
-    fn set_kers_reason_off(&self, reason: KersReason, bus: &mut impl Bus) -> Result<(), String> {
+    fn set_kers_reason_off(&self, reason: KersReason, bus: &mut impl Bus) -> Result<(), BusError> {
         let wire = reason.wire();
         bus.state_push(
             StateKey::EngineEcu,
@@ -927,7 +928,7 @@ impl Service {
                 log::warn!("ECU fault {} raised: {}", fault, cfg.description);
             }
         }
-        let _ = bus.fault_raise(FAULT_GROUP, &fault.to_string(), &cfg.description);
+        let _ = bus.fault_raise(FAULT_GROUP, &fault.to_string());
     }
 
     // --------------------------------------------------------------------- kers
@@ -1090,38 +1091,22 @@ impl Service {
     }
 
     fn load_settings(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
-        let settings = bus.state_get(StateKey::Settings).unwrap_or_default();
         for key in [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL] {
-            if let Some(v) = field_text(&settings, key) {
-                self.seen_settings.insert(key.to_string(), v);
+            let v = bus.get_field(StateKey::Settings, key).ok().flatten();
+            if let Some(ref val) = v {
+                self.seen_settings.insert(key.to_string(), val.clone());
             }
+            self.apply_setting(key, v, bus, dev, now);
         }
-        self.apply_setting(S_BOOST, field_text(&settings, S_BOOST), bus, dev, now);
-        self.apply_setting(S_KERS, field_text(&settings, S_KERS), bus, dev, now);
-        self.apply_setting(
-            S_KERS_POWER,
-            field_text(&settings, S_KERS_POWER),
-            bus,
-            dev,
-            now,
-        );
-        self.apply_setting(
-            S_KERS_POWER_DUAL,
-            field_text(&settings, S_KERS_POWER_DUAL),
-            bus,
-            dev,
-            now,
-        );
     }
 
     fn sync_settings(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
-        let Ok(settings) = bus.state_get(StateKey::Settings) else {
-            return;
-        };
         let watched = [S_BOOST, S_KERS, S_KERS_POWER, S_KERS_POWER_DUAL];
         let mut changed: Vec<(&str, Option<String>)> = Vec::new();
         for key in watched {
-            let v = field_text(&settings, key);
+            let Ok(v) = bus.get_field(StateKey::Settings, key) else {
+                return;
+            };
             if v != self.seen_settings.get(key).cloned() {
                 self.seen_settings
                     .insert(key.to_string(), v.clone().unwrap_or_default());

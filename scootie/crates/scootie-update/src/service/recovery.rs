@@ -565,6 +565,6 @@ impl Service {
 
 /// One step of the commit-finish sequence: its message names the step, so a
 /// failure leaves the record set and says which step it was.
-fn lifecycle_step<T>(result: Result<T, String>, what: &str) -> Result<T, String> {
+fn lifecycle_step<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> Result<T, String> {
     result.map_err(|e| format!("{what}: {e}"))
 }

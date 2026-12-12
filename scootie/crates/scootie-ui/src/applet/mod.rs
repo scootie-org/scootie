@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
@@ -45,6 +45,160 @@ static SIGTERM: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAP_DIR: &str = "/run/maps";
 const DEFAULT_MBTILES: &str = "/run/maps/map.mbtiles";
 const FALLBACK_MBTILES: &str = "/data/maps/map.mbtiles";
+
+const BLINKER_INTERVAL: Duration = Duration::from_millis(40);
+const MAP_LOADING_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Operating mode of the UI-thread animation timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndicatorTimerMode {
+    /// Stopped (0 Hz): neither turn indicators nor the map loading pulse is active.
+    Stopped,
+    /// 40 ms (25 Hz): turn/hazard indicator envelope active (and ticks map
+    /// loading pulse every other tick when also loading).
+    Blinker,
+    /// 80 ms (12.5 Hz): map loading pulse only (`blinker == Blinker::Off`).
+    MapLoading,
+}
+
+fn desired_indicator_mode(
+    blinker: Blinker,
+    screen: Screen,
+    map_ready: bool,
+    load_error_empty: bool,
+) -> IndicatorTimerMode {
+    if blinker != Blinker::Off {
+        IndicatorTimerMode::Blinker
+    } else if screen == Screen::Map && !map_ready && load_error_empty {
+        IndicatorTimerMode::MapLoading
+    } else {
+        IndicatorTimerMode::Stopped
+    }
+}
+
+struct IndicatorState {
+    mode: IndicatorTimerMode,
+    blinker: Blinker,
+    screen: Screen,
+    blinker_since: Instant,
+    loading_tick: bool,
+}
+
+impl IndicatorState {
+    fn new(now: Instant) -> Self {
+        Self {
+            mode: IndicatorTimerMode::Stopped,
+            blinker: Blinker::Off,
+            screen: Screen::Cluster,
+            blinker_since: now,
+            loading_tick: false,
+        }
+    }
+}
+
+fn sync_indicator_timer(
+    ui: &Dashboard,
+    timer: &Rc<slint::Timer>,
+    state: &Rc<RefCell<IndicatorState>>,
+    started: Instant,
+    blinker: Blinker,
+    screen: Screen,
+) {
+    let map = ui.global::<Map>();
+    let next_mode = desired_indicator_mode(
+        blinker,
+        screen,
+        map.get_map_ready(),
+        map.get_load_error().is_empty(),
+    );
+
+    let mode_changed = {
+        let mut s = state.borrow_mut();
+        if blinker != s.blinker {
+            s.blinker_since = Instant::now();
+            s.blinker = blinker;
+        }
+        s.screen = screen;
+        if s.mode == next_mode {
+            false
+        } else {
+            s.mode = next_mode;
+            s.loading_tick = false;
+            true
+        }
+    };
+
+    if !mode_changed {
+        return;
+    }
+
+    match next_mode {
+        IndicatorTimerMode::Stopped => {
+            timer.stop();
+            ui.global::<DesignState>().set_indicator_level(0.0);
+        }
+        IndicatorTimerMode::Blinker | IndicatorTimerMode::MapLoading => {
+            let interval = if next_mode == IndicatorTimerMode::Blinker {
+                ui.global::<DesignState>()
+                    .set_indicator_level(crate::design_arc::blink_level(0));
+                BLINKER_INTERVAL
+            } else {
+                ui.global::<DesignState>().set_indicator_level(0.0);
+                MAP_LOADING_INTERVAL
+            };
+            let ui_weak = ui.as_weak();
+            let timer_cb = Rc::clone(timer);
+            let state_cb = Rc::clone(state);
+            timer.start(slint::TimerMode::Repeated, interval, move || {
+                let Some(ui) = ui_weak.upgrade() else {
+                    timer_cb.stop();
+                    return;
+                };
+                let map = ui.global::<Map>();
+                let map_ready = map.get_map_ready();
+                let load_error_empty = map.get_load_error().is_empty();
+
+                let (blinker, screen, blinker_since, stop_now, tick_loading) = {
+                    let mut s = state_cb.borrow_mut();
+                    let want =
+                        desired_indicator_mode(s.blinker, s.screen, map_ready, load_error_empty);
+                    if want == IndicatorTimerMode::Stopped {
+                        s.mode = IndicatorTimerMode::Stopped;
+                        (s.blinker, s.screen, s.blinker_since, true, false)
+                    } else {
+                        let map_loading = s.screen == Screen::Map && !map_ready && load_error_empty;
+                        let tick_loading = match s.mode {
+                            IndicatorTimerMode::MapLoading => map_loading,
+                            IndicatorTimerMode::Blinker if map_loading => {
+                                s.loading_tick = !s.loading_tick;
+                                s.loading_tick
+                            }
+                            _ => false,
+                        };
+                        (s.blinker, s.screen, s.blinker_since, false, tick_loading)
+                    }
+                };
+
+                if stop_now {
+                    timer_cb.stop();
+                    ui.global::<DesignState>().set_indicator_level(0.0);
+                    return;
+                }
+
+                if tick_loading && screen == Screen::Map {
+                    map.set_loading_phase((started.elapsed().as_millis() % 1600) as f32 / 1600.0);
+                }
+
+                if blinker != Blinker::Off {
+                    ui.global::<DesignState>()
+                        .set_indicator_level(crate::design_arc::blink_level(
+                            blinker_since.elapsed().as_millis() as u64,
+                        ));
+                }
+            });
+        }
+    }
+}
 
 fn resolve_mbtiles_path() -> String {
     if let Ok(p) = std::env::var("SCOOTIE_MAP_MBTILES") {
@@ -101,6 +255,13 @@ fn ms_since_exec() -> u128 {
                 .unwrap_or(0.0)
         });
     ((boot_s - start_ticks as f64 / 100.0).max(0.0) * 1000.0) as u128
+}
+
+fn wall_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn local_hhmm() -> String {
@@ -169,7 +330,14 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         backlight_cfg.sensor_path = iio.exists().then_some(iio);
     }
 
-    scootie_bus::sys::install_shutdown_handlers(&SIGTERM);
+    let stop = match scootie_bus::StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scootie-ui: eventfd: {e}");
+            return 1;
+        }
+    };
+    let (_sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SIGTERM, &stop);
 
     let ui = Dashboard::new().expect("slint window");
     eprintln!(
@@ -179,53 +347,60 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     // Clear design defaults immediately; the cluster is the first frame.
     let ui_cache = Rc::new(RefCell::new(UiCache::default()));
-    let shown_shortcut = Rc::new(Cell::new(false));
     let shown_first_frame = Rc::new(Cell::new(false));
-    let initial = UiSnapshot::from_service(&Service::new(), NavState::default(), false);
-    apply_snapshot(&ui, &initial, &mut ui_cache.borrow_mut(), &shown_shortcut);
+    let initial =
+        UiSnapshot::from_service(&Service::new(), NavState::default(), local_hhmm(), false);
+    apply_snapshot(&ui, &initial, &mut ui_cache.borrow_mut());
     ui.set_screen(Screen::Cluster.index());
     ui.global::<DesignState>().set_animate_telemetry(true);
+    ui.global::<Menu>().set_animate(true);
     ui.global::<Map>().set_animate(true);
     #[cfg(not(feature = "map"))]
     ui.global::<Map>().set_load_error("Map unavailable".into());
+
+    let map_ready = Arc::new(AtomicBool::new(false));
     #[cfg(all(feature = "desktop", not(feature = "map")))]
     if navigation_preview {
         navigation_preview::seed(&ui);
+        map_ready.store(true, Ordering::Release);
     }
 
+    let started = Instant::now();
+    // Stopped by default (0 Hz idle); started on demand at 40 ms for active
+    // turn/hazard blinkers or 80 ms while the map loading pulse is visible.
+    let indicators = Rc::new(slint::Timer::default());
+    let indicator_state = Rc::new(RefCell::new(IndicatorState::new(started)));
+
+    let (worker_tx, worker_rx) = mpsc::channel::<WorkerEvent>();
+
     #[cfg(feature = "map")]
-    let map_worker = Arc::new(start_map_worker(ui.as_weak()));
+    let map_worker = Arc::new(start_map_worker(
+        ui.as_weak(),
+        Arc::clone(&map_ready),
+        worker_tx.clone(),
+    ));
     #[cfg(feature = "map")]
     let map_scheduler = Rc::new(RefCell::new(MapScheduler::default()));
 
-    let indicator_state = Arc::new(Mutex::new((Blinker::Off, Screen::Cluster)));
-    let started = Instant::now();
-
-    let (worker_tx, worker_rx) = mpsc::channel::<WorkerEvent>();
     let reader_tx = worker_tx.clone();
     let routing_tx = worker_tx.clone();
     let reader_socket = socket.clone();
+    let reader_stop = stop.clone();
     let _ = thread::Builder::new()
         .name("bus-reader".to_string())
-        .spawn(move || reader_loop(reader_socket, reader_tx, started));
+        .spawn(move || reader_loop(reader_socket, reader_tx, started, reader_stop));
 
-    // UI-thread snapshot applier invoked from `upgrade_in_event_loop`.
-    // Because `apply_fn` is called exclusively inside `upgrade_in_event_loop`
-    // on the Slint UI thread, wrap UI-thread-only `Rc`s via a local helper.
     let ui_weak = ui.as_weak();
     let snapshot_slot = Arc::new(Mutex::new(None::<UiSnapshot>));
     let snapshot_pending = Arc::new(AtomicBool::new(false));
 
-    // Use a dedicated Slint callback or direct event-loop closure; since `Rc` is
-    // not `Send`, keep `ui_cache`/`shown_shortcut`/`map_requested` inside a
-    // Slint callback on `Dashboard` (`input-ready` reused as `snapshot-ready`
-    // wake on UI thread!). That keeps everything 100% safe with zero `unsafe`.
     {
         let slot = Arc::clone(&snapshot_slot);
         let pending = Arc::clone(&snapshot_pending);
         let cache = ui_cache.clone();
-        let shown_shortcut = shown_shortcut.clone();
         let shown_first_frame = shown_first_frame.clone();
+        let indicators = Rc::clone(&indicators);
+        let indicator_state = Rc::clone(&indicator_state);
         #[cfg(feature = "map")]
         let map_worker = Arc::clone(&map_worker);
         #[cfg(feature = "map")]
@@ -237,7 +412,15 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             let Some(snap) = slot.lock().take() else {
                 return;
             };
-            apply_snapshot(&ui, &snap, &mut cache.borrow_mut(), &shown_shortcut);
+            apply_snapshot(&ui, &snap, &mut cache.borrow_mut());
+            sync_indicator_timer(
+                &ui,
+                &indicators,
+                &indicator_state,
+                started,
+                snap.cluster.vehicle.blinker,
+                snap.screen,
+            );
             if !shown_first_frame.replace(true) {
                 eprintln!(
                     "scootie-ui: first frame after {} ms (since exec)",
@@ -271,7 +454,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         slot: snapshot_slot,
         pending: snapshot_pending,
     };
-    let worker_indicator = Arc::clone(&indicator_state);
+    let worker_stop = stop.clone();
     let _ = thread::Builder::new()
         .name("bus-worker".to_string())
         .spawn(move || {
@@ -281,56 +464,218 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                 worker_rx,
                 routing_tx,
                 started,
-                worker_indicator,
+                worker_stop,
+                map_ready,
                 bridge,
             );
         });
 
-    // 25 fps UI-only animation timer (turn-signal envelope & map loading pulse).
-    let indicators = slint::Timer::default();
-    {
-        let ui = ui.as_weak();
-        let indicator_state = Arc::clone(&indicator_state);
-        let mut previous = Blinker::Off;
-        let mut since = Instant::now();
-        let mut loading_tick = false;
-        indicators.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(40),
-            move || {
-                let Some(ui) = ui.upgrade() else {
-                    return;
-                };
-                let (current, screen) = *indicator_state.lock();
-                let map = ui.global::<Map>();
-                if screen == Screen::Map && !map.get_map_ready() && map.get_load_error().is_empty()
-                {
-                    // Pace the loading pulse at 12.5 Hz (every other 40 ms tick) so
-                    // FemtoVG redraws compete less with MapLibre's cold start on CPU 1 / GC880.
-                    loading_tick = !loading_tick;
-                    if loading_tick {
-                        map.set_loading_phase(
-                            (started.elapsed().as_millis() % 1600) as f32 / 1600.0,
-                        );
-                    }
-                }
-                if current != previous {
-                    since = Instant::now();
-                    previous = current;
-                }
-                ui.global::<DesignState>()
-                    .set_indicator_level(if current == Blinker::Off {
-                        0.0
-                    } else {
-                        crate::design_arc::blink_level(since.elapsed().as_millis() as u64)
-                    });
-            },
-        );
-    }
-
     if let Err(e) = ui.run() {
         eprintln!("scootie-ui: event loop: {e}");
     }
-    drop(indicators);
+    stop.stop();
+    indicators.stop();
     0
+}
+
+#[cfg(test)]
+mod applet_idle_tests {
+    use super::*;
+    use crate::applet::worker::{next_minute_delay_ms, plan_next_wakeup};
+
+    #[test]
+    fn indicator_timer_mode_is_stopped_when_idle_and_gated_by_blinker_or_map_loading() {
+        assert_eq!(
+            desired_indicator_mode(Blinker::Off, Screen::Cluster, false, true),
+            IndicatorTimerMode::Stopped
+        );
+        assert_eq!(
+            desired_indicator_mode(Blinker::Off, Screen::Map, true, true),
+            IndicatorTimerMode::Stopped
+        );
+        assert_eq!(
+            desired_indicator_mode(Blinker::Off, Screen::Map, false, false),
+            IndicatorTimerMode::Stopped
+        );
+        assert_eq!(
+            desired_indicator_mode(Blinker::Off, Screen::Map, false, true),
+            IndicatorTimerMode::MapLoading
+        );
+        assert_eq!(
+            desired_indicator_mode(Blinker::Left, Screen::Cluster, false, true),
+            IndicatorTimerMode::Blinker
+        );
+        assert_eq!(
+            desired_indicator_mode(Blinker::Both, Screen::Map, false, true),
+            IndicatorTimerMode::Blinker
+        );
+    }
+
+    #[test]
+    fn idle_worker_sleeps_until_wall_clock_minute_boundary() {
+        let svc = Service::new();
+        let started = Instant::now();
+        let now = started + Duration::from_secs(10);
+        // 15.250 s past the minute -> 44.750 s + 20 ms slack until next minute.
+        let wall_ms = 1_700_000_040_000 + 15_250;
+        let plan = plan_next_wakeup(started, now, 10_000, wall_ms, &svc, None, None, false);
+        assert_eq!(plan.service_due_at, None);
+        assert_eq!(plan.backlight_due_at, None);
+        assert_eq!(plan.prewarm_due_at, None);
+        assert_eq!(
+            plan.at.duration_since(now),
+            Duration::from_millis(next_minute_delay_ms(wall_ms))
+        );
+        assert_eq!(next_minute_delay_ms(wall_ms), 44_770);
+    }
+
+    #[test]
+    fn sonar_cadence_only_runs_on_map_without_recent_fix_when_map_is_ready() {
+        let started = Instant::now();
+        let now = started + Duration::from_millis(1_050);
+        let wall_ms = 1_700_000_040_000;
+
+        // Cluster screen: no sonar wakeup.
+        let mut svc = Service::new();
+        let p_cluster = plan_next_wakeup(started, now, 1_050, wall_ms, &svc, None, None, true);
+        assert_eq!(p_cluster.service_due_at, None);
+
+        // Switch to Map screen (no GPS fix):
+        let mut broker_map = scootie_bus::broker::Hash::new();
+        broker_map.insert(
+            "state".into(),
+            scootie_bus::broker::Val::Text("parked".into()),
+        );
+        // Force Map screen via public shortcut/menu or direct Service verb:
+        // Use a mock in-memory bus to switch to Map.
+        let _ = broker_map;
+        // On Map with map_ready = false: no sonar wakeup yet.
+        let mut dev = worker::WorkerDisplay;
+        let dir = std::env::temp_dir().join(format!("scootie-ui-sonar-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("bus.sock");
+        let broker = Arc::new(scootie_bus::broker::Broker::new(
+            scootie_bus::settings::Schema::load(),
+            dir.join("settings.toml"),
+        ));
+        let _ = broker.seed_settings();
+        let listener = scootie_bus::broker::bind(&sock).unwrap();
+        let stop = scootie_bus::StopHandle::new().unwrap();
+        let b_stop = stop.clone();
+        let _h = thread::spawn(move || {
+            let _ = scootie_bus::broker::serve_listeners(broker, Some(listener), None, b_stop);
+        });
+        let mut client = scootie_bus::client::Client::connect(&sock).unwrap();
+        client
+            .state_push(
+                scootie_bus::state_keys_capnp::StateKey::Settings,
+                &[(
+                    "scooter.onboarding-completed".into(),
+                    scootie_bus::broker::Val::Bool(true),
+                )],
+            )
+            .unwrap();
+        client
+            .state_push(
+                scootie_bus::state_keys_capnp::StateKey::Vehicle,
+                &[(
+                    "state".into(),
+                    scootie_bus::broker::Val::Text("ready-to-drive".into()),
+                )],
+            )
+            .unwrap();
+        svc.start(&mut client, &mut dev, 0).unwrap();
+        svc.pump(&mut client, &mut dev).unwrap();
+        assert_eq!(svc.screen(), Screen::Cluster);
+
+        // Seatbox long-tap opens shortcut with "view" selected, release activates Map.
+        svc.handle_inbound_at(
+            100,
+            &mut client,
+            &mut dev,
+            scootie_bus::client::Inbound::Notification(
+                scootie_bus::client::Notification::TopicEntry {
+                    topic: crate::consts::TOPIC_BUTTONS.into(),
+                    seq: 1,
+                    payload: b"seatbox:on".to_vec(),
+                },
+            ),
+        )
+        .unwrap();
+        svc.advance_to(100 + crate::input::LONG_TAP_MS, &mut client, &mut dev)
+            .unwrap();
+        assert!(svc.shortcut_visible());
+        let release_ms = 100 + crate::input::LONG_TAP_MS + 50;
+        svc.handle_inbound_at(
+            release_ms,
+            &mut client,
+            &mut dev,
+            scootie_bus::client::Inbound::Notification(
+                scootie_bus::client::Notification::TopicEntry {
+                    topic: crate::consts::TOPIC_BUTTONS.into(),
+                    seq: 2,
+                    payload: b"seatbox:off".to_vec(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(svc.screen(), Screen::Map);
+
+        // Map not ready yet -> no sonar wakeup.
+        let now = started + Duration::from_millis(release_ms);
+        let p_not_ready =
+            plan_next_wakeup(started, now, release_ms, wall_ms, &svc, None, None, false);
+        assert_eq!(p_not_ready.service_due_at, None);
+
+        // Map ready & no GPS fix -> 200 ms sonar cadence.
+        let p_sonar = plan_next_wakeup(started, now, release_ms, wall_ms, &svc, None, None, true);
+        let expected_rem = 200 - (release_ms % 200);
+        assert_eq!(
+            p_sonar.service_due_at,
+            Some(now + Duration::from_millis(expected_rem))
+        );
+
+        // Auto-lock countdown wakeup (when parked): schedules window entry then 1 s ticks.
+        client
+            .state_push(
+                scootie_bus::state_keys_capnp::StateKey::Vehicle,
+                &[
+                    (
+                        "state".into(),
+                        scootie_bus::broker::Val::Text("parked".into()),
+                    ),
+                    (
+                        "auto-standby-deadline".into(),
+                        scootie_bus::broker::Val::Int(1_700_000_200),
+                    ),
+                ],
+            )
+            .unwrap();
+        svc.pump(&mut client, &mut dev).unwrap();
+        // 160 s left -> enters 60 s window in 100 s (+20 ms slack).
+        assert_eq!(
+            svc.auto_lock_next_wakeup_ms(1_700_000_040_000),
+            Some(100_020)
+        );
+        // 30.250 s left -> next 1 s tick in 750 ms (+20 ms slack).
+        assert_eq!(svc.auto_lock_next_wakeup_ms(1_700_000_169_250), Some(770));
+
+        stop.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_snapshot_diff_and_screen_gating_preserve_exact_state() {
+        let mut svc = Service::new();
+        let snap1 = UiSnapshot::from_service(&svc, NavState::default(), "12:00".into(), false);
+        let snap2 = UiSnapshot::from_service(&svc, NavState::default(), "12:00".into(), false);
+        assert_eq!(snap1, snap2);
+        // On Cluster, sonar_phase is clamped to 0.0 regardless of clock so identical
+        // snapshots compare equal across ticks.
+        assert_eq!(snap1.sonar_phase, 0.0);
+
+        let snap_min = UiSnapshot::from_service(&svc, NavState::default(), "12:01".into(), false);
+        assert_ne!(snap1, snap_min);
+        let _ = &mut svc;
+    }
 }

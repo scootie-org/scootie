@@ -2,7 +2,6 @@
 // the bespoke cluster automotive design language (`design/tokens.slint` +
 // `design/chrome.slint`).
 
-import { DesignCluster } from "design/cluster.slint";
 import { DesignTokens as T } from "design/tokens.slint";
 import {
     CircularProgressRing,
@@ -197,8 +196,6 @@ export component VersionOverlay inherits Rectangle {
     private property <color> warn-col: dk ? #FF9F1A : #B85800;
     private property <color> rule-col: dk ? #1F2A38 : #D0D7E2;
 
-    DesignCluster {}
-
     // Sleek floating translucent automotive diagnostic card (bottom-right).
     card := Rectangle {
         x: parent.width - self.width - 18px;
@@ -307,8 +304,6 @@ export component AutoLockCountdownOverlay inherits Rectangle {
     private property <bool> urgent: AutoLock.remaining <= 10;
     private property <color> ring-accent: urgent ? T.danger : T.warn;
     private property <float> frac: clamp(AutoLock.remaining / 60.0, 0.0, 1.0);
-
-    DesignCluster {}
 
     Rectangle {
         width: parent.width;
@@ -505,8 +500,6 @@ export component HibernationOverlay inherits Rectangle {
     private property <bool> prompt: Hibernation.mode == 0;
     private property <bool> seatbox: Hibernation.mode == 1;
     private property <bool> confirming: Hibernation.mode == 2;
-
-    DesignCluster {}
 
     Rectangle {
         width: parent.width;

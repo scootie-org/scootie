@@ -88,6 +88,7 @@ struct Buffered {
 pub struct Service {
     cfg: ServiceConfig,
     now: u64,
+    wall_ms: Option<u64>,
     conn: Conn,
     retry_ms: u64,
     next_attempt_at: u64,
@@ -132,6 +133,7 @@ impl Service {
         Service {
             cfg,
             now: 0,
+            wall_ms: None,
             conn: Conn::Disconnected,
             retry_ms,
             next_attempt_at: 0,
@@ -166,6 +168,35 @@ impl Service {
         self.stats
     }
 
+    /// Update the wall-clock Unix epoch timestamp (milliseconds) emitted in
+    /// outbound protocol frames without disturbing the monotonic timer clock.
+    pub fn set_wall_ms(&mut self, wall_ms: u64) {
+        self.wall_ms = Some(wall_ms);
+    }
+
+    fn frame_timestamp_ms(&self) -> u64 {
+        self.wall_ms.unwrap_or(self.now)
+    }
+
+    /// Earliest armed monotonic timer deadline (ms) for `poll(2)` scheduling.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut due: Option<u64> = self.next_periodic_at;
+        let mut consider = |t: Option<u64>| {
+            if let Some(v) = t {
+                due = Some(due.map_or(v, |cur| cur.min(v)));
+            }
+        };
+        match self.conn {
+            Conn::Disconnected => consider(Some(self.next_attempt_at)),
+            Conn::AwaitingAuth => consider(self.auth_deadline),
+            Conn::Connected => {
+                consider(self.next_keepalive_at);
+                consider(self.pending.map(|(_, d)| d));
+            }
+        }
+        due
+    }
+
     #[cfg(test)]
     fn note(&mut self, what: impl Into<String>) {
         const CAP: usize = 4096;
@@ -191,11 +222,12 @@ impl Service {
         );
         self.now = 0;
         self.publish_status(bus, false);
+        let _ = bus.take_dirty_states();
         let gen = bus.mirror_generation();
         let st = self.collect(bus);
         self.baseline_events(&st);
         self.seen_flat = Some(flat_quantized(&st));
-        self.last_polled_gen = gen;
+        self.last_polled_gen = (gen != 0).then_some(gen);
         self.next_attempt_at = 0;
         note!(self, "barrier:settings-ready seeded={seeded}");
         Ok(seeded)
@@ -299,13 +331,14 @@ impl Service {
                         "config-update:rejected deltas={} restart={restart}",
                         deltas.len()
                     );
+                    let ts = self.frame_timestamp_ms();
                     self.send(
                         link,
                         &protocol::command_response(
                             "config_update",
                             "error",
                             Some("remote configuration is unsupported; provision the local uplink configuration file"),
-                            self.now,
+                            ts,
                         ),
                     );
                 }
@@ -361,7 +394,7 @@ impl Service {
                     &self.cfg.identifier,
                     &self.cfg.token,
                     &self.cfg.client_version,
-                    self.now,
+                    self.frame_timestamp_ms(),
                 );
                 match link.send(&auth) {
                     Ok(()) => {
@@ -416,7 +449,8 @@ impl Service {
         }
         if let Some(t) = self.next_keepalive_at {
             if now >= t {
-                self.send(link, &protocol::keepalive(now));
+                let ts = self.frame_timestamp_ms();
+                self.send(link, &protocol::keepalive(ts));
                 self.next_keepalive_at = Some(now + self.cfg.keepalive_ms);
                 note!(self, "keepalive-sent");
             }
@@ -490,7 +524,8 @@ impl Service {
             || vehicle_state != self.last_vehicle_state
             || self.flushes_since_full >= self.cfg.full_resync_every;
         if full {
-            self.send(link, &protocol::state(st, self.now));
+            let ts = self.frame_timestamp_ms();
+            self.send(link, &protocol::state(st, ts));
             self.sent_flat = Some(flat);
             self.last_vehicle_state = vehicle_state;
             self.flushes_since_full = 0;
@@ -501,7 +536,7 @@ impl Service {
         if changed.is_empty() && removed.is_empty() {
             return;
         }
-        let frame = protocol::telemetry_delta(nest(&changed), &removed, self.now);
+        let frame = protocol::telemetry_delta(nest(&changed), &removed, self.frame_timestamp_ms());
         self.send(link, &frame);
         self.sent_flat = Some(flat);
         self.last_vehicle_state = vehicle_state;
@@ -514,7 +549,7 @@ impl Service {
         // historical telemetry durability is not part of the retained product.
         self.buffer.push(Buffered {
             data,
-            ts: protocol::timestamp(self.now),
+            ts: protocol::timestamp(self.frame_timestamp_ms()),
         });
         let cap = self.cfg.buffer_max.clamp(1, 1000);
         if self.buffer.len() > cap {
@@ -535,7 +570,7 @@ impl Service {
             .iter()
             .map(|b| (b.data.clone(), b.ts.clone()))
             .collect();
-        let frame = protocol::telemetry_batch(&snaps, self.now);
+        let frame = protocol::telemetry_batch(&snaps, self.frame_timestamp_ms());
         self.send(link, &frame);
         note!(self, "batch-sent:{}", snaps.len());
         self.buffer.clear();
@@ -544,8 +579,15 @@ impl Service {
     /// Poll the bus: arm a priority flush for a changed field, and forward any
     /// state-derived event.
     fn poll(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
+        let dirty = bus.take_dirty_states();
         let gen = bus.mirror_generation();
-        if gen.is_some() && gen == self.last_polled_gen {
+        let connected_gen = dirty.as_ref().and_then(|_| (gen != 0).then_some(gen));
+        if connected_gen.is_some()
+            && connected_gen == self.last_polled_gen
+            && dirty
+                .as_ref()
+                .is_some_and(std::collections::BTreeSet::is_empty)
+        {
             self.flush_events(link);
             return;
         }
@@ -573,7 +615,7 @@ impl Service {
                 }
             }
         }
-        self.last_polled_gen = gen;
+        self.last_polled_gen = connected_gen;
         self.seen_flat = Some(flat);
         self.detect_events(&st);
         // Events flow as soon as they are detected; the queue only holds them
@@ -811,7 +853,7 @@ impl Service {
             self.event_buffer.remove(0);
         }
         self.event_buffer
-            .push(protocol::event(name, data, self.now));
+            .push(protocol::event(name, data, self.frame_timestamp_ms()));
     }
 
     /// Seed every collected string field into the event baseline so a cold
@@ -866,7 +908,8 @@ impl Service {
             }
             "get_state" => {
                 let st = self.collect(bus);
-                self.send(link, &protocol::state(st, self.now));
+                let ts = self.frame_timestamp_ms();
+                self.send(link, &protocol::state(st, ts));
                 self.respond(link, request_id, "success", None);
             }
             other => match bus::command_target(other) {
@@ -886,7 +929,8 @@ impl Service {
         status: &str,
         error: Option<&str>,
     ) {
-        let frame = protocol::command_response(request_id, status, error, self.now);
+        let frame =
+            protocol::command_response(request_id, status, error, self.frame_timestamp_ms());
         self.send(link, &frame);
     }
 

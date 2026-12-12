@@ -27,29 +27,10 @@ fn rows_model(rows: Vec<InfoRow>) -> ModelRc<InfoRow> {
 pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
     let c = &snap.cluster;
     let si = ui.global::<SystemInfo>();
-    si.set_page(snap.system_info_page);
-
-    let mbtiles_path = resolve_mbtiles_path();
-    let map_tiles_installed = std::fs::metadata(&mbtiles_path)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    let valhalla_tiles_installed = valhalla_tiles_present();
-    let manifest = read_map_manifest();
-    let pack_region = manifest
-        .as_ref()
-        .and_then(|m| m.get("region"))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let pack_version = manifest
-        .as_ref()
-        .and_then(|m| m.get("version"))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let pack_addrs = manifest
-        .as_ref()
-        .and_then(|m| m.get("geocoder"))
-        .and_then(|g| g.get("addresses"))
-        .and_then(|v| v.as_u64());
+    if cache.sysinfo_page != Some(snap.system_info_page) {
+        cache.sysinfo_page = Some(snap.system_info_page);
+        si.set_page(snap.system_info_page);
+    }
 
     let sig: Vec<(String, String)> = vec![
         ("page".into(), snap.system_info_page.to_string()),
@@ -108,6 +89,28 @@ pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut
         return;
     }
     cache.sysinfo_signature = Some(sig);
+
+    let mbtiles_path = resolve_mbtiles_path();
+    let map_tiles_installed = std::fs::metadata(&mbtiles_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    let valhalla_tiles_installed = valhalla_tiles_present();
+    let manifest = read_map_manifest();
+    let pack_region = manifest
+        .as_ref()
+        .and_then(|m| m.get("region"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let pack_version = manifest
+        .as_ref()
+        .and_then(|m| m.get("version"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let pack_addrs = manifest
+        .as_ref()
+        .and_then(|m| m.get("geocoder"))
+        .and_then(|g| g.get("addresses"))
+        .and_then(|v| v.as_u64());
 
     // Page 0: Components
     si.set_mdb(rows_model(vec![

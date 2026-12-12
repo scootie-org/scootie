@@ -203,7 +203,7 @@ fn bus_end_to_end_across_clients() {
     assert!(c.set_has("battery:0:fault", "E1").unwrap());
     // fault raise/clear must be change-detecting: raising E1 again (already in
     // the set from the raw set_add above) emits nothing.
-    assert!(!c.fault_raise("battery:0", "E1", "").unwrap());
+    assert!(!c.fault_raise("battery:0", "E1").unwrap());
     assert!(c.fault_clear("battery:0", "E1").unwrap());
     assert!(
         !c.fault_clear("battery:0", "E1").unwrap(),
@@ -440,5 +440,86 @@ fn a_removed_settings_key_is_dropped_not_a_store_fault() {
         Some(&Val::Text("healthy".to_string())),
         "an unknown-in-schema key is ignored, not an unreadable store"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn composable_bus_traits_work_for_both_client_and_mirrored_client() {
+    use scootie_bus::{
+        DisconnectPolicy, FaultBus, MirrorMeta, MirroredClient, QueueBus, RpcBus, SetBus, StateBus,
+        StateMirror, StatusBus, TopicBus, TransactionBus,
+    };
+
+    fn exercise<B>(bus: &mut B, expect_mirror: bool)
+    where
+        B: StateBus
+            + QueueBus
+            + SetBus
+            + TopicBus
+            + FaultBus
+            + RpcBus
+            + TransactionBus
+            + StatusBus
+            + MirrorMeta,
+    {
+        let (ready, seeded) = bus.status().unwrap();
+        assert!(ready && seeded > 0);
+        bus.state_push(StateKey::Vehicle, &fields(&[("speed", Val::Int(12))]))
+            .unwrap();
+        assert_eq!(
+            bus.state_get_fresh(StateKey::Vehicle).unwrap().get("speed"),
+            Some(&Val::Int(12))
+        );
+        assert!(bus.set_add("trait:set", "m1").unwrap());
+        assert!(bus.set_has("trait:set", "m1").unwrap());
+        assert!(bus
+            .set_all("trait:set")
+            .unwrap()
+            .contains(&"m1".to_string()));
+        assert!(bus.set_remove("trait:set", "m1").unwrap());
+        bus.queue_send("trait:q", b"hi").unwrap();
+        assert_eq!(
+            bus.queue_try_receive("trait:q").unwrap(),
+            Some(b"hi".to_vec())
+        );
+        assert_eq!(bus.queue_try_receive("trait:q").unwrap(), None);
+        assert!(bus.topic_publish("trait:t", b"e1", 10).unwrap() >= 1);
+        assert!(bus.fault_raise("trait", "F1").unwrap());
+        assert!(bus.fault_clear("trait", "F1").unwrap());
+        bus.transaction(&[Op::Push(StateKey::Trip, fields(&[("tx", Val::Bool(true))]))])
+            .unwrap();
+        assert!(bus.try_next_invoke().unwrap().is_none());
+        if expect_mirror {
+            assert!(bus.mirror_generation() > 0);
+            assert!(bus.take_dirty_states().is_some());
+            assert!(bus.take_dirty_sets().is_some());
+            assert!(bus.take_dirty_queues().is_some());
+        } else {
+            assert_eq!(bus.mirror_generation(), 0);
+            assert!(bus.take_dirty_states().is_none());
+            assert!(bus.take_dirty_sets().is_none());
+            assert!(bus.take_dirty_queues().is_none());
+        }
+    }
+
+    let dir = unique_dir("traits");
+    let broker = start_broker(&dir, "[scooter]\n");
+
+    let mut raw = connect(&broker.socket);
+    exercise(&mut raw, false);
+
+    let spec = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .set("trait:set")
+        .queue("trait:q")
+        .build();
+    let mut mirrored = MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FailClosed)
+        .connect(&broker.socket)
+        .unwrap();
+    exercise(&mut mirrored, true);
+
+    drop(mirrored);
+    drop(raw);
     let _ = std::fs::remove_dir_all(&dir);
 }

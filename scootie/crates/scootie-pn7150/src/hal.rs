@@ -17,7 +17,9 @@ use crate::Error;
 
 // ---------------------------------------------------------------- constants
 
-const NCI_BUFFER_SIZE: usize = 256;
+const NCI_HEADER_SIZE: usize = 3;
+const NCI_MAX_PAYLOAD: usize = 255;
+const NCI_BUFFER_SIZE: usize = NCI_HEADER_SIZE + NCI_MAX_PAYLOAD;
 const MAX_TAGS: usize = 10;
 const MAX_RETRIES: usize = 3;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
@@ -94,6 +96,11 @@ impl Pn7150 {
             tag_selected: false,
             transition_table_sent: false,
         }
+    }
+
+    /// Underlying NCI character-device descriptor, for external `poll(2)` loops.
+    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.fd
     }
 
     /// Power the controller through the vendor ioctl. Keeps the fd open.
@@ -668,7 +675,7 @@ impl Pn7150 {
             let mut header_err: Option<Error> = None;
             for retry in 0..=I2C_MAX_RETRIES {
                 let n =
-                    unsafe { libc::read(self.fd, self.rx.as_mut_ptr() as *mut libc::c_void, 3) };
+                    unsafe { libc::read(self.fd, self.rx.as_mut_ptr().cast(), NCI_HEADER_SIZE) };
                 if n > 0 {
                     header_read = n;
                     break;
@@ -701,7 +708,7 @@ impl Pn7150 {
                 }
                 continue;
             }
-            if header_read != 3 {
+            if header_read != NCI_HEADER_SIZE as isize {
                 return Err(Error::Hal);
             }
 
@@ -738,13 +745,11 @@ impl Pn7150 {
 
                 let mut payload_read_err: Option<Error> = None;
                 for retry in 0..=I2C_MAX_RETRIES {
-                    let n = unsafe {
-                        libc::read(
-                            self.fd,
-                            self.rx[3..].as_mut_ptr() as *mut libc::c_void,
-                            payload_len,
-                        )
-                    };
+                    let dst = self
+                        .rx
+                        .get_mut(NCI_HEADER_SIZE..NCI_HEADER_SIZE + payload_len)
+                        .ok_or(Error::Hal)?;
+                    let n = unsafe { libc::read(self.fd, dst.as_mut_ptr().cast(), dst.len()) };
                     if n == payload_len as isize {
                         payload_read_err = None;
                         break;
@@ -771,7 +776,7 @@ impl Pn7150 {
                 }
             }
 
-            let total = 3 + payload_len;
+            let total = NCI_HEADER_SIZE + payload_len;
             // An unexpected controller reset is fatal for this exchange.
             if mt == codec::MSG_TYPE_NOTIFICATION {
                 let gid = self.rx[0] & 0x0F;

@@ -23,34 +23,23 @@ DEPENDS = " \
     pkgconfig-native \
     boost \
     protobuf \
-    protobuf-c \
     protobuf-native \
-    sqlite3 \
-    curl \
     zlib \
-    luajit \
-    libspatialite \
-    czmq \
     lz4 \
 "
 
-# Optional dependencies
-PACKAGECONFIG ??= "tools data-tools http services"
+# Optional features: device images only ship the routing daemon (valhalla_service).
+PACKAGECONFIG ??= "services"
 PACKAGECONFIG[tools] = "-DENABLE_TOOLS=ON,-DENABLE_TOOLS=OFF"
-PACKAGECONFIG[data-tools] = "-DENABLE_DATA_TOOLS=ON,-DENABLE_DATA_TOOLS=OFF"
-PACKAGECONFIG[http] = "-DENABLE_HTTP=ON,-DENABLE_HTTP=OFF"
-PACKAGECONFIG[services] = "-DENABLE_SERVICES=ON,-DENABLE_SERVICES=OFF,prime-server"
-# Python bindings are disabled (`-DENABLE_PYTHON_BINDINGS=OFF` in EXTRA_OECMAKE
-# because upstream CMakeLists.txt defaults them ON): the device only ships the
-# native routing daemon and never installs Python bindings.
+PACKAGECONFIG[data-tools] = "-DENABLE_DATA_TOOLS=ON,-DENABLE_DATA_TOOLS=OFF,luajit libspatialite sqlite3 protobuf-c,libspatialite sqlite3"
+PACKAGECONFIG[http] = "-DENABLE_HTTP=ON,-DENABLE_HTTP=OFF,curl"
+PACKAGECONFIG[services] = "-DENABLE_SERVICES=ON,-DENABLE_SERVICES=OFF,prime-server czmq"
 PACKAGECONFIG[benchmarks] = "-DENABLE_BENCHMARKS=ON,-DENABLE_BENCHMARKS=OFF"
 PACKAGECONFIG[tests] = "-DENABLE_TESTS=ON,-DENABLE_TESTS=OFF"
 PACKAGECONFIG[ccache] = "-DENABLE_CCACHE=ON,-DENABLE_CCACHE=OFF,ccache"
 PACKAGECONFIG[gdal] = "-DENABLE_GDAL=ON,-DENABLE_GDAL=OFF,gdal"
 
-# No init-system integration here: this distro has no systemd. The daemon
-# is supervised by the `scootie-valhalla` s6-rc longrun, which carries the tile
-# gate, CPU pinning and restart policy; this recipe is the daemon only.
+# Supervised by the `scootie-valhalla` s6-rc longrun (no systemd).
 inherit cmake pkgconfig
 
 EXTRA_OECMAKE = " \
@@ -66,15 +55,16 @@ EXTRA_OECMAKE = " \
 "
 
 do_install:append() {
-    install -d ${D}${sysconfdir}
+    if ${@bb.utils.contains_any('PACKAGECONFIG', 'tools data-tools', 'false', 'true', d)}; then
+        find ${D}${bindir} -maxdepth 1 ! -type d ! -name valhalla_service -delete
+    fi
     install -d ${D}${sysconfdir}/valhalla
-
     install -m 0644 ${UNPACKDIR}/valhalla_config.json ${D}${sysconfdir}/valhalla/
 }
 
 # Package files
 FILES:${PN} = " \
-    ${bindir}/valhalla_* \
+    ${@bb.utils.contains_any('PACKAGECONFIG', 'tools data-tools', '${bindir}/valhalla_*', '${bindir}/valhalla_service', d)} \
     ${libdir}/lib*.so.* \
     ${sysconfdir}/valhalla/valhalla_config.json \
 "
@@ -88,11 +78,6 @@ FILES:${PN}-dev = " \
 
 FILES:${PN}-staticdev = " \
     ${libdir}/lib*.a \
-"
-
-RDEPENDS:${PN} = " \
-    libspatialite \
-    sqlite3 \
 "
 
 # Ensure C++17 support

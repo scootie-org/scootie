@@ -1,17 +1,17 @@
-//! Push-based state and set mirror backed by a dedicated broker subscription
-//! thread, plus [`MirroredClient`] and [`WakePipe`] for zero-poll service
-//! integrations.
+//! Push-based state, set, and queue-readiness mirror backed by a dedicated
+//! broker subscription thread, plus [`MirroredClient`] and [`WakePipe`] for
+//! zero-poll service integrations.
 //!
-//! Subscribes to the requested [`StateKey`]s (whole-hash or specific fields) and
-//! sets, seeds initial snapshots on connect (and on every reconnect), and
-//! applies incremental [`Notification::StateDelta`] and
-//! [`Notification::SetChange`] updates in memory without periodic polling.
+//! Subscribes to the requested [`StateKey`]s (whole-hash or specific fields),
+//! sets, and queues, atomically seeds initial snapshots + buffered deltas on
+//! connect (and on every reconnect), and applies incremental
+//! [`Notification::StateDelta`], [`Notification::SetChange`], and
+//! [`Notification::QueueReady`] updates in memory without periodic polling.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,33 +19,18 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use crate::broker::{Hash, Val};
-use crate::client::{BusError, Client, Inbound, Notification, Op};
+use crate::client::{BusError, Client, Inbound, Invoke, Notification, Op, TaggedMessage};
 use crate::state_keys_capnp::StateKey;
-use crate::{LocalToken, Origin};
+pub use crate::sys::StopHandle;
 
-/// Callback invoked whenever mirrored state or set membership changes.
+/// Callback invoked whenever mirrored state, set membership, or queue
+/// readiness changes.
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 const RECONNECT_BACKOFF_START: Duration = Duration::from_millis(50);
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_millis(500);
 const SEED_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_SEED_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn create_eventfd() -> OwnedFd {
-    // SAFETY: valid flags for eventfd(2).
-    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    assert!(fd >= 0, "eventfd failed: {}", io::Error::last_os_error());
-    // SAFETY: `fd` is a newly created valid descriptor owned by this struct.
-    unsafe { OwnedFd::from_raw_fd(fd) }
-}
-
-fn signal_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: writing an 8-byte u64 counter increment to a non-blocking eventfd.
-    unsafe {
-        let _ = libc::write(fd, (&val as *const u64).cast(), 8);
-    }
-}
 
 /// Non-blocking self-pipe whose write end is exposed as a [`WakeCallback`] for
 /// [`StateMirror`] / [`MirroredClient`], and whose read end can be passed to
@@ -104,7 +89,8 @@ impl WakePipe {
     }
 }
 
-/// Specification of which state keys/fields and sets a [`StateMirror`] tracks.
+/// Specification of which state keys/fields, sets, and queues a
+/// [`StateMirror`] tracks.
 #[derive(Default, Clone)]
 pub struct MirrorSpec {
     /// `(key, field)` pairs to subscribe to; an empty `field` (`""`) subscribes
@@ -112,6 +98,8 @@ pub struct MirrorSpec {
     pub state_keys: Vec<(StateKey, String)>,
     /// Broker set names to subscribe to via `set_subscribe`.
     pub sets: Vec<String>,
+    /// Broker queue names to subscribe to via `queue_subscribe`.
+    pub queues: Vec<String>,
     /// Optional wake callback invoked (without holding internal locks) on every
     /// seed or incremental update.
     pub wake: Option<WakeCallback>,
@@ -122,6 +110,7 @@ impl std::fmt::Debug for MirrorSpec {
         f.debug_struct("MirrorSpec")
             .field("state_keys", &self.state_keys)
             .field("sets", &self.sets)
+            .field("queues", &self.queues)
             .field("has_wake", &self.wake.is_some())
             .finish()
     }
@@ -130,6 +119,11 @@ impl std::fmt::Debug for MirrorSpec {
 impl MirrorSpec {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn queue(mut self, name: impl Into<String>) -> Self {
+        self.queues.push(name.into());
+        self
     }
 
     pub fn with_wake(mut self, wake: WakeCallback) -> Self {
@@ -162,6 +156,12 @@ impl MirrorBuilder {
         self
     }
 
+    /// Subscribe to push queue-readiness notifications (`QueueReady`) for `name`.
+    pub fn queue(mut self, name: impl Into<String>) -> Self {
+        self.spec.queues.push(name.into());
+        self
+    }
+
     /// Register a wake callback invoked after each seed or delta update.
     pub fn wake(mut self, cb: impl Fn() + Send + Sync + 'static) -> Self {
         self.spec.wake = Some(Arc::new(cb));
@@ -178,17 +178,25 @@ impl MirrorBuilder {
         self.spec
     }
 
-    /// Build the specification and immediately start the [`StateMirror`].
-    pub fn start(self, addr: impl Into<PathBuf>, stop: Arc<AtomicBool>) -> StateMirror {
+    /// Build the specification and immediately start the [`StateMirror`],
+    /// returning an error if the background thread cannot be spawned.
+    pub fn try_start(self, addr: impl Into<PathBuf>, stop: StopHandle) -> io::Result<StateMirror> {
+        StateMirror::try_start(addr, self.spec, stop)
+    }
+
+    /// Build the specification and start the [`StateMirror`] (logs and returns
+    /// an inactive mirror if thread creation fails, never panicking).
+    pub fn start(self, addr: impl Into<PathBuf>, stop: StopHandle) -> StateMirror {
         StateMirror::start(addr, self.spec, stop)
     }
 }
 
 struct MirrorInner {
-    states: BTreeMap<StateKey, BTreeMap<String, String>>,
+    states: BTreeMap<StateKey, Hash>,
     sets: BTreeMap<String, BTreeSet<String>>,
     dirty_states: BTreeSet<StateKey>,
     dirty_sets: BTreeSet<String>,
+    dirty_queues: BTreeSet<String>,
     generation: u64,
     connected: bool,
 }
@@ -196,8 +204,7 @@ struct MirrorInner {
 struct Shared {
     inner: Mutex<MirrorInner>,
     cvar: Condvar,
-    stop: Arc<AtomicBool>,
-    stop_fd: OwnedFd,
+    stop: StopHandle,
     filter: WatchFilter,
     wake: Option<WakeCallback>,
 }
@@ -211,11 +218,12 @@ impl Shared {
     }
 }
 
-/// Filter table compiled from `MirrorSpec::state_keys`: `None` means every field
-/// of the key is mirrored, `Some(fields)` restricts mirroring to those fields.
+/// Filter table compiled from `MirrorSpec`: `None` means every field of the
+/// state key is mirrored, `Some(fields)` restricts mirroring to those fields.
 struct WatchFilter {
     state_keys: BTreeMap<StateKey, Option<BTreeSet<String>>>,
     sets: BTreeSet<String>,
+    queues: BTreeSet<String>,
 }
 
 impl WatchFilter {
@@ -240,7 +248,12 @@ impl WatchFilter {
             }
         }
         let sets = spec.sets.iter().cloned().collect();
-        Self { state_keys, sets }
+        let queues = spec.queues.iter().cloned().collect();
+        Self {
+            state_keys,
+            sets,
+            queues,
+        }
     }
 
     fn matches_field(&self, key: StateKey, field: &str) -> bool {
@@ -252,21 +265,26 @@ impl WatchFilter {
     }
 }
 
-/// Reusable push-based mirror of broker state hashes and sets.
+/// Reusable push-based mirror of broker state hashes, sets, and queue readiness.
 pub struct StateMirror {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StateMirror {
-    /// Create a [`MirrorBuilder`] for configuring state keys, sets, and wake callback.
+    /// Create a [`MirrorBuilder`] for configuring state keys, sets, queues, and
+    /// wake callback.
     pub fn builder() -> MirrorBuilder {
         MirrorBuilder::default()
     }
 
     /// Start a background subscriber thread connected to the broker Unix socket
-    /// at `addr`.
-    pub fn start(addr: impl Into<PathBuf>, spec: MirrorSpec, stop: Arc<AtomicBool>) -> Self {
+    /// at `addr`, returning any OS thread-spawn failure cleanly.
+    pub fn try_start(
+        addr: impl Into<PathBuf>,
+        spec: MirrorSpec,
+        stop: StopHandle,
+    ) -> io::Result<Self> {
         let path = addr.into();
         let wake = spec.wake.clone();
         let filter = WatchFilter::from_spec(&spec);
@@ -276,12 +294,12 @@ impl StateMirror {
                 sets: BTreeMap::new(),
                 dirty_states: BTreeSet::new(),
                 dirty_sets: BTreeSet::new(),
+                dirty_queues: BTreeSet::new(),
                 generation: 0,
                 connected: false,
             }),
             cvar: Condvar::new(),
-            stop: Arc::clone(&stop),
-            stop_fd: create_eventfd(),
+            stop,
             filter,
             wake,
         });
@@ -289,12 +307,43 @@ impl StateMirror {
         let thread_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("scootie-state-mirror".into())
-            .spawn(move || run_loop(path, spec, thread_shared))
-            .expect("spawn scootie-state-mirror thread");
+            .spawn(move || run_loop(path, spec, thread_shared))?;
 
-        Self {
+        Ok(Self {
             shared,
             thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Start a background subscriber thread connected to `addr`. If spawning
+    /// the OS thread fails, logs an error and returns a disconnected mirror
+    /// rather than panicking.
+    pub fn start(addr: impl Into<PathBuf>, spec: MirrorSpec, stop: StopHandle) -> Self {
+        let wake = spec.wake.clone();
+        let filter = WatchFilter::from_spec(&spec);
+        match Self::try_start(addr, spec, stop.clone()) {
+            Ok(mirror) => mirror,
+            Err(e) => {
+                log::error!("state-mirror: failed to spawn subscriber thread: {e}");
+                Self {
+                    shared: Arc::new(Shared {
+                        inner: Mutex::new(MirrorInner {
+                            states: BTreeMap::new(),
+                            sets: BTreeMap::new(),
+                            dirty_states: BTreeSet::new(),
+                            dirty_sets: BTreeSet::new(),
+                            dirty_queues: BTreeSet::new(),
+                            generation: 0,
+                            connected: false,
+                        }),
+                        cvar: Condvar::new(),
+                        stop,
+                        filter,
+                        wake,
+                    }),
+                    thread: Mutex::new(None),
+                }
+            }
         }
     }
 
@@ -302,7 +351,7 @@ impl StateMirror {
     pub fn start_with_wake(
         addr: impl Into<PathBuf>,
         mut spec: MirrorSpec,
-        stop: Arc<AtomicBool>,
+        stop: StopHandle,
         wake: WakeCallback,
     ) -> Self {
         spec.wake = Some(wake);
@@ -310,7 +359,7 @@ impl StateMirror {
     }
 
     /// Current change counter; starts at `0` and increments on every seed and
-    /// every matching state/set notification.
+    /// every matching state/set/queue notification.
     pub fn generation(&self) -> u64 {
         self.shared.inner.lock().generation
     }
@@ -326,7 +375,7 @@ impl StateMirror {
     pub fn wait_connected(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.inner.lock();
-        while !inner.connected && !self.shared.stop.load(Ordering::Relaxed) {
+        while !inner.connected && !self.shared.stop.is_stopped() {
             if self
                 .shared
                 .cvar
@@ -344,7 +393,7 @@ impl StateMirror {
     pub fn wait_change(&self, since_gen: u64, timeout: Duration) -> u64 {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.inner.lock();
-        while inner.generation == since_gen && !self.shared.stop.load(Ordering::Relaxed) {
+        while inner.generation == since_gen && !self.shared.stop.is_stopped() {
             if self
                 .shared
                 .cvar
@@ -357,9 +406,16 @@ impl StateMirror {
         inner.generation
     }
 
-    /// Whether `key` is included in this mirror's subscription specification.
+    /// Whether `key` is included in this mirror's subscription specification
+    /// (whole-hash or field subset).
     pub fn watches_state(&self, key: StateKey) -> bool {
         self.shared.filter.state_keys.contains_key(&key)
+    }
+
+    /// Whether every field of `key` is mirrored (subscribed via `state_all`,
+    /// not a field subset).
+    pub fn watches_whole_state(&self, key: StateKey) -> bool {
+        matches!(self.shared.filter.state_keys.get(&key), Some(None))
     }
 
     /// Whether `(key, field)` is included in this mirror's subscription
@@ -374,20 +430,26 @@ impl StateMirror {
         self.shared.filter.sets.contains(name)
     }
 
-    /// Clone the mirrored fields for `key`.
-    pub fn get_state(&self, key: StateKey) -> BTreeMap<String, String> {
-        self.shared
-            .inner
-            .lock()
-            .states
-            .get(&key)
-            .cloned()
-            .unwrap_or_default()
+    /// Whether queue `name` is included in this mirror's subscription
+    /// specification.
+    pub fn watches_queue(&self, name: &str) -> bool {
+        self.shared.filter.queues.contains(name)
     }
 
-    /// Clone the mirrored fields for `key` as a broker [`Hash`] of [`Val::Text`]
-    /// entries.
-    pub fn get_hash(&self, key: StateKey) -> Hash {
+    pub fn watches_any_state(&self) -> bool {
+        !self.shared.filter.state_keys.is_empty()
+    }
+
+    pub fn watches_any_set(&self) -> bool {
+        !self.shared.filter.sets.is_empty()
+    }
+
+    pub fn watches_any_queue(&self) -> bool {
+        !self.shared.filter.queues.is_empty()
+    }
+
+    /// Clone the mirrored fields for `key` rendered as strings.
+    pub fn get_state(&self, key: StateKey) -> BTreeMap<String, String> {
         self.shared
             .inner
             .lock()
@@ -396,14 +458,25 @@ impl StateMirror {
             .map(|fields| {
                 fields
                     .iter()
-                    .map(|(k, v)| (k.clone(), Val::Text(v.clone())))
+                    .map(|(k, v)| (k.clone(), v.to_string()))
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    /// Read a single mirrored field value for `key`.
-    pub fn get_field(&self, key: StateKey, field: &str) -> Option<String> {
+    /// Clone the mirrored fields for `key` as a typed broker [`Hash`].
+    pub fn get_hash(&self, key: StateKey) -> Hash {
+        self.shared
+            .inner
+            .lock()
+            .states
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Read a single typed mirrored field value for `key`.
+    pub fn get_val(&self, key: StateKey, field: &str) -> Option<Val> {
         self.shared
             .inner
             .lock()
@@ -411,6 +484,17 @@ impl StateMirror {
             .get(&key)
             .and_then(|fields| fields.get(field))
             .cloned()
+    }
+
+    /// Read a single mirrored field value for `key` rendered as a string.
+    pub fn get_field(&self, key: StateKey, field: &str) -> Option<String> {
+        self.shared
+            .inner
+            .lock()
+            .states
+            .get(&key)
+            .and_then(|fields| fields.get(field))
+            .map(ToString::to_string)
     }
 
     /// Clone the mirrored members of set `name`.
@@ -435,7 +519,7 @@ impl StateMirror {
     }
 
     /// Drain and return the state keys and set names that changed since the
-    /// previous `take_dirty` call.
+    /// previous call.
     pub fn take_dirty(&self) -> (BTreeSet<StateKey>, BTreeSet<String>) {
         let mut inner = self.shared.inner.lock();
         let dirty_states = std::mem::take(&mut inner.dirty_states);
@@ -443,15 +527,30 @@ impl StateMirror {
         (dirty_states, dirty_sets)
     }
 
+    /// Drain and return the state keys that changed since the previous call.
+    pub fn take_dirty_states(&self) -> BTreeSet<StateKey> {
+        std::mem::take(&mut self.shared.inner.lock().dirty_states)
+    }
+
+    /// Drain and return the set names that changed since the previous call.
+    pub fn take_dirty_sets(&self) -> BTreeSet<String> {
+        std::mem::take(&mut self.shared.inner.lock().dirty_sets)
+    }
+
+    /// Drain and return the subscribed queue names that became ready (either
+    /// pre-populated before startup or receiving a `QueueSend`) since the
+    /// previous call.
+    pub fn take_dirty_queues(&self) -> BTreeSet<String> {
+        std::mem::take(&mut self.shared.inner.lock().dirty_queues)
+    }
+
     /// Signal the background subscriber thread to exit immediately and wait for
     /// it to join.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        // Synchronize with condvar waiters checking `shared.stop` under `inner`.
+        self.shared.stop.stop();
         {
             let _guard = self.shared.inner.lock();
         }
-        signal_eventfd(self.shared.stop_fd.as_raw_fd());
         self.shared.cvar.notify_all();
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
@@ -473,7 +572,8 @@ pub enum DisconnectPolicy {
     FailClosed,
     /// Fall back to a direct round-trip on the underlying [`Client`].
     FallbackToClient,
-    /// Serve whatever snapshot the mirror currently caches in memory.
+    /// Serve whatever snapshot the mirror currently caches in memory (falling
+    /// back to the client if the initial seed has never completed).
     ServeCached,
 }
 
@@ -483,7 +583,7 @@ pub struct MirroredClientBuilder {
     policy: DisconnectPolicy,
     sync_own_writes: Option<Duration>,
     seed_timeout: Duration,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<StopHandle>,
 }
 
 impl MirroredClientBuilder {
@@ -509,13 +609,15 @@ impl MirroredClientBuilder {
         self
     }
 
-    /// Supply an external stop flag shared with the background [`StateMirror`].
-    pub fn stop(mut self, stop: Arc<AtomicBool>) -> Self {
+    /// Supply an external [`StopHandle`] shared with the background
+    /// [`StateMirror`] so stopping it wakes `poll(2)` immediately.
+    pub fn stop(mut self, stop: StopHandle) -> Self {
         self.stop = Some(stop);
         self
     }
 
-    /// Register a wake callback invoked whenever mirrored state or sets change.
+    /// Register a wake callback invoked whenever mirrored state, sets, or
+    /// queues change.
     pub fn wake(mut self, wake: WakeCallback) -> Self {
         self.spec.wake = Some(wake);
         self
@@ -526,10 +628,14 @@ impl MirroredClientBuilder {
     pub fn connect(self, socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
         let socket = socket.as_ref();
         let client = Client::connect(socket).map_err(BusError::from_io)?;
-        let stop = self
-            .stop
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let mirror = Arc::new(StateMirror::start(socket.to_path_buf(), self.spec, stop));
+        let stop = match self.stop {
+            Some(s) => s,
+            None => StopHandle::new().map_err(BusError::from_io)?,
+        };
+        let mirror = Arc::new(
+            StateMirror::try_start(socket.to_path_buf(), self.spec, stop)
+                .map_err(BusError::from_io)?,
+        );
         if !self.seed_timeout.is_zero() {
             mirror.wait_connected(self.seed_timeout);
         }
@@ -544,7 +650,7 @@ impl MirroredClientBuilder {
 
 /// Unified bus client pairing a synchronous [`Client`] for writes/queues/RPCs
 /// with a push-based [`StateMirror`] for zero-round-trip in-memory reads of
-/// watched state keys and sets.
+/// watched state keys, sets, and queue readiness.
 pub struct MirroredClient {
     client: Client,
     mirror: Arc<StateMirror>,
@@ -577,11 +683,12 @@ impl MirroredClient {
 
     // --------------------------------------------------------- mirrored reads
 
-    /// Read a state hash: served in memory from [`StateMirror`] when `key` is
-    /// watched (respecting [`DisconnectPolicy`] if disconnected), otherwise
-    /// fetched from the broker via [`Client::state_get`].
+    /// Read a state hash: served in memory from [`StateMirror`] ONLY when
+    /// `key` is watched in full (`state_all`), respecting [`DisconnectPolicy`]
+    /// if disconnected; field-subset or unwatched keys fall through to
+    /// [`Client::state_get`].
     pub fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
-        if self.mirror.watches_state(key) {
+        if self.mirror.watches_whole_state(key) {
             if self.mirror.is_connected() {
                 return Ok(self.mirror.get_hash(key));
             }
@@ -590,7 +697,13 @@ impl MirroredClient {
                     "state mirror not connected".to_string(),
                 )),
                 DisconnectPolicy::FallbackToClient => self.client.state_get(key),
-                DisconnectPolicy::ServeCached => Ok(self.mirror.get_hash(key)),
+                DisconnectPolicy::ServeCached => {
+                    if self.mirror.generation() == 0 {
+                        self.client.state_get(key)
+                    } else {
+                        Ok(self.mirror.get_hash(key))
+                    }
+                }
             };
         }
         self.client.state_get(key)
@@ -619,7 +732,17 @@ impl MirroredClient {
                     .state_get(key)?
                     .get(field)
                     .map(ToString::to_string)),
-                DisconnectPolicy::ServeCached => Ok(self.mirror.get_field(key, field)),
+                DisconnectPolicy::ServeCached => {
+                    if self.mirror.generation() == 0 {
+                        Ok(self
+                            .client
+                            .state_get(key)?
+                            .get(field)
+                            .map(ToString::to_string))
+                    } else {
+                        Ok(self.mirror.get_field(key, field))
+                    }
+                }
             };
         }
         Ok(self
@@ -642,7 +765,13 @@ impl MirroredClient {
                     "state mirror not connected".to_string(),
                 )),
                 DisconnectPolicy::FallbackToClient => self.client.set_all(set),
-                DisconnectPolicy::ServeCached => Ok(self.mirror.get_set(set).into_iter().collect()),
+                DisconnectPolicy::ServeCached => {
+                    if self.mirror.generation() == 0 {
+                        self.client.set_all(set)
+                    } else {
+                        Ok(self.mirror.get_set(set).into_iter().collect())
+                    }
+                }
             };
         }
         self.client.set_all(set)
@@ -661,7 +790,13 @@ impl MirroredClient {
                     "state mirror not connected".to_string(),
                 )),
                 DisconnectPolicy::FallbackToClient => self.client.set_has(set, member),
-                DisconnectPolicy::ServeCached => Ok(self.mirror.has_set_member(set, member)),
+                DisconnectPolicy::ServeCached => {
+                    if self.mirror.generation() == 0 {
+                        self.client.set_has(set, member)
+                    } else {
+                        Ok(self.mirror.has_set_member(set, member))
+                    }
+                }
             };
         }
         self.client.set_has(set, member)
@@ -700,6 +835,19 @@ impl MirroredClient {
         self.client.queue_send(queue, payload)
     }
 
+    pub fn queue_send_tagged(
+        &mut self,
+        queue: &str,
+        origin: crate::Origin,
+        payload: &[u8],
+    ) -> Result<(), BusError> {
+        self.client.queue_send_tagged(queue, origin, payload)
+    }
+
+    pub fn queue_subscribe(&mut self, queue: &str) -> Result<(), BusError> {
+        self.client.queue_subscribe(queue)
+    }
+
     pub fn queue_receive(
         &mut self,
         queue: &str,
@@ -708,12 +856,23 @@ impl MirroredClient {
         self.client.queue_receive(queue, deadline_ms)
     }
 
+    pub fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+        self.client.queue_try_receive(queue)
+    }
+
     pub fn queue_receive_tagged(
         &mut self,
         queue: &str,
         deadline_ms: u64,
-    ) -> Result<Option<(Origin, Vec<u8>)>, BusError> {
+    ) -> Result<Option<TaggedMessage>, BusError> {
         self.client.queue_receive_tagged(queue, deadline_ms)
+    }
+
+    pub fn queue_try_receive_tagged(
+        &mut self,
+        queue: &str,
+    ) -> Result<Option<TaggedMessage>, BusError> {
+        self.client.queue_try_receive_tagged(queue)
     }
 
     pub fn topic_publish(
@@ -748,8 +907,8 @@ impl MirroredClient {
         self.client.set_remove(set, member)
     }
 
-    pub fn fault_raise(&mut self, group: &str, code: &str, desc: &str) -> Result<bool, BusError> {
-        self.client.fault_raise(group, code, desc)
+    pub fn fault_raise(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
+        self.client.fault_raise(group, code)
     }
 
     pub fn fault_clear(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
@@ -777,12 +936,12 @@ impl MirroredClient {
         self.client.rpc_reply(call_id, payload, error)
     }
 
-    pub fn forget_rpc_registration(&mut self, method: &str) {
-        self.client.forget_rpc_registration(method);
+    pub fn next_invoke(&mut self) -> Result<Invoke, BusError> {
+        self.client.next_invoke()
     }
 
-    pub fn local_token(&self) -> LocalToken {
-        self.client.local_token()
+    pub fn try_next_invoke(&mut self) -> Result<Option<Invoke>, BusError> {
+        self.client.try_next_invoke()
     }
 
     pub fn read(&mut self) -> Result<Inbound, BusError> {
@@ -815,6 +974,12 @@ impl MirroredClient {
         &mut self.client
     }
 
+    /// Raw file descriptor of the command [`Client`] socket (for `poll(2)` loops
+    /// waiting on routed `rpcInvoke` frames alongside a [`WakePipe`]).
+    pub fn cmd_raw_fd(&self) -> Option<RawFd> {
+        self.client.raw_fd()
+    }
+
     pub fn generation(&self) -> u64 {
         self.mirror.generation()
     }
@@ -831,6 +996,18 @@ impl MirroredClient {
         self.mirror.take_dirty()
     }
 
+    pub fn take_dirty_states(&self) -> BTreeSet<StateKey> {
+        self.mirror.take_dirty_states()
+    }
+
+    pub fn take_dirty_sets(&self) -> BTreeSet<String> {
+        self.mirror.take_dirty_sets()
+    }
+
+    pub fn take_dirty_queues(&self) -> BTreeSet<String> {
+        self.mirror.take_dirty_queues()
+    }
+
     pub fn stop(&self) {
         self.mirror.stop();
     }
@@ -839,42 +1016,39 @@ impl MirroredClient {
 fn run_loop(path: PathBuf, spec: MirrorSpec, shared: Arc<Shared>) {
     let mut backoff = RECONNECT_BACKOFF_START;
 
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.is_stopped() {
         let mut client = match Client::connect(&path) {
             Ok(c) => c,
             Err(e) => {
                 log::debug!("state-mirror: connect {} failed: {e}", path.display());
-                sleep_interruptible(&shared, backoff);
+                if shared.stop.wait_timeout(backoff) {
+                    break;
+                }
                 backoff = (backoff * 2).min(RECONNECT_BACKOFF_MAX);
                 continue;
             }
         };
 
         client.set_io_timeout(SEED_IO_TIMEOUT);
-        client.set_work_deadline(None);
 
         if let Err(e) = subscribe_and_seed(&mut client, &spec, &shared) {
             log::warn!("state-mirror: subscribe/seed failed: {e}");
             shared.inner.lock().connected = false;
-            sleep_interruptible(&shared, backoff);
+            if shared.stop.wait_timeout(backoff) {
+                break;
+            }
             backoff = (backoff * 2).min(RECONNECT_BACKOFF_MAX);
             continue;
         }
 
         backoff = RECONNECT_BACKOFF_START;
 
-        while !shared.stop.load(Ordering::Relaxed) {
-            match client.next_notification_interruptible(shared.stop_fd.as_raw_fd()) {
-                Ok(Some(Notification::StateDelta { key, changed })) => {
-                    apply_state_delta(&shared, key, changed);
-                }
-                Ok(Some(Notification::SetChange { set, member, added })) => {
-                    apply_set_change(&shared, set, member, added);
-                }
-                Ok(Some(Notification::TopicEntry { .. })) => {}
+        while !shared.stop.is_stopped() {
+            match client.next_notification_interruptible(shared.stop.raw_fd()) {
+                Ok(Some(n)) => apply_notification(&shared, n),
                 Ok(None) => break,
                 Err(err) => {
-                    if !shared.stop.load(Ordering::Relaxed) {
+                    if !shared.stop.is_stopped() {
                         log::warn!("state-mirror: subscription lost: {err}");
                     }
                     shared.inner.lock().connected = false;
@@ -888,8 +1062,9 @@ fn run_loop(path: PathBuf, spec: MirrorSpec, shared: Arc<Shared>) {
     shared.cvar.notify_all();
 }
 
-/// Subscribe before reading snapshots so no update between seed and subscription
-/// can be missed.
+/// Subscribe before reading snapshots, then drain any notifications that
+/// arrived during seeding and apply snapshots + buffered deltas inside the same
+/// lock acquisition before flipping `connected = true` and bumping `generation`.
 fn subscribe_and_seed(
     client: &mut Client,
     spec: &MirrorSpec,
@@ -902,14 +1077,17 @@ fn subscribe_and_seed(
     for set in &filter.sets {
         client.set_subscribe(set)?;
     }
+    for queue in &filter.queues {
+        client.queue_subscribe(queue)?;
+    }
 
-    let mut seeded_states: BTreeMap<StateKey, BTreeMap<String, String>> = BTreeMap::new();
+    let mut seeded_states: BTreeMap<StateKey, Hash> = BTreeMap::new();
     for &key in filter.state_keys.keys() {
         let hash = client.state_get(key)?;
-        let mut fields = BTreeMap::new();
+        let mut fields = Hash::new();
         for (name, val) in hash {
             if val != Val::Absent && filter.matches_field(key, &name) {
-                fields.insert(name, val.to_string());
+                fields.insert(name, val);
             }
         }
         seeded_states.insert(key, fields);
@@ -919,6 +1097,17 @@ fn subscribe_and_seed(
     for set in &filter.sets {
         let members = client.set_all(set)?;
         seeded_sets.insert(set.clone(), members.into_iter().collect());
+    }
+
+    // Barrier when only queues are subscribed so any broker-emitted QueueReady
+    // frames from `queue_subscribe` are already buffered before draining.
+    if filter.state_keys.is_empty() && filter.sets.is_empty() && !filter.queues.is_empty() {
+        let _ = client.status()?;
+    }
+
+    let mut buffered = Vec::new();
+    while let Some(n) = client.try_next_notification()? {
+        buffered.push(n);
     }
 
     {
@@ -931,6 +1120,9 @@ fn subscribe_and_seed(
             inner.sets.insert(set.clone(), members);
             inner.dirty_sets.insert(set);
         }
+        for n in buffered {
+            apply_notification_locked(&mut inner, filter, n);
+        }
         inner.connected = true;
         inner.generation = inner.generation.wrapping_add(1);
     }
@@ -938,56 +1130,65 @@ fn subscribe_and_seed(
     Ok(())
 }
 
-fn apply_state_delta(shared: &Shared, key: StateKey, changed: Vec<(String, Val)>) {
-    let filter = &shared.filter;
-    let mut any = false;
-    {
+fn apply_notification(shared: &Shared, n: Notification) {
+    let changed = {
         let mut inner = shared.inner.lock();
-        let entry = inner.states.entry(key).or_default();
-        for (field, val) in changed {
-            if !filter.matches_field(key, &field) {
-                continue;
+        let changed = apply_notification_locked(&mut inner, &shared.filter, n);
+        if changed {
+            inner.generation = inner.generation.wrapping_add(1);
+        }
+        changed
+    };
+    if changed {
+        shared.notify_change();
+    }
+}
+
+fn apply_notification_locked(
+    inner: &mut MirrorInner,
+    filter: &WatchFilter,
+    n: Notification,
+) -> bool {
+    match n {
+        Notification::StateDelta { key, changed } => {
+            let entry = inner.states.entry(key).or_default();
+            let mut any = false;
+            for (field, val) in changed {
+                if !filter.matches_field(key, &field) {
+                    continue;
+                }
+                if val == Val::Absent {
+                    entry.remove(&field);
+                } else {
+                    entry.insert(field, val);
+                }
+                any = true;
             }
-            if val == Val::Absent {
-                entry.remove(&field);
+            if any {
+                inner.dirty_states.insert(key);
+            }
+            any
+        }
+        Notification::SetChange { set, member, added } => {
+            if !filter.sets.contains(&set) {
+                return false;
+            }
+            let entry = inner.sets.entry(set.clone()).or_default();
+            if added {
+                entry.insert(member);
             } else {
-                entry.insert(field, val.to_string());
+                entry.remove(&member);
             }
-            any = true;
+            inner.dirty_sets.insert(set);
+            true
         }
-        if !any {
-            return;
+        Notification::QueueReady { queue } => {
+            if !filter.queues.contains(&queue) {
+                return false;
+            }
+            inner.dirty_queues.insert(queue);
+            true
         }
-        inner.dirty_states.insert(key);
-        inner.generation = inner.generation.wrapping_add(1);
-    }
-    shared.notify_change();
-}
-
-fn apply_set_change(shared: &Shared, set: String, member: String, added: bool) {
-    if !shared.filter.sets.contains(&set) {
-        return;
-    }
-    {
-        let mut inner = shared.inner.lock();
-        let entry = inner.sets.entry(set.clone()).or_default();
-        if added {
-            entry.insert(member);
-        } else {
-            entry.remove(&member);
-        }
-        inner.dirty_sets.insert(set);
-        inner.generation = inner.generation.wrapping_add(1);
-    }
-    shared.notify_change();
-}
-
-fn sleep_interruptible(shared: &Shared, dur: Duration) {
-    let deadline = Instant::now() + dur;
-    let mut inner = shared.inner.lock();
-    while !shared.stop.load(Ordering::Relaxed) {
-        if shared.cvar.wait_until(&mut inner, deadline).timed_out() {
-            break;
-        }
+        Notification::TopicEntry { .. } => false,
     }
 }

@@ -53,6 +53,10 @@ fn broker() -> Broker {
     )
 }
 
+fn connect(b: &Broker) -> (ConnId, Outbound) {
+    b.try_connect().unwrap()
+}
+
 #[test]
 fn durable_settings_fail_without_publishing_and_survive_restart_after_retry() {
     let dir = std::env::temp_dir().join(format!(
@@ -67,7 +71,7 @@ fn durable_settings_fail_without_publishing_and_survive_restart_after_retry() {
     let path = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), path.clone());
     b.seed_settings().unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
     // This fails even when the test runner is root, without damaging the
     // settings file containing the last acknowledged credentials.
     let blocked = path.with_extension("toml.tmp");
@@ -129,7 +133,7 @@ fn credential_transaction_does_not_apply_other_ops_when_persistence_fails() {
     let b = Broker::new(Schema::load(), path.clone());
     b.seed_settings().unwrap();
     std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
     drive(&b, conn, |r| {
         let mut ops = r.reborrow().init_transaction().init_ops(2);
         let mut other = ops.reborrow().get(0).init_push();
@@ -165,7 +169,7 @@ fn waiting_for_settings_storage_does_not_block_live_vehicle_state() {
     std::fs::create_dir_all(&dir).unwrap();
     let b = Arc::new(Broker::new(Schema::load(), dir.join("settings.toml")));
     b.seed_settings().unwrap();
-    let (writer_conn, writer_rx) = b.connect();
+    let (writer_conn, writer_rx) = connect(&b);
     let gate = b.settings_writer.lock();
     let worker = b.clone();
     let writing = std::thread::spawn(move || {
@@ -179,7 +183,7 @@ fn waiting_for_settings_storage_does_not_block_live_vehicle_state() {
             );
         });
     });
-    let (live_conn, live_rx) = b.connect();
+    let (live_conn, live_rx) = connect(&b);
     let live = b.clone();
     let reading = std::thread::spawn(move || {
         drive(&live, live_conn, |r| {
@@ -215,7 +219,7 @@ fn trip_checkpoint_does_not_persist_service_overlay_values() {
     b.seed_settings().unwrap();
     let before = b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"].clone();
     b.apply_overlay_locked(&mut b.inner.lock()).unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
     drive(&b, conn, |r| {
         let mut p = r.reborrow().init_state_push();
         p.set_key(StateKey::Settings);
@@ -238,7 +242,7 @@ fn trip_checkpoint_does_not_persist_service_overlay_values() {
 #[test]
 fn barrier_read_before_seed_is_refused() {
     let b = broker();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
     drive(&b, conn, |r| {
         r.reborrow().init_state_get().set_key(StateKey::Settings);
     });
@@ -259,7 +263,7 @@ fn seeding_publishes_every_key() {
     let dir = std::env::temp_dir().join(format!("scootie-seed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let b = Broker::new(Schema::load(), dir.join("settings.toml"));
-    let (s, srx) = b.connect();
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         let mut k = r.reborrow().init_state_subscribe();
         k.set_key(StateKey::Settings);
@@ -282,8 +286,8 @@ fn seeding_publishes_every_key() {
 #[test]
 fn fault_notifies_only_on_change() {
     let b = broker();
-    let (a, arx) = b.connect();
-    let (s, srx) = b.connect();
+    let (a, arx) = connect(&b);
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         r.reborrow().init_set_subscribe().set_set("battery:0:fault");
     });
@@ -340,7 +344,7 @@ fn settings_persist_failure_raises_one_system_fault_and_clears_on_success() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, b"blocked").unwrap();
 
-    let (s, srx) = b.connect();
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         r.reborrow().init_set_subscribe().set_set("system:fault");
     });
@@ -352,7 +356,7 @@ fn settings_persist_failure_raises_one_system_fault_and_clears_on_success() {
     });
     assert!(recv_response(&srx).ok);
 
-    let (c, crx) = b.connect();
+    let (c, crx) = connect(&b);
     let push_standby = |value: &str| {
         drive(&b, c, |r| {
             let mut p = r.reborrow().init_state_push();
@@ -466,7 +470,7 @@ fn seed_settings_degrades_with_a_missing_store_directory() {
     );
 
     // The first real write is where the failure becomes visible.
-    let (c, crx) = b.connect();
+    let (c, crx) = connect(&b);
     drive(&b, c, |r| {
         let mut p = r.reborrow().init_state_push();
         p.set_key(StateKey::Settings);
@@ -474,7 +478,7 @@ fn seed_settings_degrades_with_a_missing_store_directory() {
         set_text_field(l.reborrow().get(0), "scooter.auto-standby-seconds", "1200");
     });
     assert!(recv_response(&crx).ok);
-    let (s, srx) = b.connect();
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         r.reborrow().init_set_subscribe().set_set("system:fault");
     });
@@ -531,8 +535,8 @@ fn an_unreadable_present_store_seeds_defaults_and_raises_the_fault() {
 #[test]
 fn seed_if_absent_is_atomic_and_change_only() {
     let b = broker();
-    let (a, arx) = b.connect();
-    let (s, srx) = b.connect();
+    let (a, arx) = connect(&b);
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         let mut k = r.reborrow().init_state_subscribe();
         k.set_key(StateKey::Vehicle);
@@ -574,7 +578,7 @@ fn seed_if_absent_is_atomic_and_change_only() {
 #[test]
 fn every_write_path_advances_the_field_generation() {
     let b = broker();
-    let (a, arx) = b.connect();
+    let (a, arx) = connect(&b);
     let gen_of = |broker: &Broker, field: &str| -> u64 {
         broker
             .inner
@@ -642,7 +646,7 @@ fn every_write_path_advances_the_field_generation() {
 #[test]
 fn retired_update_opcode_never_mutates_state() {
     let b = broker();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
     // Encode a `Status` request (union tag 21) and patch its union tag to the
     // retired `updateCheckAndMark` discriminant (22 / `@23`).
     let mut bytes = wire::encode(|e| {
@@ -677,8 +681,8 @@ fn retired_update_opcode_never_mutates_state() {
 #[test]
 fn unchanged_push_bumps_generation_but_emits_no_notification() {
     let b = broker();
-    let (a, arx) = b.connect();
-    let (s, srx) = b.connect();
+    let (a, arx) = connect(&b);
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         let mut k = r.reborrow().init_state_subscribe();
         k.set_key(StateKey::Vehicle);
@@ -735,7 +739,7 @@ fn unchanged_push_bumps_generation_but_emits_no_notification() {
 #[test]
 fn expiry_is_applied_on_push_and_subscribe() {
     let b = broker();
-    let (a, arx) = b.connect();
+    let (a, arx) = connect(&b);
     let key = StateKey::Vehicle;
 
     let push = |r: &mut cap::request::Builder<'_>, name: &str| {
@@ -788,7 +792,7 @@ fn expiry_is_applied_on_push_and_subscribe() {
 #[test]
 fn slow_client_over_the_outbound_bound_is_flagged_for_disconnect() {
     let b = broker();
-    let (s, srx) = b.connect();
+    let (s, srx) = connect(&b);
     drive(&b, s, |r| {
         let mut t = r.reborrow().init_topic_subscribe();
         t.set_topic("flood");
@@ -796,7 +800,7 @@ fn slow_client_over_the_outbound_bound_is_flagged_for_disconnect() {
     });
     assert!(recv_response(&srx).ok);
 
-    let (a, arx) = b.connect();
+    let (a, arx) = connect(&b);
     let payload = vec![0u8; 64 * 1024];
     let publish = |r: &mut cap::request::Builder<'_>| {
         let mut t = r.reborrow().init_topic_publish();
@@ -1025,7 +1029,7 @@ where
 #[test]
 fn malformed_state_key_discriminants_return_error_instead_of_panicking() {
     let b = broker();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
 
     // 1. StateExpire with invalid StateKey.
     let raw = encode_with_invalid_state_key(|r, k| {
@@ -1103,7 +1107,7 @@ fn wire_read_rejects_frames_over_traversal_limit() {
 #[test]
 fn queue_and_topic_bounds_prevent_unbounded_growth() {
     let b = broker();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
 
     // Oversized queue payload is rejected.
     let huge = vec![0u8; MAX_PAYLOAD_BYTES + 1];
@@ -1155,8 +1159,8 @@ fn queue_and_topic_bounds_prevent_unbounded_growth() {
 #[test]
 fn duplicate_subscriptions_are_deduplicated() {
     let b = broker();
-    let (sub, srx) = b.connect();
-    let (pub_, prx) = b.connect();
+    let (sub, srx) = connect(&b);
+    let (pub_, prx) = connect(&b);
 
     for _ in 0..3 {
         drive(&b, sub, |r| {
@@ -1237,55 +1241,70 @@ fn duplicate_subscriptions_are_deduplicated() {
 fn dead_client_unblocks_infinite_queue_receive_and_rpc_call() {
     let b = Arc::new(broker());
 
-    // 1. Direct disconnect unblocks on_queue_receive(deadline_ms = 0).
-    let (qconn, _qrx) = b.connect();
-    let bq = b.clone();
-    let q_thread = std::thread::spawn(move || {
-        drive(&bq, qconn, |r| {
-            let mut q = r.reborrow().init_queue_receive();
-            q.set_queue("q:never");
-            q.set_deadline_millis(0);
-        });
+    // 1. Direct disconnect cleans up registered infinite QueueReceive waiter.
+    let (qconn, _qrx) = connect(&b);
+    drive(&b, qconn, |r| {
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:never");
+        q.set_deadline_millis(0);
     });
-    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        b.inner
+            .lock()
+            .queue_waiters
+            .get("q:never")
+            .map_or(0, |w| w.len()),
+        1
+    );
     b.disconnect(qconn);
-    q_thread.join().expect("queue receive thread did not exit");
+    assert!(
+        b.inner.lock().queue_waiters.is_empty(),
+        "queue waiter leaked after caller disconnect"
+    );
 
-    // 2. Direct disconnect unblocks on_rpc_call(deadline_ms = 0) and cleans pending.
-    let (hconn, hrx) = b.connect();
+    // 2. Direct disconnect cleans up pending infinite RpcCall.
+    let (hconn, hrx) = connect(&b);
     drive(&b, hconn, |r| {
         r.set_rpc_register("slow.op");
     });
     assert!(recv_response(&hrx).ok);
 
-    let (cconn, _crx) = b.connect();
-    let bc = b.clone();
-    let c_thread = std::thread::spawn(move || {
-        drive(&bc, cconn, |r| {
-            let mut c = r.reborrow().init_rpc_call();
-            c.set_method("slow.op");
-            c.set_payload(b"req");
-            c.set_deadline_millis(0);
-        });
+    let (cconn, _crx) = connect(&b);
+    drive(&b, cconn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method("slow.op");
+        c.set_payload(b"req");
+        c.set_deadline_millis(0);
     });
-    // Wait until handler receives the invoke so we know caller is parked in the wait loop.
     let _invoke = hrx
         .recv_timeout(Duration::from_secs(1))
         .expect("handler invoke");
     assert_eq!(b.inner.lock().pending.len(), 1);
     b.disconnect(cconn);
-    c_thread.join().expect("rpc call thread did not exit");
     assert!(
         b.inner.lock().pending.is_empty(),
         "pending RPC call leaked after caller disconnect"
     );
 
-    // 3. Over a real Unix socket, closing the client peer unblocks serve_conn
-    // even while blocked in QueueReceive(deadline_ms = 0).
-    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    // 3. Over a real Unix socket served by the epoll reactor, closing the client
+    // tears down the connection and drops its infinite QueueReceive waiter.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-dead-client-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("bus.sock");
+    let listener = bind(&sock_path).unwrap();
+    let stop = crate::StopHandle::new().unwrap();
     let bs = b.clone();
-    let srv_thread = std::thread::spawn(move || serve_conn(bs, server_sock));
-    let mut client_sock = client_sock;
+    let stop_srv = stop.clone();
+    let srv_thread = std::thread::spawn(move || serve_until(bs, listener, stop_srv));
+
+    let mut client_sock = UnixStream::connect(&sock_path).unwrap();
     let req = wire::encode(|e| {
         let mut r = e.init_request();
         r.set_id(1);
@@ -1295,16 +1314,40 @@ fn dead_client_unblocks_infinite_queue_receive_and_rpc_call() {
     });
     client_sock.write_all(&req).unwrap();
     client_sock.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while b
+        .inner
+        .lock()
+        .queue_waiters
+        .get("q:sock-never")
+        .map_or(0, |w| w.len())
+        < 1
+    {
+        assert!(Instant::now() < wait_deadline, "waiter never registered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drop(client_sock);
+
+    let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+    while !b.inner.lock().queue_waiters.is_empty() {
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "reactor did not clean up queue waiter after client closed socket"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stop.stop();
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        srv_thread.join().unwrap();
+        srv_thread.join().unwrap().unwrap();
         let _ = done_tx.send(());
     });
-    done_rx.recv_timeout(Duration::from_secs(2)).expect(
-        "serve_conn leaked threads after client closed socket during infinite QueueReceive",
-    );
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("epoll reactor did not stop promptly via StopHandle");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1641,7 +1684,7 @@ fn transaction_push_on_overlaid_key_keeps_live_forced_persists_base_and_restores
     let path = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), path.clone());
     b.seed_settings().unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
 
     // Activate service-mode overlay.
     drive(&b, conn, |r| {
@@ -1717,7 +1760,7 @@ fn transaction_seed_if_absent_on_overlaid_key_checks_base_not_forced_live_value(
     let path = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), path.clone());
     b.seed_settings().unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
 
     // Activate service-mode overlay.
     drive(&b, conn, |r| {
@@ -1835,7 +1878,7 @@ fn failed_durable_transaction_rolls_back_staged_overlay_base() {
     let path = dir.join("settings.toml");
     let b = Broker::new(Schema::load(), path.clone());
     b.seed_settings().unwrap();
-    let (conn, rx) = b.connect();
+    let (conn, rx) = connect(&b);
 
     // Activate service-mode overlay and record original base.
     drive(&b, conn, |r| {
@@ -1963,51 +2006,29 @@ fn failed_durable_transaction_rolls_back_staged_overlay_base() {
 #[test]
 fn queue_waiters_wake_fifo_and_disconnect_wakes_only_target() {
     let b = Arc::new(broker());
-    let (c1, rx1) = b.connect();
-    let (c2, rx2) = b.connect();
-    let (sender, srx) = b.connect();
+    let (c1, rx1) = connect(&b);
+    let (c2, rx2) = connect(&b);
+    let (sender, srx) = connect(&b);
 
-    // Register two waiters on the same queue.
-    let b1 = b.clone();
-    let t1 = std::thread::spawn(move || {
-        drive(&b1, c1, |r| {
-            let mut q = r.reborrow().init_queue_receive();
-            q.set_queue("q:fifo");
-            q.set_deadline_millis(2000);
-        });
+    // Register two waiters on the same queue (non-blocking).
+    drive(&b, c1, |r| {
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:fifo");
+        q.set_deadline_millis(2000);
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while b
-        .inner
-        .lock()
-        .queue_waiters
-        .get("q:fifo")
-        .map_or(0, |w| w.len())
-        < 1
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    let b2 = b.clone();
-    let t2 = std::thread::spawn(move || {
-        drive(&b2, c2, |r| {
-            let mut q = r.reborrow().init_queue_receive();
-            q.set_queue("q:fifo");
-            q.set_deadline_millis(2000);
-        });
+    drive(&b, c2, |r| {
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:fifo");
+        q.set_deadline_millis(2000);
     });
-    while b
-        .inner
-        .lock()
-        .queue_waiters
-        .get("q:fifo")
-        .map_or(0, |w| w.len())
-        < 2
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert_eq!(
+        b.inner
+            .lock()
+            .queue_waiters
+            .get("q:fifo")
+            .map_or(0, |w| w.len()),
+        2
+    );
 
     // Send one item: head waiter c1 gets it; c2 remains parked.
     drive(&b, sender, |r| {
@@ -2016,7 +2037,6 @@ fn queue_waiters_wake_fifo_and_disconnect_wakes_only_target() {
         q.set_payload(b"first");
     });
     assert!(recv_response(&srx).ok);
-    t1.join().unwrap();
     let r1 = recv_response(&rx1);
     assert!(r1.ok);
     assert_eq!(r1.body, crate::client::Body::Payload(b"first".to_vec()));
@@ -2036,9 +2056,180 @@ fn queue_waiters_wake_fifo_and_disconnect_wakes_only_target() {
         q.set_payload(b"second");
     });
     assert!(recv_response(&srx).ok);
-    t2.join().unwrap();
     let r2 = recv_response(&rx2);
     assert!(r2.ok);
     assert_eq!(r2.body, crate::client::Body::Payload(b"second".to_vec()));
+    assert!(b.inner.lock().queue_waiters.is_empty());
+}
+
+#[test]
+fn rpc_reply_from_non_handler_connection_is_rejected_without_stealing_pending_call() {
+    let b = broker();
+    let (handler, hrx) = connect(&b);
+    let (caller, crx) = connect(&b);
+    let (spoofer, srx) = connect(&b);
+
+    drive(&b, handler, |r| {
+        r.set_rpc_register("secure.op");
+    });
+    assert!(recv_response(&hrx).ok);
+
+    drive(&b, caller, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method("secure.op");
+        c.set_payload(b"question");
+        c.set_deadline_millis(5000);
+    });
+
+    // Extract the call_id sent to the real handler.
+    let raw_invoke = hrx.recv_timeout(Duration::from_secs(1)).expect("invoke");
+    let msg = wire::read(&mut raw_invoke.as_slice()).unwrap().unwrap();
+    let root = msg.get_root::<cap::envelope::Reader>().unwrap();
+    let cap::envelope::Which::Request(Ok(req)) = root.which().unwrap() else {
+        panic!("expected request envelope");
+    };
+    let cap::request::Which::RpcInvoke(Ok(inv)) = req.which().unwrap() else {
+        panic!("expected RpcInvoke");
+    };
+    let call_id = inv.get_call_id();
+
+    // A different connection tries to spoof RpcReply for that call_id.
+    drive(&b, spoofer, |r| {
+        let mut rep = r.reborrow().init_rpc_reply();
+        rep.set_call_id(call_id);
+        rep.set_payload(b"forged");
+        rep.set_error("");
+    });
+    let spoof_resp = recv_response(&srx);
+    assert!(!spoof_resp.ok, "non-handler RpcReply must be rejected");
+    assert!(
+        spoof_resp.error.contains("non-handler"),
+        "unexpected error: {}",
+        spoof_resp.error
+    );
+    // Caller must not have received anything, and pending call must remain intact.
+    assert!(crx.recv_timeout(Duration::from_millis(30)).is_err());
+    assert!(b.inner.lock().pending.contains_key(&call_id));
+
+    // Real handler's reply still succeeds and delivers the real payload to caller.
+    drive(&b, handler, |r| {
+        let mut rep = r.reborrow().init_rpc_reply();
+        rep.set_call_id(call_id);
+        rep.set_payload(b"authentic");
+        rep.set_error("");
+    });
+    assert!(recv_response(&hrx).ok);
+    let caller_resp = recv_response(&crx);
+    assert!(caller_resp.ok);
+    assert_eq!(
+        caller_resp.body,
+        crate::client::Body::Payload(b"authentic".to_vec())
+    );
+    assert!(b.inner.lock().pending.is_empty());
+}
+
+#[test]
+fn expire_now_emits_absent_deltas_and_cleans_generations() {
+    let b = broker();
+    let (pub_, prx) = connect(&b);
+    let (sub, srx) = connect(&b);
+
+    drive(&b, sub, |r| {
+        let mut s = r.reborrow().init_state_subscribe();
+        s.set_key(StateKey::Trip);
+        s.set_field("");
+    });
+    assert!(recv_response(&srx).ok);
+
+    drive(&b, pub_, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Trip);
+        let mut l = p.init_fields(2);
+        set_text_field(l.reborrow().get(0), "a", "1");
+        set_text_field(l.reborrow().get(1), "b", "2");
+    });
+    assert!(recv_response(&prx).ok);
+    assert!(matches!(
+        recv_notification(&srx),
+        Some(Notification::StateDelta { .. })
+    ));
+
+    drive(&b, pub_, |r| {
+        let mut x = r.reborrow().init_state_expire();
+        x.set_key(StateKey::Trip);
+        x.set_ttl_millis(1);
+    });
+    assert!(recv_response(&prx).ok);
+    std::thread::sleep(Duration::from_millis(10));
+
+    let _ = b.sweep_timers();
+    assert!(!b.inner.lock().state.contains_key(&StateKey::Trip));
+    assert!(!b.inner.lock().gens.contains_key(&StateKey::Trip));
+
+    match recv_notification(&srx) {
+        Some(Notification::StateDelta { key, changed }) => {
+            assert_eq!(key, StateKey::Trip);
+            assert_eq!(changed.len(), 2);
+            assert!(changed.iter().all(|(_, v)| *v == Val::Absent));
+        }
+        other => panic!("expected StateDelta with Val::Absent on expiry, got {other:?}"),
+    }
+}
+
+#[test]
+fn queue_subscribe_notifies_immediately_on_non_empty_and_on_send_and_try_once_never_waits() {
+    let b = broker();
+    let (pub_, prx) = connect(&b);
+    let (sub, srx) = connect(&b);
+
+    // Pre-populate queue before subscribing (late-joiner scenario).
+    drive(&b, pub_, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:pre");
+        q.set_payload(b"early");
+    });
+    assert!(recv_response(&prx).ok);
+
+    // QueueSubscribe on a non-empty queue must reply ok AND emit QueueReady immediately.
+    drive(&b, sub, |r| {
+        r.set_queue_subscribe("q:pre");
+    });
+    assert!(recv_response(&srx).ok);
+    assert_eq!(
+        recv_notification(&srx),
+        Some(Notification::QueueReady {
+            queue: "q:pre".into()
+        })
+    );
+
+    // Subscribe to an empty queue: no immediate QueueReady, but QueueSend triggers it.
+    drive(&b, sub, |r| {
+        r.set_queue_subscribe("q:live");
+    });
+    assert!(recv_response(&srx).ok);
+    assert!(srx.recv_timeout(Duration::from_millis(20)).is_err());
+
+    drive(&b, pub_, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:live");
+        q.set_payload(b"now");
+    });
+    assert!(recv_response(&prx).ok);
+    assert_eq!(
+        recv_notification(&srx),
+        Some(Notification::QueueReady {
+            queue: "q:live".into()
+        })
+    );
+
+    // tryOnce on empty queue returns immediately without registering a QueueWaiter.
+    drive(&b, sub, |r| {
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:empty");
+        q.set_deadline_millis(0);
+        q.set_try_once(true);
+    });
+    let resp = recv_response(&srx);
+    assert!(!resp.ok);
     assert!(b.inner.lock().queue_waiters.is_empty());
 }

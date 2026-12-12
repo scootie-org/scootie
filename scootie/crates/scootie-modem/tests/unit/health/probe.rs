@@ -338,4 +338,14 @@ fn real_net_rejects_an_unusable_bind_device() {
             Duration::from_millis(10)
         )
         .is_err());
+    assert!(net
+        .tcp("127.0.0.1:53", "ww\u{0}an", Duration::from_millis(10))
+        .is_err());
+    assert!(net
+        .tcp(
+            "127.0.0.1:53",
+            "scootie-probe-missing0",
+            Duration::from_millis(10)
+        )
+        .is_err());
 }

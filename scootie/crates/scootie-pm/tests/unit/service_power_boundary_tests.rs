@@ -105,10 +105,10 @@ impl PmDevice for Device {
 }
 fn issuing(target: &str) -> Service {
     let mut service = Service::new(ServiceConfig::default());
-    service.target = target.into();
+    service.transition.target = target.into();
     service.state = S_ISSUING_LOW_POWER;
-    service.vehicle = VEHICLE_STANDBY.into();
-    service.vehicle_standby = true;
+    service.transition.vehicle = VEHICLE_STANDBY.into();
+    service.transition.vehicle_standby = true;
     service.set_clock_sources(ClockSources::injected(
         PathBuf::from("/nonexistent"),
         || None,
@@ -138,8 +138,8 @@ fn suspend_requires_positive_off_proof_from_both_slots() {
             }
             let mut service = issuing(T_SUSPEND);
             let mut dev = Device::default();
-            service.battery0 = "idle".into();
-            service.battery1 = "idle".into();
+            service.transition.battery0 = "idle".into();
+            service.transition.battery1 = "idle".into();
             service.commit_issue(&mut bus.client, &mut dev);
             assert!(
                 dev.calls.is_empty(),
@@ -171,14 +171,14 @@ fn proof_revoked_during_nrf_ack_margin_aborts_suspend() {
     let mut service = issuing(T_SUSPEND);
     let mut dev = Device::default();
     service.begin_issue(&mut bus.client, &mut dev);
-    assert!(service.awaiting_quiesce);
-    service.quiesce_acked = true;
+    assert!(service.quiesce.awaiting);
+    service.quiesce.acked = true;
     service.resolve_pending_issue(&mut bus.client, &mut dev);
-    service.now_ms = service.quiesce_margin_until.unwrap();
+    service.now_ms = service.quiesce.margin_until.unwrap();
     bus.state(StateKey::Battery0, &[("power-confirmed-off", "false")]);
     service.resolve_pending_issue(&mut bus.client, &mut dev);
     assert!(dev.calls.is_empty());
-    assert!(!service.awaiting_quiesce);
+    assert!(!service.quiesce.awaiting);
 }
 #[test]
 fn unknown_inhibitor_snapshot_blocks_every_power_target() {
@@ -265,11 +265,11 @@ fn wake_timer_ack_does_not_override_a_vehicle_that_started_driving() {
     bus.safe();
     let mut service = issuing(T_HIBERNATE_FOR);
     let mut dev = Device::default();
-    service.hibernate_for_wake_seconds = 60;
+    service.wake_timer.hibernate_for_wake_seconds = 60;
     service.begin_issue(&mut bus.client, &mut dev);
-    assert!(service.awaiting_wake_timer);
+    assert!(service.wake_timer.awaiting);
     bus.state(StateKey::Vehicle, &[(F_STATE, "ready-to-drive")]);
-    service.ack_seconds = Some(60);
+    service.wake_timer.ack_seconds = Some(60);
     service.resolve_pending_issue(&mut bus.client, &mut dev);
     assert!(dev.calls.is_empty());
 }
@@ -320,7 +320,7 @@ fn rejected_platform_request_does_not_leave_a_poweroff_success_state() {
         let mut bus = Bus::new();
         bus.safe();
         let mut service = issuing(target);
-        service.hibernate_request_id = "test-request".into();
+        service.transition.hibernate_request_id = "test-request".into();
         let mut dev = Device {
             fail: true,
             ..Default::default()
@@ -500,7 +500,7 @@ fn modem_commands_retry_after_outage_and_latest_desired_state_wins() {
     let (_root, mut silent, _peer) = unresponsive_bus();
     let mut service = issuing(T_SUSPEND);
     service.disable_modem(&mut silent);
-    assert_eq!(service.modem_command_pending, Some(false));
+    assert_eq!(service.transition.modem_command_pending, Some(false));
     let mut bus = Bus::new();
     bus.safe();
     let mut dev = Device::default();
@@ -509,15 +509,15 @@ fn modem_commands_retry_after_outage_and_latest_desired_state_wins() {
         bus.client.queue_receive(Q_MODEM, 1).unwrap(),
         Some(b"disable".to_vec())
     );
-    assert_eq!(service.modem_command_pending, None);
+    assert_eq!(service.transition.modem_command_pending, None);
     service.enable_modem(&mut silent);
-    assert_eq!(service.modem_command_pending, Some(true));
+    assert_eq!(service.transition.modem_command_pending, Some(true));
     service.pump(&mut bus.client, &mut dev);
     assert_eq!(
         bus.client.queue_receive(Q_MODEM, 1).unwrap(),
         Some(b"enable".to_vec())
     );
-    assert_eq!(service.modem_command_pending, None);
+    assert_eq!(service.transition.modem_command_pending, None);
     service.disable_modem(&mut silent);
     service.enable_modem(&mut silent);
     service.pump(&mut bus.client, &mut dev);
@@ -989,7 +989,7 @@ fn h2_stale_wake_timer_ack_is_cleared_and_duration_validated() {
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(5_000, &mut bus.client, &mut dev);
     assert!(
-        svc.awaiting_wake_timer,
+        svc.wake_timer.awaiting,
         "mismatched ack_seconds must not validate"
     );
 
@@ -997,8 +997,8 @@ fn h2_stale_wake_timer_ack_is_cleared_and_duration_validated() {
     bus.state(StateKey::PowerManager, &[(F_WAKE_TIMER_ACK_SECONDS, "300")]);
     svc.pump(&mut bus.client, &mut dev);
     svc.advance_to(5_100, &mut bus.client, &mut dev);
-    assert!(!svc.awaiting_wake_timer);
-    assert!(svc.awaiting_quiesce);
+    assert!(!svc.wake_timer.awaiting);
+    assert!(svc.quiesce.awaiting);
 }
 
 #[test]
@@ -1052,14 +1052,14 @@ fn h4_start_cleans_stale_busy_services_from_previous_crash() {
 #[test]
 fn h6_reboot_outranks_suspend_and_hibernate_timer() {
     let mut svc = Service::new(ServiceConfig::default());
-    svc.target = T_REBOOT.into();
+    svc.transition.target = T_REBOOT.into();
     assert!(!svc.higher_priority(T_SUSPEND));
     assert!(!svc.higher_priority(T_HIBERNATE_TIMER));
     assert!(svc.higher_priority(T_RUN));
     assert!(svc.higher_priority(T_HIBERNATE));
     assert!(svc.higher_priority(T_HIBERNATE_MANUAL));
 
-    svc.target = T_HIBERNATE_TIMER.into();
+    svc.transition.target = T_HIBERNATE_TIMER.into();
     assert!(svc.higher_priority(T_REBOOT));
     assert!(!svc.higher_priority(T_SUSPEND));
 }
@@ -1130,22 +1130,28 @@ fn ble_and_nrf_rtc_clock_publications_validate_time_sync_in_pm() {
         let mut dev = Device::default();
         let mut svc = Service::new(ServiceConfig::default());
         svc.wall_ms = 1_750_000_000_000;
-        svc.clock_floor = Some(1_704_067_200_000);
-        svc.clock_sources = ClockSources::injected(
+        svc.clock_sync.floor = Some(1_704_067_200_000);
+        svc.clock_sync.sources = ClockSources::injected(
             bus._root.path().to_path_buf(),
             || Some(60_000),
             || None, // NTP offline
         );
         svc.start(&mut bus.client, &mut dev).unwrap();
         svc.pump(&mut bus.client, &mut dev);
-        assert!(!svc.time_synced, "unsynced before clock publish ({source})");
+        assert!(
+            !svc.clock_sync.time_synced,
+            "unsynced before clock publish ({source})"
+        );
 
         bus.state(
             StateKey::Clock,
             &[(F_SOURCE, source), (F_SYNCED_AT, "2025-06-15T12:00:00Z")],
         );
         svc.pump(&mut bus.client, &mut dev);
-        assert!(svc.time_synced, "PM must accept {source} clock evidence");
+        assert!(
+            svc.clock_sync.time_synced,
+            "PM must accept {source} clock evidence"
+        );
         assert!(
             svc.journal().iter().any(|l| l == expected_log),
             "expected {expected_log} in {:?}",

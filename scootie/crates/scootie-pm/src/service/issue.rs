@@ -37,7 +37,7 @@ impl Service {
         match on_enter(state) {
             Enter::None => {}
             Enter::LowPowerImminent => {
-                if !self.hibernate_request_id.is_empty() {
+                if !self.transition.hibernate_request_id.is_empty() {
                     self.publish(
                         bus,
                         StateKey::PowerManager,
@@ -47,11 +47,13 @@ impl Service {
                         ],
                     );
                 }
-                if self.target == T_HIBERNATE_FOR && self.hibernate_for_wake_seconds > 0 {
-                    self.wake_timer_armed = false;
-                    self.ack_seconds = None;
-                    self.ack_armed_flag = false;
-                    let val = self.hibernate_for_wake_seconds.to_string();
+                if self.transition.target == T_HIBERNATE_FOR
+                    && self.wake_timer.hibernate_for_wake_seconds > 0
+                {
+                    self.wake_timer.armed = false;
+                    self.wake_timer.ack_seconds = None;
+                    self.wake_timer.ack_armed_flag = false;
+                    let val = self.wake_timer.hibernate_for_wake_seconds.to_string();
                     // Clear stale ACK fields on the bus before announcing the
                     // new duration so a previous cycle's "true" cannot falsely
                     // ACK this hibernate-for round (H2).
@@ -68,9 +70,9 @@ impl Service {
                 }
             }
             Enter::WaitingInhibitors => {
-                self.modem_wait_timed_out = false;
+                self.transition.modem_wait_timed_out = false;
                 self.log("waiting-inhibitors");
-                if !self.hibernate_request_id.is_empty() {
+                if !self.transition.hibernate_request_id.is_empty() {
                     self.publish(
                         bus,
                         StateKey::PowerManager,
@@ -80,9 +82,10 @@ impl Service {
                         ],
                     );
                 }
-                if !inhibitor::has_blocking(&self.inhibitors, &self.target) {
+                if !inhibitor::has_blocking(&self.inhibitors, &self.transition.target) {
                     self.enqueue(Event::new(EV_INHIBITORS_CHANGED));
-                } else if inhibitor::only_modem_blocking(&self.inhibitors, &self.target) {
+                } else if inhibitor::only_modem_blocking(&self.inhibitors, &self.transition.target)
+                {
                     self.resend_disable_modem(bus);
                 }
             }
@@ -98,7 +101,7 @@ impl Service {
             self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
             return;
         }
-        if self.target == T_SUSPEND {
+        if self.transition.target == T_SUSPEND {
             // The event loop may have been blocked, so the cached vehicle state
             // can be stale: re-read ground truth before announcing anything.
             if self.live_vehicle(bus) != VEHICLE_STANDBY {
@@ -107,32 +110,32 @@ impl Service {
                 // `suspending` label this state maps to. Announce only after
                 // passing this gate by pre-marking the label as published (the
                 // abort's transition to `running` resets it).
-                self.published_state = Some(map_power_state(&self.target));
+                self.published_state = Some(map_power_state(&self.transition.target));
                 self.abort_low_power(bus, "vehicle left stand-by");
                 return;
             }
             // Make the ack a fresh transition: the producer never clears the
             // field and the broker only publishes value changes, so a second
             // round would otherwise observe the previous round's ack.
-            let label = map_power_state(&self.target);
+            let label = map_power_state(&self.transition.target);
             let _ = bus.state_push(
                 StateKey::PowerManager,
                 &[(F_POWER_STATE_SENT.to_string(), Val::Text(String::new()))],
             );
-            self.quiesce_expected = label.clone();
-            self.quiesce_acked = false;
+            self.quiesce.expected = label.clone();
+            self.quiesce.acked = false;
             self.set_state(&label, false, bus);
-            self.awaiting_quiesce = true;
-            self.quiesce_deadline = self.now_ms + QUIESCE_TIMEOUT_MS;
-            self.quiesce_margin_until = None;
+            self.quiesce.awaiting = true;
+            self.quiesce.deadline = self.now_ms + QUIESCE_TIMEOUT_MS;
+            self.quiesce.margin_until = None;
             return;
         }
-        if self.target == T_HIBERNATE_FOR
-            && self.hibernate_for_wake_seconds > 0
-            && !self.wake_timer_armed
+        if self.transition.target == T_HIBERNATE_FOR
+            && self.wake_timer.hibernate_for_wake_seconds > 0
+            && !self.wake_timer.armed
         {
-            if self.wake_timer_ack_valid() {
-                self.wake_timer_armed = true;
+            if self.wake_timer.ack_valid() {
+                self.wake_timer.armed = true;
             } else {
                 self.publish(
                     bus,
@@ -142,12 +145,12 @@ impl Service {
                         (F_HIBERNATE_ERROR, ""),
                     ],
                 );
-                self.awaiting_wake_timer = true;
-                self.wake_timer_deadline = self.now_ms + self.wake_timer_ack_timeout();
+                self.wake_timer.awaiting = true;
+                self.wake_timer.deadline = self.now_ms + self.wake_timer_ack_timeout();
                 return;
             }
         }
-        if is_hibernate_target(&self.target) {
+        if is_hibernate_target(&self.transition.target) {
             self.start_hibernate_quiesce(bus);
             return;
         }
@@ -164,47 +167,38 @@ impl Service {
         }
         if self.live_vehicle(bus) != VEHICLE_STANDBY {
             self.log("Aborting hibernate before announce: vehicle no longer in stand-by");
-            self.published_state = Some(map_power_state(&self.target));
+            self.published_state = Some(map_power_state(&self.transition.target));
             self.abort_low_power(bus, "vehicle left stand-by");
             return;
         }
-        let label = map_power_state(&self.target);
+        let label = map_power_state(&self.transition.target);
         let _ = bus.state_push(
             StateKey::PowerManager,
             &[(F_POWER_STATE_SENT.to_string(), Val::Text(String::new()))],
         );
-        self.quiesce_expected = label.clone();
-        self.quiesce_acked = false;
+        self.quiesce.expected = label.clone();
+        self.quiesce.acked = false;
         self.set_state(&label, false, bus);
-        self.awaiting_quiesce = true;
-        self.quiesce_deadline = self.now_ms + QUIESCE_TIMEOUT_MS;
-        self.quiesce_margin_until = None;
-    }
-
-    fn wake_timer_ack_valid(&self) -> bool {
-        if let Some(n) = self.ack_seconds {
-            return n > 0 && n == self.hibernate_for_wake_seconds;
-        }
-        self.ack_armed_flag
+        self.quiesce.awaiting = true;
+        self.quiesce.deadline = self.now_ms + QUIESCE_TIMEOUT_MS;
+        self.quiesce.margin_until = None;
     }
 
     pub(super) fn resolve_pending_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
-        if self.awaiting_quiesce {
+        if self.quiesce.awaiting {
             if self.state != S_ISSUING_LOW_POWER {
                 // An event (e.g. `run`) took the FSM out of the issue state.
-                self.awaiting_quiesce = false;
-                self.quiesce_margin_until = None;
-                self.quiesce_expected.clear();
+                self.quiesce.clear();
                 return;
             }
-            if is_hibernate_target(&self.target) {
-                if self.quiesce_acked {
-                    self.awaiting_quiesce = false;
-                    self.quiesce_expected.clear();
+            if is_hibernate_target(&self.transition.target) {
+                if self.quiesce.acked {
+                    self.quiesce.awaiting = false;
+                    self.quiesce.expected.clear();
                     self.commit_issue(bus, dev);
-                } else if self.now_ms >= self.quiesce_deadline {
-                    self.awaiting_quiesce = false;
-                    let expected = std::mem::take(&mut self.quiesce_expected);
+                } else if self.now_ms >= self.quiesce.deadline {
+                    self.quiesce.awaiting = false;
+                    let expected = std::mem::take(&mut self.quiesce.expected);
                     self.log(format!(
                         "hibernate quiesce ACK timeout ({expected}); proceeding with poweroff"
                     ));
@@ -212,11 +206,9 @@ impl Service {
                 }
                 return;
             }
-            if let Some(margin) = self.quiesce_margin_until {
+            if let Some(margin) = self.quiesce.margin_until {
                 if self.now_ms >= margin {
-                    self.awaiting_quiesce = false;
-                    self.quiesce_margin_until = None;
-                    self.quiesce_expected.clear();
+                    self.quiesce.clear();
                     // Re-check live vehicle and battery ground truth after the
                     // quiesce settle margin before suspending.
                     if self.live_vehicle(bus) != VEHICLE_STANDBY {
@@ -229,28 +221,28 @@ impl Service {
                 }
                 return;
             }
-            if self.quiesce_acked {
-                self.quiesce_margin_until = Some(self.now_ms + QUIESCE_MARGIN_MS);
+            if self.quiesce.acked {
+                self.quiesce.margin_until = Some(self.now_ms + QUIESCE_MARGIN_MS);
                 return;
             }
-            if self.now_ms >= self.quiesce_deadline {
-                self.awaiting_quiesce = false;
-                self.quiesce_expected.clear();
+            if self.now_ms >= self.quiesce.deadline {
+                self.quiesce.awaiting = false;
+                self.quiesce.expected.clear();
                 self.log("no confirmation that the nRF was told; aborting suspend to avoid the wake loop");
                 self.enable_modem(bus);
                 self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
             }
             return;
         }
-        if self.state != S_ISSUING_LOW_POWER || !self.awaiting_wake_timer {
+        if self.state != S_ISSUING_LOW_POWER || !self.wake_timer.awaiting {
             return;
         }
-        if self.wake_timer_ack_valid() {
-            self.awaiting_wake_timer = false;
-            self.wake_timer_armed = true;
+        if self.wake_timer.ack_valid() {
+            self.wake_timer.awaiting = false;
+            self.wake_timer.armed = true;
             self.start_hibernate_quiesce(bus);
-        } else if self.now_ms >= self.wake_timer_deadline {
-            self.awaiting_wake_timer = false;
+        } else if self.now_ms >= self.wake_timer.deadline {
+            self.wake_timer.awaiting = false;
             self.log("wake-timer ACK timeout; aborting");
             self.clear_hibernate_request("failed", "wake timer acknowledgement timed out", bus);
             self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
@@ -261,7 +253,7 @@ impl Service {
     /// attempt. Merely finding no alarm inhibitor is insufficient: alarm's
     /// watcher may not have observed the imminent state yet.
     fn confirm_wake_profile(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        if self.target == T_REBOOT {
+        if self.transition.target == T_REBOOT {
             return Ok(());
         }
         let settings = bus.state_get(StateKey::Settings)?;
@@ -292,7 +284,7 @@ impl Service {
     }
 
     pub(super) fn commit_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
-        self.awaiting_wake_timer = false;
+        self.wake_timer.awaiting = false;
         if let Err(error) = self.confirm_wake_profile(bus) {
             self.abort_low_power(bus, &format!("wake profile not ready: {error}"));
             return;
@@ -306,17 +298,17 @@ impl Service {
                 return;
             }
         };
-        let blocked = if self.modem_wait_timed_out {
-            inhibitor::has_non_modem_blocking(&self.inhibitors, &self.target)
+        let blocked = if self.transition.modem_wait_timed_out {
+            inhibitor::has_non_modem_blocking(&self.inhibitors, &self.transition.target)
         } else {
-            inhibitor::has_blocking(&self.inhibitors, &self.target)
+            inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
         };
         if blocked {
             self.log("late blocking inhibitor; back to waiting-inhibitors");
             self.enqueue(Event::new(EV_LATE_BLOCKING_INHIBITOR));
             return;
         }
-        if !self.hibernate_request_id.is_empty() {
+        if !self.transition.hibernate_request_id.is_empty() {
             self.publish(
                 bus,
                 StateKey::PowerManager,
@@ -328,7 +320,7 @@ impl Service {
         // a later poweroff or reboot during a ride. Reboot allows an orderly
         // `shutting-down` state; hibernate and suspend require `stand-by`.
         let vehicle = self.live_vehicle(bus);
-        let safe_vehicle = if self.target == T_REBOOT {
+        let safe_vehicle = if self.transition.target == T_REBOOT {
             vehicle == VEHICLE_STANDBY || vehicle == VEHICLE_SHUTTING_DOWN
         } else {
             vehicle == VEHICLE_STANDBY
@@ -337,7 +329,7 @@ impl Service {
             self.abort_low_power(bus, "vehicle no longer in a safe power-transition state");
             return;
         }
-        match self.target.as_str() {
+        match self.transition.target.as_str() {
             T_SUSPEND => {
                 if self.live_battery_active(bus) {
                     self.abort_low_power(bus, "a battery is active");
@@ -413,16 +405,16 @@ impl Service {
         if let Some(epoch_secs) = self.next_rtc_wakealarm_epoch_secs() {
             match dev.set_rtc_wakealarm(Some(epoch_secs)) {
                 Ok(()) => {
-                    self.rtc_wakealarm_armed = true;
+                    self.transition.rtc_wakealarm_armed = true;
                     log::info!("rtc wakealarm armed for epoch={epoch_secs}");
                 }
                 Err(e) => self.log(format!("rtc wakealarm failed: {e}")),
             }
-        } else if self.rtc_wakealarm_armed {
+        } else if self.transition.rtc_wakealarm_armed {
             if let Err(e) = dev.set_rtc_wakealarm(None) {
                 self.log(format!("rtc wakealarm clear failed: {e}"));
             } else {
-                self.rtc_wakealarm_armed = false;
+                self.transition.rtc_wakealarm_armed = false;
             }
         }
     }
@@ -435,8 +427,8 @@ impl Service {
 
     fn handle_wakeup_after_suspend(&mut self, irq: &str, bus: &mut dyn Bus) {
         log::info!("resumed from suspend; wake IRQ={irq}");
-        self.remote_grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
-        self.remote_grace_recheck_at = Some(self.remote_grace_until);
+        self.remote_access.grace_until = self.now_ms + self.cfg.remote_access_grace_ms;
+        self.remote_access.grace_recheck_at = Some(self.remote_access.grace_until);
         // The wake must restore the modem the suspend disabled. Clearing the
         // flag without telling scootie-modem left it off until the next vehicle
         // state change or a service restart (a silent no-connectivity board
@@ -459,10 +451,10 @@ impl Service {
 
     fn refresh_battery_after_wake(&mut self, bus: &mut dyn Bus) {
         if let Some(v) = get_field(bus, StateKey::Battery0, F_STATE) {
-            self.battery0 = v;
+            self.transition.battery0 = v;
         }
         if let Some(v) = get_field(bus, StateKey::Battery1, F_STATE) {
-            self.battery1 = v;
+            self.transition.battery1 = v;
         }
     }
 
@@ -490,9 +482,9 @@ impl Service {
     }
 
     pub(super) fn prepare_explicit_hibernate(&mut self, state: &str, bus: &mut dyn Bus) {
-        self.request_seq += 1;
-        let id = format!("{}-{}", self.now_ms, self.request_seq);
-        self.hibernate_request_id = id.clone();
+        self.transition.request_seq += 1;
+        let id = format!("{}-{}", self.now_ms, self.transition.request_seq);
+        self.transition.hibernate_request_id = id.clone();
         let status = if state == VEHICLE_PARKED {
             "preparing-vehicle"
         } else {
@@ -519,7 +511,7 @@ impl Service {
         {
             // Arm the preparation timeout only after the queue send succeeds;
             // a failed send leaves the request outstanding with no deadline.
-            self.prep_deadline_ms = Some(self.now_ms + HIBERNATE_PREP_TIMEOUT_MS);
+            self.transition.prep_deadline_ms = Some(self.now_ms + HIBERNATE_PREP_TIMEOUT_MS);
         }
     }
 
@@ -529,9 +521,9 @@ impl Service {
         reason: &str,
         bus: &mut dyn Bus,
     ) {
-        self.prep_deadline_ms = None;
-        if !self.hibernate_request_id.is_empty() {
-            self.hibernate_request_id.clear();
+        self.transition.prep_deadline_ms = None;
+        if !self.transition.hibernate_request_id.is_empty() {
+            self.transition.hibernate_request_id.clear();
             self.publish(bus, StateKey::PowerManager, &[(F_HIBERNATE_REQUEST_ID, "")]);
             self.publish(
                 bus,
@@ -539,11 +531,11 @@ impl Service {
                 &[(F_HIBERNATE_STATUS, status), (F_HIBERNATE_ERROR, reason)],
             );
         }
-        if self.hibernate_for_wake_seconds > 0 || self.wake_timer_armed {
+        if self.wake_timer.hibernate_for_wake_seconds > 0 || self.wake_timer.armed {
             self.publish(bus, StateKey::PowerManager, &[(F_WAKE_TIMER_SECONDS, "0")]);
         }
-        self.hibernate_for_wake_seconds = 0;
-        self.wake_timer_armed = false;
-        self.awaiting_wake_timer = false;
+        self.wake_timer.hibernate_for_wake_seconds = 0;
+        self.wake_timer.armed = false;
+        self.wake_timer.awaiting = false;
     }
 }

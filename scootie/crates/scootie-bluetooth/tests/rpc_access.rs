@@ -345,10 +345,7 @@ fn capabilities_report_telemetry_off_at_mtu_23() {
 /// the moment it is added.
 #[test]
 fn guest_cannot_reach_any_manage_method() {
-    let guest = scootie_access::Principal::share_path(
-        scootie_access::Role::Guest,
-        SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL,
-    );
+    let guest = scootie_access::Principal::share_path(SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL);
     let manage: Vec<(u16, &str)> = METHODS
         .iter()
         .filter(|(_, _, scope)| *scope == SCOPE_MANAGE)
@@ -1063,31 +1060,31 @@ fn owner_time_set_allows_cold_boot_1970_and_rejects_backward_and_implausible_jum
         Some("ble")
     );
 
-    // 2. Once wall time >= RTC_PLAUSIBLE_FROM, backward jumps are rejected BEFORE clock_setter.
-    let backward = rpc(
+    // 2. Small backward owner corrections (up to MAX_BACKWARD_CORRECTION_S = 3600 s)
+    //    succeed so minor phone/RTC skew can be corrected.
+    let small_back_epoch = target_2026 - 60;
+    let small_backward = rpc(
         &mut svc,
         &mut bus.client,
         &mut link,
         PATH_OWNER,
         M_SYSTEM_TIME_SET,
         11,
-        ble_cbor::map([("epoch_ms", Value::U64(((target_2026 - 60) as u64) * 1_000))]),
+        ble_cbor::map([("epoch_ms", Value::U64((small_back_epoch as u64) * 1_000))]),
     );
     assert_eq!(
-        backward.u64_field("e"),
-        Some(E_INVALID as u64),
-        "backward time jump must be rejected: {backward:?}"
+        small_backward.bool_field("o"),
+        Some(true),
+        "small backward correction (-60s) must succeed: {small_backward:?}"
     );
-    assert_eq!(
-        *clock_calls.borrow(),
-        vec![target_2026],
-        "rejected backward jump must not call clock_setter"
-    );
+    assert_eq!(*clock_calls.borrow(), vec![target_2026, small_back_epoch]);
 
-    // 3. Below RTC_PLAUSIBLE_FROM and beyond 5-year holdover are also rejected before clock_setter.
+    // 3. Large backward rollbacks (> 1 hour) and timestamps below RTC_PLAUSIBLE_FROM
+    //    or beyond 5-year holdover are rejected BEFORE clock_setter.
     for (req_id, bad_epoch) in [
-        (12u32, RTC_PLAUSIBLE_FROM - 1),
-        (13u32, target_2026 + 6 * 366 * 86_400),
+        (12u32, small_back_epoch - 7_200),
+        (13u32, RTC_PLAUSIBLE_FROM - 1),
+        (14u32, small_back_epoch + 6 * 366 * 86_400),
     ] {
         let resp = rpc(
             &mut svc,
@@ -1101,28 +1098,108 @@ fn owner_time_set_allows_cold_boot_1970_and_rejects_backward_and_implausible_jum
         assert_eq!(
             resp.u64_field("e"),
             Some(E_INVALID as u64),
-            "implausible epoch {bad_epoch} must be rejected: {resp:?}"
+            "implausible or large rollback epoch {bad_epoch} must be rejected: {resp:?}"
         );
     }
     assert_eq!(
         *clock_calls.borrow(),
-        vec![target_2026],
-        "implausible timestamps must not call clock_setter"
+        vec![target_2026, small_back_epoch],
+        "rejected timestamps must not call clock_setter"
     );
 
     // 4. Forward plausible adjustment still succeeds.
-    let forward_epoch = target_2026 + 120;
+    let forward_epoch = small_back_epoch + 120;
     let forward = rpc(
         &mut svc,
         &mut bus.client,
         &mut link,
         PATH_OWNER,
         M_SYSTEM_TIME_SET,
-        14,
+        15,
         ble_cbor::map([("epoch_ms", Value::U64((forward_epoch as u64) * 1_000))]),
     );
     assert_eq!(forward.bool_field("o"), Some(true), "{forward:?}");
-    assert_eq!(*clock_calls.borrow(), vec![target_2026, forward_epoch]);
+    assert_eq!(
+        *clock_calls.borrow(),
+        vec![target_2026, small_back_epoch, forward_epoch]
+    );
+}
+
+#[test]
+fn small_backward_owner_clock_correction_cannot_resurrect_expired_grant() {
+    let base_epoch: i64 = 1_780_000_000;
+    let epoch = Arc::new(AtomicI64::new(base_epoch));
+    let (mut bus, mut svc, mut link) = start_service("owner-small-back-expired-grant");
+    let clock_read = Arc::clone(&epoch);
+    svc.set_epoch_source(move || clock_read.load(Ordering::Relaxed));
+    let clock_write = Arc::clone(&epoch);
+    svc.set_clock_setter(move |new_epoch| {
+        clock_write.store(new_epoch, Ordering::Relaxed);
+        Ok(())
+    });
+
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let created = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_CREATE,
+        2,
+        ble_cbor::map([
+            ("scope", Value::U64(SCOPE_RIDE as u64)),
+            ("ttl_s", Value::U64(10)),
+            ("label", Value::Text("short-owner-back".into())),
+        ]),
+    );
+    assert_eq!(created.bool_field("o"), Some(true), "{created:?}");
+    let p = payload(&created);
+    let id = p.bytes_field("id").unwrap().to_vec();
+    let secret = p.bytes_field("secret").unwrap().to_vec();
+
+    // Advance wall clock past the grant's 10 s TTL, then apply an accepted -60 s
+    // owner clock correction (taking wall time back below expires_at).
+    epoch.store(base_epoch + 30, Ordering::Relaxed);
+    let corrected = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SYSTEM_TIME_SET,
+        3,
+        ble_cbor::map([("epoch_ms", Value::U64(((base_epoch - 30) as u64) * 1_000))]),
+    );
+    assert_eq!(
+        corrected.bool_field("o"),
+        Some(true),
+        "owner -60s correction must succeed: {corrected:?}"
+    );
+    assert_eq!(epoch.load(Ordering::Relaxed), base_epoch - 30);
+
+    // The expired grant must remain expired despite wall time moving before expires_at.
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
+    link.parts.clear();
+    link.last_idx.clear();
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let attempt = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        4,
+        &hello,
+        &id,
+        &secret,
+    );
+    assert_eq!(
+        attempt.u64_field("e"),
+        Some(E_EXPIRED as u64),
+        "expired grant must stay expired after a small backward owner clock correction: {attempt:?}"
+    );
 }
 
 #[test]
