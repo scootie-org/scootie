@@ -326,6 +326,11 @@ impl Geocoder {
     }
 
     /// Sorted unique next characters valid after `prefix` for city/place names.
+    ///
+    /// At the start of a city name (`prefix` empty), only ASCII letters are
+    /// offered so legacy map packs containing numbered OSM district aliases
+    /// (e.g. `01 Altstadt-Lehel`, `1. Bezirk`, historic year aliases) never put
+    /// digits onto the city wheel.
     pub fn valid_city_chars(&self, prefix: &str) -> Vec<char> {
         let norm = normalize_prefix(prefix);
         let (lo, hi) = self.alias_prefix_range(&norm);
@@ -335,7 +340,9 @@ impl Geocoder {
         while i < hi {
             let key = self.alias_norm(i);
             if let Some(ch) = key[plen..].chars().next() {
-                chars.insert(ch);
+                if plen > 0 || ch.is_ascii_alphabetic() {
+                    chars.insert(ch);
+                }
                 // Jump over all aliases sharing this exact next char via binary search!
                 let next_prefix_byte = key.as_bytes()[plen];
                 let step = partition_point(i + 1, hi, |j| {

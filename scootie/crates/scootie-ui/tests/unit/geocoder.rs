@@ -248,3 +248,90 @@ fn rejects_corrupted_crc() {
     *bytes.last_mut().unwrap() ^= 0x55;
     assert!(Geocoder::from_bytes(bytes).is_err());
 }
+
+#[test]
+fn valid_city_chars_excludes_leading_digits_from_legacy_packs() {
+    let mut fb = FixtureBuilder::new();
+    let (p0_off, p0_len) = fb.intern("Altstadt-Lehel");
+    let (p1_off, p1_len) = fb.intern("Bezirk 1");
+    let places = [
+        (p0_off, p0_len, 9u8, 20_000u32, 0u32, 48_137_000i32, 11_575_000i32, 0u32, 0u32),
+        (p1_off, p1_len, 9u8, 10_000u32, 0u32, 48_138_000i32, 11_576_000i32, 0u32, 0u32),
+    ];
+    let mut aliases: Vec<(String, String, u32)> = vec![
+        (normalize("01 Altstadt-Lehel"), "01 Altstadt-Lehel".into(), 0),
+        (normalize("Altstadt-Lehel"), "Altstadt-Lehel".into(), 0),
+        (normalize("1. Bezirk"), "1. Bezirk".into(), 1),
+        (normalize("Bezirk 1"), "Bezirk 1".into(), 1),
+    ];
+    aliases.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+
+    let mut alias_buf = Vec::new();
+    for (n, d, pidx) in &aliases {
+        let (no, nl) = fb.intern(n);
+        let (do_, dl) = fb.intern(d);
+        alias_buf.extend_from_slice(&no.to_le_bytes());
+        alias_buf.extend_from_slice(&(nl as u16).to_le_bytes());
+        alias_buf.extend_from_slice(&(dl as u16).to_le_bytes());
+        alias_buf.extend_from_slice(&do_.to_le_bytes());
+        alias_buf.extend_from_slice(&pidx.to_le_bytes());
+    }
+    let mut place_buf = Vec::new();
+    for (no, nl, lvl, pop, acnt, la, lo, ss, sc) in &places {
+        place_buf.extend_from_slice(&no.to_le_bytes());
+        place_buf.extend_from_slice(&(*nl as u16).to_le_bytes());
+        place_buf.push(*lvl);
+        place_buf.push(0);
+        place_buf.extend_from_slice(&pop.to_le_bytes());
+        place_buf.extend_from_slice(&acnt.to_le_bytes());
+        place_buf.extend_from_slice(&la.to_le_bytes());
+        place_buf.extend_from_slice(&lo.to_le_bytes());
+        place_buf.extend_from_slice(&ss.to_le_bytes());
+        place_buf.extend_from_slice(&sc.to_le_bytes());
+    }
+
+    let strings_len = fb.strings.len() as u32;
+    while fb.strings.len() % 4 != 0 {
+        fb.strings.push(0);
+    }
+    let strings_off = HEADER_SIZE as u32;
+    let places_off = strings_off + fb.strings.len() as u32;
+    let aliases_off = places_off + place_buf.len() as u32;
+    let streets_off = aliases_off + alias_buf.len() as u32;
+    let houses_off = streets_off;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&fb.strings);
+    payload.extend_from_slice(&place_buf);
+    payload.extend_from_slice(&alias_buf);
+
+    let crc = crc32_ieee(&payload);
+    let mut out = Vec::with_capacity(HEADER_SIZE + payload.len());
+    out.extend_from_slice(MAGIC);
+    for word in [
+        VERSION,
+        0,
+        crc,
+        places.len() as u32,
+        aliases.len() as u32,
+        0u32,
+        0u32,
+        strings_off,
+        strings_len,
+        places_off,
+        aliases_off,
+        streets_off,
+        houses_off,
+        0u32,
+        0u32,
+    ] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&payload);
+
+    let gc = Geocoder::from_bytes(out).expect("valid fixture");
+    // Leading digits '0' and '1' must never appear on the initial city wheel.
+    assert_eq!(gc.valid_city_chars(""), vec!['a', 'b']);
+    // Mid-name digits remain reachable after a non-empty prefix.
+    assert_eq!(gc.valid_city_chars("bezirk "), vec!['1']);
+}
