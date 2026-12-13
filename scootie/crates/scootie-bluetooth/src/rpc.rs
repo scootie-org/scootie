@@ -394,7 +394,18 @@ fn settings_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
             StateKey::Settings,
             &[(key.to_string(), Val::Text(value.to_string()))],
         )
-        .map_err(|_| E_UNAVAILABLE)?;
+        .map_err(|e| {
+            log::warn!("settings.set {key} failed: {e}");
+            match e {
+                BusError::Broker(msg)
+                    if msg.contains("not ready") || msg.contains("unavailable") =>
+                {
+                    E_UNAVAILABLE
+                }
+                BusError::Broker(_) => E_INVALID,
+                _ => E_UNAVAILABLE,
+            }
+        })?;
     Ok(crate::ble_cbor::map([]))
 }
 
@@ -444,7 +455,18 @@ fn nav_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
             &serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?,
             5_000,
         )
-        .map_err(|_| E_UNAVAILABLE)?;
+        .map_err(|e| {
+            log::warn!("{RPC_NAV_DEST_SET} failed: {e}");
+            match e {
+                BusError::Broker(msg)
+                    if msg.contains("no handler") || msg.contains("not ready") =>
+                {
+                    E_UNAVAILABLE
+                }
+                BusError::Broker(_) => E_INVALID,
+                _ => E_UNAVAILABLE,
+            }
+        })?;
     Ok(crate::ble_cbor::map([]))
 }
 
@@ -918,6 +940,97 @@ mod tests {
             call(M_SYSTEM_RESET_INFO, crate::ble_cbor::map([])),
             Err(E_UNAVAILABLE),
             "system.reset_info must propagate bus error as E_UNAVAILABLE"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_set_maps_validation_errors_to_invalid_and_not_ready_to_unavailable() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bt-rpc-settings-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let broker = Arc::new(scootie_bus::broker::Broker::new(
+            Schema::load(),
+            dir.join("settings.toml"),
+        ));
+        let broker_seed = Arc::clone(&broker);
+        let stop = scootie_bus::StopHandle::new().unwrap();
+        let stop_srv = stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            let _ = scootie_bus::broker::serve_listeners(broker, Some(listener), None, stop_srv);
+        });
+
+        let mut bus = Client::connect(&socket).unwrap();
+        let mut session = crate::mux::Session::new(PATH_OWNER, "scooter", 247);
+        session.role = crate::mux::Role::Owner;
+        session.scopes = SCOPE_ALL;
+        let mut telemetry = Telemetry::new().unwrap();
+        let mut shares = GrantStore::load(dir.join("grants.json"), 1_000).unwrap();
+        let mut bulk = Bulk::new(vec![], crate::mux::DEFAULT_MAX_FRAGMENT);
+        let mut events = Vec::new();
+        let mut end_session = false;
+        let root_password = crate::root_password::RootPasswordPaths::default();
+
+        let mut call_set = |key: &str, value: &str| {
+            let mut ctx = RpcCtx {
+                bus: &mut bus,
+                session: &mut session,
+                telemetry: &mut telemetry,
+                shares: &mut shares,
+                bulk: &mut bulk,
+                scooter_id: "scooter".into(),
+                now_ms: 0,
+                now_s: 1_000,
+                events: &mut events,
+                end_session: &mut end_session,
+                origin: scootie_bus::Origin::Local,
+                root_password: &root_password,
+            };
+            dispatch(
+                &mut ctx,
+                M_SETTINGS_SET,
+                &crate::ble_cbor::map([
+                    ("key", Value::Text(key.into())),
+                    ("value", Value::Text(value.into())),
+                ]),
+            )
+        };
+
+        // Before settings are seeded, broker returns "settings not ready" -> E_UNAVAILABLE.
+        assert_eq!(
+            call_set("dashboard.theme", "dark"),
+            Err(E_UNAVAILABLE),
+            "unseeded settings store must report E_UNAVAILABLE"
+        );
+
+        // Once seeded, a schema validation rejection must report E_INVALID.
+        broker_seed.seed_settings().unwrap();
+        assert_eq!(
+            call_set("dashboard.theme", "definitely-not-a-valid-theme"),
+            Err(E_INVALID),
+            "schema validation rejection must report E_INVALID"
+        );
+
+        // Shut down broker -> transport failure must report E_UNAVAILABLE.
+        stop.stop();
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(
+            call_set("dashboard.theme", "dark"),
+            Err(E_UNAVAILABLE),
+            "transport error must report E_UNAVAILABLE"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

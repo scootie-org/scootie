@@ -8,10 +8,10 @@ use crate::data::{apply_sensors01_guard, decode_status_blocks, update_temperatur
 use crate::device::NfcError;
 
 impl Reader {
-    /// `takeInhibitor`: hold this reader's member in pm's `power:inhibits`
-    /// set for the NFC critical section. Bus operations have a bounded deadline;
-    /// the independently published possible-supply interlock prevents suspend
-    /// if an ON may have reached the pack. New ON requires that publication.
+    /// Hold this reader's member in pm's `power:inhibits` set for the NFC
+    /// critical section. Bus operations have a bounded deadline; the
+    /// independently published possible-supply interlock prevents suspend if
+    /// an ON may have reached the pack. New ON requires that publication.
     pub(super) fn take_inhibitor(&mut self, env: &mut Env) {
         if self.inhibitor_held {
             return;
@@ -248,8 +248,8 @@ impl Reader {
             self.admission.lock().invalidate(self.index);
             return true;
         }
-        // `parseStatusData` clears the zero-data fault on a decoded frame, and
-        // reports whether the frame actually carried a state word.
+        // Clear the zero-data fault on a decoded frame and record whether the
+        // frame carried a state word.
         self.set_fault(FAULT_BMS_ZERO_DATA, false, env);
         self.last_state_decoded = s1.len() >= 16;
         if self.last_state_decoded && previous_state != self.data.state {
@@ -293,8 +293,8 @@ impl Reader {
     }
 
     pub(super) fn read_fresh_off_state(&mut self, env: &mut Env) -> bool {
-        // `ReadFreshOffState` refuses a frame whose state word did not decode
-        // rather than judging the cached state.
+        // Refuse a frame whose state word did not decode rather than judging
+        // the cached state.
         if !self.read_status(env) || !self.last_state_decoded {
             return false;
         }
@@ -307,7 +307,7 @@ impl Reader {
             self.stop_discovery(env);
             return Err(NfcError::Transient);
         }
-        // `writeCommand` brackets the write with the suspend inhibitor.
+        // Bracket the command write with the suspend inhibitor.
         self.take_inhibitor(env);
         let bytes = cmd.word().to_le_bytes();
         let mut last_err = None;
@@ -369,7 +369,7 @@ impl Reader {
                 }
                 Err(NfcError::ArbiterBusy) => {
                     match env.dev.select_tag(self.index, 0) {
-                        // A departure from `SelectTag` is the write's result.
+                        // A departure from `select_tag` is the write's result.
                         Err(NfcError::TagDeparted) => {
                             last_err = Some(NfcError::TagDeparted);
                             break;

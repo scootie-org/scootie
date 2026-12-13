@@ -1,7 +1,7 @@
 //! The NFC device abstraction the service talks to. The on-target PN7150 driver
-//! is the second implementation: the ported `scootie-pn7150` crate, wired up in
-//! `src/lib.rs`. The host-side scenarios drive *this* trait with scripted
-//! stubs, so the service under test is never mocked — only its hardware.
+//! is the `scootie-pn7150` crate, wired up in `src/lib.rs`. The host-side
+//! scenarios drive *this* trait with scripted stubs, so the service under test
+//! is never mocked — only its hardware.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NfcError {

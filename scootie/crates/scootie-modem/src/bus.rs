@@ -93,28 +93,50 @@ pub const MODEM_ONLINE_STATES: &[&str] = &["parked", "ready-to-drive"];
 
 use std::path::Path;
 
+use scootie_bus::mirror::WakeCallback;
 use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::{
-    BusError, DisconnectPolicy, FaultBus, MirroredClient, QueueBus, SetBus, StateBus, StateMirror,
-    StatusBus, TopicBus,
+    BusError, DisconnectPolicy, FaultBus, MirrorMeta, MirroredClient, QueueBus, SetBus, StateBus,
+    StateMirror, StatusBus, StopHandle, TopicBus,
 };
 
 /// Narrow bus surface used by the modem service: satisfied automatically by
 /// both synchronous `Client` and push-backed `MirroredClient`.
-pub trait Bus: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus {}
+pub trait Bus: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + MirrorMeta {}
 
-impl<T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + ?Sized> Bus for T {}
+impl<T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + MirrorMeta + ?Sized> Bus
+    for T
+{
+}
 
 /// Connect a [`MirroredClient`] to the broker at `socket`, mirroring the state
-/// keys read by the modem service (`Vehicle` and `Settings`).
+/// keys (`Vehicle`, `Settings`) and `Q_SMS` readiness for the modem service.
 pub fn connect_mirrored(socket: impl AsRef<Path>) -> Result<MirroredClient, BusError> {
+    connect_mirrored_with(socket, None, None)
+}
+
+/// Connect a [`MirroredClient`] to the broker at `socket`, attaching optional
+/// push wake and shutdown handles so the main loop wakes immediately on state
+/// updates or `Q_SMS` readiness without polling.
+pub fn connect_mirrored_with(
+    socket: impl AsRef<Path>,
+    wake: Option<WakeCallback>,
+    stop: Option<StopHandle>,
+) -> Result<MirroredClient, BusError> {
     let spec = StateMirror::builder()
         .state_all(StateKey::Vehicle)
         .state_all(StateKey::Settings)
+        .queue(Q_SMS)
         .build();
-    MirroredClient::builder(spec)
-        .disconnect_policy(DisconnectPolicy::FallbackToClient)
-        .connect(socket)
+    let mut builder =
+        MirroredClient::builder(spec).disconnect_policy(DisconnectPolicy::FallbackToClient);
+    if let Some(cb) = wake {
+        builder = builder.wake(cb);
+    }
+    if let Some(handle) = stop {
+        builder = builder.stop(handle);
+    }
+    builder.connect(socket)
 }
 
 #[cfg(test)]

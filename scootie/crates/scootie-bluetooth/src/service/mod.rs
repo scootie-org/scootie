@@ -370,6 +370,12 @@ impl Service {
         }
     }
 
+    /// Register a wake callback invoked when asynchronous background work
+    /// (such as the non-blocking `chronyc` probe) completes.
+    pub fn set_wake_callback(&mut self, wake: scootie_bus::mirror::WakeCallback) {
+        self.rtc.async_ntp.set_wake(wake);
+    }
+
     /// Attach a push-based [`StateMirror`] so timer-loop reads (`state_get`,
     /// `state_get_gen`, `set_all`) are served from memory without broker RPCs.
     pub fn attach_mirror(&mut self, mirror: StateMirror) {
@@ -477,7 +483,7 @@ impl Service {
         self.nrf.nrf_init_error.as_deref()
     }
 
-    /// The negotiated link state (`CurrentBaud`/`Caps`).
+    /// The negotiated link state (current baud rate and capability bitmask).
     pub fn link_manager(&self) -> &LinkManager {
         &self.nrf.link
     }
@@ -508,6 +514,10 @@ impl Service {
         [
             self.nrf.link.next_deadline(),
             self.rtc.trusted_time_next_ms,
+            self.rtc
+                .async_ntp
+                .is_in_flight()
+                .then(|| self.lifecycle.now_ms.saturating_add(100)),
             self.rtc.pending.map(|_| self.rtc.deadline_ms),
             self.bridge.dbc_wait.as_ref().map(|w| w.next_poll_ms),
             self.phone.mux.next_deadline(),
@@ -591,11 +601,11 @@ impl Service {
     /// script it so host `chronyd` state never leaks into deterministic runs.
     #[doc(hidden)]
     pub fn set_ntp_probe(&mut self, probe: impl FnMut() -> bool + 'static) {
-        self.rtc.ntp_probe = Box::new(probe);
+        self.rtc.custom_ntp_probe = Some(Box::new(probe));
     }
 
-    /// `Bootstrap`/`startNormally`: the bus first, then the UART, then the init
-    /// sequence (which carries the check-in) and the initial state push.
+    /// Start the service: verify bus connectivity first, open the UART, run
+    /// the init sequence (carrying the check-in), and push initial state.
     pub fn start(
         &mut self,
         now_ms: u64,
@@ -655,22 +665,21 @@ impl Service {
         // A restart begins with no advertised range source: the broker keeps
         // the previous instance's `ota.range-*` fields across a process restart.
         clear_published_range_capability(bus);
-        // `startNormally` re-initialises and then starts the baud negotiation.
+        // Re-initialisation finished; start baud negotiation.
         self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
-        // `StartTrustedTimeMonitor` waits 5 s after bootstrap, then polls.
+        // Wait 5 s after startup before the first trusted-time sample.
         self.rtc.trusted_time_next_ms = Some(self.lifecycle.now_ms + TRUSTED_TIME_INITIAL_DELAY_MS);
         Ok(())
     }
 
-    /// Graceful shutdown (`ShutdownNRF52`): stop accepting work, disable the
-    /// nRF's data stream, then leave the port at the 115200 boot baud so an s6
-    /// restart initialises a quiet, retuned link instead of writing 115200 into
-    /// a 1 Mbaud peer. The BAUD_SET stays behind the stream-disable frame by
+    /// Graceful shutdown: stop accepting work, disable the nRF's data stream,
+    /// then leave the port at the 115200 boot baud so an s6 restart
+    /// initialises a quiet, retuned link instead of writing 115200 into a
+    /// 1 Mbaud peer. The BAUD_SET stays behind the stream-disable frame by
     /// one 50 ms pace; the local reopen itself writes nothing. Idempotent: a
     /// stopped link is already silent.
     pub fn shutdown(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
-        // `Stop`: a pending `dbc:*-wait` is cancelled with the service, and
-        // every live bulk session releases its inhibitor instead of leaking it.
+        // Cancel any pending `dbc:*-wait` and release live bulk inhibitors.
         self.release_bulk(bus, link);
         if self.nrf.link.stopped() {
             return;
@@ -980,7 +989,7 @@ impl Service {
         }
     }
 
-    /// `publishStatus`: `ble.link-baud` / `ble.link-caps`, only on change.
+    /// Publish `ble.link-baud` and `ble.link-caps` when either changes.
     fn sync_link_status(&mut self, bus: &mut Client) {
         let status = (self.nrf.link.current_baud(), self.nrf.link.caps());
         if status == self.nrf.link_status_seen {
@@ -997,9 +1006,8 @@ impl Service {
         );
     }
 
-    /// `setErrorAndSleep`: publish the fatal status once, then park. The port
-    /// does not block a thread — every later tick is a no-op, so the run loop
-    /// still sees SIGTERM and exits cleanly.
+    /// Publish the fatal status once, then park. Subsequent ticks are no-ops
+    /// so the run loop still handles SIGTERM and exits cleanly.
     fn set_error_and_park(
         &mut self,
         bus: &mut Client,

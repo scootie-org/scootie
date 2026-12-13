@@ -410,8 +410,9 @@ fn battery_state_to_int(state: &str) -> u16 {
     }
 }
 
-/// `vehicleStateToInt`: `None` means the string is unrecognized and the BLE side
-/// keeps its previous value rather than showing a misleading default.
+/// Map a vehicle state string to its BLE wire code. `None` means the string is
+/// unrecognized and the BLE side keeps its previous value rather than showing a
+/// misleading default.
 fn vehicle_state_to_int(state: &str) -> Option<u16> {
     match state {
         "stand-by" => Some(0),

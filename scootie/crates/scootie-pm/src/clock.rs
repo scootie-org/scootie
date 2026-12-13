@@ -70,7 +70,8 @@ pub fn clock_plausible(now_ms: i64, floor_ms: Option<i64>) -> bool {
     }
 }
 
-/// `timeSyncEvidence`: a plausible clock and at least one real source.
+/// Time-sync evidence requires a plausible wall clock and at least one real
+/// source (GPS or NTP).
 pub fn time_sync_evidence(now_ms: i64, floor_ms: Option<i64>, gps: bool, ntp: bool) -> bool {
     clock_plausible(now_ms, floor_ms) && (gps || ntp)
 }
@@ -129,7 +130,7 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     (parts == 4).then_some(out)
 }
 
-/// `ntpSynced`: chronyd converged on a real external source.
+/// Returns `true` when `chronyd` converged on a real external reference.
 pub fn ntp_synced(tracking: &str) -> bool {
     let (ref_id, leap) = parse_chrony_tracking(tracking);
     leap == "Normal" && !is_pseudo_ref_id(&ref_id)

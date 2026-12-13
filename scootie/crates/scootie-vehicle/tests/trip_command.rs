@@ -96,14 +96,14 @@ fn startup_hydrates_policy_and_retries_after_failed_reads() {
         .or_default()
         .insert("trip.counter-reset".into(), Val::Text("battery".into()));
     bus.fail_reads = true;
-    assert!(svc.start(NOW_MS, &mut bus).is_err());
+    assert!(svc.start(NOW_MS, 0, &mut bus).is_err());
     assert!(!svc.started());
     assert!(
         bus.pushes.is_empty(),
         "never publish defaults from failed settings read"
     );
     bus.fail_reads = false;
-    svc.start(NOW_MS + 1_000, &mut bus).unwrap();
+    svc.start(NOW_MS + 1_000, 1_000, &mut bus).unwrap();
     assert!(svc.started());
     assert_eq!(svc.snapshot().reset_policy, "battery");
     assert_eq!(
@@ -117,10 +117,10 @@ fn startup_hydrates_policy_and_retries_after_failed_reads() {
 fn periodic_budget_yield_still_offers_both_projections_and_readiness_expiry() {
     let mut svc = Service::new(None);
     let mut bus = FakeBus::default();
-    svc.start(NOW_MS, &mut bus).unwrap();
+    svc.start(NOW_MS, 0, &mut bus).unwrap();
     bus.pushes.clear();
     bus.fail_push_once = Some(COUNTER);
-    svc.advance_to(NOW_MS + 30_000, &mut bus);
+    svc.advance_to(NOW_MS + 30_000, 30_000, &mut bus);
     assert!(
         bus.pushes
             .iter()
@@ -129,19 +129,46 @@ fn periodic_budget_yield_still_offers_both_projections_and_readiness_expiry() {
     );
     bus.fail_push_once = Some(READY);
     let expiries = bus.expires.len();
-    svc.advance_to(NOW_MS + 60_000, &mut bus);
+    svc.advance_to(NOW_MS + 60_000, 60_000, &mut bus);
     assert_eq!(
         bus.expires.len(),
         expiries + 1,
         "readiness expiry cannot be skipped after yield"
     );
     let pushes = bus.pushes.len();
-    svc.advance_to(NOW_MS + 60_001, &mut bus);
+    svc.advance_to(NOW_MS + 60_001, 60_001, &mut bus);
     assert_eq!(
         bus.pushes.len(),
         pushes,
         "yield does not repeat the periodic checkpoint"
     );
+}
+
+#[test]
+fn periodic_readiness_ttl_refresh_survives_backward_wall_clock_jump() {
+    let mut svc = Service::new(None);
+    let mut bus = FakeBus::default();
+    svc.start(NOW_MS, 10_000, &mut bus).unwrap();
+    let initial_expires = bus.expires.len();
+    assert_eq!(initial_expires, 1);
+
+    // Wall clock jumps backwards by 2 hours (e.g. NTP/RTC correction), while
+    // monotonic time advances by 30 s: the TTL refresh must still fire on time.
+    let jumped_wall_ms = NOW_MS - 7_200_000;
+    svc.advance_to(jumped_wall_ms, 40_000, &mut bus);
+    assert_eq!(
+        bus.expires.len(),
+        initial_expires + 1,
+        "trip:ready TTL refresh must use monotonic time across backward wall-clock jumps"
+    );
+    // Wall clock is still respected for BLE ResetRequest deadlines.
+    svc.handle_command(
+        &request("ble-after-jump", jumped_wall_ms + 15_000),
+        &mut bus,
+    )
+    .unwrap();
+    let result = bus.last_result().expect("reset result after wall jump");
+    assert_eq!(text(&result, "status"), "ok");
 }
 
 struct Rig {
@@ -165,7 +192,7 @@ fn serve_checkpoint_broker(socket: &Path, settings: &Path) {
 fn start(svc: &mut Service, bus: &mut FakeBus) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !svc.started() {
-        svc.start(NOW_MS, bus).unwrap();
+        svc.start(NOW_MS, 0, bus).unwrap();
         assert!(
             Instant::now() < deadline,
             "trip worker must hydrate from the checkpoint broker"

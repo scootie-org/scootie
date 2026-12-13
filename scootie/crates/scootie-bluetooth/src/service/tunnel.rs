@@ -1099,7 +1099,7 @@ impl Service {
     }
 }
 
-/// `dbcPowerState`: the dashboard power rail and its readiness, normalised.
+/// Normalized dashboard power rail (`on`/`off`/`unknown`) and readiness state.
 fn dbc_power_state(bus: &mut Client, mirror: Option<&StateMirror>) -> Option<(String, String)> {
     let vehicle = mirror_state_get(mirror, bus, StateKey::Vehicle).ok()?;
     let power = match vehicle

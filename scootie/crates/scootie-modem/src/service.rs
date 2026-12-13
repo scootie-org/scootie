@@ -164,6 +164,7 @@ pub struct Service {
     logged_link_up: Option<bool>,
     cancel: Option<Arc<AtomicBool>>,
     external_modem_commands: bool,
+    sms_initial_drained: bool,
 
     /// Ordered, human-readable record of what the service did, so ordering
     /// claims are observable without a second clock.
@@ -226,6 +227,7 @@ impl Service {
             logged_link_up: None,
             cancel: None,
             external_modem_commands: false,
+            sms_initial_drained: false,
             #[cfg(test)]
             journal: Vec::new(),
         }
@@ -439,17 +441,29 @@ impl Service {
         dev: &mut dyn ModemDevice,
         link: &mut dyn LinkDevice,
     ) {
-        const NONBLOCKING_MS: u64 = 1;
         if !self.external_modem_commands {
-            while let Ok(Some(payload)) = bus.queue_receive(Q_MODEM, NONBLOCKING_MS) {
+            while let Ok(Some(payload)) = bus.queue_try_receive(Q_MODEM) {
                 let cmd = String::from_utf8_lossy(&payload).into_owned();
                 self.handle_modem_command(bus, dev, link, &cmd);
             }
         }
-        while let Ok(Some(payload)) = bus.queue_receive(Q_SMS, NONBLOCKING_MS) {
-            let text = String::from_utf8_lossy(&payload).into_owned();
-            note!(self, "command:sms-send");
-            self.handle_sms_command(bus, dev, &text);
+        let drain_sms = match bus.take_dirty_queues() {
+            None => {
+                self.sms_initial_drained = false;
+                true
+            }
+            Some(dirty) => {
+                let first = !self.sms_initial_drained;
+                self.sms_initial_drained = true;
+                first || dirty.contains(Q_SMS)
+            }
+        };
+        if drain_sms {
+            while let Ok(Some(payload)) = bus.queue_try_receive(Q_SMS) {
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                note!(self, "command:sms-send");
+                self.handle_sms_command(bus, dev, &text);
+            }
         }
     }
 
@@ -713,7 +727,7 @@ impl Service {
         }
     }
 
-    /// One `checkAndPublishModemStatus` pass.
+    /// One modem status evaluation and publish pass.
     pub fn tick(
         &mut self,
         bus: &mut dyn Bus,

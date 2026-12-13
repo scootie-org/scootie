@@ -25,12 +25,15 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::{Client, Notification};
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::sys::install_shutdown_stop;
+use scootie_bus::StopHandle;
 
 use crate::plan::{Plan, Role};
 use crate::tools::{ppp_param, Paths, Tools};
@@ -88,8 +91,25 @@ struct SessionEnd {
     reason: String,
 }
 
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
 impl Manage {
     pub fn run(&self) -> i32 {
+        let stop = match StopHandle::new() {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("scootie-link: failed to create shutdown handle: {e}");
+                return 1;
+            }
+        };
+        let (sig_ok, _shutdown_guard) = install_shutdown_stop(&SHUTDOWN, &stop);
+        if !sig_ok {
+            log::warn!("scootie-link: failed to install SIGTERM/SIGINT handlers");
+        }
+        self.run_with_stop(stop)
+    }
+
+    pub fn run_with_stop(&self, stop: StopHandle) -> i32 {
         // Route reachability is independent of the dashboard power watcher.
         let monitor = Monitor {
             plan: Plan::for_role(self.role),
@@ -99,39 +119,61 @@ impl Manage {
             once: false,
             probe_addr: None,
         };
-        let _monitor_thread = std::thread::spawn(move || monitor.run());
+        let monitor_stop = stop.clone();
+        let monitor_thread = std::thread::spawn(move || monitor.run_with_stop(monitor_stop));
 
         let ppp = PppService::new(&self.paths);
         // DBC starts even before the peer broker becomes available. MDB stays
         // down until dashboard power is known; the service is absent from the
         // automatic s6-rc boot bundle on both boards.
         ppp.set_desired(self.pppd == PppdMode::Always);
-        let mut observing = false;
+        let mut observer_thread: Option<JoinHandle<()>> = None;
 
-        // A bus session is retried forever: while the peer board is away the
-        // bridge closes every client it cannot relay, and exiting on that would
-        // crash-loop under s6. `pppd` is *not* torn down on a bus loss: s6 owns
-        // the process; the next session reconciles current power.
+        // A bus session is retried until shutdown: while the peer board is away
+        // the bridge closes every client it cannot relay, and exiting on that
+        // would crash-loop under s6. `pppd` is *not* torn down on a bus loss:
+        // s6 owns the process; the next session reconciles current power.
         let mut backoff = RECONNECT_START;
-        loop {
-            if let Err(end) = self.session(&ppp, &mut observing) {
-                if end.subscribed {
-                    backoff = RECONNECT_START;
+        while !stop.is_stopped() {
+            match self.session(&ppp, &mut observer_thread, &stop) {
+                Ok(()) => break,
+                Err(end) => {
+                    if stop.is_stopped() {
+                        break;
+                    }
+                    if end.subscribed {
+                        backoff = RECONNECT_START;
+                    }
+                    log::warn!(
+                        "scootie-link: bus session ended ({}) — retrying in {backoff:?}",
+                        end.reason
+                    );
                 }
-                log::warn!(
-                    "scootie-link: bus session ended ({}) — retrying in {backoff:?}",
-                    end.reason
-                );
             }
-            sleep(backoff);
+            if stop.wait_timeout(backoff) {
+                break;
+            }
             backoff = (backoff * 2).min(RECONNECT_MAX);
         }
+
+        stop.stop();
+        let _ = monitor_thread.join();
+        if let Some(handle) = observer_thread {
+            let _ = handle.join();
+        }
+        0
     }
 
     /// One bus session: connect, subscribe, apply the current state, then serve
-    /// notifications until the bus drops. Re-subscription on every reconnect is
-    /// the contract — subscription state does not survive the connection.
-    fn session(&self, ppp: &PppService, observing: &mut bool) -> Result<(), SessionEnd> {
+    /// notifications until the bus drops or `stop` is triggered. Re-subscription
+    /// on every reconnect is the contract — subscription state does not survive
+    /// the connection.
+    fn session(
+        &self,
+        ppp: &PppService,
+        observer_thread: &mut Option<JoinHandle<()>>,
+        stop: &StopHandle,
+    ) -> Result<(), SessionEnd> {
         log::debug!("connecting link manager to broker");
         let mut client = Client::connect(&self.socket).map_err(|e| SessionEnd {
             subscribed: false,
@@ -178,19 +220,22 @@ impl Manage {
         // The first published state also signals that the power watcher is
         // subscribed. Start the independent observer only after that point; PPP
         // itself already starts before the broker on DBC.
-        if !*observing {
+        if observer_thread.is_none() {
             let observed = PppService::new(&self.paths);
             let socket = self.socket.clone();
-            std::thread::spawn(move || observed.publish_observed(&socket));
-            *observing = true;
+            let obs_stop = stop.clone();
+            *observer_thread = Some(std::thread::spawn(move || {
+                observed.publish_observed(&socket, &obs_stop);
+            }));
         }
 
-        loop {
-            match client.next_notification() {
-                Ok(Notification::StateDelta {
+        while !stop.is_stopped() {
+            match client.next_notification_interruptible(stop.raw_fd()) {
+                Ok(None) => return Ok(()),
+                Ok(Some(Notification::StateDelta {
                     key: StateKey::System,
                     changed,
-                }) => {
+                })) => {
                     if self.pppd == PppdMode::Always {
                         continue;
                     }
@@ -198,7 +243,7 @@ impl Manage {
                         ppp.apply(Some(&v.to_string()));
                     }
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
                 Err(scootie_bus::BusError::Idle) => continue,
                 Err(e) => {
                     return Err(SessionEnd {
@@ -208,6 +253,7 @@ impl Manage {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -254,11 +300,11 @@ impl PppService {
     /// One publisher owns the field, independent of the bus power watcher.
     /// Pushes `FIELD_PPP_LINK` only when observed state changes (or after a
     /// broker reconnect), with zero steady-state broker RPCs or subprocess forks.
-    fn publish_observed(&self, socket: &Path) {
+    fn publish_observed(&self, socket: &Path, stop: &StopHandle) {
         let mut client: Option<Client> = None;
         let mut previous: Option<&'static str> = None;
         let mut published: Option<&'static str> = None;
-        loop {
+        while !stop.is_stopped() {
             let state = self.observed();
             if previous != Some(state) {
                 log::info!("PPP link {state}");
@@ -287,7 +333,9 @@ impl PppService {
                     }
                 }
             }
-            sleep(Duration::from_secs(1));
+            if stop.wait_timeout(Duration::from_secs(1)) {
+                break;
+            }
         }
     }
 }
@@ -321,10 +369,10 @@ fn peer_socket_closed(fd: RawFd) -> bool {
     rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
-/// Port probed with a non-blocking TCP connect to verify L2/L3 USB peer
-/// reachability in-process (both SYN-ACK and RST prove the peer IP stack
-/// responded over `usb0`).
-const PEER_PROBE_PORT: u16 = 22;
+/// Closed port (`DISCARD`) probed with a non-blocking TCP connect to verify
+/// L2/L3 USB peer reachability in-process: the peer kernel answers immediately
+/// with TCP `RST` (`ConnectionRefused`) without forking or logging in Dropbear.
+const PEER_PROBE_PORT: u16 = 9;
 /// Timeout for the in-process non-blocking TCP reachability probe.
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -432,27 +480,45 @@ impl NetlinkRouteWatcher {
         relevant
     }
 
-    /// Sleep up to `timeout`, waking early if a netlink link/route event arrives.
-    fn wait(&self, timeout: Duration) {
+    /// Sleep up to `timeout`, waking early if a netlink link/route event
+    /// arrives or `stop` is triggered. Returns `true` when stopped.
+    fn wait(&self, timeout: Duration, stop: &StopHandle) -> bool {
+        if stop.is_stopped() {
+            return true;
+        }
         let deadline = Instant::now() + timeout;
         loop {
+            if stop.is_stopped() {
+                return true;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return;
+                return false;
             }
             let wait_ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` is a valid single pollfd entry.
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if rc >= 0 {
-                return;
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` is a valid 2-element pollfd array.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
+            if rc > 0 {
+                let stop_active = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+                return (pfds[1].revents & stop_active) != 0 || stop.is_stopped();
+            }
+            if rc == 0 {
+                return stop.is_stopped();
             }
             if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-                return;
+                return stop.is_stopped();
             }
         }
     }
@@ -536,9 +602,21 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn run(&self) -> i32 {
+        let stop = match StopHandle::new() {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("scootie-link: failed to create shutdown handle: {e}");
+                return 1;
+            }
+        };
+        let _shutdown_guard = (!self.once).then(|| install_shutdown_stop(&SHUTDOWN, &stop));
+        self.run_with_stop(stop)
+    }
+
+    pub fn run_with_stop(&self, stop: StopHandle) -> i32 {
         let netlink = NetlinkRouteWatcher::open();
         let mut state = MonitorState::default();
-        loop {
+        while !stop.is_stopped() {
             let nl_event = netlink
                 .as_ref()
                 .is_some_and(NetlinkRouteWatcher::drain_events);
@@ -546,14 +624,18 @@ impl Monitor {
                 Some(addr) => probe_tcp_addr(addr, PEER_PROBE_TIMEOUT),
                 None => probe_tcp_reachable(peer, PEER_PROBE_PORT, PEER_PROBE_TIMEOUT),
             });
-            if self.once {
+            if self.once || stop.is_stopped() {
                 return 0;
             }
-            match &netlink {
-                Some(nl) => nl.wait(self.interval),
-                None => sleep(self.interval),
+            let stopped = match &netlink {
+                Some(nl) => nl.wait(self.interval, &stop),
+                None => stop.wait_timeout(self.interval),
+            };
+            if stopped {
+                break;
             }
         }
+        0
     }
 
     fn step(&self, state: &mut MonitorState, nl_event: bool, mut probe: impl FnMut(&str) -> bool) {
@@ -660,7 +742,7 @@ mod tests {
         assert!(!parse_s6_status_up(&make_s6_status_43(1234, 0x02))); // finishing
         assert!(!parse_s6_status_up(&make_s6_status_43(0, 0x00))); // down
 
-        // 35-byte legacy s6 format.
+        // 35-byte older s6 format.
         assert!(parse_s6_status_up(&make_s6_status_35(42, 0x00)));
         assert!(!parse_s6_status_up(&make_s6_status_35(42, 0x02)));
         assert!(!parse_s6_status_up(&make_s6_status_35(0, 0x00)));
@@ -795,5 +877,59 @@ mod tests {
             port,
             Duration::from_millis(50)
         ));
+        // Default probe targets closed port 9 (DISCARD), not SSH port 22.
+        assert_eq!(PEER_PROBE_PORT, 9);
+    }
+
+    #[test]
+    fn manage_exits_cleanly_and_joins_workers_on_stop() {
+        use scootie_bus::broker::{self, Broker};
+        use scootie_bus::settings::Schema;
+        use std::sync::Arc;
+
+        let root = temp_dir("manage-stop");
+        let tools = root.join("tools");
+        write_stub(&tools, "s6-svc", "#!/bin/sh\nexit 0\n");
+        write_stub(&tools, "ip", "#!/bin/sh\nexit 0\n");
+
+        let sock = root.join("bus.sock");
+        let broker = Arc::new(Broker::new(Schema::load(), root.join("settings.toml")));
+        broker.seed_settings().unwrap();
+        let listener = broker::bind(&sock).unwrap();
+        let srv_stop = StopHandle::new().unwrap();
+        let srv_stop_bg = srv_stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            let _ = broker::serve_listeners(broker, Some(listener), None, srv_stop_bg);
+        });
+
+        let stop = StopHandle::new().unwrap();
+        let stopper = stop.clone();
+        let manage = Manage {
+            role: Role::Mdb,
+            socket: sock,
+            paths: Paths::new(Some(tools), root.clone()),
+            interval: Duration::from_secs(30),
+            pppd: PppdMode::Gated,
+        };
+
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stopper.stop();
+        });
+
+        let started = Instant::now();
+        let code = manage.run_with_stop(stop);
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+
+        assert_eq!(code, 0);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Manage::run_with_stop must exit promptly on stop (took {elapsed:?})"
+        );
+
+        srv_stop.stop();
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -23,12 +23,13 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use scootie_bus::mirror::WakeCallback;
 use scootie_bus::{
     args::{Arg, Parser},
-    DisconnectPolicy, MirroredClient, StateMirror, StopHandle, WakePipe,
+    poll_wait, sleep_budget, DisconnectPolicy, MirroredClient, StateMirror, StopHandle, WakePipe,
 };
 
-use crate::bus::{connect_mirrored, Bus, Q_MODEM};
+use crate::bus::{connect_mirrored_with, Bus, Q_MODEM};
 
 use crate::device::mm::MmControl;
 use crate::device::{
@@ -50,8 +51,11 @@ use crate::service::{Service, ServiceConfig};
 pub const QMI_NODE: &str = "/dev/cdc-wdm0";
 /// gpsd's local JSON socket.
 pub const GPSD_ADDR: &str = "127.0.0.1:2947";
-/// Loop idle between monitor passes; `advance_to` decides when ticks are due.
+/// Loop idle for fallback polling mode (`run_until_stopped`).
 pub const IDLE_MS: u64 = 250;
+/// Maximum sleep budget in event-driven mode (`run_with_commands`) when no
+/// service deadline is armed.
+pub const IDLE_CAP_MS: u64 = 60_000;
 
 /// The parsed command line. Unknown flags are ignored; a bare argument is the
 /// socket path.
@@ -163,10 +167,11 @@ pub fn run_until_stopped(
     }
 }
 
-/// Command-watcher-driven monitor loop: drains `scooter:modem` commands
-/// delivered by the dedicated watcher thread (clearing the preempt flag before
-/// `disable_modem` so cleanup D-Bus calls run to completion), wakes immediately
-/// when a command arrives during idle, and exits once `stop` is set.
+/// Event-driven monitor loop: drains `scooter:modem` commands delivered by the
+/// dedicated watcher thread (clearing the preempt flag before `disable_modem`
+/// so cleanup D-Bus calls run to completion), wakes immediately on `WakePipe`
+/// (state deltas, `Q_SMS` readiness, or `Q_MODEM` commands) or `StopHandle`,
+/// and otherwise sleeps until `service.next_deadline()` (capped at `IDLE_CAP_MS`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_commands(
     service: &mut Service,
@@ -176,11 +181,16 @@ pub fn run_with_commands(
     probe: &mut dyn NetProbe,
     clock: &dyn Clock,
     stop: &AtomicBool,
+    stop_handle: &StopHandle,
+    wake_pipe: &WakePipe,
     cancel: &Arc<AtomicBool>,
     cmds: &mpsc::Receiver<String>,
 ) {
     let mut queued: Option<String> = None;
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !stop_handle.is_stopped() {
+        // Drain before checking commands and bus state so any event arriving
+        // mid-pass leaves a byte in the pipe for the `poll_wait` below.
+        wake_pipe.drain();
         let mut pending = Vec::new();
         if let Some(cmd) = queued.take() {
             pending.push(cmd);
@@ -196,31 +206,28 @@ pub fn run_with_commands(
                 service.handle_modem_command(bus, dev, link, &cmd);
             }
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || stop_handle.is_stopped() {
             break;
         }
         if !cancel.load(Ordering::SeqCst) {
             step(service, bus, dev, link, probe, clock.elapsed_ms());
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || stop_handle.is_stopped() {
             break;
         }
         // If a command arrived mid-tick (preempting it), process immediately
-        // without sleeping IDLE_MS.
+        // without sleeping.
         match cmds.try_recv() {
             Ok(cmd) => {
                 queued = Some(cmd);
                 continue;
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                clock.sleep(IDLE_MS);
-                continue;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {}
         }
-        match cmds.recv_timeout(Duration::from_millis(IDLE_MS)) {
-            Ok(cmd) => queued = Some(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        let sleep = sleep_budget(service.next_deadline(), clock.elapsed_ms(), IDLE_CAP_MS);
+        let mask = poll_wait(&[], wake_pipe.raw_fd(), stop_handle.raw_fd(), sleep);
+        if (mask & scootie_bus::sys::POLL_STOP) != 0 {
+            break;
         }
     }
 }
@@ -241,11 +248,12 @@ fn connect_cmd_watcher(
 /// Spawn a dedicated thread that subscribes to `scooter:modem` via
 /// `QueueSubscribe` + [`WakePipe`] (zero idle broker RPCs) so `disable` (and
 /// `SIGTERM`) can immediately cancel in-flight D-Bus, GPS, recovery, or probe
-/// work on the main thread.
+/// work on the main thread, and poke `main_wake` whenever a command is pushed.
 fn spawn_command_watcher(
     socket: String,
     cancel: Arc<AtomicBool>,
     stop: StopHandle,
+    main_wake: WakeCallback,
 ) -> Option<(mpsc::Receiver<String>, JoinHandle<()>)> {
     let wake_pipe = match WakePipe::new() {
         Ok(p) => p,
@@ -287,6 +295,7 @@ fn spawn_command_watcher(
                                     watch_bus.stop();
                                     return;
                                 }
+                                main_wake();
                             }
                             Ok(None) => break,
                             Err(_) => {
@@ -634,7 +643,19 @@ pub fn main(argv: &[String]) -> i32 {
         Err(e) => log::warn!("modem power pulse failed: {e}"),
     }
 
-    let mut bus = match connect_mirrored(&opts.socket) {
+    // Declared before `bus` so the mirror thread stops before `wake_pipe` drops.
+    let wake_pipe = match WakePipe::new() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("failed to create wake pipe: {e}");
+            return 1;
+        }
+    };
+    let mut bus = match connect_mirrored_with(
+        &opts.socket,
+        Some(wake_pipe.wake_callback()),
+        Some(stop.clone()),
+    ) {
         Ok(c) => c,
         Err(e) => {
             log::error!("cannot connect to {}: {e}", opts.socket);
@@ -676,7 +697,12 @@ pub fn main(argv: &[String]) -> i32 {
     }
     log::info!("connected to {}; running", opts.socket);
 
-    let watcher = spawn_command_watcher(opts.socket.clone(), Arc::clone(&op_cancel), stop.clone());
+    let watcher = spawn_command_watcher(
+        opts.socket.clone(),
+        Arc::clone(&op_cancel),
+        stop.clone(),
+        wake_pipe.wake_callback(),
+    );
     if watcher.is_some() {
         service.set_external_modem_commands(true);
     }
@@ -697,6 +723,8 @@ pub fn main(argv: &[String]) -> i32 {
                 &mut probe,
                 &clock,
                 &STOP,
+                &stop,
+                &wake_pipe,
                 &op_cancel,
                 &cmd_rx,
             );

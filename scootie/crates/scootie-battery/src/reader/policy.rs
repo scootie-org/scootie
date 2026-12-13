@@ -113,8 +113,8 @@ impl Reader {
         if !self.in_state(St::TagPresent) || self.in_state(St::CheckPresence) {
             return;
         }
-        // `restartChan` is a size-1 channel: a request already pending is not
-        // queued twice.
+        // Coalesce restart requests: do not enqueue a duplicate if one is
+        // already pending.
         if !self.queue.contains(&Ev::Restart) {
             self.queue.push_back(Ev::Restart);
         }

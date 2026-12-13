@@ -695,9 +695,7 @@ fn install_with(
         if detail.is_empty() {
             detail = "no output".to_string();
         }
-        if detail.len() > 900 {
-            detail.truncate(900);
-        }
+        truncate_utf8_bytes(&mut detail, 900);
         return Err(DeviceError::InstallFailed(format!(
             "swupdate exited {}: {detail}",
             outcome.exit
@@ -717,6 +715,18 @@ fn install_with(
         return Err(DeviceError::InstallFailed(e.to_string()));
     }
     Ok(())
+}
+
+/// Truncate `detail` to at most `max_bytes` bytes without splitting a multi-byte
+/// UTF-8 character.
+fn truncate_utf8_bytes(detail: &mut String, max_bytes: usize) {
+    if detail.len() > max_bytes {
+        let mut end = max_bytes;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+    }
 }
 
 /// Run the local OS reboot command (used on the DBC, which has no local

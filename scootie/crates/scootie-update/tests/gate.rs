@@ -1058,8 +1058,8 @@ fn gate_holds_when_the_quarantine_is_unreadable() {
     assert_eq!(rig.ota("error").as_deref(), Some("commit-gate-held"));
 }
 
-/// A rollback the transport refuses is still recorded, published and rebooted
-/// once: the next boot's boot-ID comparison decides the outcome.
+/// A rollback the transport refuses holds the gate (`commit-gate-held`) with
+/// the error detail and does not reboot into the unreverted trial slot.
 #[test]
 fn gate_rollback_survives_a_transport_refusal() {
     let mut rig = Rig::new();
@@ -1078,15 +1078,20 @@ fn gate_rollback_survives_a_transport_refusal() {
         }
     }
     assert!(model.borrow().rollbacks >= 1);
-    assert_eq!(rig.ota("commit-gate").as_deref(), Some("rolled-back"));
-    assert_eq!(
-        rig.take_queue("scooter:power")
-            .iter()
-            .filter(|c| *c == "reboot")
-            .count(),
-        1
+    assert_eq!(rig.ota("error").as_deref(), Some("commit-gate-held"));
+    assert!(
+        rig.ota("error-message")
+            .unwrap_or_default()
+            .contains("scripted rollback"),
+        "error-message={:?}",
+        rig.ota("error-message")
     );
-    assert!(rig.marker().rollback_attempted);
+    assert!(
+        rig.take_queue("scooter:power").is_empty(),
+        "a failed rollback must not reboot into an unreverted trial slot"
+    );
+    assert!(rig.store().quarantined(PENDING).unwrap());
+    assert!(rig.store().load().unwrap().is_none());
 }
 
 /// A rollback record that cannot be written is a hold, not a reboot.

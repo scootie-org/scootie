@@ -92,14 +92,14 @@ impl Default for ServiceConfig {
 
 // ------------------------------------------------------------ horn/blink cues
 
-/// Horn pattern cycle (`runHornPattern`): a cycle is one on + one off.
+/// Horn pattern cycle: a cycle is one on + one off.
 const HORN_CYCLE_MS: u64 = 800;
 /// The pattern is trimmed so the tail is audible, not a click.
 const HORN_BUFFER_MS: u64 = 200;
 /// Half a cycle.
 const HORN_TICK_MS: u64 = 400;
 
-/// The hazard cue (`BlinkHazards`): value and the delay *from the previous*
+/// The hazard cue: value and the delay *from the previous*
 /// step. Six pushes: both,off,both,off,both,off at 0/600/1000/1600/2000/2600 ms.
 const BLINK_STEPS: [(&str, u64); 6] = [
     ("both", 0),
@@ -297,8 +297,8 @@ impl Service {
     /// connection this is called right after [`Service::start`]; the shipped
     /// binary calls it on the connection its reader thread owns.
     pub fn subscribe(&mut self, bus: &mut dyn Bus) -> Result<(), AlarmError> {
-        bus.topic_subscribe(T_INTERRUPT, 0)?;
-        bus.topic_subscribe(T_VEHICLE, 0)?;
+        bus.topic_subscribe(T_INTERRUPT, u64::MAX)?;
+        bus.topic_subscribe(T_VEHICLE, u64::MAX)?;
         Ok(())
     }
 
@@ -1004,9 +1004,9 @@ impl Service {
         }
     }
 
-    /// `triggerLevel1Cue`: start the hair-trigger short alarm (which already
-    /// engages hazards), or blink hazards when hair-trigger is inactive or
-    /// suppressed on a hibernation-wake edge.
+    /// Start the hair-trigger short alarm (which already engages hazards), or
+    /// blink hazards when hair-trigger is inactive or suppressed on a
+    /// hibernation-wake edge.
     fn trigger_level1_cue(&mut self, bus: &mut dyn Bus) {
         if self.flags.wake_from_hibernation {
             self.blink_hazards(bus);
@@ -1280,7 +1280,7 @@ impl Service {
 }
 
 /// The `power-manager.state` strings that mean a low-power transition is
-/// imminent (`isHibernatingImminentState`).
+/// imminent.
 pub fn is_hibernating_imminent(state: &str) -> bool {
     matches!(
         state,

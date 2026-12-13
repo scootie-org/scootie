@@ -53,7 +53,7 @@ impl FaultManager {
         self.st.get(&f).map(|s| s.present).unwrap_or(false)
     }
 
-    /// `setFault` — request a fault's presence, honouring the debounce.
+    /// Request a fault's presence, honouring its debounce timers.
     pub fn set(&mut self, f: Fault, present: bool, now: u64) -> Vec<FaultEvent> {
         let mut out = Vec::new();
         self.set_one(f, present, now, &mut out);

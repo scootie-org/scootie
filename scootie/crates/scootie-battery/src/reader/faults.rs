@@ -33,9 +33,9 @@ impl Reader {
         for e in events {
             match e {
                 FaultEvent::Activated(f) => {
-                    // `activateFaultLocked` refuses a comms fault raised while
-                    // the pack is not expected to be present; the fault is
-                    // still latched so a later clear reports normally.
+                    // Ignore a comms fault raised while the pack is not
+                    // expected to be present; the fault stays latched so a
+                    // later clear reports normally.
                     if f == FAULT_BMS_COMMS_ERROR && !self.in_state(St::TagPresent) {
                         continue;
                     }

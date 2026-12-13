@@ -105,7 +105,7 @@ fn read_bytes(fd: libc::c_int, n: usize) -> Vec<u8> {
 /// `RF_INTF_ACTIVATED_NTF` for a T2T tag with UID `11 22 33 44`: the bin
 /// adapter reaches `Present` through the ordinary `detect_tags` path.
 const RX_ACTIVATED_T2T: [u8; 17] = [
-    0x61, 0x05, 0x0e, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x04, 0x11, 0x22, 0x33,
+    0x61, 0x05, 0x0e, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x04, 0x11, 0x22, 0x33,
     0x44,
 ];
 
@@ -229,4 +229,57 @@ fn idle_loop_rests_until_the_next_deadline() {
     assert_eq!(sleep_budget(Some(900), 1_000, LIVENESS_CAP_MS), 1);
     // A stale interlock publication shortens the cap to a bus-prompt beat.
     assert_eq!(sleep_budget(Some(40_000), 1_000, 250), 250);
+}
+
+#[test]
+fn watchdog_survives_suspend_boottime_jump_and_detects_resume() {
+    // Start at boot=10_000, mono=10_000 (offset 0). Worker schedules a 30 s
+    // sleep on monotonic time -> next_wake = 30_000.
+    let mut wd = WatchdogState::new(10_000, 10_000);
+    let wakes = [30_000];
+
+    // Normal tick 5 s later: neither resumed nor stalled.
+    let s1 = wd.check(15_000, 15_000, &wakes);
+    assert_eq!(
+        s1,
+        WatchdogStep {
+            resumed_from_suspend: false,
+            stalled: false,
+        }
+    );
+
+    // System suspends for 3 hours: CLOCK_BOOTTIME jumps by 10_800_000 ms while
+    // CLOCK_MONOTONIC advances by only 500 ms. Watchdog must signal resume to
+    // wake workers and must NOT treat the boottime jump as a stall.
+    let s2 = wd.check(10_815_500, 15_500, &wakes);
+    assert_eq!(
+        s2,
+        WatchdogStep {
+            resumed_from_suspend: true,
+            stalled: false,
+        }
+    );
+
+    // Subsequent tick at the same offset does not re-trigger resume.
+    let s3 = wd.check(10_820_500, 20_500, &wakes);
+    assert_eq!(
+        s3,
+        WatchdogStep {
+            resumed_from_suspend: false,
+            stalled: false,
+        }
+    );
+
+    // If the worker actually stalls on CLOCK_MONOTONIC past wake + LIVENESS_CAP_MS
+    // for a full LIVENESS_CAP_MS of watchdog intervals, the watchdog trips.
+    let mut mono = 10_000 + 30_000 + LIVENESS_CAP_MS + 1;
+    let mut boot = 10_800_000 + mono;
+    let ticks = (LIVENESS_CAP_MS / WATCHDOG_INTERVAL_MS) as usize;
+    for i in 0..ticks {
+        let step = wd.check(boot, mono, &wakes);
+        assert!(!step.resumed_from_suspend);
+        assert_eq!(step.stalled, i + 1 == ticks);
+        mono += WATCHDOG_INTERVAL_MS;
+        boot += WATCHDOG_INTERVAL_MS;
+    }
 }

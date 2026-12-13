@@ -943,3 +943,28 @@ fn cli_args_parse_commit_gate_and_reject_invalid_flags() {
         "missing flag value must be rejected"
     );
 }
+
+#[test]
+fn truncate_utf8_bytes_respects_multibyte_char_boundaries_at_900() {
+    // Place a 3-byte UTF-8 character ('€' = E2 82 AC) straddling byte 900
+    // (bytes 899, 900, 901).
+    let mut detail = "a".repeat(899);
+    detail.push('€');
+    detail.push_str("tail");
+    assert!(detail.len() > 900);
+    assert!(!detail.is_char_boundary(900));
+
+    truncate_utf8_bytes(&mut detail, 900);
+    assert_eq!(detail.len(), 899);
+    assert_eq!(detail, "a".repeat(899));
+
+    // Also verify a 4-byte UTF-8 character ('🔥') straddling byte 900.
+    let mut emoji = "b".repeat(898);
+    emoji.push('🔥');
+    emoji.push_str("after");
+    assert!(!emoji.is_char_boundary(900));
+
+    truncate_utf8_bytes(&mut emoji, 900);
+    assert_eq!(emoji.len(), 898);
+    assert_eq!(emoji, "b".repeat(898));
+}

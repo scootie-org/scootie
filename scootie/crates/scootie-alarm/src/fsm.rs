@@ -40,7 +40,7 @@ impl State {
         }
     }
 
-    /// The `alarm.status` string this state publishes (`stateToStatus`).
+    /// The `alarm.status` string this state publishes.
     pub fn status(self) -> &'static str {
         match self {
             State::WaitingEnabled => "disabled",
@@ -99,7 +99,7 @@ impl VehicleState {
         }
     }
 
-    /// A state that disarms an armed alarm (`shouldDisarmForVehicleState`).
+    /// A state that disarms an armed alarm.
     pub fn disarms(self) -> bool {
         matches!(
             self,
@@ -108,13 +108,13 @@ impl VehicleState {
     }
 
     /// The rider is actually using the scooter; only then is a pending
-    /// post-wake re-hibernate cancelled (`vehicleInUse`).
+    /// post-wake re-hibernate cancelled.
     pub fn in_use(self) -> bool {
         matches!(self, VehicleState::Parked | VehicleState::ReadyToDrive)
     }
 }
 
-/// The input source of a tamper trigger (`TriggerSource`).
+/// The input source of a tamper trigger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerSource {
     HandlebarLock,
@@ -257,14 +257,14 @@ impl Timer {
     }
 }
 
-/// `maxLevel2Cycles` — bound an episode so a stuck trigger cannot sound
+/// Maximum Level-2 alarm cycles per episode so a stuck trigger cannot sound
 /// indefinitely.
 pub const MAX_LEVEL2_CYCLES: u32 = 6;
-/// `level1TriggerDelay` — an in-progress keycard tap gets time to disarm.
+/// Delay before Level-1 alarm triggers so an in-progress keycard tap can disarm.
 pub const LEVEL1_TRIGGER_DELAY_MS: u64 = 750;
-/// `handlebarSettleDelay` — the lock actuator's own edges are muted this long.
+/// Settling window after handlebar lock actuation during which actuator edges are muted.
 pub const HANDLEBAR_SETTLE_MS: u64 = 90_000;
-/// `runtimeDisarmDuration`.
+/// Duration of a runtime disarm.
 pub const RUNTIME_DISARM_MS: u64 = 8 * 60 * 60 * 1_000;
 /// The post-alarm quiet window before an automatic re-arm.
 pub const POST_ALARM_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
@@ -316,7 +316,7 @@ impl Default for Flags {
     }
 }
 
-/// Whether the event is a tamper trigger (`isTamperTrigger`).
+/// Whether the event is a tamper trigger.
 pub fn is_tamper(ev: &Event) -> bool {
     matches!(
         ev,
@@ -324,7 +324,7 @@ pub fn is_tamper(ev: &Event) -> bool {
     )
 }
 
-/// The trigger source an event publishes, if any (`triggerSourceOf`).
+/// The trigger source an event publishes, if any.
 pub fn trigger_source(ev: &Event) -> Option<&'static str> {
     match ev {
         Event::InputTrigger { source } => Some(source.as_str()),
@@ -334,7 +334,7 @@ pub fn trigger_source(ev: &Event) -> Option<&'static str> {
     }
 }
 
-/// The transition table (`getTransition`). Pure: mutates only `flags`.
+/// The FSM transition table. Pure: mutates only `flags`.
 pub fn transition(state: State, ev: &Event, f: &mut Flags) -> State {
     match state {
         State::Init => {
@@ -547,7 +547,7 @@ pub fn transition(state: State, ev: &Event, f: &mut Flags) -> State {
     state
 }
 
-/// `clearRuntimeDisarm`.
+/// Clear any active runtime disarm state.
 pub fn clear_runtime_disarm(f: &mut Flags) {
     if !f.runtime_disarmed {
         return;

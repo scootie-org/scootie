@@ -180,9 +180,9 @@ fn power_mux_state_reaches_power_mux_selected_input() {
         );
     }
 
-    // A non-integer value is ignored, like `convertToInt`. Seed a known state
-    // whose rendering differs from the "cb" fallback, then send a sentinel that
-    // a broken handler would render: the stored field must stay untouched.
+    // A non-integer value is ignored. Seed a known state whose rendering
+    // differs from the "cb" fallback, then send a sentinel that a broken
+    // handler would render: the stored field must stay untouched.
     let payload = cbor::encode(T_POWER_MUX, T_POWER_MUX, &Value::U64(0));
     deliver(&mut svc, &mut tb.client, &mut link, T_POWER_MUX, &payload);
     assert_eq!(

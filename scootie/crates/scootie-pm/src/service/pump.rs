@@ -34,6 +34,12 @@ pub(super) fn get_field(bus: &mut dyn Bus, key: StateKey, f: &str) -> Option<Str
         .and_then(|h| h.get(f).map(|v| v.to_string()))
 }
 
+pub(super) fn get_field_fresh(bus: &mut dyn Bus, key: StateKey, f: &str) -> Option<String> {
+    bus.state_get_fresh(key)
+        .ok()
+        .and_then(|h| h.get(f).map(|v| v.to_string()))
+}
+
 pub(super) fn parse_bool(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
 }

@@ -123,7 +123,7 @@ pub struct LinkManager {
     last_stats: Stats,
     nonce: u32,
     /// The manager repaired the port (or found a dead one); the service must
-    /// re-run `InitializeNRF52`.
+    /// re-run the nRF init sequence.
     needs_reinit: bool,
     /// An upshift reopened the port; the service must re-push cached state.
     needs_resync: bool,
@@ -211,7 +211,7 @@ impl LinkManager {
         self.link_error.take()
     }
 
-    /// `writeUARTMessage` for the link service. A failed write is recorded for
+    /// Send a single link-service UART frame. A failed write is recorded for
     /// the service and logged; the manager has no bus, so it cannot raise the
     /// `ble`/1 fault itself. Every link-frame write goes through here.
     fn send(
@@ -231,7 +231,7 @@ impl LinkManager {
         }
     }
 
-    /// `StartNegotiation`: probe caps and, when supported, upshift to 1 Mbaud.
+    /// Probe capabilities and, when supported, upshift to 1 Mbaud.
     /// Collapses to a no-op while suspended, busy or already fast.
     pub fn start_negotiation(&mut self, now_ms: u64, link: &mut dyn NrfLink) {
         if self.stopped || self.suspended || self.op.is_some() {
@@ -259,7 +259,7 @@ impl LinkManager {
         }
     }
 
-    /// A decoded `LINK`-service response (`HandleLinkMessage`).
+    /// Handle a decoded `LINK`-service response.
     pub fn on_link_message(
         &mut self,
         now_ms: u64,
@@ -538,9 +538,9 @@ impl LinkManager {
         self.needs_reinit = true;
     }
 
-    /// `EnsureLinkBaud`: bring the port to `baud` cooperatively. Used before
-    /// nRF DFU, whose bootloader talks 115200 only. Returns false when the
-    /// manager is suspended/stopped or the port cannot be reopened.
+    /// Bring the port to `baud` cooperatively. Used before nRF DFU, whose
+    /// bootloader talks 115200 only. Returns false when the manager is
+    /// suspended/stopped or the port cannot be reopened.
     pub fn ensure_baud(&mut self, baud: u32, link: &mut dyn NrfLink) -> bool {
         if self.stopped || self.suspended {
             return false;
@@ -565,8 +565,8 @@ impl LinkManager {
         true
     }
 
-    /// `DownshiftForSuspend`: wire-silent local reopen after the nRF acked the
-    /// suspending state and retuned itself (a reply would wake the iMX).
+    /// Wire-silent local reopen after the nRF acked the suspending state and
+    /// retuned itself (a reply would wake the iMX).
     pub fn downshift_for_suspend(&mut self, link: &mut dyn NrfLink) {
         self.keepalive = None;
         self.op = None;
@@ -610,7 +610,7 @@ impl LinkManager {
     }
 }
 
-/// `writeUARTMessage` for the link service.
+/// Encode and write one link-service frame over the UART.
 fn send(
     link: &mut dyn NrfLink,
     msg_type: u16,

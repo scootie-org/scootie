@@ -60,7 +60,7 @@ impl std::fmt::Display for PayloadTooLarge {
 
 impl std::error::Error for PayloadTooLarge {}
 
-/// Encode one frame: `WriteWithFrameID`, rejecting payloads exceeding
+/// Encode one USOCK frame, rejecting payloads exceeding [`MAX_PAYLOAD_LEN`].
 /// [`MAX_PAYLOAD`].
 pub fn encode_frame(id: u8, payload: &[u8]) -> Result<Vec<u8>, PayloadTooLarge> {
     try_encode_frame(id, payload)
@@ -251,10 +251,18 @@ pub fn read_nonblocking(fd: RawFd) -> io::Result<Option<Vec<u8>>> {
         events: libc::POLLIN,
         revents: 0,
     };
-    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let r = loop {
+        pfd.revents = 0;
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        break rc;
+    };
     if r == 0 {
         return Ok(None);
     }
@@ -265,14 +273,20 @@ pub fn read_nonblocking(fd: RawFd) -> io::Result<Option<Vec<u8>>> {
         ));
     }
     let mut buf = [0u8; 4096];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if n < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::WouldBlock {
-            return Ok(None);
+    let n = loop {
+        let rc = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+        break rc;
+    };
     if n > 0 {
         return Ok(Some(buf[..n as usize].to_vec()));
     }
@@ -314,6 +328,14 @@ pub fn write_all_bounded<W: RawWriter + ?Sized>(w: &mut W, bytes: &[u8]) -> io::
                 ))
             }
             Ok(n) => off += n.min(bytes.len() - off),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "USOCK write timed out",
+                    ));
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -322,12 +344,65 @@ pub fn write_all_bounded<W: RawWriter + ?Sized>(w: &mut W, bytes: &[u8]) -> io::
                         "USOCK write timed out",
                     ));
                 }
-                if w.wait_writable(left.as_millis().min(i32::MAX as u128) as i32)? {
-                    break;
+                let wait_ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                match w.wait_writable(wait_ms) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
             },
             Err(e) => return Err(e),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EintrWriter {
+        remaining_write_eintrs: usize,
+        remaining_would_block: usize,
+        remaining_wait_eintrs: usize,
+        written: Vec<u8>,
+    }
+
+    impl RawWriter for EintrWriter {
+        fn write_some(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining_write_eintrs > 0 {
+                self.remaining_write_eintrs -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.remaining_would_block > 0 {
+                self.remaining_would_block -= 1;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = bytes.len().min(2);
+            self.written.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn wait_writable(&mut self, timeout_ms: i32) -> io::Result<bool> {
+            assert!(timeout_ms > 0);
+            if self.remaining_wait_eintrs > 0 {
+                self.remaining_wait_eintrs -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn write_all_bounded_retries_eintr_on_write_and_wait() {
+        let mut w = EintrWriter {
+            remaining_write_eintrs: 2,
+            remaining_would_block: 1,
+            remaining_wait_eintrs: 2,
+            written: Vec::new(),
+        };
+        write_all_bounded(&mut w, b"hello").unwrap();
+        assert_eq!(w.written, b"hello");
+    }
 }

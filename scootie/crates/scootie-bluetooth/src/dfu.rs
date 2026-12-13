@@ -705,7 +705,7 @@ pub struct DfuFirmwareVersionInfo {
 }
 
 /// Wrap a payload in SLIP framing, escaping any `0xC0`/`0xDB` in the payload
-/// and appending a single `0xC0` end marker (`slipEncode`).
+/// and appending a single `0xC0` end marker.
 pub fn slip_encode(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 2);
     for &b in payload {
@@ -726,9 +726,9 @@ pub enum SlipError {
     /// EOF in the middle of a packet.
     Truncated(usize),
     BadEscape(u8),
-    /// `out` reached `max_size` before a terminating `0xC0` (`slipReadPacket`'s
-    /// `for len(out) < maxSize` bound, so a payload of exactly `max_size` also
-    /// fails before its end marker is read).
+    /// `out` reached `max_size` before a terminating `0xC0` (bounded by
+    /// `out.len() < max_size`, so a payload of exactly `max_size` also fails
+    /// before its end marker is read).
     TooLarge(usize),
 }
 
@@ -794,8 +794,7 @@ pub fn slip_read_packet<R: Read>(r: &mut R, max_size: usize) -> Result<Vec<u8>, 
     Err(SlipError::TooLarge(max_size))
 }
 
-/// Validate and decode the 16-byte `GET_FIRMWARE_VERSION` response
-/// (`parseDFUFirmwareVersionResponse`).
+/// Validate and decode the 16-byte `GET_FIRMWARE_VERSION` response.
 ///
 /// Byte 0 `0x60`, byte 1 `0x0B`, byte 2 result code (0x01 = success), byte 3
 /// image type, bytes 4..8 version, 8..12 address, 12..16 length, all LE.

@@ -8,7 +8,7 @@ use crate::bus::*;
 use crate::fsm::*;
 use crate::inhibitor;
 
-use super::pump::{get_field, parse_bool, parse_charge, parse_nonneg};
+use super::pump::{get_field, get_field_fresh, parse_bool, parse_charge, parse_nonneg};
 use super::Service;
 
 const LAST_DITCH_CBB_THRESHOLD: i32 = 50;
@@ -124,12 +124,12 @@ impl Service {
     }
 
     pub(super) fn live_vehicle(&mut self, bus: &mut dyn Bus) -> String {
-        get_field(bus, StateKey::Vehicle, F_STATE).unwrap_or_else(|| "unknown".into())
+        get_field_fresh(bus, StateKey::Vehicle, F_STATE).unwrap_or_else(|| "unknown".into())
     }
 
     pub(super) fn live_battery_active(&mut self, bus: &mut dyn Bus) -> bool {
         [StateKey::Battery0, StateKey::Battery1].iter().any(|key| {
-            let Ok(hash) = bus.state_get(*key) else {
+            let Ok(hash) = bus.state_get_fresh(*key) else {
                 return true;
             };
             let state = hash.get(F_STATE).map(|v| v.to_string()).unwrap_or_default();
@@ -146,10 +146,10 @@ impl Service {
     }
 
     fn live_battery_present(&mut self, bus: &mut dyn Bus) -> bool {
-        let p0 = get_field(bus, StateKey::Battery0, F_PRESENT)
+        let p0 = get_field_fresh(bus, StateKey::Battery0, F_PRESENT)
             .map(|v| parse_bool(&v))
             .unwrap_or(self.battery_guard.b0_present);
-        let p1 = get_field(bus, StateKey::Battery1, F_PRESENT)
+        let p1 = get_field_fresh(bus, StateKey::Battery1, F_PRESENT)
             .map(|v| parse_bool(&v))
             .unwrap_or(self.battery_guard.b1_present);
         p0 || p1

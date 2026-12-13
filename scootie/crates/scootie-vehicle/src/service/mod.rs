@@ -859,18 +859,30 @@ impl Service {
         self.log_info(&format!("restore:declined {description}"));
 
         // Assert motor-safe outputs: brake before power cut, matching the
-        // ordering used in `enter_parked`. A declined restore means the machine
-        // sits in stand-by while the GPIO initial values were picked for a
-        // saved state that may well have been powered.
-        self.write_output(dev, OUT_ENGINE_BRAKE, true);
-        self.set_power(bus, dev, OUT_ENGINE_POWER, false);
+        // ordering used in `enter_parked` and `enter_shutting_down`.
+        // When steering is unlocked (and service-mode override is off), keep
+        // the ECU powered with the brake asserted so fresh stopped-motion
+        // proof can arrive during the bounded 60 s steering-lock window, then
+        // let `finish_engine_poweroff()` cut engine power once locking ends.
+        let need_lock = !self.settings.handlebar_unlocked_override
+            && self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) == Some(true);
+        self.safety.pending_engine_poweroff = need_lock;
+        if !self.write_output_faulted(bus, dev, OUT_ENGINE_BRAKE, true) {
+            self.safety.pending_engine_poweroff = false;
+        }
+        if self.safety.pending_engine_poweroff && !self.set_power(bus, dev, OUT_ENGINE_POWER, true)
+        {
+            self.safety.pending_engine_poweroff = false;
+        }
+        if !self.safety.pending_engine_poweroff {
+            self.set_power(bus, dev, OUT_ENGINE_POWER, false);
+        }
 
-        // `start()` entered stand-by with no prior state, so `enter_standby`'s
-        // from-parked lock arm never ran; lock steering inline if the freshly
-        // seeded sensor still reads unlocked.
-        if self.steering.unlocked {
+        if self.settings.handlebar_unlocked_override {
+            self.log_info("service-mode: skipping handlebar lock after declined restore");
+        } else if self.safety.pending_engine_poweroff {
             self.log_info("handlebar:lock (declined restore left the steering unlocked)");
-            self.pulse_handlebar_lock(bus, dev, true);
+            self.lock_handlebar(bus, dev);
         }
 
         // Raised last, once the machine has settled in stand-by and the outputs
@@ -1009,10 +1021,11 @@ impl Service {
             return;
         }
         let wall = self.wall_ms() as i64;
+        let mono = self.now;
         let result = if !self.trip.started() {
-            self.trip.start(wall, &mut TripBus(bus))
+            self.trip.start(wall, mono, &mut TripBus(bus))
         } else {
-            self.trip.advance_to(wall, &mut TripBus(bus));
+            self.trip.advance_to(wall, mono, &mut TripBus(bus));
             self.trip.pump_dirty(&mut TripBus(bus), dirty, dirty_queues)
         };
         match result {
@@ -1030,12 +1043,13 @@ impl Service {
     #[cfg(any(test, feature = "test-support"))]
     fn advance_trip(&mut self, bus: &mut dyn Bus) {
         let wall = self.wall_ms() as i64;
+        let mono = self.now;
         if !self.trip.started() {
-            if let Err(e) = self.trip.start(wall, &mut TripBus(bus)) {
+            if let Err(e) = self.trip.start(wall, mono, &mut TripBus(bus)) {
                 log::warn!("trip: start: {e}");
             }
         } else {
-            self.trip.advance_to(wall, &mut TripBus(bus));
+            self.trip.advance_to(wall, mono, &mut TripBus(bus));
         }
     }
 

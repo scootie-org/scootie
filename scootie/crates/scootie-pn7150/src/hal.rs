@@ -30,6 +30,7 @@ const APDU_TIMEOUT: Duration = Duration::from_secs(2);
 
 const I2C_MAX_RETRIES: usize = 10;
 const I2C_RETRY_TIME_US: u64 = 1000; // microseconds
+const MAX_CREDIT_NOTIFICATIONS: usize = 8;
 const PARAM_CHECK_RETRIES: usize = 3;
 const MAX_TOTAL_DURATION: u16 = 2750; // ms
 
@@ -468,9 +469,22 @@ impl Pn7150 {
         }
 
         let packet = codec::build_data_packet(apdu);
+        let deadline = Instant::now() + APDU_TIMEOUT;
         let mut resp = self.transfer(Some(&packet), APDU_TIMEOUT)?;
-        while resp.len() >= 3 && resp[0] == 0x60 && resp[1] == codec::CORE_CONN_CREDITS {
-            resp = self.transfer(None, APDU_TIMEOUT)?;
+        let mut credits = 0usize;
+        while is_credit_notification(&resp) {
+            credits += 1;
+            if credits > MAX_CREDIT_NOTIFICATIONS {
+                return Err(Error::Hal);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Hal);
+            }
+            resp = self.transfer(None, remaining)?;
+            if resp.is_empty() {
+                return Err(Error::Hal);
+            }
         }
         codec::parse_apdu_data(&resp)
     }
@@ -601,22 +615,28 @@ impl Pn7150 {
     /// `EINTR`/`EAGAIN` retries are handled inside [`Self::transfer`].
     fn data_exchange(&mut self, cmd: &[u8]) -> Result<Vec<u8>, Error> {
         let packet = codec::build_data_packet(cmd);
+        let deadline = Instant::now() + READ_TIMEOUT;
         let mut resp = self.transfer(Some(&packet), READ_TIMEOUT)?;
-        while resp.len() >= 3 && resp[0] == 0x60 && resp[1] == codec::CORE_CONN_CREDITS {
-            resp = self.handle_credit_notification()?;
+        let mut credits = 0usize;
+        while is_credit_notification(&resp) {
+            credits += 1;
+            if credits > MAX_CREDIT_NOTIFICATIONS {
+                return Err(Error::Hal);
+            }
+            resp = self.handle_credit_notification(deadline)?;
         }
         Ok(resp)
     }
 
-    /// Wait up to the register-read timeout for the message that follows a
-    /// credit notification. Silence here means the tag left mid-exchange.
-    fn handle_credit_notification(&mut self) -> Result<Vec<u8>, Error> {
-        let deadline = Instant::now() + READ_TIMEOUT;
+    /// Wait up to `deadline` for the message that follows a credit
+    /// notification. Silence here means the tag left mid-exchange.
+    fn handle_credit_notification(&mut self, deadline: Instant) -> Result<Vec<u8>, Error> {
         loop {
-            if Instant::now() > deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(Error::TagDeparted);
             }
-            let resp = self.transfer(None, READ_TIMEOUT)?;
+            let resp = self.transfer(None, remaining)?;
             if !resp.is_empty() {
                 return Ok(resp);
             }
@@ -682,49 +702,31 @@ impl Pn7150 {
                 continue;
             }
 
-            // Header first, with retries for a NACKed read. EOF (n == 0)
-            // returns immediately so a closed peer never spins until deadline.
-            let mut header_read = 0isize;
-            let mut header_err: Option<Error> = None;
-            for retry in 0..=I2C_MAX_RETRIES {
-                let n =
-                    unsafe { libc::read(self.fd, self.rx.as_mut_ptr().cast(), NCI_HEADER_SIZE) };
-                if n > 0 {
-                    header_read = n;
-                    break;
+            // Header first, accumulating short reads and retrying EINTR,
+            // EAGAIN/EWOULDBLOCK (via poll), and bounded ENXIO. EOF returns
+            // immediately so a closed peer never spins until deadline.
+            match read_exact_until_deadline(
+                self.fd,
+                &mut self.rx[..NCI_HEADER_SIZE],
+                deadline,
+                false,
+                sys_read,
+                sys_poll,
+                sleep_us,
+            ) {
+                ReadExactOutcome::Complete => {}
+                ReadExactOutcome::EmptyTimeout => {
+                    return if expecting_response {
+                        Err(Error::Timeout)
+                    } else {
+                        Ok(Vec::new())
+                    };
                 }
-                if n == 0 {
-                    header_err = Some(Error::Hal);
-                    break;
+                ReadExactOutcome::PartialTimeout => {
+                    self.flush_read_buffer();
+                    return Err(Error::Hal);
                 }
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if errno == libc::EINTR {
-                    continue;
-                }
-                if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
-                    sleep_us(I2C_RETRY_TIME_US);
-                    continue;
-                }
-                if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                    if !expecting_response {
-                        return Ok(Vec::new());
-                    }
-                    continue;
-                }
-                header_err = Some(Error::Hal);
-                break;
-            }
-            if let Some(e) = header_err {
-                return Err(e);
-            }
-            if header_read == 0 {
-                if !expecting_response {
-                    return Ok(Vec::new());
-                }
-                continue;
-            }
-            if header_read != NCI_HEADER_SIZE as isize {
-                return Err(Error::Hal);
+                ReadExactOutcome::Error => return Err(Error::Hal),
             }
 
             // Header validation.
@@ -746,52 +748,20 @@ impl Pn7150 {
 
             let payload_len = self.rx[2] as usize;
             if payload_len > 0 {
-                // A header with no payload available is invalid.
-                let mut probe = [libc::pollfd {
-                    fd: self.fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                }];
-                // A header whose payload never becomes available is invalid.
-                // A probe error is non-fatal and proceeds to the read.
-                if let Ok(0) = sys_poll(&mut probe, 0) {
-                    return Err(Error::Hal);
-                }
-
-                let mut payload_read_err: Option<Error> = None;
-                for retry in 0..=I2C_MAX_RETRIES {
-                    let dst = self
-                        .rx
-                        .get_mut(NCI_HEADER_SIZE..NCI_HEADER_SIZE + payload_len)
-                        .ok_or(Error::Hal)?;
-                    let n = unsafe { libc::read(self.fd, dst.as_mut_ptr().cast(), dst.len()) };
-                    if n == payload_len as isize {
-                        payload_read_err = None;
-                        break;
+                let dst = self
+                    .rx
+                    .get_mut(NCI_HEADER_SIZE..NCI_HEADER_SIZE + payload_len)
+                    .ok_or(Error::Hal)?;
+                match read_exact_until_deadline(
+                    self.fd, dst, deadline, true, sys_read, sys_poll, sleep_us,
+                ) {
+                    ReadExactOutcome::Complete => {}
+                    ReadExactOutcome::EmptyTimeout
+                    | ReadExactOutcome::PartialTimeout
+                    | ReadExactOutcome::Error => {
+                        self.flush_read_buffer();
+                        return Err(Error::Hal);
                     }
-                    if n == 0 {
-                        payload_read_err = Some(Error::Hal);
-                        break;
-                    }
-                    if n < 0 {
-                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
-                            sleep_us(I2C_RETRY_TIME_US);
-                            continue;
-                        }
-                        payload_read_err = Some(Error::Hal);
-                        break;
-                    }
-                    if retry < I2C_MAX_RETRIES {
-                        sleep_us(I2C_RETRY_TIME_US);
-                        continue;
-                    }
-                    payload_read_err = Some(Error::Hal);
-                    break;
-                }
-                if let Some(e) = payload_read_err {
-                    self.flush_read_buffer();
-                    return Err(e);
                 }
             }
 
@@ -948,6 +918,121 @@ impl Drop for Pn7150 {
 
 fn sleep_us(us: u64) {
     std::thread::sleep(Duration::from_micros(us));
+}
+
+fn is_credit_notification(resp: &[u8]) -> bool {
+    resp.len() >= 3 && resp[0] == 0x60 && resp[1] == codec::CORE_CONN_CREDITS
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadExactOutcome {
+    Complete,
+    EmptyTimeout,
+    PartialTimeout,
+    Error,
+}
+
+fn sys_read(fd: c_int, dst: &mut [u8]) -> std::io::Result<usize> {
+    let n = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn poll_readable_until_deadline(
+    fd: c_int,
+    deadline: Instant,
+    poll_fn: &mut impl FnMut(&mut [libc::pollfd], i32) -> std::io::Result<i32>,
+) -> std::io::Result<bool> {
+    let mut fds = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
+        match poll_fn(&mut fds, timeout_ms) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+/// Read `dst.len()` bytes by accumulating short reads into `&mut dst[read..]`.
+///
+/// Retries `EINTR` immediately without consuming retry budget, polls `POLLIN`
+/// using the remaining deadline on `EAGAIN`/`EWOULDBLOCK`, and bounds `ENXIO`
+/// retries with `I2C_RETRY_TIME_US`.
+fn read_exact_until_deadline(
+    fd: c_int,
+    dst: &mut [u8],
+    deadline: Instant,
+    poll_first: bool,
+    mut read_fn: impl FnMut(c_int, &mut [u8]) -> std::io::Result<usize>,
+    mut poll_fn: impl FnMut(&mut [libc::pollfd], i32) -> std::io::Result<i32>,
+    mut sleep_fn: impl FnMut(u64),
+) -> ReadExactOutcome {
+    let mut read = 0usize;
+    let mut enxio_retries = 0usize;
+    let mut need_poll = poll_first;
+
+    while read < dst.len() {
+        if need_poll {
+            match poll_readable_until_deadline(fd, deadline, &mut poll_fn) {
+                Ok(true) => need_poll = false,
+                Ok(false) => {
+                    return if read == 0 {
+                        ReadExactOutcome::EmptyTimeout
+                    } else {
+                        ReadExactOutcome::PartialTimeout
+                    };
+                }
+                Err(_) => return ReadExactOutcome::Error,
+            }
+        }
+
+        match read_fn(fd, &mut dst[read..]) {
+            Ok(0) => return ReadExactOutcome::Error,
+            Ok(n) => {
+                read += n;
+                enxio_retries = 0;
+                if read < dst.len() {
+                    need_poll = true;
+                }
+            }
+            Err(e) => match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => {
+                    if Instant::now() >= deadline {
+                        return if read == 0 {
+                            ReadExactOutcome::EmptyTimeout
+                        } else {
+                            ReadExactOutcome::PartialTimeout
+                        };
+                    }
+                    need_poll = true;
+                }
+                Some(libc::ENXIO) if enxio_retries < I2C_MAX_RETRIES => {
+                    enxio_retries += 1;
+                    sleep_fn(I2C_RETRY_TIME_US);
+                }
+                _ => return ReadExactOutcome::Error,
+            },
+        }
+    }
+
+    ReadExactOutcome::Complete
 }
 
 /// Poll with a millisecond timeout; `-1` blocks forever.

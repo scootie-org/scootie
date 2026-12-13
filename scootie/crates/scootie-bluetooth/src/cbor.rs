@@ -69,8 +69,7 @@ pub struct Entry {
     pub value: Value,
 }
 
-/// Encode `{msg_type: {msg_type + subtype: value}}` — exactly the bytes
-/// `writeUARTMessage`/`writeUARTMessageString`/`writeUARTMessage32` produce.
+/// Encode `{msg_type: {msg_type + subtype: value}}` in the UART CBOR wire format.
 pub fn encode(msg_type: u16, subtype: u16, value: &Value) -> Vec<u8> {
     encode_entries(msg_type, &[(subtype, value.clone())])
 }

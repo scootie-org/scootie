@@ -55,6 +55,27 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Upper bound on an idle `poll(2)` wait when no shorter deadline is armed.
 const IDLE_CAP_MS: u64 = 60_000;
+const OS_RELEASE_PATH: &str = "/etc/os-release";
+
+fn parse_os_release_version(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("VERSION_ID=") else {
+            continue;
+        };
+        let value = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn firmware_version_from(path: &str) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| parse_os_release_version(&text))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
 
 fn system_time_ms() -> u64 {
     SystemTime::now()
@@ -180,7 +201,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             identifier
         },
         token: if token.is_empty() { file.token } else { token },
-        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        client_version: firmware_version_from(OS_RELEASE_PATH),
         environment: if file.environment.is_empty() {
             "production".to_string()
         } else {
@@ -241,4 +262,43 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     drop(bus);
     drop(wake);
     0
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn os_release_version_parses_quoted_unquoted_and_falls_back() {
+        assert_eq!(
+            parse_os_release_version("NAME=\"Scootie OS\"\nVERSION_ID=\"v1.4.2\"\n"),
+            Some("v1.4.2".to_string())
+        );
+        assert_eq!(
+            parse_os_release_version("VERSION_ID='nightly-20260401-abc'\n"),
+            Some("nightly-20260401-abc".to_string())
+        );
+        assert_eq!(
+            parse_os_release_version("VERSION_ID=2.0.0\n"),
+            Some("2.0.0".to_string())
+        );
+        assert_eq!(parse_os_release_version("VERSION_ID=\"\"\n"), None);
+        assert_eq!(parse_os_release_version("NAME=Scootie\n"), None);
+
+        let missing = std::env::temp_dir().join(format!(
+            "scootie-uplink-missing-os-release-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        assert_eq!(
+            firmware_version_from(missing.to_str().unwrap()),
+            env!("CARGO_PKG_VERSION")
+        );
+
+        let present =
+            std::env::temp_dir().join(format!("scootie-uplink-os-release-{}", std::process::id()));
+        fs::write(&present, "ID=scootie\nVERSION_ID=\"v1.9.0\"\n").unwrap();
+        assert_eq!(firmware_version_from(present.to_str().unwrap()), "v1.9.0");
+        let _ = fs::remove_file(&present);
+    }
 }

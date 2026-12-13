@@ -1159,3 +1159,140 @@ fn ble_and_nrf_rtc_clock_publications_validate_time_sync_in_pm() {
         );
     }
 }
+
+#[test]
+fn commit_issue_uses_fresh_broker_reads_before_suspend_and_poweroff() {
+    use scootie_bus::broker::Hash;
+    use scootie_bus::{BusError, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus, StatusBus};
+
+    struct FreshSpyBus {
+        inner: Client,
+        fresh_states: Vec<StateKey>,
+        fresh_sets: Vec<String>,
+        cached_states: Vec<StateKey>,
+        cached_sets: Vec<String>,
+    }
+
+    impl FreshSpyBus {
+        fn new(inner: Client) -> Self {
+            Self {
+                inner,
+                fresh_states: Vec::new(),
+                fresh_sets: Vec::new(),
+                cached_states: Vec::new(),
+                cached_sets: Vec::new(),
+            }
+        }
+    }
+
+    impl StateBus for FreshSpyBus {
+        fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+            self.cached_states.push(key);
+            self.inner.state_get(key)
+        }
+        fn state_get_fresh(&mut self, key: StateKey) -> Result<Hash, BusError> {
+            self.fresh_states.push(key);
+            self.inner.state_get(key)
+        }
+        fn state_push(
+            &mut self,
+            key: StateKey,
+            fields: &[(String, Val)],
+        ) -> Result<Vec<String>, BusError> {
+            self.inner.state_push(key, fields)
+        }
+    }
+
+    impl QueueBus for FreshSpyBus {
+        fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+            self.inner.queue_send(queue, payload)
+        }
+        fn queue_receive(
+            &mut self,
+            queue: &str,
+            deadline_ms: u64,
+        ) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_receive(queue, deadline_ms)
+        }
+        fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_try_receive(queue)
+        }
+    }
+
+    impl SetBus for FreshSpyBus {
+        fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_add(set, member)
+        }
+        fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_remove(set, member)
+        }
+        fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_has(set, member)
+        }
+        fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+            self.cached_sets.push(set.to_string());
+            self.inner.set_all(set)
+        }
+        fn set_all_fresh(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+            self.fresh_sets.push(set.to_string());
+            self.inner.set_all(set)
+        }
+    }
+
+    impl RpcBus for FreshSpyBus {
+        fn rpc_call(
+            &mut self,
+            method: &str,
+            payload: &[u8],
+            deadline_ms: u64,
+        ) -> Result<Vec<u8>, BusError> {
+            self.inner.rpc_call(method, payload, deadline_ms)
+        }
+    }
+
+    impl StatusBus for FreshSpyBus {
+        fn status(&mut self) -> Result<(bool, u32), BusError> {
+            self.inner.status()
+        }
+    }
+
+    impl MirrorMeta for FreshSpyBus {}
+
+    // 1. Suspend boundary: Settings, power:inhibits, Vehicle, Battery0, Battery1 must all use fresh reads.
+    let mut bus = Bus::new();
+    bus.safe();
+    let mut spy = FreshSpyBus::new(bus.client);
+    let mut dev = Device::default();
+    let mut svc = issuing(T_SUSPEND);
+    svc.commit_issue(&mut spy, &mut dev);
+    assert_eq!(dev.calls, vec![PowerCmd::Suspend]);
+    assert!(spy.fresh_states.contains(&StateKey::Settings));
+    assert!(spy.fresh_states.contains(&StateKey::Vehicle));
+    assert!(spy.fresh_states.contains(&StateKey::Battery0));
+    assert!(spy.fresh_states.contains(&StateKey::Battery1));
+    assert_eq!(spy.fresh_sets, vec![SET_POWER_INHIBITS.to_string()]);
+    assert!(
+        spy.cached_sets.is_empty(),
+        "commit_issue must not use cached set_all"
+    );
+
+    // 2. Poweroff boundary: Settings, power:inhibits, and Vehicle must use fresh reads.
+    let mut bus2 = Bus::new();
+    bus2.safe();
+    let mut spy2 = FreshSpyBus::new(bus2.client);
+    let mut dev2 = Device::default();
+    let mut svc2 = issuing(T_HIBERNATE);
+    svc2.commit_issue(&mut spy2, &mut dev2);
+    assert_eq!(dev2.calls, vec![PowerCmd::PowerOff]);
+    assert!(spy2.fresh_states.contains(&StateKey::Settings));
+    assert!(spy2.fresh_states.contains(&StateKey::Vehicle));
+    assert_eq!(spy2.fresh_sets, vec![SET_POWER_INHIBITS.to_string()]);
+    assert!(
+        spy2.cached_states.is_empty(),
+        "poweroff commit_issue must not use cached state_get"
+    );
+    assert!(
+        spy2.cached_sets.is_empty(),
+        "poweroff commit_issue must not use cached set_all"
+    );
+}

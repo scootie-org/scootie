@@ -32,7 +32,7 @@ use crate::config::{effective_commit_gate, Component};
 use crate::device::{same_version, UpdateState, UpdateTransport};
 use crate::service::Service;
 
-/// How often the gate re-evaluates its probes (`commitGateTick`). The window is
+/// How often the gate re-evaluates its probes. The window is
 /// tens of minutes, so this only bounds how quickly a passing system commits
 /// and how quickly a failing one is caught.
 pub const TICK_MS: u64 = 15_000;
@@ -42,7 +42,7 @@ pub const TICK_MS: u64 = 15_000;
 /// crash-looping trial image cannot stall rollback forever.
 pub const MAX_TRIAL_BOOTS: u32 = 3;
 
-/// `holdTrialBoot`'s runner, injected so the call is observable without running
+/// Boot-counter hold runner, injected so the call is observable without running
 /// `fw_setenv`. Failure is never fatal: the gate's deadline still bounds the
 /// attempt.
 pub type BootCountHold = Box<dyn FnMut() -> Result<(), String>>;
@@ -153,8 +153,8 @@ impl Service {
         }
     }
 
-    /// `holdTrialBoot`: reset U-Boot's boot counter when a boot joins the
-    /// window. One log line on failure and nothing else — a window that cannot
+    /// Reset U-Boot's boot counter when a boot joins the window.
+    /// One log line on failure and nothing else — a window that cannot
     /// be held is still a window, and its own deadline bounds the attempt.
     fn hold_trial_boot(&mut self) {
         if let Err(e) = (self.boot_count_hold)() {
@@ -162,9 +162,9 @@ impl Service {
         }
     }
 
-    /// Startup reconciliation (`ReconcilePendingUpdate`): the durable install
-    /// record against the running system, deciding who owns a commit that is
-    /// owed — the gate, or the ordinary immediate-commit path.
+    /// Startup reconciliation: compare the durable install record against
+    /// the running system, deciding who owns a commit that is owed — the
+    /// gate, or the ordinary immediate-commit path.
     pub(crate) fn reconcile_pending_update(
         &mut self,
         bus: &mut dyn Bus,
@@ -294,7 +294,7 @@ impl Service {
         self.gate_step(bus, dev);
     }
 
-    /// `openCommitGate`: open a window when the gate is enabled and the pending
+    /// Open a commit-gate window when the gate is enabled and the pending
     /// artifact is the one running.
     fn open_commit_gate(
         &mut self,
@@ -418,8 +418,8 @@ impl Service {
         self.gate_step(bus, dev);
     }
 
-    /// `commitGateStep`: evaluate the probes once and act on the outcome. The
-    /// window is consumed by a verdict and put back while it is still waiting.
+    /// Evaluate the probes once and act on the outcome. The window is
+    /// consumed by a verdict and put back while it is still waiting.
     fn gate_step(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
         let Some(window) = self.gate.take() else {
             return;
@@ -479,9 +479,9 @@ impl Service {
         self.gate_commit(bus, dev, &mut marker, VERDICT_COMMITTED);
     }
 
-    /// `commitGatedUpdate`: the probes held, so verify the record still holds
-    /// this artifact and the running rootfs is the pending release, then earn
-    /// the commit through the install record's verified commit.
+    /// The probes held: verify the record still holds this artifact and the
+    /// running rootfs is the pending release, then earn the commit through
+    /// the install record's verified commit.
     fn gate_commit(
         &mut self,
         bus: &mut dyn Bus,
@@ -565,10 +565,11 @@ impl Service {
         self.publish_gate(bus, verdict, "");
     }
 
-    /// `rollbackGatedUpdate`: fail the attempt closed. Record the decision so the
-    /// next boot can tell an unlanded rollback from a fresh attempt, quarantine
-    /// the artifact, discard the pending record, publish, then request the one
-    /// reboot that lands the rollback.
+    /// Fail the gated attempt closed: record the decision so the next boot
+    /// can tell an unlanded rollback from a fresh attempt, quarantine the
+    /// artifact, revert the boot slot, publish, then request the one reboot
+    /// that lands the rollback. If reverting the boot slot fails, hold
+    /// instead of rebooting into an unreverted trial slot.
     fn gate_rollback(
         &mut self,
         bus: &mut dyn Bus,
@@ -590,9 +591,13 @@ impl Service {
         let _ = self.gate_store.add_quarantine(&marker.artifact);
         crate::sourceindex::clear_pending_at(&self.cfg.index_path());
         if let Err(e) = dev.rollback() {
-            // The record may already be settled: the reboot and the boot-ID
-            // comparison on the next boot decide the outcome.
-            let _ = e;
+            log::error!(
+                "OTA {} commit-gate rollback failed: {e}",
+                self.cfg.component.wire()
+            );
+            let detail = format!("cannot roll back gated update ({reason}): {e}");
+            self.gate_hold(bus, dev, Some(marker), &detail, ERROR_HELD);
+            return;
         }
         self.clear_activation_attempt();
         self.fail(bus, ERROR_ROLLBACK, reason);
@@ -612,9 +617,9 @@ impl Service {
         }
     }
 
-    /// `finalizeRevertedGate`: the bootloader reverted to the previously
-    /// committed slot (`mender_boot_part` names the old collection). The pending
-    /// record is stale, and nothing else can clear it.
+    /// Finalize a bootloader-reverted gate: the bootloader reverted to the
+    /// previously committed slot (`mender_boot_part` names the old
+    /// collection). The pending record is stale, and nothing else can clear it.
     fn finalize_reverted_gate(
         &mut self,
         bus: &mut dyn Bus,
@@ -624,7 +629,10 @@ impl Service {
         self.release_hold(bus, "commit-gate");
         let _ = self.gate_store.add_quarantine(&marker.artifact);
         if let Err(e) = dev.finalize_rollback() {
-            let _ = e;
+            log::error!(
+                "OTA {} commit-gate finalize_rollback failed: {e}",
+                self.cfg.component.wire()
+            );
         }
         // The running slot is the previous image again, so the cached source
         // index (the header of the image that was installed) no longer
@@ -651,9 +659,9 @@ impl Service {
         );
     }
 
-    /// `finalizeStuckGate` / `holdGatedUpdate`: end an attempt whose rollback
-    /// never landed. Rebooting again would loop, so clear the pending state,
-    /// keep the artifact out of reinstalls, and report.
+    /// End an attempt whose rollback never landed. Rebooting again would
+    /// loop, so clear the pending state, keep the artifact out of reinstalls,
+    /// and report.
     fn finalize_stuck_gate(
         &mut self,
         bus: &mut dyn Bus,
@@ -684,7 +692,10 @@ impl Service {
         if let Err(e) = dev.finalize_rollback() {
             // The record may already be settled; the hold is the decision, not
             // the rollback's exit status.
-            let _ = e;
+            log::error!(
+                "OTA {} commit-gate finalize_rollback failed while holding: {e}",
+                self.cfg.component.wire()
+            );
         }
         let _ = self.gate_store.clear();
         self.clear_activation_attempt();
@@ -710,7 +721,7 @@ impl Service {
             .set_commit_gate(bus, VERDICT_WAITING, reason, Some(deadline_ms));
     }
 
-    /// `publishGateState`: a settled verdict, with the deadline field cleared.
+    /// Publish a settled verdict with the deadline field cleared.
     pub(crate) fn publish_gate(&self, bus: &mut dyn Bus, state: &str, reason: &str) {
         let _ = self.reporter.set_commit_gate(bus, state, reason, None);
     }
@@ -731,8 +742,8 @@ pub fn probe_set(pass: impl Fn(&str) -> bool) -> Vec<crate::device::ProbeResult>
         .collect()
 }
 
-/// `firstFailingProbe`: the first probe (in priority order) that did not hold,
-/// with its detail.
+/// Return the first probe (in priority order) that did not hold, with its
+/// detail.
 pub fn first_failing_probe(probes: &[crate::device::ProbeResult]) -> Option<(String, String)> {
     probes
         .iter()

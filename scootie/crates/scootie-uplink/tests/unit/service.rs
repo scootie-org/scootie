@@ -33,9 +33,49 @@ fn only(initial: &Json, next: &Json) -> String {
 
 #[test]
 fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+    use scootie_bus::traits::{MirrorMeta, QueueBus, StateBus, StatusBus};
+    use scootie_bus::BusError;
+
+    struct NoopBus;
+    impl StatusBus for NoopBus {
+        fn status(&mut self) -> Result<(bool, u32), BusError> {
+            Ok((true, 0))
+        }
+    }
+    impl StateBus for NoopBus {
+        fn state_get(
+            &mut self,
+            _: StateKey,
+        ) -> Result<std::collections::BTreeMap<String, Val>, BusError> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn state_push(
+            &mut self,
+            _: StateKey,
+            _: &[(String, Val)],
+        ) -> Result<Vec<String>, BusError> {
+            Ok(Vec::new())
+        }
+    }
+    impl QueueBus for NoopBus {
+        fn queue_send(&mut self, _: &str, _: &[u8]) -> Result<(), BusError> {
+            Ok(())
+        }
+        fn queue_receive(&mut self, _: &str, _: u64) -> Result<Option<Vec<u8>>, BusError> {
+            Ok(None)
+        }
+        fn queue_try_receive(&mut self, _: &str) -> Result<Option<Vec<u8>>, BusError> {
+            Ok(None)
+        }
+    }
+    impl MirrorMeta for NoopBus {}
+
     struct Link {
         fail: bool,
         sent: usize,
+        closes: usize,
     }
     impl CloudLink for Link {
         fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
@@ -52,20 +92,27 @@ fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
         fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
             Ok(None)
         }
-        fn close(&mut self) {}
+        fn close(&mut self) {
+            self.closes += 1;
+        }
     }
+    let mut bus = NoopBus;
     let mut svc = Service::new(ServiceConfig::default());
     svc.conn = Conn::Connected;
     svc.topic_event("events:faults", b"+\t42\tengine");
     let mut link = Link {
         fail: true,
         sent: 0,
+        closes: 0,
     };
-    svc.flush_events(&mut link);
+    svc.flush_events(&mut bus, &mut link);
+    assert!(!svc.connected());
+    assert_eq!(link.closes, 1);
     assert_eq!(svc.event_buffer.len(), 1);
     assert_eq!(svc.stats.events_sent, 0);
     link.fail = false;
-    svc.flush_events(&mut link);
+    svc.conn = Conn::Connected;
+    svc.flush_events(&mut bus, &mut link);
     assert!(svc.event_buffer.is_empty());
     assert_eq!(link.sent, 1);
 }
@@ -874,6 +921,260 @@ fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
     assert_eq!(svc.flushes_since_full, 0);
     assert_eq!(svc.last_vehicle_state, prev_vehicle_state);
     assert!(link.closes >= 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_offline_boot_buffers_periodic_snapshots_before_first_connect() {
+    use crate::device::LinkError;
+    use scootie_bus::broker::Val;
+    use scootie_bus::client::Client;
+    use scootie_bus::state_keys_capnp::StateKey;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct OfflineThenOnlineLink {
+        online: bool,
+        sent: Vec<String>,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for OfflineThenOnlineLink {
+        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
+            if self.online {
+                Ok(())
+            } else {
+                Err(LinkError::Offline("offline".into()))
+            }
+        }
+        fn send(&mut self, frame: &str) -> Result<(), LinkError> {
+            self.sent.push(frame.to_string());
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {}
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-cold-offline-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut bus = Client::connect(&socket).unwrap();
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("parked".into()))],
+    )
+    .unwrap();
+
+    let mut cfg = ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        transmit_ms: 10_000,
+        ..ServiceConfig::default()
+    };
+    cfg.reconnect_initial_ms = 60_000;
+    let mut svc = Service::new(cfg);
+    svc.start(&mut bus).unwrap();
+
+    let mut link = OfflineThenOnlineLink {
+        online: false,
+        sent: Vec::new(),
+        inbound: Vec::new(),
+    };
+    svc.advance_to(0, &mut bus, &mut link);
+    assert!(!svc.connected());
+    assert_eq!(svc.buffer.len(), 0);
+
+    // Advance across two periodic intervals without ever having connected.
+    svc.advance_to(10_000, &mut bus, &mut link);
+    svc.advance_to(20_000, &mut bus, &mut link);
+    assert_eq!(
+        svc.buffer.len(),
+        2,
+        "cold offline boot must buffer periodic snapshots"
+    );
+
+    // When connectivity arrives, the buffered snapshots flush as a telemetry_batch.
+    link.online = true;
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
+    svc.advance_to(60_000, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert!(svc.buffer.is_empty());
+    assert!(
+        link.sent.iter().any(|f| f.contains("\"telemetry_batch\"")),
+        "expected telemetry_batch frame, got {:?}",
+        link.sent
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_errors_disconnect_on_keepalive_events_and_command_responses() {
+    use crate::device::LinkError;
+    use scootie_bus::client::Client;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ScriptedFailLink {
+        fail_send: bool,
+        sends: usize,
+        closes: usize,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for ScriptedFailLink {
+        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
+            Ok(())
+        }
+        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
+            self.sends += 1;
+            if self.fail_send {
+                return Err(LinkError::Io("broken pipe".into()));
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {
+            self.closes += 1;
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-send-errs-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+    let mut bus = Client::connect(&socket).unwrap();
+
+    let connect_svc = |bus: &mut Client| -> (Service, ScriptedFailLink) {
+        let mut svc = Service::new(ServiceConfig {
+            server_url: "ws://127.0.0.1:1".into(),
+            identifier: "V1".into(),
+            token: "t".into(),
+            keepalive_ms: 5_000,
+            transmit_ms: 60_000,
+            ..ServiceConfig::default()
+        });
+        svc.start(bus).unwrap();
+        let mut link = ScriptedFailLink {
+            fail_send: false,
+            sends: 0,
+            closes: 0,
+            inbound: vec![r#"{"type":"auth_response","status":"success"}"#.into()],
+        };
+        svc.advance_to(0, bus, &mut link);
+        svc.pump(bus, &mut link);
+        assert!(svc.connected());
+        (svc, link)
+    };
+
+    // 1. Keepalive send failure disconnects without logging keepalive-sent or rearming.
+    {
+        let (mut svc, mut link) = connect_svc(&mut bus);
+        link.fail_send = true;
+        svc.advance_to(5_000, &mut bus, &mut link);
+        assert!(!svc.connected());
+        assert!(svc.next_keepalive_at.is_none());
+        assert!(!svc.journal.iter().any(|j| j.starts_with("keepalive-sent")));
+        assert!(link.closes >= 1);
+    }
+
+    // 2. Event send failure disconnects and retains the failed event at the front.
+    {
+        let (mut svc, mut link) = connect_svc(&mut bus);
+        svc.topic_event("events:faults", b"+\t42\tvehicle");
+        svc.topic_event("events:faults", b"-\t42\tvehicle");
+        assert_eq!(svc.event_buffer.len(), 2);
+        let first = svc.event_buffer[0].clone();
+        link.fail_send = true;
+        svc.pump(&mut bus, &mut link);
+        assert!(!svc.connected());
+        assert_eq!(svc.event_buffer.len(), 2);
+        assert_eq!(svc.event_buffer[0], first);
+    }
+
+    // 3. `get_state` state-frame send failure disconnects and bails before command_response.
+    {
+        let (mut svc, mut link) = connect_svc(&mut bus);
+        let sends_before = link.sends;
+        link.fail_send = true;
+        link.inbound
+            .push(r#"{"type":"command","request_id":"req-1","command":"get_state"}"#.into());
+        svc.pump(&mut bus, &mut link);
+        assert!(!svc.connected());
+        assert_eq!(
+            link.sends,
+            sends_before + 1,
+            "get_state must bail without attempting command_response after state send fails"
+        );
+    }
+
+    // 4. `ping` response send failure disconnects.
+    {
+        let (mut svc, mut link) = connect_svc(&mut bus);
+        link.fail_send = true;
+        link.inbound
+            .push(r#"{"type":"command","request_id":"req-2","command":"ping"}"#.into());
+        svc.pump(&mut bus, &mut link);
+        assert!(!svc.connected());
+    }
+
+    // 5. `ConfigUpdate` rejection send failure disconnects.
+    {
+        let (mut svc, mut link) = connect_svc(&mut bus);
+        link.fail_send = true;
+        link.inbound
+            .push(r#"{"type":"config_update","deltas":{},"restart":false}"#.into());
+        svc.pump(&mut bus, &mut link);
+        assert!(!svc.connected());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

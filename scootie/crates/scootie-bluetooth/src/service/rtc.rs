@@ -1,13 +1,15 @@
 //! Retained-clock (nRF RTC), trusted-time monitor (GPS/NTP), system clock
 //! restoration, and synthetic `/data/scootie/hwclock` persistence.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
+use scootie_bus::mirror::WakeCallback;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::cbor::{self, Value};
@@ -24,6 +26,88 @@ pub const MAX_BACKWARD_CORRECTION_S: u64 = 3_600;
 
 pub(super) type ClockSetter = Box<dyn FnMut(i64) -> Result<(), String>>;
 
+struct AsyncNtpState {
+    in_flight: bool,
+    latest: Option<bool>,
+}
+
+/// Non-blocking `chronyc tracking` probe runner. At most one probe thread runs
+/// at a time; completed results are stored for the event loop to consume without
+/// blocking UART or BLE traffic.
+pub(super) struct AsyncNtpProbe {
+    program: String,
+    timeout: Duration,
+    state: Arc<Mutex<AsyncNtpState>>,
+    wake: Option<WakeCallback>,
+}
+
+impl AsyncNtpProbe {
+    pub(super) fn new(program: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            program: program.into(),
+            timeout,
+            state: Arc::new(Mutex::new(AsyncNtpState {
+                in_flight: false,
+                latest: None,
+            })),
+            wake: None,
+        }
+    }
+
+    pub(super) fn set_wake(&mut self, wake: WakeCallback) {
+        self.wake = Some(wake);
+    }
+
+    pub(super) fn is_in_flight(&self) -> bool {
+        self.state.lock().map(|g| g.in_flight).unwrap_or(false)
+    }
+
+    /// Take the most recent completed probe result, if any, without blocking.
+    pub(super) fn take_result(&self) -> Option<bool> {
+        self.state.lock().ok()?.latest.take()
+    }
+
+    /// Start a background probe if none is currently running. Returns `true`
+    /// when a new probe thread was spawned.
+    pub(super) fn trigger(&self) -> bool {
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return false;
+            };
+            if guard.in_flight {
+                return false;
+            }
+            guard.in_flight = true;
+        }
+        let state = Arc::clone(&self.state);
+        let program = self.program.clone();
+        let timeout = self.timeout;
+        let wake = self.wake.clone();
+        let spawn = std::thread::Builder::new()
+            .name("ble-chronyc-probe".into())
+            .spawn(move || {
+                let trusted = ntp_trusted_with(&program, timeout);
+                if let Ok(mut guard) = state.lock() {
+                    guard.latest = Some(trusted);
+                    guard.in_flight = false;
+                }
+                if let Some(cb) = wake {
+                    cb();
+                }
+            });
+        match spawn {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("failed to spawn chronyc probe thread: {e}");
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.in_flight = false;
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Cohesive RTC, NTP/GPS trusted-time, and hwclock state owned by [`Service`].
 pub(super) struct RtcClockState {
     /// Pending retained-clock request: token and the reply deadline.
@@ -36,9 +120,11 @@ pub(super) struct RtcClockState {
     pub(super) token: Option<u64>,
     /// The wall clock, injectable so plausibility is testable.
     pub(super) epoch_source: Box<dyn Fn() -> i64>,
-    /// NTP trust probe (`chronyc tracking` on target), injectable in tests so
-    /// host `chronyd` state never leaks into virtual-clock tests.
-    pub(super) ntp_probe: Box<dyn FnMut() -> bool>,
+    /// Optional synchronous NTP trust probe injected by tests so host
+    /// `chronyd` state never leaks into virtual-clock tests.
+    pub(super) custom_ntp_probe: Option<Box<dyn FnMut() -> bool>>,
+    /// Production non-blocking `chronyc tracking` background probe.
+    pub(super) async_ntp: AsyncNtpProbe,
     /// How the wall clock is moved; unprivileged tests record instead.
     pub(super) clock_setter: Option<ClockSetter>,
     /// Last GPS confirmation and NTP trust seen by the trusted-time monitor.
@@ -66,7 +152,8 @@ impl RtcClockState {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0)
             }),
-            ntp_probe: Box::new(ntp_trusted),
+            custom_ntp_probe: None,
+            async_ntp: AsyncNtpProbe::new("chronyc", Duration::from_millis(NTP_QUERY_TIMEOUT_MS)),
             clock_setter: None,
             last_gps_sync: None,
             last_ntp_trusted: false,
@@ -78,8 +165,8 @@ impl RtcClockState {
 }
 
 impl Service {
-    /// `invalidateNRFTimeRequest`: discard any request from a previous UART
-    /// session before a new init sequence starts.
+    /// Discard any pending retained-clock request from a previous UART session
+    /// before a new init sequence starts.
     pub(super) fn invalidate_rtc_request(&mut self) {
         self.rtc.generation = self.rtc.generation.wrapping_add(1);
         self.rtc.pending = None;
@@ -246,9 +333,9 @@ impl Service {
         }
     }
 
-    /// `gpsClockSync`: the `clock.synced-at` stamp while modem-service reports
-    /// `source == "gps"`. Any other source (or a missing stamp) is not a
-    /// confirmation and never seeds the retained clock.
+    /// Read `clock.synced-at` while the modem service reports `source == "gps"`.
+    /// Any other source (or a missing stamp) is not a confirmation and never
+    /// seeds the retained clock.
     fn gps_clock_sync(&self, bus: &mut Client) -> Option<String> {
         let hash = self.read_state(bus, StateKey::Clock).ok()?;
         if hash.get("source").map(|v| v.to_string()).as_deref() != Some("gps") {
@@ -260,23 +347,51 @@ impl Service {
         }
     }
 
-    /// `StartTrustedTimeMonitor`'s cadence: a 5 s initial delay, then one
-    /// source sample every 5 minutes, feeding the already-seeded transition
-    /// rules in [`Service::sync_trusted_time`].
+    /// Trusted-time monitor cadence: a 5 s initial delay, then one source
+    /// sample every 5 minutes, feeding the transition rules in
+    /// [`Service::sync_trusted_time`]. In production `chronyc tracking` runs
+    /// asynchronously on a guarded background thread so the BLE event loop
+    /// never blocks.
     pub(super) fn poll_trusted_time(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
+        if self.rtc.custom_ntp_probe.is_none() {
+            if let Some(ntp_ok) = self.rtc.async_ntp.take_result() {
+                let now_s = self.effective_grant_now_s();
+                self.phone.shares.observe_time(now_s);
+                let gps_sync = self.gps_clock_sync(bus);
+                self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
+            }
+        }
         let Some(mut next) = self.rtc.trusted_time_next_ms else {
             return;
         };
         if self.lifecycle.now_ms < next {
             return;
         }
-        while self.lifecycle.now_ms >= next {
+        if self.rtc.custom_ntp_probe.is_some() {
+            while self.lifecycle.now_ms >= next {
+                let now_s = self.effective_grant_now_s();
+                self.phone.shares.observe_time(now_s);
+                let gps_sync = self.gps_clock_sync(bus);
+                let ntp_ok = self
+                    .rtc
+                    .custom_ntp_probe
+                    .as_mut()
+                    .map(|probe| probe())
+                    .unwrap_or(false);
+                self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
+                next = next.saturating_add(TRUSTED_TIME_POLL_MS);
+            }
+        } else {
             let now_s = self.effective_grant_now_s();
             self.phone.shares.observe_time(now_s);
             let gps_sync = self.gps_clock_sync(bus);
-            let ntp_ok = (self.rtc.ntp_probe)();
-            self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
-            next = next.saturating_add(TRUSTED_TIME_POLL_MS);
+            if gps_sync.is_some() {
+                self.sync_trusted_time(gps_sync.as_deref(), self.rtc.last_ntp_trusted, link);
+            }
+            self.rtc.async_ntp.trigger();
+            while self.lifecycle.now_ms >= next {
+                next = next.saturating_add(TRUSTED_TIME_POLL_MS);
+            }
         }
         self.rtc.trusted_time_next_ms = Some(next);
     }
@@ -368,14 +483,8 @@ fn rtc_holdover_limit(now: i64) -> i64 {
     crate::calendar::add_years(now, RTC_MAX_HOLDOVER_YEARS as i64)
 }
 
-/// `chronyc tracking` is bounded: a wedged client must not stall the run loop.
+/// `chronyc tracking` is bounded: a wedged client must not stall the worker.
 pub const NTP_QUERY_TIMEOUT_MS: u64 = 2_000;
-
-/// `chronyc tracking`: the clock is trusted only on `Leap status: Normal`
-/// with a real reference (no loopback / `7F` / unspecified pseudo-reference).
-fn ntp_trusted() -> bool {
-    ntp_trusted_with("chronyc", Duration::from_millis(NTP_QUERY_TIMEOUT_MS))
-}
 
 /// Run `<program> tracking` with a hard deadline and parse its output.
 #[doc(hidden)]
@@ -412,8 +521,8 @@ pub fn parse_ntp_tracking(out: &str) -> (String, String) {
     (ref_id, leap)
 }
 
-/// `pseudoNTPReference`: an empty, loopback, unspecified, or `7F`-prefixed
-/// reference says the clock is not synchronised to a real server.
+/// An empty, loopback, unspecified, or `7F`-prefixed reference says the clock
+/// is not synchronised to a real server.
 #[doc(hidden)]
 pub fn pseudo_ntp_reference(ref_id: &str) -> bool {
     let ref_id = ref_id.trim();
@@ -551,11 +660,23 @@ fn persist_hwclock_stamp(path: &Path, epoch: i64) -> Result<(), String> {
         }
     }
     let tmp = parent.join(format!(".hwclock.{}.{}.tmp", std::process::id(), epoch));
-    std::fs::write(&tmp, format!("{epoch}\n")).map_err(|e| e.to_string())?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(format!("{epoch}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -587,5 +708,91 @@ mod tests {
                 "expected {real:?} to be accepted as real reference"
             );
         }
+    }
+
+    #[test]
+    fn persist_hwclock_stamp_writes_monotonically_with_fsync() {
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bt-hwclock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = dir.join("hwclock");
+
+        persist_hwclock_stamp(&stamp, 1_750_000_000).unwrap();
+        assert_eq!(read_hwclock_stamp(&stamp), Some(1_750_000_000));
+
+        // Older epoch must not regress the stored stamp.
+        persist_hwclock_stamp(&stamp, 1_740_000_000).unwrap();
+        assert_eq!(read_hwclock_stamp(&stamp), Some(1_750_000_000));
+
+        // Newer epoch advances atomically and leaves no temp files behind.
+        persist_hwclock_stamp(&stamp, 1_760_000_000).unwrap();
+        assert_eq!(read_hwclock_stamp(&stamp), Some(1_760_000_000));
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_ntp_probe_is_non_blocking_deduplicated_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bt-ntp-async-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-chronyc");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.08\necho 'Reference ID    : C0A80001 (ntp.example)'\necho 'Leap status     : Normal'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut probe = AsyncNtpProbe::new(script.to_string_lossy(), Duration::from_millis(500));
+        probe.set_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let started = Instant::now();
+        assert!(probe.trigger(), "first trigger should spawn probe");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "trigger must not block the BLE event loop"
+        );
+        // Second trigger while in flight is ignored.
+        assert!(!probe.trigger(), "concurrent trigger must be deduplicated");
+        assert!(probe.take_result().is_none());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(res) = probe.take_result() {
+                break res;
+            }
+            assert!(Instant::now() < wait_deadline, "probe did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(result, "trusted tracking output should yield true");
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        assert!(!probe.is_in_flight());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

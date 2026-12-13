@@ -12,13 +12,18 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::tools::Tools;
 
-/// `ssh -y -y` — dropbear rejects `-y` outright, so `scp` is the one transport
-/// that would still abort on a changed host key. This is the flag pair the
-/// trampoline uses for that reason.
-const SSH_FLAGS: [&str; 2] = ["-y", "-y"];
+/// Dropbear `dbclient` flags:
+/// - `-y -y`: accept host keys without interactive prompt;
+/// - `-K 10`: send SSH keepalives every 10 s;
+/// - `-I 30`: disconnect after 30 s of idle transport.
+const SSH_FLAGS: [&str; 6] = ["-y", "-y", "-K", "10", "-I", "30"];
+
+/// Default per-command deadline for each SSH transfer step.
+pub const DEFAULT_SSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Put {
     pub host: String,
@@ -30,6 +35,11 @@ pub struct Put {
 impl Put {
     /// Exit status: 0 when the file is in place, 1 when every attempt failed.
     pub fn run(&self, tools: &Tools, quiet: bool) -> i32 {
+        self.run_with_timeout(tools, quiet, DEFAULT_SSH_TIMEOUT)
+    }
+
+    /// Like [`Put::run`], bounding each SSH subprocess to `timeout`.
+    pub fn run_with_timeout(&self, tools: &Tools, quiet: bool, timeout: Duration) -> i32 {
         if check_remote_path(&self.dst).is_err() {
             log::warn!(
                 "file transfer refused: remote path is empty or contains forbidden characters"
@@ -45,11 +55,11 @@ impl Put {
         };
 
         for attempt in 1..=self.tries.max(1) {
-            if self.attempt(tools, size) {
+            if self.attempt(tools, size, timeout) {
                 return 0;
             }
             // Leave nothing behind for the far side to trip over on the retry.
-            let _ = self.ssh(tools, &format!("rm -f '{}'", part(&self.dst)));
+            let _ = self.ssh(tools, &format!("rm -f '{}'", part(&self.dst)), timeout);
             if !quiet {
                 log::warn!("file transfer attempt {attempt}/{} failed", self.tries);
             }
@@ -58,7 +68,7 @@ impl Put {
     }
 
     /// One `dbc_put` attempt: stream, verify the far-side size, move into place.
-    fn attempt(&self, tools: &Tools, size: u64) -> bool {
+    fn attempt(&self, tools: &Tools, size: u64, timeout: Duration) -> bool {
         let stream = match std::fs::File::open(&self.src) {
             Ok(f) => f,
             Err(e) => {
@@ -70,15 +80,16 @@ impl Put {
             tools,
             &format!("cat > '{}'", part(&self.dst)),
             Stdio::from(stream),
+            timeout,
         );
-        sent && self.ssh(tools, &verify_and_move(&self.dst, size))
+        sent && self.ssh(tools, &verify_and_move(&self.dst, size), timeout)
     }
 
-    fn ssh(&self, tools: &Tools, remote: &str) -> bool {
-        self.ssh_with_stdin(tools, remote, Stdio::null())
+    fn ssh(&self, tools: &Tools, remote: &str, timeout: Duration) -> bool {
+        self.ssh_with_stdin(tools, remote, Stdio::null(), timeout)
     }
 
-    fn ssh_with_stdin(&self, tools: &Tools, remote: &str, stdin: Stdio) -> bool {
+    fn ssh_with_stdin(&self, tools: &Tools, remote: &str, stdin: Stdio, timeout: Duration) -> bool {
         let mut cmd = Command::new(tools.resolve("ssh"));
         cmd.args(SSH_FLAGS)
             .arg(&self.host)
@@ -90,11 +101,35 @@ impl Put {
         if std::env::var_os("DROPBEAR_PASSWORD").is_none() {
             cmd.env("DROPBEAR_PASSWORD", "");
         }
-        match cmd.status() {
-            Ok(s) => s.success(),
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(e) => {
                 log::error!("cannot launch SSH file transfer: {e}");
-                false
+                return false;
+            }
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        log::warn!(
+                            "SSH file transfer timed out after {} ms; killing child",
+                            timeout.as_millis()
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    log::error!("SSH file transfer wait failed: {e}");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
             }
         }
     }

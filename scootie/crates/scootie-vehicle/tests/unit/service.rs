@@ -3104,3 +3104,107 @@ fn kickstand_up_enters_ready_to_drive_without_dashboard_ready() {
     r.advance(1_000);
     assert_eq!(r.state(), "parked");
 }
+
+#[test]
+fn decline_restore_arms_steering_lock_window_and_locks_after_motion_proof() {
+    let mut r = Rig::with_peer_and_dev(
+        |peer| {
+            // Interrupted restore of `parked` triggers `decline_restore`.
+            peer.state_push(
+                StateKey::Vehicle,
+                &[
+                    ("state".into(), Val::Text("parked".into())),
+                    (F_RESTORE_ATTEMPT.into(), Val::Text("parked".into())),
+                ],
+            )
+            .unwrap();
+        },
+        |dev| {
+            // Steering is unlocked, bars are in detent, kickstand is down.
+            dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "1");
+            dev.inject(&format!("in:{IN_HANDLEBAR_POSITION}"), "1");
+            dev.inject(&format!("in:{IN_KICKSTAND}"), "1");
+        },
+    );
+
+    assert_eq!(r.state(), "stand-by");
+    assert!(r.fault_active(&FAULT_STATE_RESTORE_REFUSED.to_string()));
+    // Brake is asserted and engine power stays on while awaiting motion proof
+    // inside the bounded 60 s steering-lock window.
+    assert_eq!(r.rail_of(OUT_ENGINE_BRAKE).as_deref(), Some("1"));
+    assert_eq!(r.engine_rail().as_deref(), Some("1"));
+    assert_ne!(
+        r.rail_of(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(),
+        Some("1"),
+        "steering close coil must not energize before motion proof arrives"
+    );
+
+    // Feed two sequential stopped samples from the ECU so continuity proof is fresh.
+    let push_motion = |peer: &mut Client, seq: u64, ts_ms: u64| {
+        peer.state_push(
+            StateKey::EngineEcu,
+            &[
+                ("motion:source".into(), Val::Text("ecu-boot-1".into())),
+                ("motion:sequence".into(), Val::Int(seq as i64)),
+                ("motion:sample-boottime-ms".into(), Val::Int(ts_ms as i64)),
+                ("motion:stopped".into(), Val::Bool(true)),
+            ],
+        )
+        .unwrap();
+    };
+    push_motion(&mut r.peer, 1, 0);
+    r.svc.pump(&mut r.bus, &mut Hw::new(&r.dev));
+    push_motion(&mut r.peer, 2, 100);
+    r.clock.advance(100);
+    r.svc.pump(&mut r.bus, &mut Hw::new(&r.dev));
+
+    // Advance 100 ms so the deferred lock attempt fires with fresh stopped proof.
+    r.advance(0);
+    assert_eq!(
+        r.rail_of(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(),
+        Some("1"),
+        "steering close coil must pulse once stopped-motion proof arrives"
+    );
+
+    // Sensor reports locked; once the pulse coasts and verify runs, engine power cuts.
+    r.dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "0");
+    r.advance(r.svc.cfg.handlebar_lock_pulse_ms + T_HANDLEBAR_RETRY_DELAY);
+    assert_eq!(r.rail_of(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("0"));
+    assert_eq!(
+        r.engine_rail().as_deref(),
+        Some("0"),
+        "engine power must cut once steering lock completes"
+    );
+}
+
+#[test]
+fn decline_restore_respects_handlebar_unlocked_override() {
+    let mut r = Rig::with_peer_and_dev(
+        |peer| {
+            peer.state_push(
+                StateKey::Settings,
+                &[(S_HANDLEBAR_UNLOCKED.into(), Val::Text("true".into()))],
+            )
+            .unwrap();
+            peer.state_push(
+                StateKey::Vehicle,
+                &[
+                    ("state".into(), Val::Text("parked".into())),
+                    (F_RESTORE_ATTEMPT.into(), Val::Text("parked".into())),
+                ],
+            )
+            .unwrap();
+        },
+        |dev| {
+            dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "1");
+            dev.inject(&format!("in:{IN_HANDLEBAR_POSITION}"), "1");
+            dev.inject(&format!("in:{IN_KICKSTAND}"), "1");
+        },
+    );
+
+    assert_eq!(r.state(), "stand-by");
+    assert_eq!(r.rail_of(OUT_ENGINE_BRAKE).as_deref(), Some("1"));
+    assert_eq!(r.engine_rail().as_deref(), Some("0"));
+    assert!(r.journal_has("service-mode: skipping handlebar lock after declined restore"));
+    assert_ne!(r.rail_of(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
+}

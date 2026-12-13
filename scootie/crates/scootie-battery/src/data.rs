@@ -110,8 +110,8 @@ pub fn sensors01_suspect(t0: i32, t1: i32, prev: Sensors01Sample, prev_age_ms: u
     }
 }
 
-/// `applySensors01Guard`: stand in the last believed values for the fields that
-/// go wrong together with sensors 0/1. Returns whether sensors 0/1 may be used.
+/// Substitute the last believed values for the fields that go wrong together
+/// with sensors 0/1. Returns whether sensors 0/1 may be used.
 pub fn apply_sensors01_guard(
     d: &mut BmsData,
     last_good: &mut Sensors01Sample,
@@ -140,7 +140,8 @@ pub fn apply_sensors01_guard(
     true
 }
 
-/// `statusFrameChanged` — anything the pack measures or counts moved.
+/// Returns `true` when any measured or counted field in the pack status frame
+/// changed.
 pub fn status_frame_changed(a: &BmsData, b: &BmsData) -> bool {
     a.voltage != b.voltage
         || a.current != b.current
@@ -171,7 +172,7 @@ impl TagFreshness {
     }
 }
 
-/// `parseStatusData` — decode STATUS0/1/2. Returns `false` on empty/zero data
+/// Decode STATUS0/1/2. Returns `false` on empty/zero data
 /// (the caller reports not-present), `true` when a frame was decoded.
 /// Fault/sensors handling stays with the reader.
 pub fn decode_status_blocks(

@@ -88,6 +88,11 @@ impl BusMirror {
         self.inner.wait_change(seen, timeout)
     }
 
+    /// Wake any workers blocked in [`BusMirror::wait`] without mutating state.
+    pub fn wake_waiters(&self) {
+        self.inner.wake_waiters();
+    }
+
     /// Signal the background subscriber thread to exit, wake any waiters, and
     /// join the subscriber thread.
     pub fn stop(&self) {

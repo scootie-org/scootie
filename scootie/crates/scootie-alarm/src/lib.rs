@@ -39,6 +39,7 @@ pub use service::{is_hibernating_imminent, AlarmError, Service, ServiceConfig};
 use crate::bus::{live_bus_builder, T_INTERRUPT, T_VEHICLE};
 use scootie_bus::args::{parse_socket_only, ParseOutcome};
 use scootie_bus::{poll_wait, sleep_budget, BusError, StopHandle, WakePipe};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -60,16 +61,24 @@ const READER_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 /// Maximum reconnect backoff for the topic-reader thread.
 const READER_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
-fn subscribe_topics(client: &mut scootie_bus::client::Client) -> Result<(), BusError> {
-    client.topic_subscribe(T_INTERRUPT, 0)?;
-    client.topic_subscribe(T_VEHICLE, 0)?;
+fn subscribe_topics(
+    client: &mut scootie_bus::client::Client,
+    last_seq: &HashMap<String, u64>,
+) -> Result<(), BusError> {
+    for topic in [T_INTERRUPT, T_VEHICLE] {
+        let from_seq = last_seq
+            .get(topic)
+            .map_or(u64::MAX, |s| s.saturating_add(1));
+        client.topic_subscribe(topic, from_seq)?;
+    }
     Ok(())
 }
 
 /// Spawn the background topic reader. On any read error it drops the dead
 /// connection, waits with exponential backoff (50 ms..2 s, immediately woken on
 /// `stop` / `SIGTERM`), reconnects a fresh [`scootie_bus::client::Client`], and
-/// re-subscribes to `motion:interrupt` and `vehicle`.
+/// re-subscribes to `motion:interrupt` and `vehicle` starting after the last
+/// seen sequence number per topic.
 fn spawn_topic_reader(
     path: PathBuf,
     initial_reader: scootie_bus::client::Client,
@@ -80,6 +89,7 @@ fn spawn_topic_reader(
     thread::spawn(move || {
         let mut reader = Some(initial_reader);
         let mut backoff = READER_BACKOFF_INITIAL;
+        let mut last_seq: HashMap<String, u64> = HashMap::new();
 
         loop {
             if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
@@ -90,7 +100,7 @@ fn spawn_topic_reader(
                 None => match scootie_bus::client::Client::connect(&path)
                     .map_err(|e| BusError::Disconnected(e.to_string()))
                     .and_then(|mut c| {
-                        subscribe_topics(&mut c)?;
+                        subscribe_topics(&mut c, &last_seq)?;
                         Ok(c)
                     }) {
                     Ok(c) => {
@@ -118,6 +128,12 @@ fn spawn_topic_reader(
             match client.next_notification_interruptible(stop.raw_fd()) {
                 Ok(Some(n)) => {
                     backoff = READER_BACKOFF_INITIAL;
+                    if let scootie_bus::client::Notification::TopicEntry {
+                        ref topic, seq, ..
+                    } = n
+                    {
+                        last_seq.insert(topic.clone(), seq);
+                    }
                     if tx
                         .send(scootie_bus::client::Inbound::Notification(n))
                         .is_err()

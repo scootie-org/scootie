@@ -19,7 +19,7 @@ pub fn new_id() -> u16 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Assembles a standard recursive query (`buildDNSQueryType`).
+/// Assembles a standard recursive DNS query.
 pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
     let mut msg = Vec::with_capacity(32 + name.len());
     msg.extend_from_slice(&id.to_be_bytes());
@@ -41,7 +41,7 @@ pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
     Ok(msg)
 }
 
-/// Appends `:53` unless the entry already carries a port (`withDefaultPort`).
+/// Appends `:53` unless the entry already carries a port.
 pub fn with_default_port(addr: &str) -> String {
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return sa.to_string();

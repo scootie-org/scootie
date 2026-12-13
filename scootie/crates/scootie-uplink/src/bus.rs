@@ -217,7 +217,7 @@ impl Priority {
 }
 
 /// The priority of a change to `wire[field]`: an exact field table, then a hash
-/// table, else `Medium` (`fieldPriorities`/`hashPriorities`).
+/// table, else `Medium`.
 pub fn priority_for(wire: &str, field: &str) -> Priority {
     let full = format!("{wire}[{field}]");
     match full.as_str() {
@@ -252,8 +252,7 @@ pub fn priority_for(wire: &str, field: &str) -> Priority {
     }
 }
 
-/// Fields that stay in snapshots but never trigger a flush on their own
-/// (`noisyFields`).
+/// Fields that stay in snapshots but never trigger a flush on their own.
 pub fn is_noisy(wire: &str, field: &str) -> bool {
     matches!(
         format!("{wire}[{field}]").as_str(),
@@ -267,7 +266,7 @@ pub fn is_noisy(wire: &str, field: &str) -> bool {
 }
 
 /// Snap a numeric sensor to its reporting bucket so sub-threshold jitter does not
-/// schedule a flush (`quantizationBuckets`). Non-numeric or unbucketed values
+/// schedule a flush. Non-numeric or unbucketed values
 /// pass through unchanged.
 pub fn quantize(wire: &str, field: &str, value: &str) -> String {
     let bucket = match format!("{wire}[{field}]").as_str() {

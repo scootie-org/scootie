@@ -24,6 +24,7 @@ pub enum RootPasswordError {
         path: PathBuf,
         source: io::Error,
     },
+    RestartSsh(String),
 }
 
 impl fmt::Display for RootPasswordError {
@@ -32,6 +33,7 @@ impl fmt::Display for RootPasswordError {
             Self::InvalidPassword(msg) => f.write_str(msg),
             Self::Entropy(err) => write!(f, "read /dev/urandom: {err}"),
             Self::Io { op, path, source } => write!(f, "{op} {}: {source}", path.display()),
+            Self::RestartSsh(msg) => write!(f, "restart scootie-ssh: {msg}"),
         }
     }
 }
@@ -40,7 +42,7 @@ impl std::error::Error for RootPasswordError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Entropy(err) | Self::Io { source: err, .. } => Some(err),
-            Self::InvalidPassword(_) => None,
+            Self::InvalidPassword(_) | Self::RestartSsh(_) => None,
         }
     }
 }
@@ -394,8 +396,26 @@ pub fn set_root_password_at(
     Ok(hash)
 }
 
-/// Hash `password`, persist it using `paths`, and best-effort restart
-/// `scootie-ssh` when `paths.restart_ssh` is enabled so Dropbear drops `-B`.
+fn restart_ssh_with(program: &str, args: &[&str]) -> Result<(), RootPasswordError> {
+    match Command::new(program).args(args).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            log::error!("{program} {} failed with {status}", args.join(" "));
+            Err(RootPasswordError::RestartSsh(format!(
+                "{program} exited with {status}"
+            )))
+        }
+        Err(e) => {
+            log::error!("failed to spawn {program} {}: {e}", args.join(" "));
+            Err(RootPasswordError::RestartSsh(format!(
+                "spawn {program}: {e}"
+            )))
+        }
+    }
+}
+
+/// Hash `password`, persist it using `paths`, and restart `scootie-ssh` when
+/// `paths.restart_ssh` is enabled so Dropbear drops `-B`.
 pub fn set_root_password_with_paths(
     password: &str,
     paths: &RootPasswordPaths,
@@ -407,9 +427,7 @@ pub fn set_root_password_with_paths(
         &paths.runtime_shadow,
     )?;
     if paths.restart_ssh {
-        let _ = Command::new("s6-svc")
-            .args(["-r", "/run/service/scootie-ssh"])
-            .status();
+        restart_ssh_with("s6-svc", &["-r", "/run/service/scootie-ssh"])?;
     }
     Ok(hash)
 }
@@ -553,5 +571,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&rt_path).unwrap(), updated2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_ssh_reports_spawn_and_nonzero_exit_errors() {
+        assert!(matches!(
+            restart_ssh_with("/nonexistent/scootie-s6-svc-missing", &["-r"]),
+            Err(RootPasswordError::RestartSsh(_))
+        ));
+        assert!(matches!(
+            restart_ssh_with("/bin/sh", &["-c", "exit 7"]),
+            Err(RootPasswordError::RestartSsh(msg)) if msg.contains("exited")
+        ));
+        assert!(restart_ssh_with("/bin/sh", &["-c", "exit 0"]).is_ok());
     }
 }

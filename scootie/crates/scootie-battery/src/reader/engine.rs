@@ -189,9 +189,9 @@ impl Reader {
                 }
             }
             St::CondStateOk => {
-                // `checkStateCorrect(true)` as deployed: the fault is gated
-                // off while the service is trying to switch on into a low-SOC
-                // or already-faulted pack, and when the frame carried no data.
+                // Gate the state-mismatch fault off while trying to switch on
+                // into a low-SOC or already-faulted pack, or when the frame
+                // carried no data.
                 let correct = self.check_state_correct_with_fault(env);
                 if correct {
                     Some(St::WaitUpdate)
@@ -228,8 +228,8 @@ impl Reader {
                 self.raise_nfc_reader_error(env);
             }
             St::NfcReaderOn => {
-                // `Initialize()` clears the reader fault only when the HAL
-                // init succeeds; a failed one leaves the 30 s debounce armed.
+                // Clear the reader fault only when HAL initialization succeeds;
+                // a failed attempt leaves the 30 s debounce armed.
                 match env.dev.initialize(self.index) {
                     Ok(()) => {
                         log::info!("battery {}: NFC reader initialized", self.index);
@@ -250,7 +250,7 @@ impl Reader {
             St::WaitArrival => {
                 self.take_inhibitor(env);
                 if self.start_discovery(env).is_err() {
-                    // StartDiscovery failure is logged and left to the timeout.
+                    // Discovery start failure is logged and left to the timeout.
                 }
                 // Wait on the reader descriptor so a tag arrival wakes the
                 // slot immediately rather than waiting out the departure window.

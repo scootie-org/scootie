@@ -187,6 +187,46 @@ impl WsCloud {
     }
 }
 
+fn flush_with_pollout<S: Read + Write>(
+    socket: &mut WebSocket<S>,
+    fd: Option<RawFd>,
+    timeout: Duration,
+    op: &str,
+) -> Result<(), LinkError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match socket.flush() {
+            Ok(()) => return Ok(()),
+            Err(WsError::Io(ref e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(LinkError::Io(format!("websocket {op} timed out")));
+                }
+                if let Some(raw_fd) = fd {
+                    let mut pfd = libc::pollfd {
+                        fd: raw_fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ms =
+                        rem.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int;
+                    // SAFETY: `pfd` is a valid single-element pollfd.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != ErrorKind::Interrupted {
+                            return Err(LinkError::Io(format!("websocket {op}: {err}")));
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(LinkError::Io(format!("websocket {op}: {e}"))),
+        }
+    }
+}
+
 impl CloudLink for WsCloud {
     fn connect(&mut self, server_url: &str) -> Result<(), LinkError> {
         self.close();
@@ -229,45 +269,17 @@ impl CloudLink for WsCloud {
 
     fn send(&mut self, frame: &str) -> Result<(), LinkError> {
         let fd = self.raw_fd();
+        let timeout = self.connect_timeout;
         let socket = self
             .socket
             .as_mut()
             .ok_or_else(|| LinkError::Offline("no cloud connection".to_string()))?;
-        let deadline = Instant::now() + self.connect_timeout;
         match socket.send(Message::Text(frame.to_string().into())) {
             Ok(()) => Ok(()),
             Err(WsError::Io(ref e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
             {
-                // Flush the partially buffered write with bounded POLLOUT waits.
-                loop {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(LinkError::Io("websocket send timed out".to_string()));
-                    }
-                    if let Some(raw_fd) = fd {
-                        let mut pfd = libc::pollfd {
-                            fd: raw_fd,
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        };
-                        let ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
-                        // SAFETY: `pfd` is a valid single-element pollfd.
-                        let _ = unsafe { libc::poll(&mut pfd, 1, ms) };
-                    }
-                    match socket.flush() {
-                        Ok(()) => return Ok(()),
-                        Err(WsError::Io(ref e))
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::WouldBlock | ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue
-                        }
-                        Err(e) => return Err(LinkError::Io(format!("websocket send: {e}"))),
-                    }
-                }
+                flush_with_pollout(socket, fd, timeout, "send")
             }
             Err(e) => Err(LinkError::Io(format!("websocket send: {e}"))),
         }
@@ -277,6 +289,8 @@ impl CloudLink for WsCloud {
         let Some(mut socket) = self.socket.take() else {
             return Ok(None);
         };
+        let fd = Some(socket.get_ref().raw_fd()).filter(|&f| f >= 0);
+        let timeout = self.connect_timeout;
         let result = loop {
             match socket.read() {
                 Ok(Message::Text(text)) => break Ok(Some(text.as_str().to_string())),
@@ -285,10 +299,12 @@ impl CloudLink for WsCloud {
                 Ok(Message::Binary(bytes)) => {
                     break Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
                 }
-                Ok(Message::Ping(payload)) => {
-                    // tungstenite queues the pong; flush it before reading on.
-                    if let Err(e) = socket.send(Message::Pong(payload)) {
-                        break Err(LinkError::Io(format!("websocket pong: {e}")));
+                Ok(Message::Ping(_)) => {
+                    // tungstenite auto-queues the Pong response in `read()`;
+                    // flush it with bounded POLLOUT retries so WouldBlock never
+                    // duplicates the Pong or drops the connection.
+                    if let Err(e) = flush_with_pollout(&mut socket, fd, timeout, "pong") {
+                        break Err(e);
                     }
                 }
                 Ok(Message::Pong(_)) => continue,
@@ -359,5 +375,73 @@ mod tests {
         );
         let store = filtered_root_cert_store();
         assert_eq!(store.len(), total - stripped.len());
+    }
+
+    #[test]
+    fn pong_flush_retries_would_block_without_duplicating_pong() {
+        use std::io::Cursor;
+        use tungstenite::protocol::Role;
+
+        struct FlakyWriteStream {
+            rx: Cursor<Vec<u8>>,
+            tx: Vec<u8>,
+            would_block_remaining: usize,
+            interrupted_remaining: usize,
+        }
+
+        impl Read for FlakyWriteStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.rx.read(buf)
+            }
+        }
+
+        impl Write for FlakyWriteStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.would_block_remaining > 0 {
+                    self.would_block_remaining -= 1;
+                    return Err(io::Error::from(ErrorKind::WouldBlock));
+                }
+                if self.interrupted_remaining > 0 {
+                    self.interrupted_remaining -= 1;
+                    return Err(io::Error::from(ErrorKind::Interrupted));
+                }
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Unmasked server Ping frame with payload [0xCA, 0xFE].
+        let ping_frame = vec![0x89, 0x02, 0xCA, 0xFE];
+        let stream = FlakyWriteStream {
+            rx: Cursor::new(ping_frame),
+            tx: Vec::new(),
+            would_block_remaining: 2,
+            interrupted_remaining: 1,
+        };
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Client, None);
+
+        // Reading Ping auto-queues exactly one Pong; flush_with_pollout retries
+        // across WouldBlock and Interrupted and succeeds.
+        assert_eq!(
+            ws.read().expect("read ping"),
+            Message::Ping(vec![0xCA, 0xFE].into())
+        );
+        flush_with_pollout(&mut ws, None, Duration::from_millis(200), "pong")
+            .expect("pong flush must succeed across WouldBlock");
+
+        // Verify the client emitted exactly one masked Pong frame (opcode 0x8A,
+        // 2-byte masked header + 4-byte mask + 2-byte payload = 8 bytes).
+        let written = &ws.get_ref().tx;
+        assert_eq!(
+            written.len(),
+            8,
+            "expected single pong frame, got {written:02X?}"
+        );
+        assert_eq!(written[0], 0x8A);
+        assert_eq!(written[1], 0x82);
     }
 }

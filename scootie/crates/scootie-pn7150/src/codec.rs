@@ -500,7 +500,11 @@ pub fn parse_rf_intf_activated_ntf(data: &[u8]) -> Result<Tag, Error> {
             return Err(Error::Transient);
         }
         let nfcid1_len = data[12] as usize;
-        if data.len() < 13 + nfcid1_len {
+        if nfcid1_len == 0
+            || nfcid1_len > MAX_UID_SIZE
+            || 3 + nfcid1_len > tech_params_len
+            || data.len() < 13 + nfcid1_len
+        {
             return Err(Error::Transient);
         }
         return Ok(Tag {

@@ -160,7 +160,7 @@ impl Snapshot {
         self.registration == "roaming"
     }
 
-    /// The raw modem status string (`internet:modem-state` / `State.Status`).
+    /// The raw modem status string (`internet:modem-state`).
     pub fn status(&self) -> &'static str {
         if self.power == "off" {
             "off"

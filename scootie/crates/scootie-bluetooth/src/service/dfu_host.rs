@@ -62,7 +62,7 @@ impl Service {
             return self.set_fw_status(bus, "idle");
         }
 
-        // `runStagedUpdate` sets the visible status before reading the zips.
+        // Publish the visible updating status before reading the zip archives.
         self.set_fw_status(bus, "updating")?;
         let Ok(bl_info) = dfu::parse_zip_dfu_info(&pair.bl_path) else {
             return self.set_fw_status(bus, "failed:manifest");

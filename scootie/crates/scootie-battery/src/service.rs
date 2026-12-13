@@ -367,7 +367,7 @@ impl Service {
         }
     }
 
-    /// `recomputeAuxLowKeepActive` — Schmitt trigger over the aux voltage.
+    /// Schmitt trigger over the aux voltage for the low-aux keep-active latch.
     fn recompute_aux(&mut self, aux: &scootie_bus::broker::Hash, allow_restart: bool) {
         let Some(mv) = field_u64(aux, "voltage") else {
             return;

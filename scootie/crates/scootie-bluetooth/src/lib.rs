@@ -189,10 +189,14 @@ impl io::Read for DeadlineReader {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let timeout = (remaining.as_millis() as i32).saturating_add(1);
+            let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
             let r = unsafe { libc::poll(&mut pfd, 1, timeout) };
             if r < 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
             }
             if r == 0 {
                 continue;
@@ -204,7 +208,10 @@ impl io::Read for DeadlineReader {
                 unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::WouldBlock {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
                     continue;
                 }
                 return Err(e);
@@ -219,33 +226,58 @@ struct FdWriter(RawFd);
 
 impl usock::RawWriter for FdWriter {
     fn write_some(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = unsafe { libc::write(self.0, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let n =
+                unsafe { libc::write(self.0, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(n as usize);
         }
-        Ok(n as usize)
     }
 
     fn wait_writable(&mut self, timeout_ms: i32) -> io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd: self.0,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
+        let deadline =
+            (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        loop {
+            let wait_ms = match deadline {
+                Some(dl) => {
+                    let left = dl.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(false);
+                    }
+                    left.as_millis().clamp(1, i32::MAX as u128) as i32
+                }
+                None => timeout_ms,
+            };
+            let mut pfd = libc::pollfd {
+                fd: self.0,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if r == 0 {
+                return Ok(false);
+            }
+            if usock::poll_link_failure(pfd.revents) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "USOCK port hung up",
+                ));
+            }
+            return Ok(true);
         }
-        if r == 0 {
-            return Ok(false);
-        }
-        if usock::poll_link_failure(pfd.revents) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "USOCK port hung up",
-            ));
-        }
-        Ok(true)
     }
 }
 
@@ -486,6 +518,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     );
     let _ = mirror.wait_connected(Duration::from_secs(2));
     service.attach_mirror(mirror);
+    service.set_wake_callback(wake_pipe.wake_callback());
 
     // SIGINT and SIGTERM run the shutdown sequence; s6's `s6-svc -d` sends
     // SIGTERM. The handler records the signal and pokes `mirror_stop`'s

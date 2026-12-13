@@ -18,13 +18,12 @@ use crate::device::{NetProbe, ProbeOutcome};
 
 pub mod dns;
 
-/// DNS query wait (`DNSTimeout`).
+/// DNS query timeout.
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-/// TCP dial wait (`DialTimeout`).
+/// TCP dial timeout.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fallback targets, used only when no network-assigned resolver answers
-/// (`DefaultConnectivityTargets`).
+/// Fallback targets, used only when no network-assigned resolver answers.
 pub const DEFAULT_TARGETS: [&str; 4] = [
     "8.8.8.8:53",
     "1.1.1.1:53",
@@ -209,7 +208,7 @@ fn tcp_connect_bound(target: SocketAddr, iface: &str, timeout: Duration) -> io::
 }
 
 /// The one libc wrapper: pins a live socket to `iface` so probe traffic cannot
-/// leave through another uplink (`bindToDevice`).
+/// leave through another uplink.
 #[cfg(target_os = "linux")]
 fn bind_to_device(fd: std::os::fd::RawFd, iface: &str) -> io::Result<()> {
     let name = std::ffi::CString::new(iface)
@@ -280,7 +279,7 @@ impl Prober {
     }
 
     /// One A query: any well-formed response with a matching id and the QR bit
-    /// counts, whatever the rcode (`dnsQuery`).
+    /// counts, regardless of rcode.
     fn dns_query(&mut self, addr: &str) -> io::Result<()> {
         let query = dns::build_query(dns::new_id(), dns::PROBE_NAME, dns::TYPE_A)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

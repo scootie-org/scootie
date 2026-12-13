@@ -148,8 +148,8 @@ pub(super) fn state_timeout(s: St) -> Option<(u64, Ev)> {
     })
 }
 
-/// `nextLatchedSeatboxClosed` — while ready-to-drive an *opening* report is
-/// ignored so a latch bounce can't cut 48 V mid-ride.
+/// While ready-to-drive, ignore an *opening* report so a latch bounce cannot
+/// cut 48 V mid-ride.
 pub fn next_latched_seatbox_closed(vehicle: VehicleState, latch: bool, raw_closed: bool) -> bool {
     if vehicle != VehicleState::ReadyToDrive || (raw_closed && !latch) {
         raw_closed

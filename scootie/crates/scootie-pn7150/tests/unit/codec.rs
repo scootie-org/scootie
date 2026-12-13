@@ -305,6 +305,73 @@ fn framing_errors_keep_expected_classes() {
 }
 
 #[test]
+fn parse_rf_intf_activated_ntf_validates_uid_bounds() {
+    // Valid 4-byte NFC-A UID (SENS_RES = 2, NFCID1 len = 1, UID = 4, SEL_RES len = 1 => tech_params_len = 8).
+    let valid = vec![
+        0x61,
+        0x05,
+        0x10,
+        0x01,
+        RF_INTERFACE_FRAME,
+        RF_PROTOCOL_T2T,
+        RF_TECH_NFCA_PASSIVE_POLL,
+        0xFF,
+        0x01,
+        0x08, // tech_params_len
+        0x44,
+        0x00, // SENS_RES
+        0x04, // nfcid1_len
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0x00, // trailing tech param byte
+    ];
+    let tag = parse_rf_intf_activated_ntf(&valid).expect("valid activation");
+    assert_eq!(tag.protocol, Protocol::T2T);
+    assert_eq!(tag.id, vec![0x11, 0x22, 0x33, 0x44]);
+
+    // Empty UID (nfcid1_len == 0).
+    let mut empty_uid = valid.clone();
+    empty_uid[12] = 0;
+    assert_eq!(
+        parse_rf_intf_activated_ntf(&empty_uid),
+        Err(Error::Transient)
+    );
+
+    // Oversized UID (nfcid1_len > MAX_UID_SIZE).
+    let mut oversized_uid = vec![
+        0x61,
+        0x05,
+        0x16,
+        0x01,
+        RF_INTERFACE_ISODEP,
+        RF_PROTOCOL_ISODEP,
+        RF_TECH_NFCA_PASSIVE_POLL,
+        0xFF,
+        0x01,
+        14, // tech_params_len = 3 + 11
+        0x44,
+        0x00,
+        (MAX_UID_SIZE + 1) as u8,
+    ];
+    oversized_uid.extend_from_slice(&[0xAA; MAX_UID_SIZE + 1]);
+    assert_eq!(
+        parse_rf_intf_activated_ntf(&oversized_uid),
+        Err(Error::Transient)
+    );
+
+    // Out of tech_params_len bounds (3 + nfcid1_len > tech_params_len), even
+    // when the overall packet has trailing bytes past tech_params.
+    let mut past_tech_params = valid.clone();
+    past_tech_params[9] = 6; // tech_params_len = 6, but 3 + 4 = 7 > 6
+    assert_eq!(
+        parse_rf_intf_activated_ntf(&past_tech_params),
+        Err(Error::Transient)
+    );
+}
+
+#[test]
 fn init_tables_have_expected_entries() {
     assert_eq!(RF_TRANSITIONS.len(), 19);
     assert_eq!(INIT_PARAMS.len(), 3);

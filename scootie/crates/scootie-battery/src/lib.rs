@@ -1,4 +1,4 @@
-//! `scootie-battery` — the `battery-service` port.
+//! `scootie-battery` — battery slot monitor and admission service.
 //!
 //! Monitors the two battery slots (`battery:0`, `battery:1`) over their NFC
 //! readers and publishes pack state on the typed bus. Production uses one
@@ -52,7 +52,7 @@ use crate::device::{NfcDevice, NfcError, Tag};
 use scootie_bus::broker::Val;
 use scootie_bus::sleep_budget;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::sys::{boottime_ms, install_shutdown_stop};
+use scootie_bus::sys::{boottime_ms, install_shutdown_stop, monotonic_ms};
 use scootie_bus::StopHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -69,6 +69,60 @@ const DEVICE_PATHS: [&str; 2] = ["/dev/pn5xx_i2c0", "/dev/pn5xx_i2c1"];
 /// bounds how long a silently dead subscription or a stale interlock
 /// publication can go unnoticed.
 const LIVENESS_CAP_MS: u64 = 60_000;
+
+/// Interval between watchdog checks and threshold for detecting suspend resume.
+const WATCHDOG_INTERVAL_MS: u64 = 5_000;
+const SUSPEND_RESUME_THRESHOLD_MS: u64 = 1_000;
+
+/// Pure watchdog state for worker liveness (`CLOCK_MONOTONIC`) and suspend
+/// resume detection (`CLOCK_BOOTTIME - CLOCK_MONOTONIC`).
+struct WatchdogState {
+    mono_origin: u64,
+    last_suspend_offset: u64,
+    stalled_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WatchdogStep {
+    resumed_from_suspend: bool,
+    stalled: bool,
+}
+
+impl WatchdogState {
+    fn new(boot_ms: u64, mono_ms: u64) -> Self {
+        Self {
+            mono_origin: mono_ms,
+            last_suspend_offset: boot_ms.saturating_sub(mono_ms),
+            stalled_ms: 0,
+        }
+    }
+
+    fn check(&mut self, boot_ms: u64, mono_ms: u64, next_wakes: &[u64]) -> WatchdogStep {
+        let offset = boot_ms.saturating_sub(mono_ms);
+        let resumed_from_suspend =
+            if offset.saturating_sub(self.last_suspend_offset) > SUSPEND_RESUME_THRESHOLD_MS {
+                self.last_suspend_offset = offset;
+                true
+            } else {
+                false
+            };
+
+        let now_mono = mono_ms.saturating_sub(self.mono_origin);
+        let late = next_wakes
+            .iter()
+            .any(|&wake| now_mono > wake.saturating_add(LIVENESS_CAP_MS));
+        self.stalled_ms = if late {
+            self.stalled_ms.saturating_add(WATCHDOG_INTERVAL_MS)
+        } else {
+            0
+        };
+
+        WatchdogStep {
+            resumed_from_suspend,
+            stalled: self.stalled_ms >= LIVENESS_CAP_MS,
+        }
+    }
+}
 
 /// Map the reader's failure taxonomy onto the battery service's.
 ///
@@ -250,7 +304,7 @@ fn parse_args(argv: &[String]) -> Command {
             }
             Err(e) => usage_error(&e.to_string()),
             Ok(Some(scootie_bus::args::Arg::Positional(p))) => {
-                // The port's positional form names the bus socket.
+                // Positional argument names the bus socket.
                 socket = p.to_string();
             }
             Ok(Some(scootie_bus::args::Arg::Flag(flag))) => match flag.as_ref() {
@@ -320,6 +374,7 @@ fn run(opts: RunOptions) {
         log::warn!("could not install SIGTERM/SIGINT handlers");
     }
     let origin = boottime_ms();
+    let mono_origin = monotonic_ms();
     // One subscription connection feeds both workers, avoiding periodic polling
     // on an idle scooter.
     let mirror = crate::mirror::BusMirror::start(&opts.socket, stop.clone());
@@ -332,7 +387,7 @@ fn run(opts: RunOptions) {
         let mirror = mirror.clone();
         let index = reader.index;
         reader.use_boottime(origin);
-        let wake = Arc::new(AtomicU64::new(boottime_ms().saturating_sub(origin)));
+        let wake = Arc::new(AtomicU64::new(monotonic_ms().saturating_sub(mono_origin)));
         next_wake.push(wake.clone());
         let worker = match std::thread::Builder::new()
             .name(format!("battery-{index}"))
@@ -383,16 +438,18 @@ fn run(opts: RunOptions) {
                     // A reconnect drops the published suspend interlock, so
                     // republish it before sleeping on the reader deadline.
                     service.refresh_power_state(&mut bus, &mut dev);
-                    let now = boottime_ms().saturating_sub(origin);
+                    let now_boot = boottime_ms().saturating_sub(origin);
                     let cap = if service.needs_refresh(&bus) {
                         250
                     } else {
                         LIVENESS_CAP_MS
                     };
-                    let sleep = sleep_budget(service.next_deadline(), now, cap);
-                    // Publish the wake time before blocking: the supervisor
-                    // treats a pass past its own deadline as a stall.
-                    wake.store(now + sleep, Ordering::Relaxed);
+                    let sleep = sleep_budget(service.next_deadline(), now_boot, cap);
+                    // Publish the wake deadline on CLOCK_MONOTONIC (matching
+                    // Condvar::wait_until) so suspend duration does not trigger
+                    // a false stall.
+                    let now_mono = monotonic_ms().saturating_sub(mono_origin);
+                    wake.store(now_mono.saturating_add(sleep), Ordering::Relaxed);
                     // Do not advance `seen` here: the top of the loop
                     // compares `mirror.generation() != seen` to apply any
                     // delta that woke us from `wait`.
@@ -411,34 +468,28 @@ fn run(opts: RunOptions) {
     // battery monitor even if its thread has not returned, so exit for the
     // supervisor to restart. A legitimately long sleep (e.g., an inactive slot
     // waiting out its 30 min off update) sets a far deadline and is not a stall.
-    const WATCHDOG_INTERVAL_MS: u64 = 5_000;
-    let mut stalled_ms = 0u64;
+    let mut watchdog = WatchdogState::new(origin, mono_origin);
     while !SHUTDOWN.load(Ordering::SeqCst) && !stop.is_stopped() {
         if workers.iter().any(|worker| worker.is_finished()) {
             log::error!("battery reader worker terminated unexpectedly");
             std::process::exit(1);
         }
-        let now = boottime_ms().saturating_sub(origin);
-        let late = next_wake
+        let wakes: Vec<u64> = next_wake
             .iter()
-            .any(|wake| now > wake.load(Ordering::Relaxed) + LIVENESS_CAP_MS);
-        stalled_ms = if late {
-            stalled_ms.saturating_add(WATCHDOG_INTERVAL_MS)
-        } else {
-            0
-        };
-        if stalled_ms >= LIVENESS_CAP_MS {
+            .map(|wake| wake.load(Ordering::Relaxed))
+            .collect();
+        let step = watchdog.check(boottime_ms(), monotonic_ms(), &wakes);
+        if step.resumed_from_suspend {
+            log::info!("battery watchdog detected suspend resume; waking reader workers");
+            mirror.wake_waiters();
+        }
+        if step.stalled {
             log::error!("battery reader workers stalled past their deadline");
             std::process::exit(1);
         }
-        let mut pfd = libc::pollfd {
-            fd: stop.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid single-element pollfd on `StopHandle`'s eventfd;
-        // both SIGTERM/SIGINT (via `install_shutdown_stop`) and `stop.stop()` wake it.
-        let _ = unsafe { libc::poll(&mut pfd, 1, WATCHDOG_INTERVAL_MS as libc::c_int) };
+        if stop.wait_timeout(Duration::from_millis(WATCHDOG_INTERVAL_MS)) {
+            break;
+        }
     }
     stop.stop();
     mirror.stop();

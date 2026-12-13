@@ -166,17 +166,17 @@ impl Service {
         )?;
         // ACK first: the nRF re-sends RESET_INFO until it sees this.
         self.w_u16(link, T_BLE_DEBUG, S_DEBUG_RESET_ACK, 0)?;
-        // `resyncAfterNRFReset`: several RESET_INFOs can arrive before the ACK
-        // lands; re-initialise and re-push at most once per debounce window.
+        // Several RESET_INFOs can arrive before the ACK lands; re-initialise
+        // and re-push at most once per debounce window.
         if let Some(last) = self.nrf.last_resync_ms {
             if self.lifecycle.now_ms.saturating_sub(last) < RESET_RESYNC_DEBOUNCE_MS {
                 return Ok(());
             }
         }
         self.nrf.last_resync_ms = Some(self.lifecycle.now_ms);
-        // The firmware rebooted and lost its cache: `InitializeNRF52` runs again
+        // The firmware rebooted and lost its cache: run the init sequence again
         // (which re-sends the check-in, re-enables the data stream and restarts
-        // advertising), then every mirrored field is pushed.
+        // advertising), then push every mirrored field.
         self.init_sequence(bus, link);
         // The rebooted firmware is back at the boot baud: negotiate again.
         self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
@@ -318,8 +318,8 @@ impl Service {
         Ok(())
     }
 
-    /// `handlePowerMuxMessage`: the raw selector becomes `aux` for 0 and `cb`
-    /// for anything else; a non-integer value is dropped.
+    /// Map the power-mux selector (`0` -> `aux`, any other integer -> `cb`);
+    /// drop non-integer values.
     fn h_power_mux(&mut self, value: &Value, bus: &mut Client) -> Result<(), String> {
         let Some(raw) = value.as_i64() else {
             log::info!("power-mux: non-integer value ignored");

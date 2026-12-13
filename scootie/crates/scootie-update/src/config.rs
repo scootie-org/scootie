@@ -153,8 +153,9 @@ pub const DOWNLOAD_MAX_DURATION_MS: u64 = 60 * 60_000;
 pub const DOWNLOAD_STALL_WINDOW_MS: u64 = 2 * 60_000;
 pub const DOWNLOAD_STALL_MIN_BYTES: u64 = 64 * 1024;
 
-/// `defaultCommitGateEnabled`: the channel default. Nightly MDB updates gate;
-/// the DBC stays off until a gated update has been through a real dashboard.
+/// Default commit-gate setting for a component and channel. Nightly MDB
+/// updates gate; the DBC stays off until a gated update has been through a
+/// real dashboard.
 pub fn default_commit_gate(component: Component, channel: Option<Channel>) -> bool {
     component == Component::Mdb && channel == Some(Channel::Nightly)
 }

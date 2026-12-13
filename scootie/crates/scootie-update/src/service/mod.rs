@@ -152,8 +152,7 @@ pub struct Service {
     /// The boot-region attempt marker. It ties a write to a boot ID, the
     /// rootfs artifact current when it was armed, and the verified asset
     /// identity, so the retry guard and a commit-gate rollback can discard the
-    /// write from the same attempt. Appended last so the BLE/gate regions are
-    /// untouched.
+    /// write from the same attempt.
     pub boot_store: crate::boot::Store,
     /// The verified asset identity this attempt is writing.
     boot_asset: Option<String>,

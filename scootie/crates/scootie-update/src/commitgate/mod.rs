@@ -36,12 +36,12 @@ use serde_json::{Map, Value};
 pub const VERDICT_WAITING: &str = "waiting";
 pub const VERDICT_ROLLED_BACK: &str = "rolled-back";
 
-/// Default marker path, one per component (`DefaultMarkerPath`).
+/// Default marker path, one per component.
 pub fn default_marker_path(component: &str) -> PathBuf {
     PathBuf::from(format!("/data/ota/commit-gate-{component}.json"))
 }
 
-/// Default quarantine path, one per component (`DefaultQuarantinePath`).
+/// Default quarantine path, one per component.
 pub fn default_quarantine_path(component: &str) -> PathBuf {
     PathBuf::from(format!("/data/ota/commit-gate-quarantine-{component}.json"))
 }

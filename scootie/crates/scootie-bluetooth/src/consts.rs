@@ -64,9 +64,9 @@ pub const S_ALARM_MOTION_ARMED: u16 = 4;
 
 pub const S_INFO_SOFTWARE_VERSION: u16 = 1;
 pub const S_INFO_MILEAGE: u16 = 2;
-/// `TypeSystemTime`: an epoch-seconds string set by the phone.
+/// Epoch-seconds string set by the phone.
 pub const S_INFO_SYSTEM_TIME: u16 = 3;
-/// `TypeNavigationActive`.
+/// Navigation-active flag.
 pub const S_INFO_NAVIGATION_ACTIVE: u16 = 4;
 
 pub const S_BLE_VERSION_STRING: u16 = 1;
@@ -101,7 +101,7 @@ pub const LINK_CAP_BAUD_1M: u32 = 0x01;
 
 pub const S_DEBUG_RESET_ACK: u16 = 3;
 
-/// Reset-info key: `TypeBLEReset` = `T_BLE_DEBUG + 1` (`0xA021`).
+/// Reset-info key: `T_BLE_DEBUG + 1` (`0xA021`).
 pub const S_DEBUG_RESET_INFO: u16 = T_BLE_DEBUG + 1;
 
 /// Battery slot bases and their relative sub-types.
@@ -203,11 +203,11 @@ pub const BATTERY_ASLEEP: u16 = 1;
 pub const BATTERY_IDLE: u16 = 2;
 pub const BATTERY_ACTIVE: u16 = 3;
 
-/// Hibernation levels (`HibernationLevel`).
+/// Hibernation levels.
 pub const HIBERNATION_L1: u16 = 0;
 pub const HIBERNATION_L2: u16 = 1;
 
-/// Hibernation request kinds (`HibernationRequest`).
+/// Hibernation request kinds.
 pub const HIBERNATION_AUTOMATIC: u16 = 0;
 pub const HIBERNATION_MANUAL: u16 = 1;
 
@@ -219,11 +219,11 @@ pub const HIBERNATION_MANUAL: u16 = 1;
 /// window. This is the 2-minute check-in: without it the board power-cycles.
 pub const CHECKIN_DEADLINE_MS: u64 = 120_000;
 /// The nRF re-sends RESET_INFO every 10 s until the iMX ACKs it
-/// (`mdb-nrf52/src/main.c:57`); the port debounces its resync on this.
+/// (`mdb-nrf52/src/main.c:57`); resyncs are debounced across this window.
 pub const RESET_RESYNC_DEBOUNCE_MS: u64 = 5_000;
-/// `dbcWaitTimeout`: how long `dbc:on-wait`/`dbc:off-wait` waits for the state.
+/// Maximum duration `dbc:on-wait`/`dbc:off-wait` waits for the target state.
 pub const DBC_WAIT_TIMEOUT_MS: u64 = 60_000;
-/// `dbcWaitPollInterval`: how often the dashboard state is re-read.
+/// Polling cadence for re-reading the dashboard state during `dbc:*-wait`.
 pub const DBC_WAIT_POLL_INTERVAL_MS: u64 = 250;
 /// The init sequence sleeps 50 ms between the seven init frames; the peer
 /// needs the gap to service each frame.

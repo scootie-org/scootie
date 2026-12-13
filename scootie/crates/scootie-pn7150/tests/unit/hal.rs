@@ -614,3 +614,159 @@ fn peer_eof_exits_transfer_and_flush_immediately_without_spinning() {
     drop(dev);
     unsafe { libc::close(ctl) };
 }
+
+#[test]
+fn read_exact_accumulates_short_reads_and_retries_eintr_and_eagain() {
+    let mut dst = [0u8; 6];
+    let mut step = 0usize;
+    let mut poll_calls = 0usize;
+    let mut sleep_calls = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(1);
+
+    let outcome = read_exact_until_deadline(
+        -1,
+        &mut dst,
+        deadline,
+        false,
+        |_fd, slice| {
+            step += 1;
+            match step {
+                // Repeat EINTR more than I2C_MAX_RETRIES times to verify it
+                // never consumes the ENXIO retry budget.
+                1..=12 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                13 => {
+                    assert_eq!(slice.len(), 6);
+                    slice[..2].copy_from_slice(&[0xAA, 0xBB]);
+                    Ok(2)
+                }
+                14 => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                15 => Err(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+                16 => Err(std::io::Error::from_raw_os_error(libc::ENXIO)),
+                17 => {
+                    assert_eq!(slice.len(), 4);
+                    slice[..3].copy_from_slice(&[0xCC, 0xDD, 0xEE]);
+                    Ok(3)
+                }
+                18 => {
+                    assert_eq!(slice.len(), 1);
+                    slice[0] = 0xFF;
+                    Ok(1)
+                }
+                other => panic!("unexpected read step {other}"),
+            }
+        },
+        |fds, timeout_ms| {
+            poll_calls += 1;
+            assert_eq!(fds[0].events, libc::POLLIN);
+            assert!(timeout_ms > 0 && timeout_ms <= 1000);
+            Ok(1)
+        },
+        |us| {
+            sleep_calls += 1;
+            assert_eq!(us, I2C_RETRY_TIME_US);
+        },
+    );
+
+    assert_eq!(outcome, ReadExactOutcome::Complete);
+    assert_eq!(dst, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    assert_eq!(sleep_calls, 1);
+    // Polls after the two short reads (steps 13 and 17) plus the two EAGAIN/EWOULDBLOCKs (14 and 15).
+    assert_eq!(poll_calls, 4);
+}
+
+#[test]
+fn read_exact_bounds_enxio_retries() {
+    let mut dst = [0u8; 3];
+    let mut attempts = 0usize;
+    let mut sleeps = 0usize;
+    let outcome = read_exact_until_deadline(
+        -1,
+        &mut dst,
+        Instant::now() + Duration::from_secs(1),
+        false,
+        |_fd, _slice| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ENXIO))
+        },
+        |_fds, _ms| Ok(1),
+        |_us| sleeps += 1,
+    );
+    assert_eq!(outcome, ReadExactOutcome::Error);
+    assert_eq!(attempts, I2C_MAX_RETRIES + 1);
+    assert_eq!(sleeps, I2C_MAX_RETRIES);
+}
+
+#[test]
+fn transfer_accumulates_fragmented_header_and_payload_over_nonblocking_socket() {
+    let (dev_fd, ctl) = socket_pair();
+    let flags = unsafe { libc::fcntl(dev_fd, libc::F_GETFL) };
+    assert_ne!(flags, -1);
+    assert_eq!(
+        unsafe { libc::fcntl(dev_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+
+    let writer = std::thread::spawn(move || {
+        // Read the APDU DATA packet sent by the device.
+        let _ = read_bytes(ctl, 7);
+        // Deliver the 3-byte header and 6-byte payload across fragmented writes.
+        write_bytes(ctl, &[0x00]);
+        std::thread::sleep(Duration::from_millis(5));
+        write_bytes(ctl, &[0x00, 0x06]);
+        std::thread::sleep(Duration::from_millis(5));
+        write_bytes(ctl, &[0x11, 0x22]);
+        std::thread::sleep(Duration::from_millis(5));
+        write_bytes(ctl, &[0x33, 0x44, 0x90, 0x00]);
+        ctl
+    });
+
+    let got = dev
+        .exchange_apdu(&[0x00, 0xa4, 0x04, 0x00])
+        .expect("fragmented apdu");
+    assert_eq!(got, vec![0x11, 0x22, 0x33, 0x44, 0x90, 0x00]);
+
+    let ctl = writer.join().expect("writer");
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl);
+    }
+}
+
+#[test]
+fn exchange_apdu_bounds_core_conn_credits_flood() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with_tag(dev_fd, State::Present, true, isodep_tag());
+    for _ in 0..=MAX_CREDIT_NOTIFICATIONS + 2 {
+        write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+    }
+
+    assert_eq!(
+        dev.exchange_apdu(&[0x00, 0xa4, 0x04, 0x00]),
+        Err(Error::Hal)
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl);
+    }
+}
+
+#[test]
+fn read_binary_bounds_core_conn_credits_flood() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Present, true);
+    for _ in 0..=MAX_CREDIT_NOTIFICATIONS + 2 {
+        write_bytes(ctl, &[0x60, 0x06, 0x01, 0x00]);
+    }
+
+    assert_eq!(dev.read_binary(20), Err(Error::Hal));
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl);
+    }
+}

@@ -62,12 +62,12 @@ const WATCH: &[(StateKey, &[&str])] = &[
 pub struct Trip {
     counter: Counter,
     loading_store: Option<async_store::AsyncStore>,
-    now_ms: i64,
+    wall_ms: i64,
     started: bool,
     seen: BTreeMap<String, String>,
     batteries: [Option<(bool, String)>; 2],
     dual_battery: bool,
-    next_tick_ms: i64,
+    next_tick_mono_ms: u64,
     pending_results: BTreeMap<String, counter::CommandResult>,
 }
 
@@ -78,12 +78,12 @@ impl Trip {
         Trip {
             counter: Counter::new_or_recover(Box::new(MemoryStore)),
             loading_store: socket.map(async_store::AsyncStore::new),
-            now_ms: 0,
+            wall_ms: 0,
             started: false,
             seen: BTreeMap::new(),
             batteries: [None, None],
             dual_battery: false,
-            next_tick_ms: i64::MAX,
+            next_tick_mono_ms: u64::MAX,
             pending_results: BTreeMap::new(),
         }
     }
@@ -98,7 +98,16 @@ impl Trip {
     }
 
     /// Hydrate from the bus and start publishing trip state and readiness.
-    pub fn start(&mut self, now_ms: i64, bus: &mut dyn Bus) -> Result<(), TripError> {
+    ///
+    /// `wall_ms` drives wall-clock counter timestamps and BLE command expiry;
+    /// `mono_ms` drives the periodic 30 s checkpoint and `trip:ready` TTL
+    /// refresh so NTP/RTC steps cannot delay readiness refreshes.
+    pub fn start(
+        &mut self,
+        wall_ms: i64,
+        mono_ms: u64,
+        bus: &mut dyn Bus,
+    ) -> Result<(), TripError> {
         if self.started {
             return Ok(());
         }
@@ -108,8 +117,8 @@ impl Trip {
         if let Some(store) = self.loading_store.take() {
             self.counter = Counter::new(Box::new(store))?;
         }
-        self.now_ms = now_ms;
-        self.counter.set_clock(now_ms.div_euclid(1000));
+        self.wall_ms = wall_ms;
+        self.counter.set_clock(wall_ms.div_euclid(1000));
         const KEYS: [StateKey; 5] = [
             StateKey::EngineEcu,
             StateKey::Settings,
@@ -134,7 +143,7 @@ impl Trip {
         self.publish_trip(bus, &snapshot)?;
         bus.state_push(READY, &[("value".into(), Val::Int(1))])?;
         bus.state_expire(READY, READY_TTL_MS)?;
-        self.next_tick_ms = now_ms.saturating_add(TICK_MS);
+        self.next_tick_mono_ms = mono_ms.saturating_add(TICK_MS as u64);
         self.started = true;
         log::info!("trip counter ready (folded into vehicle)");
         Ok(())
@@ -349,7 +358,7 @@ impl Trip {
         if request.op != OP_COUNTER_RESET {
             return self.publish_result(bus, &request.id, &request.op, "error", "invalid");
         }
-        let now = self.now_ms;
+        let now = self.wall_ms;
         if expired_command_deadline(request.expires_at, now) {
             // A stale attempt stays silent so the retry's result is the only
             // one correlated with this id.
@@ -381,20 +390,21 @@ impl Trip {
         }
     }
 
-    /// The 30 s ticker: checkpoint and refresh readiness.
-    pub fn advance_to(&mut self, now_ms: i64, bus: &mut dyn Bus) {
-        self.now_ms = now_ms;
-        self.counter.set_clock(now_ms.div_euclid(1000));
+    /// The 30 s ticker: checkpoint and refresh readiness on monotonic time
+    /// while updating counter and command-expiry wall time.
+    pub fn advance_to(&mut self, wall_ms: i64, mono_ms: u64, bus: &mut dyn Bus) {
+        self.wall_ms = wall_ms;
+        self.counter.set_clock(wall_ms.div_euclid(1000));
         if !self.started {
             return;
         }
-        if now_ms >= self.next_tick_ms {
+        if mono_ms >= self.next_tick_mono_ms {
             if let Err(e) = self.counter.checkpoint() {
                 log::warn!("trip: checkpoint: {e}");
             }
             let _ = self.publish_counter(bus);
             let _ = self.publish_ready(bus);
-            self.next_tick_ms = now_ms.saturating_add(TICK_MS);
+            self.next_tick_mono_ms = mono_ms.saturating_add(TICK_MS as u64);
         }
     }
 

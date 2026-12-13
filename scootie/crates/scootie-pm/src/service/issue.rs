@@ -256,7 +256,7 @@ impl Service {
         if self.transition.target == T_REBOOT {
             return Ok(());
         }
-        let settings = bus.state_get(StateKey::Settings)?;
+        let settings = bus.state_get_fresh(StateKey::Settings)?;
         let enabled = |key: &str| -> Result<bool, String> {
             match settings.get(key).map(|v| v.to_string()).as_deref() {
                 Some("true") => Ok(true),
@@ -291,7 +291,7 @@ impl Service {
         }
         // Recheck at the actual syscall boundary; cached state may precede a
         // broker failure or a newly acquired battery/update inhibitor.
-        self.inhibitors = match bus.set_all(SET_POWER_INHIBITS) {
+        self.inhibitors = match bus.set_all_fresh(SET_POWER_INHIBITS) {
             Ok(members) => inhibitor::decode(&members),
             Err(_) => {
                 self.abort_low_power(bus, "cannot confirm power inhibitors");

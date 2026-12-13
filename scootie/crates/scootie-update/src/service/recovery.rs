@@ -323,10 +323,10 @@ impl Service {
         self.reboot_pushed = true;
     }
 
-    /// `finalizeRolledBackActivation`: the activation was attempted in an
-    /// earlier boot and the committed rootfs came back. Roll the install record
-    /// back **best-effort** (the slot may already be settled), clear the
-    /// record, publish idle — and do not reboot.
+    /// Finalize an activation that was attempted in an earlier boot when the
+    /// committed rootfs came back. Roll the install record back **best-effort**
+    /// (the slot may already be settled), clear the record, publish idle —
+    /// and do not reboot.
     fn finalize_rolled_back_activation(
         &mut self,
         bus: &mut dyn Bus,

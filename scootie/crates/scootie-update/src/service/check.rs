@@ -163,9 +163,9 @@ impl Service {
 
     // --------------------------------------------------------- staged updates
 
-    /// `apply-staged-updates` (`handleApplyStagedUpdates`): discover what was
-    /// staged in this component's dir, refuse an ambiguous set whole, and
-    /// install at most one SWU through the shared install tail.
+    /// Handle `apply-staged-updates`: discover what was staged in this
+    /// component's dir, refuse an ambiguous set whole, and install at most
+    /// one SWU through the shared install tail.
     ///
     /// Refused **silently** (no status write) while an update is in flight or
     /// the commit gate is evaluating a pending rootfs: a refusal here must not
@@ -266,18 +266,18 @@ impl Service {
         }
     }
 
-    /// Publish a staged-drop refusal (`stagedRefusal`). Nothing was installed,
+    /// Publish a staged-drop refusal. Nothing was installed,
     /// so the status carries the code and the detail, not a lifecycle reset.
     fn staged_refusal(&mut self, bus: &mut dyn Bus, code: &str, detail: &str) {
         self.error = Some((code.to_string(), detail.to_string()));
         let _ = self.reporter.set_error(bus, code, detail);
     }
 
-    /// The channel preview (`previewChannel`): answer what a switch to
-    /// `channel` would fetch, writing only `preview-*` fields — never `status`
-    /// or the update machine. Every early return publishes an explicit
-    /// terminal preview status instead of leaving the last answer (or a
-    /// forever-`checking` one) in place.
+    /// Preview a channel switch: answer what a switch to `channel` would
+    /// fetch, writing only `preview-*` fields — never `status` or the update
+    /// machine. Every early return publishes an explicit terminal preview
+    /// status instead of leaving the last answer (or a forever-`checking`
+    /// one) in place.
     pub(super) fn preview_channel(
         &mut self,
         bus: &mut dyn Bus,
@@ -368,8 +368,8 @@ impl Service {
         );
     }
 
-    /// The full/delta decision a preview reports (`previewDownloadPlan`),
-    /// without starting a download. `method` is empty when the plan cannot be
+    /// Decide the full/delta download plan a preview reports, without
+    /// starting a download. `method` is empty when the plan cannot be
     /// determined; `None` bytes means the index carries no plan size.
     fn preview_plan(&self, channel: Channel, release: &Release) -> (&'static str, Option<u64>) {
         let full = Some(release.size);

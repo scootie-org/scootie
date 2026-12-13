@@ -69,8 +69,8 @@ impl LiveSettings {
     }
 }
 
-/// `auxLowKeepActiveLatch`: the first reading since start is judged against
-/// exit; later readings follow the usual Schmitt hysteresis.
+/// Aux-low keep-active latch: the first reading since start is judged against
+/// exit; later readings follow standard Schmitt hysteresis.
 pub fn aux_low_latch(was: bool, have_history: bool, mv: u64, enter: u64, exit: u64) -> bool {
     if was || !have_history {
         mv < exit

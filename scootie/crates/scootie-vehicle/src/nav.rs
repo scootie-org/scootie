@@ -459,7 +459,7 @@ pub fn timestamp() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// A random RFC 4122 version 4 UUID in canonical form (`destination.NewUUID`).
+/// A random RFC 4122 version 4 UUID in canonical form.
 pub fn new_uuid() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     fs::File::open("/dev/urandom")
