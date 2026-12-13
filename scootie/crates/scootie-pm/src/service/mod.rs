@@ -222,6 +222,7 @@ struct ClockSyncState {
     sources: ClockSources,
     floor: Option<i64>,
     time_synced: bool,
+    last_synced_at: String,
     ntp_ok: bool,
     ntp_probed_at: Option<u64>,
 }
@@ -233,6 +234,7 @@ impl ClockSyncState {
             sources,
             floor: None,
             time_synced: false,
+            last_synced_at: String::new(),
             ntp_ok: false,
             ntp_probed_at: None,
         }
@@ -447,6 +449,8 @@ impl Service {
             }
         }
         self.sched.start(self.wall_ms, self.now_ms);
+        self.sched
+            .set_vehicle_standby(self.transition.vehicle_standby);
         self.sched.set_max_seconds(self.wake_timer_max_seconds());
         if let Ok(true) = dev.take_marker(SCHEDULED_MARKER) {
             self.sched

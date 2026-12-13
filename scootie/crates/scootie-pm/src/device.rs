@@ -53,9 +53,9 @@ pub trait PmDevice {
     fn write_marker(&mut self, path: &str) -> Result<(), PlatformError>;
     /// True when the marker was present; the marker is removed either way.
     fn take_marker(&mut self, path: &str) -> Result<bool, PlatformError>;
-    /// Program `/sys/class/rtc/rtc0/wakealarm` to wake from RAM suspend at
-    /// `epoch_secs` (or clear any armed alarm when `None`).
-    fn set_rtc_wakealarm(&mut self, _epoch_secs: Option<u64>) -> Result<(), PlatformError> {
+    /// Program `/sys/class/rtc/rtc0/wakealarm` to wake from RAM suspend after
+    /// `delta_secs` seconds (or clear any armed alarm when `None`).
+    fn set_rtc_wakealarm(&mut self, _delta_secs: Option<u64>) -> Result<(), PlatformError> {
         Ok(())
     }
     /// Dynamically resolve the kernel Linux virq number for `snvs-rtc-lp`.

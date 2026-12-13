@@ -380,33 +380,28 @@ impl Service {
         }
     }
 
-    fn next_rtc_wakealarm_epoch_secs(&self) -> Option<u64> {
-        if self.wall_ms <= 0 {
-            return None;
-        }
-        let now_wall = self.wall_ms;
-        let timer_wall = self.timer.due().map(|due| {
-            let rem_ms = due.saturating_sub(self.now_ms);
-            now_wall.saturating_add(i64::try_from(rem_ms).unwrap_or(i64::MAX))
-        });
-        let cron_wall = self.sched.next_fire_wall_ms().filter(|&t| t > now_wall);
-        let earliest_ms = match (timer_wall, cron_wall) {
+    fn next_rtc_wakealarm_delta_secs(&self) -> Option<u64> {
+        let timer_rem_ms = self.timer.due().map(|due| due.saturating_sub(self.now_ms));
+        let cron_rem_ms = (self.wall_ms > 0)
+            .then(|| self.sched.next_fire_wall_ms())
+            .flatten()
+            .and_then(|t| u64::try_from(t.checked_sub(self.wall_ms)?).ok())
+            .filter(|&rem| rem > 0);
+        let earliest_ms = match (timer_rem_ms, cron_rem_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }?;
-        let now_secs = (now_wall / 1_000) as u64;
-        let target_secs = ((earliest_ms.saturating_add(999)) / 1_000) as u64;
-        Some(target_secs.max(now_secs.saturating_add(1)))
+        Some((earliest_ms.saturating_add(999) / 1_000).max(1))
     }
 
     fn program_rtc_wakealarm_for_suspend(&mut self, dev: &mut dyn PmDevice) {
-        if let Some(epoch_secs) = self.next_rtc_wakealarm_epoch_secs() {
-            match dev.set_rtc_wakealarm(Some(epoch_secs)) {
+        if let Some(delta_secs) = self.next_rtc_wakealarm_delta_secs() {
+            match dev.set_rtc_wakealarm(Some(delta_secs)) {
                 Ok(()) => {
                     self.transition.rtc_wakealarm_armed = true;
-                    log::info!("rtc wakealarm armed for epoch={epoch_secs}");
+                    log::info!("rtc wakealarm armed for +{delta_secs}s");
                 }
                 Err(e) => self.log_warn(format!("rtc wakealarm failed: {e}")),
             }

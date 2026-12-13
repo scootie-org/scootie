@@ -175,9 +175,13 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
         wake_pipe.drain();
         let now_ms = boot_clock.elapsed_ms();
+        let wall_ms = system_wall_ms();
+        if let Some(w) = wall_ms {
+            svc.set_wall(w);
+        }
         svc.pump(&mut bus, &mut dev);
-        if let Some(wall_ms) = system_wall_ms() {
-            svc.advance_to_wall(now_ms, wall_ms, &mut bus, &mut dev);
+        if let Some(w) = wall_ms {
+            svc.advance_to_wall(now_ms, w, &mut bus, &mut dev);
         } else {
             svc.advance_to(now_ms, &mut bus, &mut dev);
         }

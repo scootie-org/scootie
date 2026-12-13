@@ -231,10 +231,10 @@ fn rtc_wakealarm_clears_then_writes_epoch_and_reports_missing_file() {
     fs::create_dir_all(&rtc_dir).expect("rtc dir");
     fs::write(under(root.path(), SYS_RTC_WAKEALARM), "999\n").expect("wakealarm");
 
-    plat.set_rtc_wakealarm(Some(1_767_225_600)).expect("arm");
+    plat.set_rtc_wakealarm(Some(3_600)).expect("arm");
     assert_eq!(
         fs::read_to_string(under(root.path(), SYS_RTC_WAKEALARM)).expect("read"),
-        "1767225600\n"
+        "+3600\n"
     );
 
     plat.set_rtc_wakealarm(None).expect("clear");

@@ -838,15 +838,13 @@ fn c5_suspend_programs_earliest_rtc_wakealarm_from_idle_timer_and_cron() {
 
     svc.commit_issue(&mut bus.client, &mut dev);
     assert_eq!(dev.calls, vec![PowerCmd::Suspend]);
-    let want_2200 = ((wall_base + 3_600_000) / 1_000) as u64;
-    assert_eq!(dev.wakealarms, vec![Some(want_2200)]);
+    assert_eq!(dev.wakealarms, vec![Some(3_600)]);
 
-    // With cron disabled, idle timer (2h = 23:00:00Z) wins.
+    // With cron disabled, idle timer (2h = 7200s) wins.
     dev.wakealarms.clear();
     svc.sched.set_enabled(false, wall_base);
     svc.commit_issue(&mut bus.client, &mut dev);
-    let want_2300 = ((wall_base + 7_200_000) / 1_000) as u64;
-    assert_eq!(dev.wakealarms, vec![Some(want_2300)]);
+    assert_eq!(dev.wakealarms, vec![Some(7_200)]);
 }
 
 #[test]
@@ -1295,4 +1293,147 @@ fn commit_issue_uses_fresh_broker_reads_before_suspend_and_poweroff() {
         spy2.cached_sets.is_empty(),
         "poweroff commit_issue must not use cached set_all"
     );
+}
+
+#[test]
+fn scheduled_hibernate_fires_when_standby_was_seeded_before_start() {
+    let mut bus = Bus::new();
+    bus.state(StateKey::Vehicle, &[(F_STATE, VEHICLE_STANDBY)]);
+    // Active battery blocks suspend so pm stays running in stand-by.
+    bus.state(
+        StateKey::Battery0,
+        &[
+            (F_STATE, "active"),
+            (F_PRESENT, "true"),
+            ("power-confirmed-off", "false"),
+        ],
+    );
+    bus.state(
+        StateKey::Settings,
+        &[
+            ("alarm.enabled", "false"),
+            (S_SCHEDULED_ENABLED, "true"),
+            (S_SCHEDULED_CRON, "0 22 * * *"),
+            (S_SCHEDULED_DURATION, "8h30m"),
+        ],
+    );
+    let wall_base = 1_767_225_600_000i64 + 21 * 3_600_000; // 21:00:00Z
+    bus.state(
+        StateKey::Clock,
+        &[(F_SOURCE, "nrf-rtc"), (F_SYNCED_AT, "2026-01-01T21:00:00Z")],
+    );
+
+    let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let boot_ref = Arc::clone(&boot_ms);
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.set_wall(wall_base);
+    svc.set_clock_sources(ClockSources::injected(
+        PathBuf::from("/nonexistent"),
+        move || Some(boot_ref.load(std::sync::atomic::Ordering::SeqCst)),
+        || None,
+    ));
+
+    let mut dev = Device::default();
+    svc.start(&mut bus.client, &mut dev).unwrap();
+    svc.pump(&mut bus.client, &mut dev);
+    assert_eq!(svc.state(), S_RUNNING);
+
+    // Advance to 22:00:00Z without any vehicle-state transition after start.
+    boot_ms.store(3_600_000, std::sync::atomic::Ordering::SeqCst);
+    svc.pump(&mut bus.client, &mut dev);
+    svc.advance_to_wall(3_600_000, wall_base + 3_600_000, &mut bus.client, &mut dev);
+    assert_eq!(svc.transition.target, T_HIBERNATE_FOR);
+    assert_eq!(svc.wake_timer.hibernate_for_wake_seconds, 8 * 3600 + 1800);
+}
+
+#[test]
+fn scheduled_hibernate_parses_compound_durations_and_logs_invalid_cron() {
+    let mut bus = Bus::new();
+    bus.state(
+        StateKey::Settings,
+        &[
+            (S_SCHEDULED_CRON, "*/5 * * * *"),
+            (S_SCHEDULED_DURATION, "1.5h"),
+        ],
+    );
+    let mut dev = Device::default();
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.set_wall(1_767_225_600_000);
+    svc.start(&mut bus.client, &mut dev).unwrap();
+
+    assert!(
+        svc.journal
+            .iter()
+            .any(|l| l.contains("scheduled-hibernate cron rejected")),
+        "expected warning for <15m cron: {:?}",
+        svc.journal
+    );
+
+    // Compound durations like "1h0m0s" and "8h30m" parse cleanly.
+    bus.state(StateKey::Settings, &[(S_SCHEDULED_DURATION, "1h0m0s")]);
+    svc.advance_to(1_000, &mut bus.client, &mut dev);
+    assert!(!svc
+        .journal
+        .iter()
+        .any(|l| l.contains("scheduled-hibernate duration rejected")));
+}
+
+#[test]
+fn clock_guard_reanchors_on_new_trusted_clock_sync() {
+    let mut bus = Bus::new();
+    bus.state(StateKey::Vehicle, &[(F_STATE, VEHICLE_STANDBY)]);
+    bus.state(
+        StateKey::Battery0,
+        &[
+            (F_STATE, "active"),
+            (F_PRESENT, "true"),
+            ("power-confirmed-off", "false"),
+        ],
+    );
+    bus.state(
+        StateKey::Settings,
+        &[
+            ("alarm.enabled", "false"),
+            (S_SCHEDULED_ENABLED, "true"),
+            (S_SCHEDULED_CRON, "0 22 * * *"),
+            (S_SCHEDULED_DURATION, "8h"),
+        ],
+    );
+    let wall_base = 1_767_225_600_000i64 + 21 * 3_600_000; // 21:00:00Z
+                                                           // Start 5 minutes fast via nrf-rtc.
+    bus.state(
+        StateKey::Clock,
+        &[(F_SOURCE, "nrf-rtc"), (F_SYNCED_AT, "2026-01-01T21:05:00Z")],
+    );
+
+    let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let boot_ref = Arc::clone(&boot_ms);
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.set_wall(wall_base + 300_000);
+    svc.set_clock_sources(ClockSources::injected(
+        PathBuf::from("/nonexistent"),
+        move || Some(boot_ref.load(std::sync::atomic::Ordering::SeqCst)),
+        || None,
+    ));
+
+    let mut dev = Device::default();
+    svc.start(&mut bus.client, &mut dev).unwrap();
+    svc.pump(&mut bus.client, &mut dev);
+
+    // 10s later, NTP steps wall clock back 5 minutes (> 120s guard slack) with a new synced-at.
+    boot_ms.store(10_000, std::sync::atomic::Ordering::SeqCst);
+    svc.advance_to_wall(10_000, wall_base + 10_000, &mut bus.client, &mut dev);
+    bus.state(
+        StateKey::Clock,
+        &[(F_SOURCE, "ntp"), (F_SYNCED_AT, "2026-01-01T21:00:10Z")],
+    );
+    svc.pump(&mut bus.client, &mut dev);
+    assert!(svc.journal.iter().any(|l| l == "clock:reanchored-ntp"));
+
+    // At 22:00:00Z, scheduled hibernation must still fire.
+    boot_ms.store(3_600_000, std::sync::atomic::Ordering::SeqCst);
+    svc.pump(&mut bus.client, &mut dev);
+    svc.advance_to_wall(3_600_000, wall_base + 3_600_000, &mut bus.client, &mut dev);
+    assert_eq!(svc.transition.target, T_HIBERNATE_FOR);
+    assert_eq!(svc.wake_timer.hibernate_for_wake_seconds, 28_800);
 }

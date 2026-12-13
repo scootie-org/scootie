@@ -58,25 +58,66 @@ pub(super) fn parse_nonneg(v: &str) -> i32 {
     }
 }
 
-/// Parse a duration setting. The schema kinds for `pm.wake-timer-ack-timeout`
-/// and `pm.scheduled-hibernate-duration` are `integer`, so a bare integer is
-/// **seconds** (matching `pm.hibernation-timer`); a unit suffix (`10s`, `8h`)
-/// is also accepted, and `ms` is milliseconds.
+/// Parse a duration string into milliseconds. Accepts compound/fractional
+/// units (`ns`, `us`, `ms`, `s`, `m`, `h`, e.g. `8h30m`, `1.5h`) or a bare
+/// integer in seconds.
 fn parse_duration_ms(v: &str) -> Option<i64> {
     let s = v.trim();
-    if let Some(rest) = s.strip_suffix("ms") {
-        return rest.trim().parse::<i64>().ok();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(rest) = s.strip_suffix('s') {
-        return rest.trim().parse::<i64>().ok().map(|n| n * 1000);
+    if let Ok(secs) = s.parse::<i64>() {
+        return (secs >= 0).then(|| secs.checked_mul(1_000)).flatten();
     }
-    if let Some(rest) = s.strip_suffix('m') {
-        return rest.trim().parse::<i64>().ok().map(|n| n * 60_000);
+    let b = s.as_bytes();
+    let mut i = 0;
+    if b[0] == b'-' {
+        return None;
     }
-    if let Some(rest) = s.strip_suffix('h') {
-        return rest.trim().parse::<i64>().ok().map(|n| n * 3_600_000);
+    if b[0] == b'+' {
+        i = 1;
     }
-    s.parse::<i64>().ok().map(|n| n * 1000)
+    let mut total_ms = 0.0_f64;
+    let mut any = false;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let frac = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac {
+                return None;
+            }
+        }
+        if i == start {
+            return None;
+        }
+        let num: f64 = s[start..i].parse().ok()?;
+        let unit_start = i;
+        while i < b.len() && b[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult_ms = match &s[unit_start..i] {
+            "ns" => 1e-6,
+            "us" => 1e-3,
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        total_ms += num * mult_ms;
+        any = true;
+    }
+    if !any || !total_ms.is_finite() || total_ms < 0.0 || total_ms > i64::MAX as f64 {
+        return None;
+    }
+    Some(total_ms.round() as i64)
 }
 
 fn is_valid_default_state(s: &str) -> bool {
@@ -189,25 +230,46 @@ impl Service {
             field_text(&h, F_SYNCED_AT).is_some_and(|v| !v.trim().is_empty())
                 || field_text(&h, F_ACTIVE).is_some_and(|v| parse_bool(&v))
         });
+        let clock_bus: Option<(&'static str, String)> =
+            bus.state_get(StateKey::Clock).ok().and_then(|h| {
+                let synced_at = field_text(&h, F_SYNCED_AT)?;
+                let trimmed = synced_at.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let src = match field_text(&h, F_SOURCE).as_deref().map(str::trim) {
+                    Some("gps") => "gps",
+                    Some("ble") => "ble",
+                    Some("nrf-rtc") => "nrf-rtc",
+                    Some("ntp") => "ntp",
+                    _ => return None,
+                };
+                Some((src, trimmed.to_string()))
+            });
         let bus_clock_source: Option<&'static str> = if gps_synced {
             Some("gps")
         } else {
-            bus.state_get(StateKey::Clock).ok().and_then(|h| {
-                let synced_at = field_text(&h, F_SYNCED_AT).is_some_and(|v| !v.trim().is_empty());
-                if !synced_at {
-                    return None;
-                }
-                match field_text(&h, F_SOURCE).as_deref().map(str::trim) {
-                    Some("gps") => Some("gps"),
-                    Some("ble") => Some("ble"),
-                    Some("nrf-rtc") => Some("nrf-rtc"),
-                    Some("ntp") => Some("ntp"),
-                    _ => None,
-                }
-            })
+            clock_bus.as_ref().map(|(src, _)| *src)
         };
         if let Some(secs) = self.accept_time_sync_from(bus_clock_source) {
             self.dispatch_scheduled_hibernate(secs, dev);
+        }
+        if let Some((src, synced_at)) = clock_bus {
+            if self.clock_sync.time_synced
+                && self.clock_sync.last_synced_at != synced_at
+                && clock::clock_plausible(self.wall_ms, self.clock_sync.floor)
+            {
+                let first_record = self.clock_sync.last_synced_at.is_empty();
+                self.clock_sync.last_synced_at = synced_at;
+                if !first_record {
+                    if let Some(boot_ms) = self.clock_sync.sources.boot_elapsed_ms() {
+                        self.clock_sync.guard.mark(self.wall_ms, boot_ms);
+                        self.sched
+                            .set_clock_valid(self.clock_sync.guard.valid(self.wall_ms, boot_ms));
+                        self.log_info(format!("clock:reanchored-{src}"));
+                    }
+                }
+            }
         }
         if let Ok(h) = bus.state_get(StateKey::PowerManager) {
             if let Some(v) = field_text(&h, F_WAKE_TIMER_ACK_SECONDS) {
@@ -500,14 +562,26 @@ impl Service {
                 }
             }
             S_SCHEDULED_ENABLED => self.sched.set_enabled(value == "true", self.wall_ms),
-            S_SCHEDULED_CRON => self.sched.set_cron(value, self.wall_ms),
+            S_SCHEDULED_CRON => {
+                if let Err(why) = self.sched.try_set_cron(value, self.wall_ms) {
+                    self.log_warn(format!(
+                        "scheduled-hibernate cron rejected ({value:?}): {why}"
+                    ));
+                }
+            }
             S_SCHEDULED_DURATION => {
                 if value.is_empty() {
                     self.sched.set_duration_ms(0);
                 } else if let Some(ms) = parse_duration_ms(value) {
                     if ms == 0 || ms >= 1000 {
                         self.sched.set_duration_ms(ms);
+                    } else {
+                        self.log_warn(format!(
+                            "scheduled-hibernate duration too short ({value:?})"
+                        ));
                     }
+                } else {
+                    self.log_warn(format!("scheduled-hibernate duration rejected ({value:?})"));
                 }
             }
             _ => {}

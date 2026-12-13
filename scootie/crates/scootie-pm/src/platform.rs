@@ -174,7 +174,7 @@ impl PmDevice for Platform {
         }
     }
 
-    fn set_rtc_wakealarm(&mut self, epoch_secs: Option<u64>) -> Result<(), PlatformError> {
+    fn set_rtc_wakealarm(&mut self, delta_secs: Option<u64>) -> Result<(), PlatformError> {
         let path = under(&self.sysroot, SYS_RTC_WAKEALARM);
         let write_val = |val: &str| -> Result<(), PlatformError> {
             let mut file = std::fs::OpenOptions::new()
@@ -185,11 +185,9 @@ impl PmDevice for Platform {
             file.write_all(val.as_bytes())
                 .map_err(|e| PlatformError::Io(format!("write {}: {e}", path.display())))
         };
-        // Linux rtc sysfs requires clearing any existing alarm with "0" before
-        // writing a new non-zero epoch timestamp (otherwise write fails -EBUSY).
         write_val("0\n")?;
-        if let Some(secs) = epoch_secs {
-            write_val(&format!("{secs}\n"))?;
+        if let Some(secs) = delta_secs {
+            write_val(&format!("+{secs}\n"))?;
         }
         Ok(())
     }

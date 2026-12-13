@@ -204,29 +204,24 @@ impl Scheduler {
         self.rebuild(now_wall);
     }
 
-    /// Install a cron expression (`""` disables). Expressions whose consecutive
-    /// occurrences are closer than [`MIN_SCHEDULE_INTERVAL_MS`] are rejected and
-    /// the previous expression stays in effect.
     pub fn set_cron(&mut self, expr: &str, now_wall: i64) {
+        let _ = self.try_set_cron(expr, now_wall);
+    }
+
+    pub fn try_set_cron(&mut self, expr: &str, now_wall: i64) -> Result<(), String> {
         if expr == self.cron_expr {
-            return;
+            return Ok(());
         }
         if !expr.is_empty() {
-            match Cron::parse(expr) {
-                Ok(c) => {
-                    if let Err(why) = validate_schedule(&c, now_wall) {
-                        let _ = why;
-                        return;
-                    }
-                    self.cron = Some(c);
-                }
-                Err(_) => return,
-            }
+            let c = Cron::parse(expr).map_err(|e| e.to_string())?;
+            validate_schedule(&c, now_wall)?;
+            self.cron = Some(c);
         } else {
             self.cron = None;
         }
         self.cron_expr = expr.to_string();
         self.rebuild(now_wall);
+        Ok(())
     }
 
     pub fn set_duration_ms(&mut self, ms: i64) {
@@ -260,6 +255,10 @@ impl Scheduler {
     /// suppressed while false.
     pub fn set_clock_valid(&mut self, valid: bool) {
         self.clock_valid = valid;
+    }
+
+    pub fn set_vehicle_standby(&mut self, standby: bool) {
+        self.vehicle_standby = standby;
     }
 
     /// Standby entry dispatch: only `stand-by` counts; `parked` defers like
