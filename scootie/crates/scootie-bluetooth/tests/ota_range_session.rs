@@ -362,3 +362,68 @@ fn enqueue_range_req_validates_bounds_and_caps_in_flight() {
         len: 4
     }));
 }
+
+#[test]
+fn range_open_succeeds_after_dbc_pending_reboot_and_still_rejects_active_install() {
+    use scootie_bluetooth::bulk::encode_data_frame;
+    use sha2::{Digest, Sha256};
+
+    let mut ota = Ota::new(temp_dir("dbc-then-mdb"));
+    let mut host = RecordingHost::default();
+
+    // 1. Complete a DBC bundle install so the receiver enters State::Installing.
+    let dbc_swu = b"fake-dbc-swu-payload";
+    let dbc_sha: [u8; 32] = Sha256::digest(dbc_swu).into();
+    let dbc_sess = ota
+        .start(
+            &scootie_bluetooth::ble_cbor::map([
+                ("component", Value::Text("dbc".into())),
+                ("bundle_id", Value::Text("scootie-dbc-v2.swu".into())),
+                ("size", Value::U64(dbc_swu.len() as u64)),
+                ("sha256", Value::Bytes(dbc_sha.to_vec())),
+            ]),
+            10,
+            &mut host,
+        )
+        .expect("dbc start")
+        .u32_field("session")
+        .unwrap();
+    let dbc_frame = encode_data_frame(dbc_sess, 0, dbc_swu);
+    ota.on_data(&dbc_frame, 20, &mut host).unwrap();
+    ota.complete(
+        &scootie_bluetooth::ble_cbor::map([("session", Value::U64(u64::from(dbc_sess)))]),
+        30,
+        &mut host,
+    )
+    .expect("dbc complete");
+    assert_eq!(ota.receiver.state(), ota::State::Installing);
+
+    // While DBC is actively installing, opening an MDB range session must still fail.
+    let mdb_open = scootie_bluetooth::ble_cbor::map([
+        ("component", Value::Text("mdb".into())),
+        ("tag", Value::Text("release-mdb-v2".into())),
+        ("size", Value::U64(1 << 20)),
+        ("sha256", Value::Bytes(sha())),
+    ]);
+    assert_eq!(ota.range_open(&mdb_open, 40, &mut host), Err(E_UNAVAILABLE));
+
+    // 2. DBC finishes with pending-reboot ("applies on next power-on"), leaving
+    //    state = Idle and waiting_outcome = true.
+    ota.receiver
+        .on_install_field(50, "dbc", "status:dbc", "pending-reboot", &mut host);
+    assert_eq!(ota.receiver.state(), ota::State::Idle);
+    assert!(ota.receiver.waiting_outcome());
+    assert_eq!(ota.receiver.last_phase(), otap::PHASE_PENDING_REBOOT);
+
+    // 3. Step 2 (MDB) opens a delta range session immediately without rebooting DBC first.
+    let resp = ota
+        .range_open(&mdb_open, 60, &mut host)
+        .expect("mdb range_open after dbc pending-reboot");
+    assert!(resp.u64_field("session").unwrap() >= 1);
+    assert!(!ota.receiver.waiting_outcome());
+    assert_eq!(ota.receiver.last_phase(), otap::PHASE_IDLE);
+    assert_eq!(
+        ota.receiver.range_session().map(|s| s.component),
+        Some(otap::Component::Mdb)
+    );
+}

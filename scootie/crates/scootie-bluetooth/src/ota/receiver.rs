@@ -720,8 +720,8 @@ impl Receiver {
             return;
         }
 
-        // An install owns the board: no byte source can be swapped under it.
-        if self.state == State::Installing || self.waiting_outcome {
+        // An active install owns the board: no byte source can be swapped under it.
+        if self.state == State::Installing {
             host.send_status(&ack(RANGE_INSTALLING));
             return;
         }
@@ -782,6 +782,12 @@ impl Receiver {
             host.send_status(&ack(RANGE_NO_SPACE));
             return;
         }
+
+        // An accepted RANGE_OPEN ends observation of a previous install's outcome
+        // (for example, a DBC bundle waiting in pending-reboot before MDB updates).
+        self.waiting_outcome = false;
+        self.last_phase = PHASE_IDLE;
+        self.last_percent = 0;
 
         host.publish_range_session(open.component, Some(&open));
         host.notify_range(open.component, &range_open_request(&open.tag));
