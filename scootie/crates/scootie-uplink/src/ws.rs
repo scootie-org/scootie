@@ -1,16 +1,16 @@
-//! The on-target `CloudLink`: a blocking RFC6455 client with non-blocking
-//! reads over std TCP (plain `ws://`) or rustls + the webpki roots (`wss://`).
+//! The on-target `CloudLink`: RFC6455 client over std TCP (`ws://`) or rustls
+//! + webpki roots (`wss://`).
 //!
-//! The service's loop calls [`CloudLink::recv`] once per pump and expects it
-//! never to block. That is achieved with a short socket read timeout: a
-//! `WouldBlock`/`TimedOut` is "no frame right now", not a link failure, and the
-//! next call resumes the same WebSocket. The dial itself is bounded by
-//! `CONNECT_TIMEOUT`; the service's reconnect ladder owns retries.
+//! Established connections run with `set_nonblocking(true)` so `recv()`,
+//! `send()`, and `flush()` never block the main loop; buffered outbound writes
+//! are drained via `POLLOUT` in the service's `poll(2)` loop. Dialing (DNS,
+//! TCP, TLS, and WebSocket handshake) runs off-thread via `start_connect()` /
+//! `poll_connect()` bounded by `CONNECT_TIMEOUT`.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
@@ -18,7 +18,7 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error as WsError, Message, WebSocket};
 use url::Url;
 
-use crate::device::{CloudLink, LinkError};
+use crate::device::{CloudLink, ConnectPoll, LinkError};
 
 /// Bound the TCP dial + TLS/websocket handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,10 +100,23 @@ impl Write for WsStream {
     }
 }
 
+type DialResult = Result<WebSocket<WsStream>, LinkError>;
+type DialSlot = Arc<Mutex<Option<(u64, DialResult)>>>;
+
+struct PendingDial {
+    gen: u64,
+    slot: DialSlot,
+}
+
 /// A client WebSocket to `uplink-server`.
 pub struct WsCloud {
     socket: Option<WebSocket<WsStream>>,
     connect_timeout: Duration,
+    wants_flush: bool,
+    flush_since: Option<Instant>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    dial_gen: u64,
+    pending_dial: Option<PendingDial>,
 }
 
 impl Default for WsCloud {
@@ -117,14 +130,26 @@ impl WsCloud {
         WsCloud {
             socket: None,
             connect_timeout: CONNECT_TIMEOUT,
+            wants_flush: false,
+            flush_since: None,
+            wake: None,
+            dial_gen: 0,
+            pending_dial: None,
+        }
+    }
+
+    pub fn with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> WsCloud {
+        WsCloud {
+            wake: Some(wake),
+            ..WsCloud::new()
         }
     }
 
     /// Test/dev seam: shorten the connect timeout so a loopback test is quick.
     pub fn with_timeouts(connect: Duration, _read: Duration) -> WsCloud {
         WsCloud {
-            socket: None,
             connect_timeout: connect,
+            ..WsCloud::new()
         }
     }
 
@@ -145,7 +170,7 @@ impl WsCloud {
         }
     }
 
-    fn dial(&self, url: &Url, host: &str) -> Result<TcpStream, LinkError> {
+    fn dial_tcp(url: &Url, host: &str, connect_timeout: Duration) -> Result<TcpStream, LinkError> {
         let port = url.port_or_known_default().ok_or_else(|| {
             LinkError::Offline(format!("cloud URL has no port: {}", url.as_str()))
         })?;
@@ -155,21 +180,20 @@ impl WsCloud {
         let addr = addrs
             .next()
             .ok_or_else(|| LinkError::Offline(format!("no address for {host}:{port}")))?;
-        let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)
+        let stream = TcpStream::connect_timeout(&addr, connect_timeout)
             .map_err(|e| LinkError::Offline(format!("dial {host}:{port}: {e}")))?;
-        // TLS/WebSocket setup spans network round trips. The short steady-state
-        // poll timeout would abort ordinary cellular-latency handshakes.
+        // Handshake runs blocking with bounded read/write timeouts before switching to non-blocking.
         stream
-            .set_read_timeout(Some(self.connect_timeout))
+            .set_read_timeout(Some(connect_timeout))
             .map_err(|e| LinkError::Offline(format!("read timeout: {e}")))?;
         stream
-            .set_write_timeout(Some(self.connect_timeout))
+            .set_write_timeout(Some(connect_timeout))
             .map_err(|e| LinkError::Offline(format!("write timeout: {e}")))?;
         let _ = stream.set_nodelay(true);
         Ok(stream)
     }
 
-    fn tls_stream(&self, stream: TcpStream, host: &str) -> Result<WsStream, LinkError> {
+    fn tls_stream(stream: TcpStream, host: &str) -> Result<WsStream, LinkError> {
         // Multiple crates in the workspace may build rustls with different
         // providers; installing the ring provider here is idempotent.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -185,51 +209,11 @@ impl WsCloud {
             conn, stream,
         ))))
     }
-}
 
-fn flush_with_pollout<S: Read + Write>(
-    socket: &mut WebSocket<S>,
-    fd: Option<RawFd>,
-    timeout: Duration,
-    op: &str,
-) -> Result<(), LinkError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match socket.flush() {
-            Ok(()) => return Ok(()),
-            Err(WsError::Io(ref e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(LinkError::Io(format!("websocket {op} timed out")));
-                }
-                if let Some(raw_fd) = fd {
-                    let mut pfd = libc::pollfd {
-                        fd: raw_fd,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let ms =
-                        rem.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int;
-                    // SAFETY: `pfd` is a valid single-element pollfd.
-                    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() != ErrorKind::Interrupted {
-                            return Err(LinkError::Io(format!("websocket {op}: {err}")));
-                        }
-                    }
-                }
-            }
-            Err(e) => return Err(LinkError::Io(format!("websocket {op}: {e}"))),
-        }
-    }
-}
-
-impl CloudLink for WsCloud {
-    fn connect(&mut self, server_url: &str) -> Result<(), LinkError> {
-        self.close();
+    fn establish_socket(
+        server_url: &str,
+        connect_timeout: Duration,
+    ) -> Result<WebSocket<WsStream>, LinkError> {
         if server_url.trim().is_empty() {
             return Err(LinkError::Offline("cloud URL is empty".to_string()));
         }
@@ -240,12 +224,12 @@ impl CloudLink for WsCloud {
             .host_str()
             .ok_or_else(|| LinkError::Offline(format!("cloud URL has no host: {server_url}")))?
             .to_string();
-        let stream = self.dial(&url, &host)?;
-        let timeout_socket = stream
+        let stream = Self::dial_tcp(&url, &host, connect_timeout)?;
+        let nonblock_handle = stream
             .try_clone()
-            .map_err(|e| LinkError::Offline(format!("socket timeout handle: {e}")))?;
+            .map_err(|e| LinkError::Offline(format!("socket handle: {e}")))?;
         let stream = if url.scheme() == "wss" {
-            self.tls_stream(stream, &host)?
+            Self::tls_stream(stream, &host)?
         } else {
             WsStream::Plain(stream)
         };
@@ -258,39 +242,173 @@ impl CloudLink for WsCloud {
         let (socket, _response) =
             tungstenite::client::client_with_config(request, stream, Some(ws_config))
                 .map_err(|e| LinkError::Offline(format!("websocket handshake: {e}")))?;
-        // Switch the established session to non-blocking mode so `recv()`
-        // drains immediately and the main loop can wait in `poll(2)`.
-        timeout_socket
+        nonblock_handle
             .set_nonblocking(true)
             .map_err(|e| LinkError::Offline(format!("set_nonblocking: {e}")))?;
+        Ok(socket)
+    }
+}
+
+fn flush_once<S: Read + Write>(
+    socket: &mut WebSocket<S>,
+    wants_flush: &mut bool,
+    flush_since: &mut Option<Instant>,
+    timeout: Duration,
+    op: &str,
+) -> Result<(), LinkError> {
+    match socket.flush() {
+        Ok(()) => {
+            *wants_flush = false;
+            *flush_since = None;
+            Ok(())
+        }
+        Err(WsError::Io(ref e))
+            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+        {
+            *wants_flush = true;
+            let since = *flush_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= timeout {
+                return Err(LinkError::Io(format!("websocket {op} timed out")));
+            }
+            Ok(())
+        }
+        Err(e) => Err(LinkError::Io(format!("websocket {op}: {e}"))),
+    }
+}
+
+impl CloudLink for WsCloud {
+    fn connect(&mut self, server_url: &str) -> Result<(), LinkError> {
+        self.close();
+        let socket = Self::establish_socket(server_url, self.connect_timeout)?;
         self.socket = Some(socket);
+        self.wants_flush = false;
+        self.flush_since = None;
         Ok(())
     }
 
+    fn start_connect(&mut self, server_url: &str) -> ConnectPoll {
+        self.close();
+        if server_url.trim().is_empty() {
+            return ConnectPoll::Failed(LinkError::Offline("cloud URL is empty".to_string()));
+        }
+        let url = match Url::parse(server_url) {
+            Ok(u) => u,
+            Err(e) => {
+                return ConnectPoll::Failed(LinkError::Offline(format!(
+                    "bad cloud URL {server_url:?}: {e}"
+                )))
+            }
+        };
+        if let Err(e) = Self::server_url_ok(&url) {
+            return ConnectPoll::Failed(e);
+        }
+        if url.host_str().is_none() {
+            return ConnectPoll::Failed(LinkError::Offline(format!(
+                "cloud URL has no host: {server_url}"
+            )));
+        }
+
+        self.dial_gen = self.dial_gen.wrapping_add(1);
+        let gen = self.dial_gen;
+        let slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let url_owned = server_url.to_string();
+        let timeout = self.connect_timeout;
+        let wake = self.wake.clone();
+        match std::thread::Builder::new()
+            .name("uplink-dial".into())
+            .spawn(move || {
+                let res = Self::establish_socket(&url_owned, timeout);
+                {
+                    let mut guard = worker_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((gen, res));
+                }
+                if let Some(cb) = wake {
+                    cb();
+                }
+            }) {
+            Ok(_) => {
+                self.pending_dial = Some(PendingDial { gen, slot });
+                ConnectPoll::Pending
+            }
+            Err(e) => ConnectPoll::Failed(LinkError::Offline(format!("spawning dial worker: {e}"))),
+        }
+    }
+
+    fn poll_connect(&mut self) -> ConnectPoll {
+        let Some(pending) = self.pending_dial.as_ref() else {
+            return ConnectPoll::Pending;
+        };
+        let done = {
+            let mut guard = pending.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some((gen, res)) = done else {
+            return ConnectPoll::Pending;
+        };
+        if gen != pending.gen {
+            return ConnectPoll::Pending;
+        }
+        self.pending_dial = None;
+        match res {
+            Ok(socket) => {
+                self.socket = Some(socket);
+                self.wants_flush = false;
+                self.flush_since = None;
+                ConnectPoll::Ready
+            }
+            Err(e) => ConnectPoll::Failed(e),
+        }
+    }
+
     fn send(&mut self, frame: &str) -> Result<(), LinkError> {
-        let fd = self.raw_fd();
         let timeout = self.connect_timeout;
         let socket = self
             .socket
             .as_mut()
             .ok_or_else(|| LinkError::Offline("no cloud connection".to_string()))?;
-        match socket.send(Message::Text(frame.to_string().into())) {
-            Ok(()) => Ok(()),
+        match socket.write(Message::Text(frame.to_string().into())) {
+            Ok(()) => {}
             Err(WsError::Io(ref e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                flush_with_pollout(socket, fd, timeout, "send")
-            }
-            Err(e) => Err(LinkError::Io(format!("websocket send: {e}"))),
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(LinkError::Io(format!("websocket send: {e}"))),
         }
+        flush_once(
+            socket,
+            &mut self.wants_flush,
+            &mut self.flush_since,
+            timeout,
+            "send",
+        )
+    }
+
+    fn wants_flush(&self) -> bool {
+        self.wants_flush
+    }
+
+    fn flush(&mut self) -> Result<(), LinkError> {
+        let timeout = self.connect_timeout;
+        let Some(socket) = self.socket.as_mut() else {
+            self.wants_flush = false;
+            self.flush_since = None;
+            return Ok(());
+        };
+        flush_once(
+            socket,
+            &mut self.wants_flush,
+            &mut self.flush_since,
+            timeout,
+            "flush",
+        )
     }
 
     fn recv(&mut self) -> Result<Option<String>, LinkError> {
         let Some(mut socket) = self.socket.take() else {
             return Ok(None);
         };
-        let fd = Some(socket.get_ref().raw_fd()).filter(|&f| f >= 0);
         let timeout = self.connect_timeout;
+        let mut wants_flush = self.wants_flush;
+        let mut flush_since = self.flush_since;
         let result = loop {
             match socket.read() {
                 Ok(Message::Text(text)) => break Ok(Some(text.as_str().to_string())),
@@ -300,10 +418,15 @@ impl CloudLink for WsCloud {
                     break Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
                 }
                 Ok(Message::Ping(_)) => {
-                    // tungstenite auto-queues the Pong response in `read()`;
-                    // flush it with bounded POLLOUT retries so WouldBlock never
-                    // duplicates the Pong or drops the connection.
-                    if let Err(e) = flush_with_pollout(&mut socket, fd, timeout, "pong") {
+                    // tungstenite auto-queues the Pong in `read()`; attempt one
+                    // non-blocking flush and leave remainder for POLLOUT.
+                    if let Err(e) = flush_once(
+                        &mut socket,
+                        &mut wants_flush,
+                        &mut flush_since,
+                        timeout,
+                        "pong",
+                    ) {
                         break Err(e);
                     }
                 }
@@ -328,6 +451,8 @@ impl CloudLink for WsCloud {
                 Err(e) => break Err(LinkError::Offline(format!("websocket read: {e}"))),
             }
         };
+        self.wants_flush = wants_flush;
+        self.flush_since = flush_since;
         if result.is_ok() {
             self.socket = Some(socket);
         }
@@ -335,6 +460,9 @@ impl CloudLink for WsCloud {
     }
 
     fn close(&mut self) {
+        self.pending_dial = None;
+        self.wants_flush = false;
+        self.flush_since = None;
         if let Some(mut socket) = self.socket.take() {
             let _ = socket.close(None);
             let _ = socket.flush();
@@ -424,14 +552,34 @@ mod tests {
         };
         let mut ws = WebSocket::from_raw_socket(stream, Role::Client, None);
 
-        // Reading Ping auto-queues exactly one Pong; flush_with_pollout retries
-        // across WouldBlock and Interrupted and succeeds.
+        // Reading Ping auto-queues exactly one Pong; non-blocking flush_once
+        // leaves wants_flush armed across WouldBlock/Interrupted until flushed.
         assert_eq!(
             ws.read().expect("read ping"),
             Message::Ping(vec![0xCA, 0xFE].into())
         );
-        flush_with_pollout(&mut ws, None, Duration::from_millis(200), "pong")
-            .expect("pong flush must succeed across WouldBlock");
+        let mut wants_flush = false;
+        let mut flush_since = None;
+        for _ in 0..3 {
+            flush_once(
+                &mut ws,
+                &mut wants_flush,
+                &mut flush_since,
+                Duration::from_millis(200),
+                "pong",
+            )
+            .expect("non-blocking flush must not fail on WouldBlock");
+            assert!(wants_flush);
+        }
+        flush_once(
+            &mut ws,
+            &mut wants_flush,
+            &mut flush_since,
+            Duration::from_millis(200),
+            "pong",
+        )
+        .expect("pong flush must succeed once writable");
+        assert!(!wants_flush);
 
         // Verify the client emitted exactly one masked Pong frame (opcode 0x8A,
         // 2-byte masked header + 4-byte mask + 2-byte payload = 8 bytes).

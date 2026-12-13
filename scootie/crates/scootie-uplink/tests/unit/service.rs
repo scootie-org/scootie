@@ -1178,3 +1178,141 @@ fn send_errors_disconnect_on_keepalive_events_and_command_responses() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn offline_pump_buffers_state_events_and_chunked_batch_preserves_unsent_tail() {
+    use crate::device::LinkError;
+    use scootie_bus::client::Client;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ChunkLink {
+        online: bool,
+        fail_after: Option<usize>,
+        sent: Vec<String>,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for ChunkLink {
+        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
+            if self.online {
+                Ok(())
+            } else {
+                Err(LinkError::Offline("offline".into()))
+            }
+        }
+        fn send(&mut self, frame: &str) -> Result<(), LinkError> {
+            if let Some(limit) = self.fail_after {
+                if self.sent.len() >= limit {
+                    return Err(LinkError::Io("broken pipe".into()));
+                }
+            }
+            self.sent.push(frame.to_string());
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+            if self.inbound.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.inbound.remove(0)))
+            }
+        }
+        fn close(&mut self) {}
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("scootie-uplink-offline-ev-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("bus.sock");
+    let broker = Arc::new(scootie_bus::broker::Broker::new_in_memory(
+        scootie_bus::settings::Schema::load(),
+    ));
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+    let mut bus = Client::connect(&sock).unwrap();
+    bus.state_push(
+        StateKey::PowerManager,
+        &[("state".into(), Val::Text("running".into()))],
+    )
+    .unwrap();
+
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    svc.start(&mut bus).unwrap();
+
+    let mut link = ChunkLink {
+        online: false,
+        fail_after: None,
+        sent: Vec::new(),
+        inbound: Vec::new(),
+    };
+    svc.advance_to(0, &mut bus, &mut link);
+    assert!(!svc.connected());
+
+    // Change power-manager state while offline -> pump() must capture the event.
+    bus.state_push(
+        StateKey::PowerManager,
+        &[("state".into(), Val::Text("pre-suspend".into()))],
+    )
+    .unwrap();
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        svc.event_buffer.len(),
+        1,
+        "offline state transition must be captured in event_buffer"
+    );
+
+    // Queue 120 offline snapshots -> flush_buffered chunks (<= 50 each) and preserves unsent tail.
+    for i in 0..120 {
+        svc.buffer_snapshot(serde_json::json!({ "seq": i }));
+    }
+    assert_eq!(svc.buffer.len(), 120);
+
+    // Connect: allow auth (1) + state (1) + first batch chunk of 50 (1) = 3 sends, then fail 4th.
+    link.online = true;
+    link.fail_after = Some(3);
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
+    svc.advance_to(10_000, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert!(!svc.connected());
+    assert_eq!(
+        svc.buffer.len(),
+        70,
+        "first chunk of 50 must be drained and remaining 70 preserved on disconnect"
+    );
+
+    // Reconnect without failure -> remaining 70 snapshots + offline event replay completely.
+    link.fail_after = None;
+    link.sent.clear();
+    link.inbound
+        .push(r#"{"type":"auth_response","status":"success"}"#.into());
+    svc.advance_to(30_000, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert!(svc.buffer.is_empty());
+    assert!(svc.event_buffer.is_empty());
+    let batch_frames = link
+        .sent
+        .iter()
+        .filter(|f| f.contains("\"telemetry_batch\""))
+        .count();
+    assert_eq!(batch_frames, 2, "70 snapshots must chunk into 50 + 20");
+    assert!(
+        link.sent
+            .iter()
+            .any(|f| f.contains("\"power_state_change\"")),
+        "offline event must replay after reconnect"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

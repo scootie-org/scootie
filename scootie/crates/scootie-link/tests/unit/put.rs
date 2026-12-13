@@ -100,6 +100,55 @@ fn ssh_passes_keepalive_flags_and_kills_hung_transfer_on_timeout() {
     std::fs::remove_dir_all(&hang_dir).ok();
 }
 
+#[test]
+fn streaming_transfer_survives_longer_than_idle_timeout_while_making_progress() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile();
+    let src = dir.join("big.bin");
+    // 512 KiB (~16 x 32 KiB chunks) so total transfer (~640 ms) exceeds the 250 ms idle timeout.
+    std::fs::write(&src, vec![b'A'; 512 * 1024]).unwrap();
+
+    // Stub ssh slowly consumes 32 KiB chunks every 40 ms on the streaming step,
+    // while succeeding immediately on the verify+mv step.
+    let ssh_slow = dir.join("ssh");
+    std::fs::write(
+        &ssh_slow,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *\"cat >\"*)\n\
+             while true; do\n\
+               n=$(dd bs=32768 count=1 2>/dev/null | wc -c)\n\
+               [ \"$n\" -eq 0 ] && break\n\
+               sleep 0.04\n\
+             done\n\
+             exit 0\n\
+             ;;\n\
+           *) exit 0 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh_slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tools = Tools::new(Some(dir.clone()));
+    let put = Put {
+        host: "root@192.168.7.2".into(),
+        src,
+        dst: "/data/big.bin".into(),
+        tries: 1,
+    };
+    let started = Instant::now();
+    assert_eq!(
+        put.run_with_timeout(&tools, true, Duration::from_millis(250)),
+        0
+    );
+    assert!(
+        started.elapsed() > Duration::from_millis(250),
+        "transfer should outlive the per-stall idle timeout while making progress"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A per-call temp dir: several tests call this in one binary, so the pid
 /// alone collides and one test's cleanup deletes another's fixture.
 fn tempfile() -> PathBuf {

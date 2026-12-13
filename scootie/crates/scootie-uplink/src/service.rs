@@ -72,9 +72,15 @@ pub struct Stats {
     pub events_sent: u32,
 }
 
+const CONNECT_DEADLINE_MS: u64 = 15_000;
+const FLUSH_DEADLINE_MS: u64 = 10_000;
+const MAX_BATCH_SNAPSHOTS: usize = 50;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Conn {
     Disconnected,
+    Connecting,
     AwaitingAuth,
     Connected,
 }
@@ -92,7 +98,9 @@ pub struct Service {
     conn: Conn,
     retry_ms: u64,
     next_attempt_at: u64,
+    connect_deadline: Option<u64>,
     auth_deadline: Option<u64>,
+    flush_deadline: Option<u64>,
 
     /// Last observed bus state, for change detection (the monitor's baseline).
     seen_flat: Option<BTreeMap<String, String>>,
@@ -137,7 +145,9 @@ impl Service {
             conn: Conn::Disconnected,
             retry_ms,
             next_attempt_at: 0,
+            connect_deadline: None,
             auth_deadline: None,
+            flush_deadline: None,
             seen_flat: None,
             last_polled_gen: None,
             sent_flat: None,
@@ -188,10 +198,15 @@ impl Service {
         };
         match self.conn {
             Conn::Disconnected => consider(Some(self.next_attempt_at)),
-            Conn::AwaitingAuth => consider(self.auth_deadline),
+            Conn::Connecting => consider(self.connect_deadline),
+            Conn::AwaitingAuth => {
+                consider(self.auth_deadline);
+                consider(self.flush_deadline);
+            }
             Conn::Connected => {
                 consider(self.next_keepalive_at);
                 consider(self.pending.map(|(_, d)| d));
+                consider(self.flush_deadline);
             }
         }
         due
@@ -244,7 +259,9 @@ impl Service {
     pub fn stop(&mut self, link: &mut dyn CloudLink) {
         link.close();
         self.conn = Conn::Disconnected;
+        self.connect_deadline = None;
         self.auth_deadline = None;
+        self.flush_deadline = None;
         note!(self, "service:stop (link closed)");
     }
 
@@ -268,12 +285,33 @@ impl Service {
 
     // -------------------------------------------------------------------- pump
 
-    /// Drain inbound frames and poll bus state for telemetry changes and events.
-    /// Never sleeps.
+    /// Drain inbound frames, flush pending outbound writes, and poll bus state
+    /// for telemetry changes and events (including offline event buffering).
     pub fn pump(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
-        self.drain_inbound(bus, link);
-        if self.conn == Conn::Connected {
-            self.poll(bus, link);
+        if self.conn == Conn::Connecting {
+            self.poll_connecting(link);
+        }
+        if matches!(self.conn, Conn::AwaitingAuth | Conn::Connected) && link.wants_flush() {
+            if let Err(e) = link.flush() {
+                self.on_disconnect(bus, link, &e.to_string());
+            } else {
+                self.sync_flush_deadline(link);
+            }
+        }
+        if matches!(self.conn, Conn::AwaitingAuth | Conn::Connected) {
+            self.drain_inbound(bus, link);
+            self.sync_flush_deadline(link);
+        }
+        self.poll(bus, link);
+    }
+
+    fn sync_flush_deadline(&mut self, link: &dyn CloudLink) {
+        if link.wants_flush() {
+            if self.flush_deadline.is_none() {
+                self.flush_deadline = Some(self.now.saturating_add(FLUSH_DEADLINE_MS));
+            }
+        } else {
+            self.flush_deadline = None;
         }
     }
 
@@ -390,31 +428,53 @@ impl Service {
     fn backoff_link(&mut self, link: &mut dyn CloudLink) {
         link.close();
         self.conn = Conn::Disconnected;
+        self.connect_deadline = None;
         self.auth_deadline = None;
+        self.flush_deadline = None;
         self.next_attempt_at = self.now + self.retry_ms;
         self.retry_ms = (self.retry_ms * 2).min(self.cfg.reconnect_max_ms);
     }
 
-    fn try_connect(&mut self, link: &mut dyn CloudLink) {
-        match link.connect(&self.cfg.server_url) {
+    fn send_auth(&mut self, link: &mut dyn CloudLink) {
+        let auth = protocol::auth(
+            &self.cfg.identifier,
+            &self.cfg.token,
+            &self.cfg.client_version,
+            self.frame_timestamp_ms(),
+        );
+        match link.send(&auth) {
             Ok(()) => {
-                let auth = protocol::auth(
-                    &self.cfg.identifier,
-                    &self.cfg.token,
-                    &self.cfg.client_version,
-                    self.frame_timestamp_ms(),
-                );
-                match link.send(&auth) {
-                    Ok(()) => {
-                        self.conn = Conn::AwaitingAuth;
-                        self.auth_deadline = Some(self.now.saturating_add(AUTH_TIMEOUT_MS));
-                        log::debug!("cloud transport connected; authentication sent");
-                        note!(self, "dial+auth");
-                    }
-                    Err(e) => self.backoff_link_str(link, &e.to_string()),
-                }
+                self.conn = Conn::AwaitingAuth;
+                self.connect_deadline = None;
+                self.auth_deadline = Some(self.now.saturating_add(AUTH_TIMEOUT_MS));
+                self.sync_flush_deadline(link);
+                log::debug!("cloud transport connected; authentication sent");
+                note!(self, "dial+auth");
             }
             Err(e) => self.backoff_link_str(link, &e.to_string()),
+        }
+    }
+
+    fn poll_connecting(&mut self, link: &mut dyn CloudLink) {
+        match link.poll_connect() {
+            crate::device::ConnectPoll::Ready => self.send_auth(link),
+            crate::device::ConnectPoll::Failed(e) => self.backoff_link_str(link, &e.to_string()),
+            crate::device::ConnectPoll::Pending => {
+                if self.connect_deadline.is_some_and(|d| self.now >= d) {
+                    self.backoff_link_str(link, "connect timed out");
+                }
+            }
+        }
+    }
+
+    fn try_connect(&mut self, link: &mut dyn CloudLink) {
+        match link.start_connect(&self.cfg.server_url) {
+            crate::device::ConnectPoll::Ready => self.send_auth(link),
+            crate::device::ConnectPoll::Pending => {
+                self.conn = Conn::Connecting;
+                self.connect_deadline = Some(self.now.saturating_add(CONNECT_DEADLINE_MS));
+            }
+            crate::device::ConnectPoll::Failed(e) => self.backoff_link_str(link, &e.to_string()),
         }
     }
 
@@ -435,6 +495,20 @@ impl Service {
     /// and the debounced flush.
     pub fn advance_to(&mut self, now: u64, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.now = now;
+        if self.conn == Conn::Connecting {
+            self.poll_connecting(link);
+        }
+        if matches!(self.conn, Conn::AwaitingAuth | Conn::Connected)
+            && self.flush_deadline.is_some_and(|d| now >= d)
+        {
+            if let Err(e) = link.flush() {
+                self.on_disconnect(bus, link, &e.to_string());
+            } else if link.wants_flush() {
+                self.on_disconnect(bus, link, "websocket flush timed out");
+            } else {
+                self.flush_deadline = None;
+            }
+        }
         if self.conn == Conn::AwaitingAuth
             && self.auth_deadline.is_some_and(|deadline| now >= deadline)
         {
@@ -584,27 +658,32 @@ impl Service {
         }
     }
 
-    /// Drain the offline buffer as one `telemetry_batch`.
+    /// Drain the offline buffer in bounded `telemetry_batch` chunks.
     fn flush_buffered(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
-        if self.buffer.is_empty() || self.conn != Conn::Connected {
-            return;
+        while !self.buffer.is_empty() && self.conn == Conn::Connected {
+            let mut snaps: Vec<(Json, String)> = Vec::new();
+            let mut est_bytes = 128usize;
+            for b in self.buffer.iter().take(MAX_BATCH_SNAPSHOTS) {
+                let item_bytes = b.data.to_string().len() + b.ts.len() + 32;
+                if !snaps.is_empty() && est_bytes + item_bytes > MAX_BATCH_BYTES {
+                    break;
+                }
+                est_bytes += item_bytes;
+                snaps.push((b.data.clone(), b.ts.clone()));
+            }
+            let count = snaps.len();
+            let frame = protocol::telemetry_batch(&snaps, self.frame_timestamp_ms());
+            if let Err(e) = self.send(link, &frame) {
+                self.on_disconnect(bus, link, &e.to_string());
+                return;
+            }
+            note!(self, "batch-sent:{count}");
+            self.buffer.drain(..count);
         }
-        let snaps: Vec<(Json, String)> = self
-            .buffer
-            .iter()
-            .map(|b| (b.data.clone(), b.ts.clone()))
-            .collect();
-        let frame = protocol::telemetry_batch(&snaps, self.frame_timestamp_ms());
-        if let Err(e) = self.send(link, &frame) {
-            self.on_disconnect(bus, link, &e.to_string());
-            return;
-        }
-        note!(self, "batch-sent:{}", snaps.len());
-        self.buffer.clear();
     }
 
-    /// Poll the bus: arm a priority flush for a changed field, and forward any
-    /// state-derived event.
+    /// Poll the bus: arm a priority flush for a changed field when connected,
+    /// and detect/buffer state-derived events regardless of connection state.
     fn poll(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         let dirty = bus.take_dirty_states();
         let gen = bus.mirror_generation();
@@ -620,25 +699,27 @@ impl Service {
         }
         let st = self.collect(bus);
         let flat = flat_quantized(&st);
-        if let Some(prev) = &self.seen_flat {
-            let mut best: Option<Priority> = None;
-            for (path, val) in &flat {
-                if prev.get(path) == Some(val) {
-                    continue;
+        if self.conn == Conn::Connected {
+            if let Some(prev) = &self.seen_flat {
+                let mut best: Option<Priority> = None;
+                for (path, val) in &flat {
+                    if prev.get(path) == Some(val) {
+                        continue;
+                    }
+                    let (wire, field) = split_path(path);
+                    if bus::is_noisy(wire, field) {
+                        continue;
+                    }
+                    let p = bus::priority_for(wire, field);
+                    best = Some(best.map_or(p, |b| b.min(p)));
                 }
-                let (wire, field) = split_path(path);
-                if bus::is_noisy(wire, field) {
-                    continue;
-                }
-                let p = bus::priority_for(wire, field);
-                best = Some(best.map_or(p, |b| b.min(p)));
-            }
-            if let Some(p) = best {
-                // A later change never resets an armed deadline, unless it is a
-                // more urgent bucket than the one already pending.
-                match self.pending {
-                    Some((cur, t)) if cur <= p => self.pending = Some((cur, t)),
-                    _ => self.pending = Some((p, self.now + p.deadline_ms())),
+                if let Some(p) = best {
+                    // A later change never resets an armed deadline, unless it is a
+                    // more urgent bucket than the one already pending.
+                    match self.pending {
+                        Some((cur, t)) if cur <= p => self.pending = Some((cur, t)),
+                        _ => self.pending = Some((p, self.now + p.deadline_ms())),
+                    }
                 }
             }
         }
@@ -986,6 +1067,7 @@ impl Service {
             note!(self, "send-failed:{e}");
             return Err(e);
         }
+        self.sync_flush_deadline(link);
         Ok(())
     }
 }

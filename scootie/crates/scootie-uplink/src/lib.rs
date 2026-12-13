@@ -39,11 +39,10 @@ pub use service::{Service, ServiceConfig};
 // lives on `/data`, so the token is never part of the image.
 
 use crate::config::FileConfig;
+use crate::device::CloudLink;
 use crate::ws::WsCloud;
 use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
-use scootie_bus::{
-    poll_wait, sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe,
-};
+use scootie_bus::{sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -210,7 +209,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         ..ServiceConfig::default()
     };
     let mut service = Service::new(cfg);
-    let mut link = WsCloud::new();
+    let mut link = WsCloud::with_wake(wake.wake_callback());
 
     let start = Instant::now();
     service.set_wall_ms(system_time_ms());
@@ -251,9 +250,11 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         service.pump(&mut bus, &mut link);
         let after = start.elapsed().as_millis() as u64;
         let wait_ms = sleep_budget(service.next_deadline(), after, IDLE_CAP_MS);
-        let extra = link.raw_fd();
+        let events = libc::POLLIN | if link.wants_flush() { libc::POLLOUT } else { 0 };
+        let extra = link.raw_fd().map(|fd| (fd, events));
         let extra_slice = extra.as_slice();
-        let mask = poll_wait(extra_slice, wake.raw_fd(), stop.raw_fd(), wait_ms);
+        let mask =
+            scootie_bus::poll_wait_events(extra_slice, wake.raw_fd(), stop.raw_fd(), wait_ms);
         if (mask & scootie_bus::sys::POLL_WAKE) != 0 {
             wake.drain();
         }

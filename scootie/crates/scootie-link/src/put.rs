@@ -10,8 +10,11 @@
 //!    checks out, so a reader never sees a half-written file;
 //! 3. a failed attempt is cleaned up and retried (three tries).
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::tools::Tools;
@@ -67,26 +70,100 @@ impl Put {
         1
     }
 
-    /// One `dbc_put` attempt: stream, verify the far-side size, move into place.
+    /// One `dbc_put` attempt: stream with progress-based stall timeout, verify far-side size, move.
     fn attempt(&self, tools: &Tools, size: u64, timeout: Duration) -> bool {
-        let stream = match std::fs::File::open(&self.src) {
+        let sent = self.ssh_stream_file(tools, &format!("cat > '{}'", part(&self.dst)), timeout);
+        sent && self.ssh(tools, &verify_and_move(&self.dst, size), timeout)
+    }
+
+    fn ssh(&self, tools: &Tools, remote: &str, timeout: Duration) -> bool {
+        self.ssh_with_stdin(tools, remote, Stdio::null(), timeout)
+    }
+
+    /// Stream `self.src` into `ssh` stdin, killing the child only if no write
+    /// progress occurs for `timeout` (so large transfers making steady progress
+    /// are never cut off by a fixed total cap).
+    fn ssh_stream_file(&self, tools: &Tools, remote: &str, timeout: Duration) -> bool {
+        let mut src = match std::fs::File::open(&self.src) {
             Ok(f) => f,
             Err(e) => {
                 log::error!("cannot read file-transfer source: {e}");
                 return false;
             }
         };
-        let sent = self.ssh_with_stdin(
-            tools,
-            &format!("cat > '{}'", part(&self.dst)),
-            Stdio::from(stream),
-            timeout,
-        );
-        sent && self.ssh(tools, &verify_and_move(&self.dst, size), timeout)
-    }
+        let mut cmd = Command::new(tools.resolve("ssh"));
+        cmd.args(SSH_FLAGS)
+            .arg(&self.host)
+            .arg(remote)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        if std::env::var_os("DROPBEAR_PASSWORD").is_none() {
+            cmd.env("DROPBEAR_PASSWORD", "");
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("cannot launch SSH file transfer: {e}");
+                return false;
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let started = Instant::now();
+        let last_progress_ms = Arc::new(AtomicU64::new(0));
+        let feeder_progress = Arc::clone(&last_progress_ms);
+        let feeder = std::thread::spawn(move || -> bool {
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = stdin.flush();
+                        return true;
+                    }
+                    Ok(n) => {
+                        if stdin.write_all(&buf[..n]).is_err() {
+                            return false;
+                        }
+                        feeder_progress
+                            .store(started.elapsed().as_millis() as u64, Ordering::Release);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+        });
 
-    fn ssh(&self, tools: &Tools, remote: &str, timeout: Duration) -> bool {
-        self.ssh_with_stdin(tools, remote, Stdio::null(), timeout)
+        let stall_ms = timeout.as_millis().max(1) as u64;
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let last = last_progress_ms.load(Ordering::Acquire);
+                    if elapsed_ms.saturating_sub(last) >= stall_ms {
+                        log::warn!(
+                            "SSH file transfer stalled for {} ms; killing child",
+                            timeout.as_millis()
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    log::error!("SSH file transfer wait failed: {e}");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let fed_ok = feeder.join().unwrap_or(false);
+        ok && fed_ok
     }
 
     fn ssh_with_stdin(&self, tools: &Tools, remote: &str, stdin: Stdio, timeout: Duration) -> bool {
