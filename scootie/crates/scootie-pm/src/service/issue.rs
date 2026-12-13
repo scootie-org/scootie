@@ -82,10 +82,18 @@ impl Service {
                         ],
                     );
                 }
-                if !inhibitor::has_blocking(&self.inhibitors, &self.transition.target) {
+                let last_ditch = self.battery_guard.automatic_last_ditch;
+                if !inhibitor::has_blocking_for(
+                    &self.inhibitors,
+                    &self.transition.target,
+                    last_ditch,
+                ) {
                     self.enqueue(Event::new(EV_INHIBITORS_CHANGED));
-                } else if inhibitor::only_modem_blocking(&self.inhibitors, &self.transition.target)
-                {
+                } else if inhibitor::only_modem_blocking_for(
+                    &self.inhibitors,
+                    &self.transition.target,
+                    last_ditch,
+                ) {
                     self.resend_disable_modem(bus);
                 }
             }
@@ -97,7 +105,10 @@ impl Service {
     }
 
     pub(super) fn begin_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
-        if self.automatic_last_ditch_disabled() {
+        if self.automatic_last_ditch_disabled()
+            || (self.battery_guard.automatic_last_ditch && !self.last_ditch_triggered())
+        {
+            self.published_state = Some(map_power_state(&self.transition.target));
             self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
             return;
         }
@@ -157,18 +168,54 @@ impl Service {
         self.commit_issue(bus, dev);
     }
 
+    /// Verify all hibernation abort gates before announcing `hibernating*`
+    /// (which arms the nRF's hardware power-cut countdown) or issuing poweroff.
+    fn verify_hibernate_preconditions(&mut self, bus: &mut dyn Bus) -> bool {
+        if self.automatic_last_ditch_disabled()
+            || (self.battery_guard.automatic_last_ditch && !self.last_ditch_triggered())
+        {
+            self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
+            return false;
+        }
+        if let Err(error) = self.confirm_wake_profile(bus) {
+            self.abort_low_power(bus, &format!("wake profile not ready: {error}"));
+            return false;
+        }
+        self.inhibitors = match bus.set_all_fresh(SET_POWER_INHIBITS) {
+            Ok(members) => inhibitor::decode(&members),
+            Err(_) => {
+                self.abort_low_power(bus, "cannot confirm power inhibitors");
+                return false;
+            }
+        };
+        let last_ditch = self.battery_guard.automatic_last_ditch;
+        let blocked = if self.transition.modem_wait_timed_out {
+            inhibitor::has_non_modem_blocking_for(
+                &self.inhibitors,
+                &self.transition.target,
+                last_ditch,
+            )
+        } else {
+            inhibitor::has_blocking_for(&self.inhibitors, &self.transition.target, last_ditch)
+        };
+        if blocked {
+            self.log_warn("late blocking inhibitor; back to waiting-inhibitors");
+            self.enqueue(Event::new(EV_LATE_BLOCKING_INHIBITOR));
+            return false;
+        }
+        if self.live_vehicle(bus) != VEHICLE_STANDBY {
+            self.abort_low_power(bus, "vehicle no longer in a safe power-transition state");
+            return false;
+        }
+        true
+    }
+
     /// Publish `power-manager:state = "<hibernating*>"` and wait up to
     /// `QUIESCE_TIMEOUT_MS` for `scootie-bluetooth` to acknowledge
     /// `power-state-sent = "<hibernating*>"` before invoking `/sbin/poweroff`.
     fn start_hibernate_quiesce(&mut self, bus: &mut dyn Bus) {
-        if self.automatic_last_ditch_disabled() {
-            self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
-            return;
-        }
-        if self.live_vehicle(bus) != VEHICLE_STANDBY {
-            self.log_warn("Aborting hibernate before announce: vehicle no longer in stand-by");
+        if !self.verify_hibernate_preconditions(bus) {
             self.published_state = Some(map_power_state(&self.transition.target));
-            self.abort_low_power(bus, "vehicle left stand-by");
             return;
         }
         let label = map_power_state(&self.transition.target);
@@ -184,6 +231,23 @@ impl Service {
         self.quiesce.margin_until = None;
     }
 
+    fn issue_poweroff(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
+        self.wake_timer.awaiting = false;
+        if !self.transition.hibernate_request_id.is_empty() {
+            self.publish(
+                bus,
+                StateKey::PowerManager,
+                &[(F_HIBERNATE_STATUS, "powering-off")],
+            );
+        }
+        self.log_info("issue:poweroff");
+        if let Err(e) = dev.power(PowerCmd::PowerOff) {
+            self.log_warn(format!("poweroff failed: {e}"));
+            self.clear_hibernate_request("failed", "the platform poweroff call failed", bus);
+            self.abort_low_power(bus, "the platform poweroff call failed");
+        }
+    }
+
     pub(super) fn resolve_pending_issue(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         if self.quiesce.awaiting {
             if self.state != S_ISSUING_LOW_POWER {
@@ -195,14 +259,14 @@ impl Service {
                 if self.quiesce.acked {
                     self.quiesce.awaiting = false;
                     self.quiesce.expected.clear();
-                    self.commit_issue(bus, dev);
+                    self.issue_poweroff(bus, dev);
                 } else if self.now_ms >= self.quiesce.deadline {
                     self.quiesce.awaiting = false;
                     let expected = std::mem::take(&mut self.quiesce.expected);
                     self.log_warn(format!(
                         "hibernate quiesce ACK timeout ({expected}); proceeding with poweroff"
                     ));
-                    self.commit_issue(bus, dev);
+                    self.issue_poweroff(bus, dev);
                 }
                 return;
             }
@@ -253,7 +317,7 @@ impl Service {
     /// attempt. Merely finding no alarm inhibitor is insufficient: alarm's
     /// watcher may not have observed the imminent state yet.
     fn confirm_wake_profile(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
-        if self.transition.target == T_REBOOT {
+        if self.transition.target == T_REBOOT || self.battery_guard.automatic_last_ditch {
             return Ok(());
         }
         let settings = bus.state_get_fresh(StateKey::Settings)?;
@@ -298,10 +362,15 @@ impl Service {
                 return;
             }
         };
+        let last_ditch = self.battery_guard.automatic_last_ditch;
         let blocked = if self.transition.modem_wait_timed_out {
-            inhibitor::has_non_modem_blocking(&self.inhibitors, &self.transition.target)
+            inhibitor::has_non_modem_blocking_for(
+                &self.inhibitors,
+                &self.transition.target,
+                last_ditch,
+            )
         } else {
-            inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
+            inhibitor::has_blocking_for(&self.inhibitors, &self.transition.target, last_ditch)
         };
         if blocked {
             self.log_warn("late blocking inhibitor; back to waiting-inhibitors");
@@ -346,28 +415,13 @@ impl Service {
                 }
             }
             T_HIBERNATE | T_HIBERNATE_MANUAL | T_HIBERNATE_TIMER | T_HIBERNATE_FOR => {
-                if self.automatic_last_ditch_disabled() {
+                if self.automatic_last_ditch_disabled()
+                    || (self.battery_guard.automatic_last_ditch && !self.last_ditch_triggered())
+                {
                     self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
                     return;
                 }
-                // An orderly poweroff intentionally stops hardware owners;
-                // unlike suspend it may proceed with an inserted active pack.
-                // The vehicle must already be safely in stand-by and blocking
-                // inhibitors must have been positively checked above.
-                self.log_info("issue:poweroff");
-                if let Err(e) = dev.power(PowerCmd::PowerOff) {
-                    // Never leave the FSM claiming "powering-off" when the
-                    // platform poweroff call failed: publish the failure,
-                    // restore the modem and return to running so the next
-                    // idle/scheduled trigger can retry.
-                    self.log_warn(format!("poweroff failed: {e}"));
-                    self.clear_hibernate_request(
-                        "failed",
-                        "the platform poweroff call failed",
-                        bus,
-                    );
-                    self.abort_low_power(bus, "the platform poweroff call failed");
-                }
+                self.issue_poweroff(bus, dev);
             }
             T_REBOOT => {
                 self.log_info("issue:reboot");

@@ -176,6 +176,7 @@ fn start_clears_crash_orphaned_alarm_inhibitors() {
         "scootie-alarm:delay",
         "scootie-alarm:suspend-only",
         INHIBIT_ALARM_PROFILE,
+        INHIBIT_ALARM_PROFILE_WHO,
         "scootie-alarm-motion:suspend-only",
         "other-service",
     ] {
@@ -187,5 +188,65 @@ fn start_clears_crash_orphaned_alarm_inhibitors() {
 
     let remaining = bus.set_all(SET_POWER_INHIBITS).unwrap();
     assert_eq!(remaining, vec!["other-service".to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wake_cause_boottime_survives_wall_clock_jump() {
+    let dir = std::env::temp_dir().join(format!(
+        "alarm-wake-boottime-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = std::sync::Arc::new(scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    ));
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+    let mut bus = Client::connect(&socket).unwrap();
+    bus.set_io_timeout(std::time::Duration::from_secs(5));
+    bus.state_push(
+        StateKey::Settings,
+        &[
+            (S_ENABLED.into(), Val::Text("true".into())),
+            (S_TRIGGER_MOTION.into(), Val::Text("true".into())),
+        ],
+    )
+    .unwrap();
+    bus.state_push(
+        StateKey::Vehicle,
+        &[(F_VEHICLE_STATE.into(), Val::Text("stand-by".into()))],
+    )
+    .unwrap();
+    let boot_ms = scootie_bus::sys::try_boottime_ms().expect("boottime clock");
+    // Simulate a large forward RTC step between wake stamp and alarm start.
+    bus.state_push(
+        StateKey::Motion,
+        &[
+            (F_WAKE_CAUSE.into(), Val::Text("1520000000000".into())),
+            (
+                F_WAKE_CAUSE_BOOTTIME_MS.into(),
+                Val::Text(boot_ms.to_string()),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus, 0, 1_795_000_000_000).unwrap();
+    assert_eq!(svc.state(), State::TriggerLevel1Wait);
+
+    let motion = bus.state_get(StateKey::Motion).unwrap();
+    assert!(!motion.contains_key(F_WAKE_CAUSE));
+    assert!(!motion.contains_key(F_WAKE_CAUSE_BOOTTIME_MS));
     let _ = std::fs::remove_dir_all(dir);
 }

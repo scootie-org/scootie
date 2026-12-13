@@ -111,7 +111,11 @@ impl Service {
         log::info!(
             "power inhibitors changed count={} blocking={}",
             self.inhibitors.len(),
-            inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
+            inhibitor::has_blocking_for(
+                &self.inhibitors,
+                &self.transition.target,
+                self.battery_guard.automatic_last_ditch,
+            )
         );
         let current: Vec<String> = self.inhibitors.iter().map(|i| i.member.clone()).collect();
         let mut fields: Vec<(String, Val)> = self

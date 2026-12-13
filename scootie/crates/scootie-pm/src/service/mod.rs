@@ -408,10 +408,17 @@ impl Service {
 
     // ------------------------------------------------------------------- start
 
-    /// Stop the service on SIGTERM/SIGINT: release the modem if this process was
-    /// the one that disabled it (otherwise the queued `disable` outlives the
-    /// restart and the uplink never comes back).
+    /// Stop the service on SIGTERM/SIGINT: release the modem unless the system
+    /// is actively powering off or rebooting.
     pub fn stop(&mut self, bus: &mut dyn Bus) {
+        if self.state == S_ISSUING_LOW_POWER
+            && matches!(
+                self.transition.target.as_str(),
+                T_HIBERNATE | T_HIBERNATE_MANUAL | T_HIBERNATE_TIMER | T_HIBERNATE_FOR | T_REBOOT
+            )
+        {
+            return;
+        }
         self.enable_modem(bus);
     }
 

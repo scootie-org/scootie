@@ -272,13 +272,11 @@ impl Service {
         } else {
             self.battery_guard.last_ditch_fallback.clone()
         };
-        self.transition.target = fallback.clone();
+        self.transition.target = fallback;
         self.wake_timer.hibernate_for_wake_seconds = 0;
         self.wake_timer.armed = false;
         self.clear_automatic_last_ditch();
-        if fallback == T_RUN {
-            self.enable_modem(bus);
-        }
+        self.enable_modem(bus);
         let v = self.live_vehicle(bus);
         self.enqueue(Event::vehicle(v));
     }

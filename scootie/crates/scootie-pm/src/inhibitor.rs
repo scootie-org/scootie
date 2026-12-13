@@ -19,6 +19,8 @@
 pub enum InhibitType {
     /// Holds every low-power transition.
     Block,
+    /// Holds low-power transitions except automatic last-ditch hibernation.
+    BlockExceptLastDitch,
     /// Published to `busy-services` without blocking transitions.
     Delay,
     /// Blocks suspend but not hibernate/poweroff/reboot.
@@ -29,6 +31,7 @@ impl InhibitType {
     pub fn wire(self) -> &'static str {
         match self {
             InhibitType::Block => "block",
+            InhibitType::BlockExceptLastDitch => "block-except-last-ditch",
             InhibitType::Delay => "delay",
             InhibitType::SuspendOnly => "suspend-only",
         }
@@ -37,6 +40,7 @@ impl InhibitType {
     fn parse(s: &str) -> Option<InhibitType> {
         match s {
             "block" => Some(InhibitType::Block),
+            "block-except-last-ditch" => Some(InhibitType::BlockExceptLastDitch),
             "delay" => Some(InhibitType::Delay),
             "suspend-only" => Some(InhibitType::SuspendOnly),
             _ => None,
@@ -94,7 +98,7 @@ pub fn decode(members: &[String]) -> Vec<Inhibitor> {
     out
 }
 
-fn holds_target(i: &Inhibitor, target: &str) -> bool {
+fn holds_target(i: &Inhibitor, target: &str, last_ditch: bool) -> bool {
     // The modem holds `scootie-modem` continuously while enabled so PM sends
     // `scooter:modem disable` before RAM suspend or poweroff. On a reboot,
     // `s6-rc` stops `scootie-modem` directly during `rc.shutdown`, so the
@@ -106,30 +110,53 @@ fn holds_target(i: &Inhibitor, target: &str) -> bool {
     match i.kind {
         InhibitType::Delay => false,
         InhibitType::SuspendOnly => !hibernating,
+        InhibitType::BlockExceptLastDitch => !last_ditch,
         InhibitType::Block => true,
     }
 }
 
 /// Does any inhibitor hold a low-power transition to `target`?
 pub fn has_blocking(inhibitors: &[Inhibitor], target: &str) -> bool {
-    inhibitors.iter().any(|i| holds_target(i, target))
+    has_blocking_for(inhibitors, target, false)
+}
+
+/// Does any inhibitor hold a low-power transition to `target`, taking
+/// automatic last-ditch hibernation into account?
+pub fn has_blocking_for(inhibitors: &[Inhibitor], target: &str, last_ditch: bool) -> bool {
+    inhibitors
+        .iter()
+        .any(|i| holds_target(i, target, last_ditch))
 }
 
 /// Does any inhibitor other than `scootie-modem` hold a low-power
 /// transition to `target`? Used once `CanProceedPastModemWait` allows
 /// proceeding past a retained modem inhibitor after `inhibitor_wait_ms`.
 pub fn has_non_modem_blocking(inhibitors: &[Inhibitor], target: &str) -> bool {
+    has_non_modem_blocking_for(inhibitors, target, false)
+}
+
+/// Non-modem blocking check taking automatic last-ditch hibernation into account.
+pub fn has_non_modem_blocking_for(
+    inhibitors: &[Inhibitor],
+    target: &str,
+    last_ditch: bool,
+) -> bool {
     inhibitors
         .iter()
-        .any(|i| i.who != crate::bus::INHIBIT_MODEM && holds_target(i, target))
+        .any(|i| i.who != crate::bus::INHIBIT_MODEM && holds_target(i, target, last_ditch))
 }
 
 /// Is the modem the only blocker?
 pub fn only_modem_blocking(inhibitors: &[Inhibitor], target: &str) -> bool {
+    only_modem_blocking_for(inhibitors, target, false)
+}
+
+/// Modem-only blocker check taking automatic last-ditch hibernation into account.
+pub fn only_modem_blocking_for(inhibitors: &[Inhibitor], target: &str, last_ditch: bool) -> bool {
     let mut modem = false;
     let mut other = false;
     for i in inhibitors {
-        if !holds_target(i, target) {
+        if !holds_target(i, target, last_ditch) {
             continue;
         }
         if i.who == crate::bus::INHIBIT_MODEM {

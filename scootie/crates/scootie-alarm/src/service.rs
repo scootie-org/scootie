@@ -354,15 +354,33 @@ impl Service {
         }
     }
 
-    /// The HGET+HDEL of the durable wake cause; `true` when it is fresh enough
+    /// Consume the durable wake cause; `true` when it is fresh enough
     /// to mean "we just woke from hibernation" (≤ 30 s old).
     fn consume_wake_cause(&mut self, bus: &mut dyn Bus, wall_now_ms: u64) -> bool {
         let h = bus.state_get(StateKey::Motion).unwrap_or_default();
-        let Some(raw) = field_text(&h, F_WAKE_CAUSE) else {
+        let boot_raw = field_text(&h, F_WAKE_CAUSE_BOOTTIME_MS);
+        let wall_raw = field_text(&h, F_WAKE_CAUSE);
+        if boot_raw.is_none() && wall_raw.is_none() {
+            return false;
+        }
+        // Consume even a malformed or stale value: it must not replay.
+        let mut clear = Vec::with_capacity(2);
+        if boot_raw.is_some() {
+            clear.push((F_WAKE_CAUSE_BOOTTIME_MS.to_string(), Val::Absent));
+        }
+        if wall_raw.is_some() {
+            clear.push((F_WAKE_CAUSE.to_string(), Val::Absent));
+        }
+        let _ = bus.state_push(StateKey::Motion, &clear);
+        if let (Some(raw), Some(boot_now_ms)) = (boot_raw, scootie_bus::sys::try_boottime_ms()) {
+            let Ok(ts) = raw.parse::<u64>() else {
+                return false;
+            };
+            return boot_now_ms.saturating_sub(ts) <= 30_000;
+        }
+        let Some(raw) = wall_raw else {
             return false;
         };
-        // Consume even a malformed or stale value: it must not replay.
-        let _ = bus.state_push(StateKey::Motion, &[(F_WAKE_CAUSE.to_string(), Val::Absent)]);
         let Ok(ts) = raw.parse::<i64>() else {
             return false;
         };
@@ -1310,14 +1328,14 @@ fn hold_expired(until: Option<u64>, now: u64) -> bool {
 }
 
 /// Remove crash-orphaned alarm inhibitors (`scootie-alarm`,
-/// `scootie-alarm-motion`, and any `:block`/`:delay`/`:suspend-only`
-/// variants) on startup before the FSM acquires any new holds.
+/// `scootie-alarm-motion`, and any typed variants) on startup before the FSM
+/// acquires any new holds.
 fn clear_stale_inhibitors(bus: &mut dyn Bus) {
     match bus.set_all(SET_POWER_INHIBITS) {
         Ok(members) => {
             for member in &members {
                 let who = inhibitor_who(member);
-                if who == INHIBIT_ALARM || who == INHIBIT_ALARM_PROFILE {
+                if who == INHIBIT_ALARM || who == INHIBIT_ALARM_PROFILE_WHO {
                     let _ = bus.set_remove(SET_POWER_INHIBITS, member);
                 }
             }
@@ -1325,6 +1343,7 @@ fn clear_stale_inhibitors(bus: &mut dyn Bus) {
         Err(_) => {
             let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM);
             let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE);
+            let _ = bus.set_remove(SET_POWER_INHIBITS, INHIBIT_ALARM_PROFILE_WHO);
         }
     }
 }

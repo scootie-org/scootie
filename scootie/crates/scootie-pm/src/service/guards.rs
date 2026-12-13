@@ -56,16 +56,26 @@ impl Service {
                     }
                 }
             }
-            Guard::HasNoBlockingInhibitors => {
-                !inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
-            }
+            Guard::HasNoBlockingInhibitors => !inhibitor::has_blocking_for(
+                &self.inhibitors,
+                &self.transition.target,
+                self.battery_guard.automatic_last_ditch,
+            ),
             Guard::HasOnlyModemInhibitors => {
-                inhibitor::only_modem_blocking(&self.inhibitors, &self.transition.target)
-                    && (!self.transition.modem_disabled || self.timeout.is_none())
+                inhibitor::only_modem_blocking_for(
+                    &self.inhibitors,
+                    &self.transition.target,
+                    self.battery_guard.automatic_last_ditch,
+                ) && (!self.transition.modem_disabled || self.timeout.is_none())
             }
             Guard::CanProceedPastModemWait => {
-                !inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
-                    || inhibitor::only_modem_blocking(&self.inhibitors, &self.transition.target)
+                let last_ditch = self.battery_guard.automatic_last_ditch;
+                !inhibitor::has_blocking_for(&self.inhibitors, &self.transition.target, last_ditch)
+                    || inhibitor::only_modem_blocking_for(
+                        &self.inhibitors,
+                        &self.transition.target,
+                        last_ditch,
+                    )
             }
             Guard::IsVehicleNotInStandby => self.vehicle_from_ctx(ev) != VEHICLE_STANDBY,
             Guard::IsTargetSuspend => self.target_from_ctx(ev) == T_SUSPEND,
@@ -183,7 +193,7 @@ impl Service {
         }
     }
 
-    fn last_ditch_triggered(&mut self) -> bool {
+    pub(super) fn last_ditch_triggered(&mut self) -> bool {
         if !self.battery_guard.last_ditch_enabled {
             return false;
         }
@@ -235,6 +245,11 @@ impl Service {
     pub(super) fn send_last_ditch_check(&mut self) {
         if self.last_ditch_triggered() && self.transition.vehicle_standby {
             self.enqueue(Event::power(EV_LAST_DITCH_CHECK, T_HIBERNATE, false, 0));
+        } else if self.battery_guard.automatic_last_ditch
+            && !self.last_ditch_triggered()
+            && matches!(self.state, S_LOW_POWER_IMMINENT | S_WAITING_INHIBITORS)
+        {
+            self.enqueue(Event::new(EV_LAST_DITCH_DISABLED));
         }
     }
 

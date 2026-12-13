@@ -1437,3 +1437,164 @@ fn clock_guard_reanchors_on_new_trusted_clock_sync() {
     assert_eq!(svc.transition.target, T_HIBERNATE_FOR);
     assert_eq!(svc.wake_timer.hibernate_for_wake_seconds, 28_800);
 }
+
+#[test]
+fn hibernate_aborts_before_publishing_hibernating_state_and_commits_after_quiesce() {
+    // Part 1: missing motion wake profile aborts before publishing hibernating-manual.
+    let mut bus = Bus::new();
+    bus.safe();
+    bus.state(
+        StateKey::Settings,
+        &[(S_DEFAULT_STATE, "run"), ("alarm.enabled", "true")],
+    );
+    let mut dev = Device::default();
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus.client, &mut dev).unwrap();
+    bus.client.queue_send(Q_POWER, b"hibernate").unwrap();
+    svc.pump(&mut bus.client, &mut dev);
+    svc.advance_to(0, &mut bus.client, &mut dev);
+    svc.advance_to(5_000, &mut bus.client, &mut dev);
+    assert!(
+        !svc.published_states()
+            .iter()
+            .any(|s| s == "hibernating-manual"),
+        "must never publish hibernating-manual when pre-quiesce wake profile check fails: {:?}",
+        svc.published_states()
+    );
+    assert_eq!(svc.state(), S_RUNNING);
+    assert!(dev.calls.is_empty());
+
+    // Part 2: once hibernating-manual is published (quiesce started), poweroff
+    // proceeds on ACK even if a late inhibitor appears during quiesce.
+    let mut bus2 = Bus::new();
+    bus2.safe();
+    bus2.state(StateKey::Settings, &[(S_DEFAULT_STATE, "run")]);
+    let mut dev2 = Device::default();
+    let mut svc2 = Service::new(ServiceConfig::default());
+    svc2.start(&mut bus2.client, &mut dev2).unwrap();
+    bus2.client.queue_send(Q_POWER, b"hibernate").unwrap();
+    svc2.pump(&mut bus2.client, &mut dev2);
+    svc2.advance_to(0, &mut bus2.client, &mut dev2);
+    svc2.advance_to(5_000, &mut bus2.client, &mut dev2);
+    assert_eq!(
+        get_field(&mut bus2.client, StateKey::PowerManager, F_STATE).as_deref(),
+        Some("hibernating-manual")
+    );
+    bus2.client
+        .set_add(SET_POWER_INHIBITS, "late-blocker")
+        .unwrap();
+    bus2.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "hibernating-manual")],
+    );
+    svc2.pump(&mut bus2.client, &mut dev2);
+    svc2.advance_to(5_100, &mut bus2.client, &mut dev2);
+    assert_eq!(
+        dev2.calls,
+        vec![PowerCmd::PowerOff],
+        "must commit poweroff once quiesce is armed"
+    );
+}
+
+#[test]
+fn automatic_last_ditch_bypasses_alarm_motion_hold_and_cancels_on_battery_recovery() {
+    // Part 1: automatic last-ditch bypasses block-except-last-ditch & missing motion RPC.
+    let mut bus = Bus::new();
+    bus.safe();
+    bus.state(
+        StateKey::Settings,
+        &[(S_DEFAULT_STATE, "run"), ("alarm.enabled", "true")],
+    );
+    bus.state(StateKey::AuxBattery, &[(F_VOLTAGE, "11000")]);
+    bus.client
+        .set_add(
+            SET_POWER_INHIBITS,
+            "scootie-alarm-motion:block-except-last-ditch",
+        )
+        .unwrap();
+    let mut dev = Device::default();
+    let mut svc = Service::new(ServiceConfig {
+        last_ditch_boot_grace_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    svc.start(&mut bus.client, &mut dev).unwrap();
+    svc.advance_to(2_000, &mut bus.client, &mut dev);
+    assert_eq!(svc.state(), S_LOW_POWER_IMMINENT);
+    assert!(svc.battery_guard.automatic_last_ditch);
+
+    svc.advance_to(7_000, &mut bus.client, &mut dev);
+    assert_eq!(svc.state(), S_ISSUING_LOW_POWER);
+    assert_eq!(
+        get_field(&mut bus.client, StateKey::PowerManager, F_STATE).as_deref(),
+        Some("hibernating")
+    );
+    bus.state(
+        StateKey::PowerManager,
+        &[(F_POWER_STATE_SENT, "hibernating")],
+    );
+    svc.pump(&mut bus.client, &mut dev);
+    svc.advance_to(7_100, &mut bus.client, &mut dev);
+    assert_eq!(dev.calls, vec![PowerCmd::PowerOff]);
+
+    // Part 2: inserting a main battery during S_WAITING_INHIBITORS cancels last-ditch.
+    let mut bus2 = Bus::new();
+    bus2.safe();
+    bus2.state(StateKey::Settings, &[(S_DEFAULT_STATE, "run")]);
+    bus2.state(StateKey::AuxBattery, &[(F_VOLTAGE, "11000")]);
+    bus2.client
+        .set_add(SET_POWER_INHIBITS, INHIBIT_MODEM)
+        .unwrap();
+    let mut dev2 = Device::default();
+    let mut svc2 = Service::new(ServiceConfig {
+        last_ditch_boot_grace_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    svc2.start(&mut bus2.client, &mut dev2).unwrap();
+    svc2.advance_to(2_000, &mut bus2.client, &mut dev2);
+    svc2.advance_to(7_000, &mut bus2.client, &mut dev2);
+    assert_eq!(svc2.state(), S_WAITING_INHIBITORS);
+    assert_eq!(
+        bus2.client.queue_receive(Q_MODEM, 1).unwrap(),
+        Some(b"disable".to_vec())
+    );
+
+    bus2.state(
+        StateKey::Battery0,
+        &[(F_PRESENT, "true"), (F_CHARGE, "80"), (F_STATE, "active")],
+    );
+    svc2.pump(&mut bus2.client, &mut dev2);
+    svc2.advance_to(7_100, &mut bus2.client, &mut dev2);
+    assert_eq!(svc2.state(), S_RUNNING);
+    assert!(!svc2.battery_guard.automatic_last_ditch);
+    assert_eq!(
+        bus2.client.queue_receive(Q_MODEM, 1).unwrap(),
+        Some(b"enable".to_vec()),
+        "cancelling last-ditch must re-enable modem"
+    );
+}
+
+#[test]
+fn stop_skips_modem_reenable_during_poweroff_and_reboot() {
+    for target in [T_HIBERNATE, T_HIBERNATE_MANUAL, T_REBOOT] {
+        let mut bus = Bus::new();
+        bus.safe();
+        let mut svc = issuing(target);
+        svc.transition.modem_disabled = true;
+        svc.stop(&mut bus.client);
+        assert_eq!(
+            bus.client.queue_receive(Q_MODEM, 1).unwrap(),
+            None,
+            "stop() must not re-enable modem during {target}"
+        );
+    }
+
+    let mut bus = Bus::new();
+    bus.safe();
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.transition.modem_disabled = true;
+    svc.stop(&mut bus.client);
+    assert_eq!(
+        bus.client.queue_receive(Q_MODEM, 1).unwrap(),
+        Some(b"enable".to_vec())
+    );
+}

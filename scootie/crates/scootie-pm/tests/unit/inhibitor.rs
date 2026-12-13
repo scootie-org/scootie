@@ -49,3 +49,21 @@ fn only_modem_blocking_ignores_others() {
     let mixed = decode(&[INHIBIT_MODEM.to_string(), "alarm:suspend-only".to_string()]);
     assert!(only_modem_blocking(&mixed, "hibernate"));
 }
+
+#[test]
+fn block_except_last_ditch_yields_only_to_automatic_last_ditch() {
+    let inh = decode(&mem("scootie-alarm-motion:block-except-last-ditch"));
+    assert_eq!(inh[0].who, "scootie-alarm-motion");
+    assert_eq!(inh[0].kind, InhibitType::BlockExceptLastDitch);
+    assert_eq!(inh[0].kind.wire(), "block-except-last-ditch");
+    assert!(has_blocking_for(&inh, "suspend", false));
+    assert!(has_blocking_for(&inh, "hibernate", false));
+    assert!(has_blocking_for(&inh, "hibernate-manual", false));
+    assert!(!has_blocking_for(&inh, "hibernate", true));
+    let mixed = decode(&[
+        INHIBIT_MODEM.to_string(),
+        "scootie-alarm-motion:block-except-last-ditch".to_string(),
+    ]);
+    assert!(!only_modem_blocking_for(&mixed, "hibernate", false));
+    assert!(only_modem_blocking_for(&mixed, "hibernate", true));
+}

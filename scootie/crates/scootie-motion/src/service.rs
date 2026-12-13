@@ -471,10 +471,14 @@ impl Service {
         let ts = self.wall_ms;
         let payload = interrupt_json("wake-hibernation", ts, None);
         let _ = bus.topic_publish(T_INTERRUPT, payload.as_bytes(), TOPIC_MAXLEN);
-        let _ = bus.state_push(
-            StateKey::Motion,
-            &[("wake-cause".to_string(), Val::Text(ts.to_string()))],
-        );
+        let mut fields = vec![("wake-cause".to_string(), Val::Text(ts.to_string()))];
+        if let Some(boot_ms) = scootie_bus::sys::try_boottime_ms() {
+            fields.push((
+                "wake-cause-boottime-ms".to_string(),
+                Val::Text(boot_ms.to_string()),
+            ));
+        }
+        let _ = bus.state_push(StateKey::Motion, &fields);
         log::info!("motion wake latch consumed; alarm wake event emitted");
         self.wake_from_hibernation = false;
     }

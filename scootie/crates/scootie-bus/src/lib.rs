@@ -120,11 +120,12 @@ pub fn socket_arg(args: &[String]) -> Option<&str> {
 }
 
 /// Extract the `who` of a `power:inhibits` member under the shared grammar
-/// (`who[:block|delay|suspend-only]`; no suffix means `block`). An unknown
-/// suffix stays part of `who`, preserving names that contain `:`.
+/// (`who[:block|block-except-last-ditch|delay|suspend-only]`; no suffix means
+/// `block`). An unknown suffix stays part of `who`, preserving names that
+/// contain `:`.
 pub fn inhibitor_who(member: &str) -> &str {
     match member.rsplit_once(':') {
-        Some((who, "block" | "delay" | "suspend-only")) => who,
+        Some((who, "block" | "block-except-last-ditch" | "delay" | "suspend-only")) => who,
         _ => member,
     }
 }

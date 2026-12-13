@@ -30,6 +30,7 @@ pub const F_HANDLEBAR_POSITION: &str = "handlebar:position";
 
 pub const F_PM_STATE: &str = "state";
 pub const F_WAKE_CAUSE: &str = "wake-cause";
+pub const F_WAKE_CAUSE_BOOTTIME_MS: &str = "wake-cause-boottime-ms";
 
 // ------------------------------------------------------------------- settings
 
@@ -80,9 +81,10 @@ pub const RPC_PREPARE_HIBERNATION_DEADLINE_MS: u64 = 1_500;
 /// is the `who` string power-manager's blocker reconciliation keys on.
 pub const SET_POWER_INHIBITS: &str = "power:inhibits";
 pub const INHIBIT_ALARM: &str = "scootie-alarm";
-/// Failed wake preparation blocks low power until a verified retry succeeds.
-/// This is a safety invariant, not a user-configurable timeout.
-pub const INHIBIT_ALARM_PROFILE: &str = "scootie-alarm-motion";
+/// Failed wake preparation blocks low power until a verified retry succeeds,
+/// without blocking automatic last-ditch battery preservation.
+pub const INHIBIT_ALARM_PROFILE: &str = "scootie-alarm-motion:block-except-last-ditch";
+pub const INHIBIT_ALARM_PROFILE_WHO: &str = "scootie-alarm-motion";
 /// Retry cadence; expiry never grants permission to suspend.
 pub const PREPARE_HIBERNATION_RETRY_MS: u64 = 5_000;
 

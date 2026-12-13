@@ -254,6 +254,9 @@ impl Service {
             "reboot-imminent" | "reboot-pending" => 1,
             _ => 1,
         };
+        if state == "suspending" {
+            self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_ENABLE, 0)?;
+        }
         self.w_u16(link, T_POWER_MANAGEMENT, S_PM_STATE, level)?;
 
         match state {

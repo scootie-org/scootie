@@ -630,6 +630,17 @@ impl Service {
             self.lifecycle.now_ms
         );
         bus.topic_publish(T_MOTION_INTERRUPT, payload.as_bytes(), 0)?;
+        if kind == "wake-hibernation" {
+            if let Some(boot_ms) = scootie_bus::sys::try_boottime_ms() {
+                let _ = bus.state_push(
+                    StateKey::Motion,
+                    &[(
+                        "wake-cause-boottime-ms".to_string(),
+                        Val::Text(boot_ms.to_string()),
+                    )],
+                );
+            }
+        }
         Ok(())
     }
 

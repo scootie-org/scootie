@@ -223,14 +223,15 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         .unwrap_or(0);
 
     let mut service = Service::new(ServiceConfig::default());
-    if let Err(e) = service.start(&mut bus, 0, wall_now) {
-        log::error!("scootie-alarm: startup failed: {e}");
+    // Subscribe before consuming durable wake state so live interrupts emitted
+    // during startup cannot be missed in the gap.
+    if let Err(e) = service.subscribe(&mut reader) {
+        log::error!("scootie-alarm: subscribe failed: {e}");
         bus.stop();
         std::process::exit(1);
     }
-    // The reader connection is the one that must carry the subscriptions.
-    if let Err(e) = service.subscribe(&mut reader) {
-        log::error!("scootie-alarm: subscribe failed: {e}");
+    if let Err(e) = service.start(&mut bus, 0, wall_now) {
+        log::error!("scootie-alarm: startup failed: {e}");
         bus.stop();
         std::process::exit(1);
     }

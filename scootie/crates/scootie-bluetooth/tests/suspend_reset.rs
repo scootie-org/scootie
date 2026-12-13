@@ -821,3 +821,61 @@ fn cold_boot_upshift_with_running_state_does_not_loop_rtc_requests() {
         "cold-boot running state must not loop RTC requests across ticks"
     );
 }
+
+#[test]
+fn suspending_silences_data_stream_before_pm_state() {
+    let mut bus = TestBus::new("suspend-silence");
+    let mut svc = Service::new(Config::default());
+    let mut link = RecordingLink::new();
+    svc.start(0, &mut bus.client, &mut link).unwrap();
+
+    let before = link.written.len();
+    bus.client
+        .state_push(
+            StateKey::PowerManager,
+            &[("state".to_string(), Val::Text("suspending".to_string()))],
+        )
+        .unwrap();
+    svc.pump(&mut bus.client, &mut link).unwrap();
+
+    let writes = &link.written[before..];
+    assert_eq!(
+        writes,
+        &[
+            (
+                T_DATA_STREAM,
+                T_DATA_STREAM + S_DATA_STREAM_ENABLE,
+                Value::U64(0),
+            ),
+            (
+                T_POWER_MANAGEMENT,
+                T_POWER_MANAGEMENT + S_PM_STATE,
+                Value::U64(0),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn accel_hibernate_wake_writes_durable_boottime_stamp() {
+    let mut bus = TestBus::new("accel-wake-boottime");
+    let mut svc = Service::new(Config::default());
+    let mut link = RecordingLink::new();
+    svc.start(0, &mut bus.client, &mut link).unwrap();
+
+    link.rx.push_back(frame(
+        T_ACCELEROMETER,
+        S_ACCEL_WAKE_HIBERNATION,
+        &Value::U64(1),
+    ));
+    svc.pump(&mut bus.client, &mut link).unwrap();
+
+    let motion = bus.client.state_get(StateKey::Motion).unwrap();
+    let stamp = motion
+        .get("wake-cause-boottime-ms")
+        .expect("wake-cause-boottime-ms must be written on hibernation accel wake");
+    assert!(
+        stamp.to_string().parse::<u64>().is_ok(),
+        "expected numeric boottime ms, got {stamp:?}"
+    );
+}
