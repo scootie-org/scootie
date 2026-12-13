@@ -422,8 +422,14 @@ fn link_usb0_addressing(ctx: &mut Ctx) -> Result<(), Fail> {
         "MDB stable service address missing:\n{log}"
     );
     check!(
-        log.contains("udhcpd -f -S /etc/udhcpd-usb0.conf"),
-        "no DHCP server for the dashboard link:\n{log}"
+        !log.contains("udhcpd"),
+        "netcfg must not spawn unsupervised udhcpd (owned by scootie-udhcpd):\n{log}"
+    );
+    check!(
+        std::path::Path::new(&sysroot)
+            .join("var/volatile/misc/udhcpd.leases")
+            .exists(),
+        "netcfg did not prepare /var/volatile/misc/udhcpd.leases"
     );
     check!(
         log.contains("ip link set can0 type can bitrate 125000 restart-ms 100"),

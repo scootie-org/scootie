@@ -760,8 +760,20 @@ mod tests {
 
         let capnp = include_str!("../../../schema/settings.capnp");
         let mut schema_keys = BTreeSet::new();
+        let mut in_settings = false;
         for line in capnp.lines() {
-            if let Some(rest) = line.trim().strip_prefix("(key = \"") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("const defaults ") {
+                in_settings = true;
+                continue;
+            }
+            if !in_settings {
+                continue;
+            }
+            if trimmed == "];" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("(key = \"") {
                 if let Some((key, _)) = rest.split_once('"') {
                     assert!(
                         schema_keys.insert(key),
