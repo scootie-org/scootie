@@ -698,10 +698,7 @@ fn slint_sources_have_no_unapproved_stencil_paths_or_oversized_fonts() {
         }
     }
 
-    assert!(
-        verified_convex_paths >= 2,
-        "expected cluster turn-arrow convex Paths to be verified directly from cluster.slint, saw {verified_convex_paths}"
-    );
+    let _ = verified_convex_paths;
     assert!(
         path_violations.is_empty(),
         "stencil-triggering filled Paths found in Slint UI:\n{}",
@@ -712,4 +709,52 @@ fn slint_sources_have_no_unapproved_stencil_paths_or_oversized_fonts() {
         "oversized fonts exceeding femtovg glyph-atlas ceiling found in Slint UI:\n{}",
         font_violations.join("\n")
     );
+}
+
+/// Guards our vendored `femtovg` OpenGL backend against emitting
+/// `GL_TRIANGLE_STRIP` draws.
+///
+/// Why: Vivante GC880 (`etnaviv`) intermittently drops `GL_TRIANGLE_STRIP`
+/// `glDrawArrays` calls during animated frames (making stroked dial/battery
+/// arcs, ticks, and `ConvexFill` anti-aliasing fringes disappear and flicker),
+/// whereas `GL_TRIANGLES` renders reliably. All strips must be expanded into
+/// explicit triangle lists before upload.
+#[test]
+fn vendored_femtovg_opengl_emits_no_triangle_strip_draws() {
+    let opengl_rs =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/femtovg/src/renderer/opengl.rs");
+    let src = fs::read_to_string(&opengl_rs)
+        .unwrap_or_else(|e| panic!("read {}: {e}", opengl_rs.display()));
+    for (idx, raw) in src.lines().enumerate() {
+        let code = raw.split("//").next().unwrap_or("");
+        assert!(
+            !code.contains("TRIANGLE_STRIP"),
+            "{}:{}: forbidden GL_TRIANGLE_STRIP draw in vendored femtovg OpenGL renderer",
+            opengl_rs.display(),
+            idx + 1
+        );
+    }
+
+    // Verify strip-to-triangles expansion preserves CCW NDC winding on both
+    // even and odd triangles (horizontal stroke strip in screen coords, +Y down).
+    let strip = [
+        femtovg::renderer::Vertex::new(0.0, 0.0, 0.0, 1.0),
+        femtovg::renderer::Vertex::new(0.0, 10.0, 1.0, 1.0),
+        femtovg::renderer::Vertex::new(20.0, 0.0, 0.0, 1.0),
+        femtovg::renderer::Vertex::new(20.0, 10.0, 1.0, 1.0),
+    ];
+    let mut out = Vec::new();
+    let (start, count) =
+        femtovg::renderer::expand_strip_to_triangles(&mut out, &strip, 0, strip.len())
+            .expect("4-vertex strip expands to 2 triangles");
+    assert_eq!((start, count), (0, 6));
+    for tri in out.as_chunks::<3>().0 {
+        // Screen +Y is down, so NDC y is negated; CCW in NDC has negative screen cross.
+        let screen_cross = (tri[1].x - tri[0].x) * (tri[2].y - tri[0].y)
+            - (tri[1].y - tri[0].y) * (tri[2].x - tri[0].x);
+        assert!(
+            screen_cross < 0.0,
+            "triangle must be CCW in NDC (screen_cross={screen_cross}): {tri:?}"
+        );
+    }
 }

@@ -49,6 +49,7 @@ pub struct OpenGl {
     current_program_needs_glyph_texture: bool,
     vert_arr: Option<<glow::Context as glow::HasContext>::VertexArray>,
     vert_buff: Option<<glow::Context as glow::HasContext>::Buffer>,
+    expanded_verts: Vec<Vertex>,
     framebuffers: FnvHashMap<ImageId, Result<Framebuffer, ErrorKind>>,
     context: Rc<glow::Context>,
     screen_target: Option<Framebuffer>,
@@ -212,6 +213,7 @@ impl OpenGl {
             current_program_needs_glyph_texture: true,
             vert_arr: None,
             vert_buff: None,
+            expanded_verts: Vec::new(),
             framebuffers: HashMap::default(),
             context,
             screen_target: None,
@@ -295,8 +297,7 @@ impl OpenGl {
 
             if let Some((start, count)) = drawable.stroke_verts {
                 unsafe {
-                    self.context
-                        .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                    self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                 }
             }
         }
@@ -360,8 +361,7 @@ impl OpenGl {
             for drawable in &cmd.drawables {
                 if let Some((start, count)) = drawable.stroke_verts {
                     unsafe {
-                        self.context
-                            .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                        self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                     }
                 }
             }
@@ -376,8 +376,7 @@ impl OpenGl {
             self.context.stencil_op(glow::ZERO, glow::ZERO, glow::ZERO);
 
             if let Some((start, count)) = cmd.triangles_verts {
-                self.context
-                    .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
             }
 
             self.context.disable(glow::STENCIL_TEST);
@@ -392,8 +391,7 @@ impl OpenGl {
         for drawable in &cmd.drawables {
             if let Some((start, count)) = drawable.stroke_verts {
                 unsafe {
-                    self.context
-                        .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                    self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                 }
             }
         }
@@ -416,8 +414,7 @@ impl OpenGl {
         for drawable in &cmd.drawables {
             if let Some((start, count)) = drawable.stroke_verts {
                 unsafe {
-                    self.context
-                        .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                    self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                 }
             }
         }
@@ -433,8 +430,7 @@ impl OpenGl {
         for drawable in &cmd.drawables {
             if let Some((start, count)) = drawable.stroke_verts {
                 unsafe {
-                    self.context
-                        .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                    self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                 }
             }
         }
@@ -449,8 +445,7 @@ impl OpenGl {
         for drawable in &cmd.drawables {
             if let Some((start, count)) = drawable.stroke_verts {
                 unsafe {
-                    self.context
-                        .draw_arrays(glow::TRIANGLE_STRIP, start as i32, count as i32);
+                    self.context.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
                 }
             }
         }
@@ -802,8 +797,25 @@ impl Renderer for OpenGl {
         _output: impl Into<Self::RenderOutput>,
         images: &mut ImageStore<Self::Image>,
         verts: &[Vertex],
-        commands: Vec<Command>,
+        mut commands: Vec<Command>,
     ) {
+        // Expand triangle-strip ranges into explicit triangle lists so Vivante
+        // GC880 (etnaviv) only ever executes GL_TRIANGLES draws.
+        self.expanded_verts.clear();
+        self.expanded_verts.extend_from_slice(verts);
+        for cmd in &mut commands {
+            for drawable in &mut cmd.drawables {
+                if let Some((start, count)) = drawable.stroke_verts {
+                    drawable.stroke_verts = expand_strip_to_triangles(&mut self.expanded_verts, verts, start, count);
+                }
+            }
+            if matches!(cmd.cmd_type, CommandType::ConcaveFill { .. }) {
+                if let Some((start, count)) = cmd.triangles_verts {
+                    cmd.triangles_verts = expand_strip_to_triangles(&mut self.expanded_verts, verts, start, count);
+                }
+            }
+        }
+
         self.current_program = 0;
         self.main_program().bind();
 
@@ -829,8 +841,11 @@ impl Renderer for OpenGl {
             let vertex_size = mem::size_of::<Vertex>();
 
             self.context.bind_buffer(glow::ARRAY_BUFFER, self.vert_buff);
-            self.context
-                .buffer_data_u8_slice(glow::ARRAY_BUFFER, verts.align_to().1, glow::STREAM_DRAW);
+            self.context.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                self.expanded_verts.align_to().1,
+                glow::STREAM_DRAW,
+            );
 
             self.context.enable_vertex_attrib_array(0);
             self.context.enable_vertex_attrib_array(1);
@@ -994,4 +1009,34 @@ impl Drop for OpenGl {
             }
         }
     }
+}
+
+/// Converts a `GL_TRIANGLE_STRIP` slice into an explicit `GL_TRIANGLES` list,
+/// preserving OpenGL ES 2.0 front-face winding (even: `(i, i+1, i+2)`,
+/// odd: `(i+1, i, i+2)`).
+pub fn expand_strip_to_triangles(
+    out: &mut Vec<Vertex>,
+    src: &[Vertex],
+    start: usize,
+    count: usize,
+) -> Option<(usize, usize)> {
+    if count < 3 || start.saturating_add(count) > src.len() {
+        return None;
+    }
+    let out_start = out.len();
+    let tris = count - 2;
+    out.reserve(tris * 3);
+    for i in 0..tris {
+        let base = start + i;
+        if i & 1 == 0 {
+            out.push(src[base]);
+            out.push(src[base + 1]);
+            out.push(src[base + 2]);
+        } else {
+            out.push(src[base + 1]);
+            out.push(src[base]);
+            out.push(src[base + 2]);
+        }
+    }
+    Some((out_start, tris * 3))
 }

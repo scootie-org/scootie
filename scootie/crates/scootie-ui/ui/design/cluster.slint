@@ -820,35 +820,17 @@ export component DesignCluster inherits Rectangle {
     // --- turn arrows ----------------------------------------------------
     // Left slot: bbox 40..89 x 67..115 (head 25 x 49, shaft 25 x 19).
     // Right slot: bbox 396..445 x 66..114.
-    // Split into convex triangle head + rectangle shaft so both render via
-    // stencil-free `ConvexFill` with alpha directly on the fill color.
-    Path {
-        visible: root.left-indicator-level > 0.001;
-        fit: ImageFit.preserve;
-        fill: T.arrow-ink.with-alpha(root.left-indicator-level);
-        MoveTo { x: 39.5; y: 91.0; }
-        LineTo { x: 64.0; y: 115.5; }
-        LineTo { x: 64.0; y: 66.5; }
-        LineTo { x: 39.5; y: 91.0; }
+    // Single-piece SVG images avoid both ConcaveFill (stencil) and internal
+    // anti-aliasing seams between split primitives at every blink opacity.
+    Image {
+        x: 39.5px; y: 66.5px; width: 50px; height: 49px;
+        source: T.dark ? @image-url("arrow-left-dark.svg") : @image-url("arrow-left-light.svg");
+        opacity: root.left-indicator-level;
     }
-    Rectangle {
-        visible: root.left-indicator-level > 0.001;
-        x: 64px; y: 81.5px; width: 25.5px; height: 19px;
-        background: T.arrow-ink.with-alpha(root.left-indicator-level);
-    }
-    Path {
-        visible: root.right-indicator-level > 0.001;
-        fit: ImageFit.preserve;
-        fill: T.arrow-ink.with-alpha(root.right-indicator-level);
-        MoveTo { x: 445.5; y: 89.58; }
-        LineTo { x: 421.0; y: 65.08; }
-        LineTo { x: 421.0; y: 114.08; }
-        LineTo { x: 445.5; y: 89.58; }
-    }
-    Rectangle {
-        visible: root.right-indicator-level > 0.001;
-        x: 395.5px; y: 80.08px; width: 25.5px; height: 19px;
-        background: T.arrow-ink.with-alpha(root.right-indicator-level);
+    Image {
+        x: 395.5px; y: 65.08px; width: 50px; height: 49px;
+        source: T.dark ? @image-url("arrow-right-dark.svg") : @image-url("arrow-right-light.svg");
+        opacity: root.right-indicator-level;
     }
 
     Rectangle {

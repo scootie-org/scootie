@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod opengl;
-pub use opengl::OpenGl;
+pub use opengl::{expand_strip_to_triangles, OpenGl};
 
 #[cfg(feature = "wgpu")]
 mod wgpu;
