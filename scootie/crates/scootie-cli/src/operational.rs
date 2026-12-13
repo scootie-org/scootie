@@ -332,7 +332,15 @@ pub fn batteries(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<Stri
                 if faults.is_empty() {
                     style.badge_ok("none")
                 } else {
-                    style.badge_err(&faults.join(", "))
+                    let group = format!("battery:{id}");
+                    let formatted: Vec<String> = faults
+                        .iter()
+                        .map(|code| match fault_description(&group, code) {
+                            Some(desc) => format!("{code} ({desc})"),
+                            None => code.clone(),
+                        })
+                        .collect();
+                    style.badge_err(&formatted.join(", "))
                 },
             ));
         }
@@ -911,6 +919,117 @@ const FAULT_GROUPS: &[&str] = &[
     "system",
 ];
 
+/// Human-readable description for a known `(group, code)` fault pair.
+fn fault_description(group: &str, code: &str) -> Option<&'static str> {
+    match group {
+        "vehicle" => match code {
+            "1" => Some("Steering lock not confirmed"),
+            "2" => Some("Steering unlock failed"),
+            "3" => Some("Engine power output failed"),
+            "4" => Some("Dashboard power output failed"),
+            "5" => Some("Engine brake output failed"),
+            "6" => Some("Seatbox lock output failed"),
+            "7" => Some("ECU held unpowered"),
+            "9" => Some("Mandatory vehicle hardware unavailable"),
+            "20" => Some("Saved vehicle state restore refused"),
+            _ => None,
+        },
+        "ble" => match code {
+            "1" => Some("nRF52 UART serial link failure"),
+            "2" => Some("nRF52 initialization failed"),
+            "3" => Some("nRF52 firmware update failed"),
+            _ => None,
+        },
+        "engine-ecu" => match code {
+            "1" => Some("Battery over-voltage"),
+            "2" => Some("Battery under-voltage"),
+            "3" => Some("Motor short-circuit"),
+            "4" => Some("Motor stalled"),
+            "5" => Some("Hall sensor abnormal"),
+            "6" => Some("MOSFET check error"),
+            "7" => Some("Motor open-circuit"),
+            "10" => Some("Power-on self-check error"),
+            "11" => Some("Over-temperature"),
+            "12" => Some("Throttle abnormal"),
+            "13" => Some("Motor temperature protection"),
+            "14" => Some("Throttle active at power up"),
+            "16" => Some("Internal 15V abnormal"),
+            "20" => Some("ECU communication lost"),
+            _ => None,
+        },
+        "battery:0" | "battery:1" => match code {
+            "1" => Some("High temperature during charging"),
+            "2" => Some("Low temperature during charging"),
+            "3" => Some("High temperature during discharge"),
+            "4" => Some("Low temperature during discharge"),
+            "5" => Some("Signal wire disconnected"),
+            "6" => Some("Critical temperature level"),
+            "7" => Some("Battery pack overvoltage"),
+            "8" => Some("Power transistor overheating"),
+            "9" => Some("Cell overvoltage"),
+            "10" => Some("Battery pack undervoltage"),
+            "11" => Some("Cell undervoltage"),
+            "12" => Some("Charging overcurrent"),
+            "13" => Some("Discharge overcurrent"),
+            "14" => Some("Short circuit detected"),
+            "15" => Some("Reserved fault 1"),
+            "16" => Some("Reserved fault 2"),
+            "32" => Some("Battery not responding to commands"),
+            "33" => Some("Battery data unavailable"),
+            "34" => Some("Battery communication failed"),
+            "35" => Some("NFC reader malfunction"),
+            _ => None,
+        },
+        "cb-battery" => match code {
+            "alert:0" => Some("Minimum current alert threshold exceeded"),
+            "alert:1" => Some("Maximum current alert threshold exceeded"),
+            "alert:2" => Some("Minimum voltage alert threshold exceeded"),
+            "alert:3" => Some("Maximum voltage alert threshold exceeded"),
+            "alert:4" => Some("Minimum temperature alert threshold exceeded"),
+            "alert:5" => Some("Maximum temperature alert threshold exceeded"),
+            "alert:6" => Some("Minimum SOC alert threshold exceeded"),
+            "alert:7" => Some("Maximum SOC alert threshold exceeded"),
+            "fault:0" => Some("Discharging fault"),
+            "fault:1" => Some("Charging fault"),
+            "fault:2" => Some("Charge FET short detected"),
+            "fault:3" => Some("Discharge FET short detected"),
+            "fault:4" => Some("FET open failure"),
+            _ => None,
+        },
+        "internet" => match code {
+            "1" => Some("Modem recovery failed"),
+            "2" => Some("Modem unavailable"),
+            "3" => Some("GPS unavailable"),
+            "4" => Some("DNS unavailable"),
+            _ => None,
+        },
+        "keycard" => match code {
+            "1" => Some("NFC reader unavailable"),
+            _ => None,
+        },
+        "system" => match code {
+            "data-store-unwritable" => Some("Settings store unwritable"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn format_fault(style: Style, group: &str, code: &str) -> String {
+    match fault_description(group, code) {
+        Some(desc) => format!("{}  {desc}", style.badge_err(code)),
+        None => style.badge_err(code),
+    }
+}
+
+fn fault_json(group: &str, code: &str) -> Value {
+    json!({
+        "group": group,
+        "code": code,
+        "description": fault_description(group, code),
+    })
+}
+
 pub fn faults(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     let groups: Vec<&str> = if args.is_empty() {
         FAULT_GROUPS.to_vec()
@@ -920,10 +1039,7 @@ pub fn faults(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String,
     let rows = fault_rows(c, &groups)?;
 
     if ctx.json {
-        let items: Vec<Value> = rows
-            .iter()
-            .map(|(g, code)| json!({ "group": g, "code": code }))
-            .collect();
+        let items: Vec<Value> = rows.iter().map(|(g, code)| fault_json(g, code)).collect();
         return pretty_json(&json!({
             "groups": groups,
             "faults": items,
@@ -944,7 +1060,7 @@ pub fn faults(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String,
     } else {
         let styled: Vec<(&str, String)> = rows
             .into_iter()
-            .map(|(g, code)| (g, style.badge_err(&code)))
+            .map(|(g, code)| (g, format_fault(style, g, &code)))
             .collect();
         Ok(table::section(style, "Faults", None, &styled))
     }
@@ -1010,7 +1126,7 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
         }
         let fault_items: Vec<Value> = active_faults
             .iter()
-            .map(|(g, code)| json!({ "group": g, "code": code }))
+            .map(|(g, code)| fault_json(g, code))
             .collect();
         return pretty_json(&json!({
             "vehicle": {
@@ -1141,7 +1257,7 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     } else {
         let styled: Vec<(&str, String)> = active_faults
             .into_iter()
-            .map(|(g, code)| (g, style.badge_err(&code)))
+            .map(|(g, code)| (g, format_fault(style, g, &code)))
             .collect();
         table::section(style, "Faults", None, &styled)
     };

@@ -267,3 +267,50 @@ fn oversized_payload_is_rejected_before_encoding() {
         .expect_err("oversized payload must be rejected");
     assert_eq!(err, PayloadTooLarge(MAX_PAYLOAD + 1));
 }
+
+/// Bus notifications arriving after a telemetry peer disconnects must still be
+/// drained on every pump/tick so the client never overflows its 1024-frame
+/// backlog or falsely raises `ble/1`.
+#[test]
+fn idle_subscribed_bus_notifications_are_drained_without_backlog_overflow() {
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let mut bus = TestBus::new("notif-drain");
+    let mut publisher = Client::connect(&bus.dir.join("bus.sock")).unwrap();
+    let mut service = Service::new(Config::default());
+    let mut link = ScriptedLink { read_error: None };
+
+    // Simulate a previous BLE session having subscribed the shared bus client.
+    bus.client.state_subscribe(StateKey::Vehicle, "").unwrap();
+
+    // Push >1024 state deltas while no BLE phone is connected, pumping
+    // periodically just like the production 500 ms idle loop.
+    for batch in 0..12u64 {
+        for i in 0..120u64 {
+            publisher
+                .state_push(
+                    StateKey::Vehicle,
+                    &[(
+                        "speed".to_string(),
+                        Val::Text(format!("{}", batch * 120 + i)),
+                    )],
+                )
+                .unwrap();
+        }
+        service.advance_to((batch + 1) * 500, &mut bus.client, &mut link);
+    }
+
+    // Client must still be connected and healthy with zero ble/1 faults.
+    bus.client
+        .state_push(
+            StateKey::CbBattery,
+            &[("charge".to_string(), Val::Text("88".to_string()))],
+        )
+        .expect("bus client must not overflow notification backlog");
+    assert!(
+        bus.ble_faults().is_empty(),
+        "idle notification traffic must never raise ble/1, got {:?}",
+        bus.ble_faults()
+    );
+}

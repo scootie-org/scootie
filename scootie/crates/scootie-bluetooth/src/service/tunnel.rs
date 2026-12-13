@@ -42,17 +42,19 @@ pub(super) struct DbcWait {
 }
 
 impl Service {
-    /// Feed the bus's `StateDelta` notifications into telemetry without blocking.
+    /// Drain every queued bus notification without blocking, forwarding
+    /// `StateDelta` frames into telemetry while an authenticated peer is
+    /// subscribed. Always drains even when idle so subscriptions registered on
+    /// `bus` can never accumulate into a 1024-frame backlog overflow.
     pub(super) fn drain_bus_notifications(&mut self, bus: &mut Client) {
-        if !self.phone.session.has_scope(SCOPE_VIEW)
-            || self.phone.telemetry.subscription().is_empty()
-        {
-            return;
-        }
+        let forward_telemetry = self.phone.session.has_scope(SCOPE_VIEW)
+            && !self.phone.telemetry.subscription().is_empty();
         loop {
             match bus.try_next_notification() {
                 Ok(Some(Notification::StateDelta { key, changed })) => {
-                    self.phone.telemetry.on_state_delta(key, &changed);
+                    if forward_telemetry {
+                        self.phone.telemetry.on_state_delta(key, &changed);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,

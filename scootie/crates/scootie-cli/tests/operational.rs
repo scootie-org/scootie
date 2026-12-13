@@ -803,7 +803,10 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     assert!(field(&output, "Battery 0").contains("[███████░░░] 72%"));
     assert!(field(&output, "Battery 0").contains("● active"));
     assert_eq!(field(&output, "Battery 1"), "not present");
-    assert_eq!(field(&output, "vehicle"), "● 20");
+    assert_eq!(
+        field(&output, "vehicle"),
+        "● 20  Saved vehicle state restore refused"
+    );
 
     let status_json = rig.json(&["status"]);
     assert_eq!(status_json["vehicle"]["state"], "parked");
@@ -811,10 +814,17 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     assert_eq!(status_json["batteries"]["0"]["charge_percent"], 72.0);
     assert_eq!(status_json["faults"][0]["group"], "vehicle");
     assert_eq!(status_json["faults"][0]["code"], "20");
+    assert_eq!(
+        status_json["faults"][0]["description"],
+        "Saved vehicle state restore refused"
+    );
 
     let faults = rig.text(&["faults", "vehicle"]);
     assert_table_layout(&faults);
-    assert_eq!(field(&faults, "vehicle"), "● 20");
+    assert_eq!(
+        field(&faults, "vehicle"),
+        "● 20  Saved vehicle state restore refused"
+    );
     assert_eq!(
         rig.text(&["fault", "list", "vehicle"]),
         rig.text(&["diag", "faults", "vehicle"])
@@ -825,6 +835,10 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     );
     let faults_json = rig.json(&["faults", "vehicle"]);
     assert_eq!(faults_json["faults"][0]["code"], "20");
+    assert_eq!(
+        faults_json["faults"][0]["description"],
+        "Saved vehicle state restore refused"
+    );
 }
 
 #[test]

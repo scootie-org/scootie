@@ -796,6 +796,9 @@ impl Service {
         if self.lifecycle.fatal {
             return Ok(());
         }
+        // Drain any buffered broker notifications before inbound USOCK handlers
+        // issue synchronous bus RPCs (e.g. cb-battery state_push).
+        self.drain_bus_notifications(bus);
         let mut frames = Vec::new();
         while let Some(chunk) = link.read().map_err(|e| e.to_string())? {
             if chunk.is_empty() {
@@ -805,7 +808,9 @@ impl Service {
         }
         for f in frames {
             log::debug!("rx frame id=0x{:02x} len={}", f.id, f.payload.len());
-            self.handle_frame(f.id, &f.payload, bus, link)?;
+            if let Err(e) = self.handle_frame(f.id, &f.payload, bus, link) {
+                log::warn!("rx frame id=0x{:02x} bus error: {e}", f.id);
+            }
             // The fatal error is published mid-frame; nothing follows it.
             if self.lifecycle.fatal {
                 return Ok(());

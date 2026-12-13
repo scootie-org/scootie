@@ -37,6 +37,8 @@ pub struct Telemetry {
     dirty: BTreeSet<u16>,
     /// The next messages are a full snapshot (`f = true`).
     full: bool,
+    /// Whether `bus` has already subscribed to the registry's state keys.
+    bus_subscribed: bool,
     seq: u32,
 }
 
@@ -49,6 +51,7 @@ impl Telemetry {
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
             full: false,
+            bus_subscribed: false,
             seq: 0,
         })
     }
@@ -63,6 +66,7 @@ impl Telemetry {
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
             full: false,
+            bus_subscribed: false,
             seq: 0,
         }
     }
@@ -94,10 +98,16 @@ impl Telemetry {
     }
 
     /// Subscribe every changed state key (whole hash, no field filter).
-    pub fn subscribe_bus(&self, bus: &mut Client) -> Result<(), String> {
+    /// Idempotent per `Telemetry` instance; broker reconnects replay remembered
+    /// subscriptions automatically inside `Client`.
+    pub fn subscribe_bus(&mut self, bus: &mut Client) -> Result<(), String> {
+        if self.bus_subscribed {
+            return Ok(());
+        }
         for key in self.state_keys() {
             bus.state_subscribe(key, "")?;
         }
+        self.bus_subscribed = true;
         Ok(())
     }
 
