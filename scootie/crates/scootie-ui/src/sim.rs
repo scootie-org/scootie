@@ -87,7 +87,7 @@ impl Sim {
         std::mem::take(&mut self.ops)
     }
 
-    /// Raw escape hatch: any bus hash field the panel offers (`setRaw`).
+    /// Write an arbitrary bus hash field.
     pub fn field(mut self, key: StateKey, name: &str, value: Val) -> Self {
         self.ops.push(push(key, &[(name, value)]));
         self
@@ -481,7 +481,7 @@ pub struct AutoDrive {
     paused: bool,
 }
 
-/// `autoDriveTick`'s acceleration, km/h per second.
+/// Auto-drive acceleration rate in km/h per second.
 pub const AUTODRIVE_ACCEL_KMH_S: f64 = 5.0;
 
 impl AutoDrive {

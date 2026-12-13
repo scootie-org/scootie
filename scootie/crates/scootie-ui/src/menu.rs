@@ -1,8 +1,6 @@
-//! The dashboard menu tree + the screen-navigation state machine.
+//! Dashboard menu tree and screen-navigation state machine.
 //!
-//! Apple/Tesla-minimal rider menu: every row maps to a real, live feature or
-//! real live vehicle data — zero dead ends, zero developer clutter, and zero
-//! unimplemented capture stubs.
+//! Each row maps to a submenu level, full-screen surface, or vehicle/UI action.
 //!
 //! Pure: the model holds only its own state and returns what the effectful
 //! shell must do ([`Selected`]); it never touches the bus or the display, so

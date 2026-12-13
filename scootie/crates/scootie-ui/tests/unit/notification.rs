@@ -1,6 +1,6 @@
 use super::*;
 
-/// The four `notificationPriority()` branches the card depends on.
+/// Priority normalization across the notification severity kinds.
 #[test]
 fn priority_mapping_matches_severities() {
     assert_eq!(notification_priority(2, "warning"), 2);

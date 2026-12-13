@@ -317,7 +317,7 @@ fn the_cluster_maps_the_telltale_inputs() {
     c.set_faults(&[], &[], &["7".to_string()]);
     assert!(c.has_battery_fault());
     assert_eq!(c.battery_fault_count(), 1);
-    // Pack 0's faults only count while that pack is active (`batteryFault`).
+    // Pack 0's faults only count while that pack is active.
     c.set_faults(&[], &["9".to_string()], &[]);
     assert!(!c.has_battery_fault());
     assert_eq!(c.battery_fault_count(), 1);

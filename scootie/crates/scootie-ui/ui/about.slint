@@ -1,5 +1,5 @@
-// About screen — Scootie firmware hero lockup, grouped version & open-source
-// cards, smooth scroll indicator, and unified BrakeFooter.
+// About screen — firmware summary, version rows, open-source licenses, and
+// scroll indicator.
 
 import { DesignTokens as T } from "design/tokens.slint";
 import { BrakeFooter, DesignCard, StatusPill } from "design/chrome.slint";
@@ -98,7 +98,7 @@ export component AboutScreen inherits Rectangle {
             height: self.preferred-height;
             spacing: 12px;
 
-            // Hero lockup card.
+            // Title and project summary card.
             DesignCard {
                 width: parent.width;
                 height: hero-col.preferred-height + 34px;
@@ -358,7 +358,7 @@ export component AboutScreen inherits Rectangle {
             Rectangle { height: 10px; background: transparent; }
         }
 
-        // Smooth scroll indicator bar on the right edge.
+        // Scroll position indicator on the right edge.
         Rectangle {
             x: parent.width - 9px;
             y: 14px;

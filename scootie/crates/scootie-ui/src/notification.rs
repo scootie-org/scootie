@@ -27,8 +27,7 @@ impl Severity {
         }
     }
 
-    /// `notificationPriority(priority, kind)` for the priority each simulated
-    /// severity is published at (warning 2, error 2, critical 0).
+    /// Normalized card priority from [`notification_priority`] for this severity.
     pub fn priority(self) -> i32 {
         notification_priority(self.natural_priority(), self.kind())
     }

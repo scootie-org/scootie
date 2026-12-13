@@ -91,7 +91,7 @@ const MAG_REPZ_REGULAR: u8 = 0x0e;
 /// `MAG_OPMODE_NORMAL | MAG_ODR_10HZ`.
 const MAG_OPMODE_NORMAL_10HZ: u8 = 0x00;
 
-/// Factory trim registers, read in this exact order (`readTrimData`).
+/// Factory trim registers, read in this exact order.
 const MAG_TRIM_REGS: [(u8, TrimKind); 16] = [
     (0x5d, TrimKind::I8),
     (0x5e, TrimKind::I8),
@@ -212,7 +212,7 @@ pub(crate) fn decode_mag_raw(buf: &[u8]) -> Option<MagRaw> {
     })
 }
 
-/// BMM150 factory trim compensation (`compensateX`), 1/16 µT units.
+/// BMM150 factory trim compensation for X, in 1/16 µT units.
 fn compensate_x(t: &TrimData, mag: i16, rhall: u16) -> i16 {
     if mag == BMM150_XYAXES_FLIP_OVERFLOW_ADCVAL || rhall == 0 || t.dig_xyz1 == 0 {
         return BMM150_OVERFLOW_OUTPUT;
@@ -225,7 +225,7 @@ fn compensate_x(t: &TrimData, mag: i16, rhall: u16) -> i16 {
     (((i64::from(mag) * inner) >> 13) + (i64::from(t.dig_x1) << 3)) as i16
 }
 
-/// `compensateY`.
+/// BMM150 factory trim compensation for Y, in 1/16 µT units.
 fn compensate_y(t: &TrimData, mag: i16, rhall: u16) -> i16 {
     if mag == BMM150_XYAXES_FLIP_OVERFLOW_ADCVAL || rhall == 0 || t.dig_xyz1 == 0 {
         return BMM150_OVERFLOW_OUTPUT;
@@ -238,7 +238,7 @@ fn compensate_y(t: &TrimData, mag: i16, rhall: u16) -> i16 {
     (((i64::from(mag) * inner) >> 13) + (i64::from(t.dig_y1) << 3)) as i16
 }
 
-/// `compensateZ` — distinct hall formula; int64 throughout, clamped to i16.
+/// BMM150 factory trim compensation for Z — distinct hall formula; int64 throughout, clamped to i16.
 fn compensate_z(t: &TrimData, mag: i16, rhall: u16) -> i16 {
     if mag == BMM150_ZAXIS_HALL_OVERFLOW_ADCVAL
         || t.dig_z2 == 0
@@ -280,7 +280,7 @@ pub(crate) fn slope_duration_bits(existing: u8, duration: u8) -> u8 {
     (existing & !0x03) | (duration & 0x03)
 }
 
-/// `EnableSlowNoMotionInterrupt(slow_motion)`: slow mode is 0x07, no-motion 0x0F.
+/// Interrupt enable mask for slow/no-motion: slow mode is 0x07, no-motion is 0x0F.
 pub(crate) fn slow_no_motion_int_en(slow_motion: bool) -> u8 {
     if slow_motion {
         ACCEL_INT_EN_SLOW_XYZ
@@ -443,7 +443,7 @@ impl Bmx055 {
             .map_err(|_| ImuError::Hal)
     }
 
-    /// `NewAccelerometer`: chip id 0xFA/0xFB, then power on.
+    /// Initialize the accelerometer: check chip id 0xFA/0xFB, then power on.
     fn init_accel(&mut self) -> Result<(), ImuError> {
         let dev = Self::open(&self.bus_path, ACCEL_ADDR)?;
         let id = Self::read(&dev, ACCEL_CHIP_ID)?;
@@ -455,7 +455,7 @@ impl Bmx055 {
         Ok(())
     }
 
-    /// `NewGyroscope` + `Configure`: chip id 0x0F, power on, range, bandwidth.
+    /// Initialize and configure the gyroscope: chip id 0x0F, power on, range, bandwidth.
     fn init_gyro(&mut self) -> Result<(), ImuError> {
         let dev = Self::open(&self.bus_path, GYRO_ADDR)?;
         if Self::read(&dev, GYRO_CHIP_ID)? != 0x0f {
@@ -474,7 +474,7 @@ impl Bmx055 {
         Ok(())
     }
 
-    /// `NewMagnetometer`: power, 5 ms settle, id 0x32, rep/ODR, trim read.
+    /// Initialize the magnetometer: power on, 5 ms settle, id 0x32, rep/ODR, trim read.
     fn init_mag(&mut self) -> Result<(), ImuError> {
         let dev = Self::open(&self.bus_path, MAG_ADDR)?;
         Self::write(&dev, MAG_POWER_CTRL, MAG_POWER_CTRL_ACTIVE)?;
@@ -541,8 +541,8 @@ fn read_trim(dev: &I2cDevice) -> Result<TrimData, ImuError> {
 
 // ------------------------------------------------------------ kernel unbind
 
-/// `driver.UnbindBMX055`: absent bindings are no-ops; else write the device id
-/// and wait (2 s, 10 ms poll) for sysfs to release it.
+/// Unbind any kernel BMX055 I²C drivers: absent bindings are no-ops; else
+/// write the device id and wait (2 s, 10 ms poll) for sysfs to release it.
 fn unbind_kernel_driver() -> Result<(), ImuError> {
     const DRIVERS: [(&str, &str); 5] = [
         ("bmc150_accel_i2c", "3-0018"),

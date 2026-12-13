@@ -1,12 +1,9 @@
-// The dashboard theme.
-// One knob — `dark` — drives every derived colour across both the cluster and
-// secondary screens, calibrated for crisp OLED dark mode and high-contrast
-// daylight readability.
+// Dashboard theme palette derived from `dark` (dark and light modes).
 
 export global Theme {
     in property <bool> dark: true;
 
-    // Primary and secondary ink (high-contrast daylight in light mode)
+    // Primary and secondary text colors
     out property <color> text: dark ? #FFFFFF : #0B0E14;
     out property <color> text-secondary: dark ? #A9ADB2 : #3C4656;
 

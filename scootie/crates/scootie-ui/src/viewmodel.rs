@@ -323,7 +323,7 @@ impl Cluster {
         }
     }
 
-    /// Regenerating = negative motor power (`isRegenerating: motorCurrent < 0`).
+    /// True while the motor is regenerating (negative motor power).
     pub fn regenerating(&self) -> bool {
         self.drive.power_w < 0
     }

@@ -1,5 +1,5 @@
-// Secondary content screens and state overlays, unified to the bespoke cluster
-// automotive design language (`design/tokens.slint` + `design/chrome.slint`).
+// Secondary content screens and state overlays using `design/tokens.slint` and
+// `design/chrome.slint`.
 
 import { DesignTokens as T } from "design/tokens.slint";
 import {
@@ -20,7 +20,7 @@ component WrappedText inherits Text {
     line-height-factor: 1.35;
 }
 
-// Bespoke thin-stroke vector icon matching `menu.slint`'s geometric glyph style.
+// Thin-stroke vector icon for secondary screens.
 component VectorBadgeIcon inherits Path {
     in property <string> kind: "keycard";
     in property <color> ink: T.accent-ui;
@@ -143,7 +143,7 @@ export component FaultsScreen inherits Rectangle {
         }
     }
 
-    // Healthy empty state: concentric green automotive halo.
+    // Empty state when no faults are active.
     if !root.has-faults: Rectangle {
         x: 0px;
         y: 58px;
@@ -207,7 +207,7 @@ export component FaultsScreen inherits Rectangle {
         }
     }
 
-    // Active faults list: grouped automotive cards with severity accent bar.
+    // Active faults list.
     if root.has-faults: Rectangle {
         x: 0px;
         y: 58px;
@@ -952,7 +952,7 @@ export component HopOnLearnOverlay inherits Rectangle {
                 }
             }
 
-            // Captured step/token pill strip (8 crisp slots).
+            // Captured step/token indicator strip (8 slots).
             HorizontalLayout {
                 x: (parent.width - self.preferred-width) / 2;
                 width: self.preferred-width;
@@ -1010,7 +1010,7 @@ export component HopOnLearnOverlay inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// bluetooth pin overlay — Apple/Tesla automotive pairing card
+// bluetooth pin overlay — Bluetooth pairing PIN card
 // ---------------------------------------------------------------------------
 export component BluetoothPinOverlay inherits Rectangle {
     width: 480px;
@@ -1027,7 +1027,7 @@ export component BluetoothPinOverlay inherits Rectangle {
         background: T.scrim;
     }
 
-    // Centered automotive pairing card above the unified BrakeFooter.
+    // Centered pairing card above BrakeFooter.
     Rectangle {
         x: 28px;
         y: (parent.height - footer.height - self.height) / 2;
@@ -1045,7 +1045,7 @@ export component BluetoothPinOverlay inherits Rectangle {
             height: self.preferred-height;
             spacing: 14px;
 
-            // Concentric Bluetooth beacon halo ring.
+            // Concentric Bluetooth icon ring.
             Rectangle {
                 width: parent.width;
                 height: 92px;
@@ -1092,7 +1092,7 @@ export component BluetoothPinOverlay inherits Rectangle {
                 color: T.text-primary;
             }
 
-            // Ultra-crisp tabular PIN chamber with bottom accent glow bar.
+            // Tabular PIN display container with bottom accent bar.
             if root.has-pin: Rectangle {
                 width: parent.width;
                 height: 82px;
@@ -1101,7 +1101,7 @@ export component BluetoothPinOverlay inherits Rectangle {
                 border-width: 1px;
                 border-color: T.accent-border;
 
-                // Bottom accent glow bar.
+                // Bottom accent bar.
                 Rectangle {
                     x: 32px;
                     y: parent.height - 2px;

@@ -6,7 +6,7 @@
 //! only ever consults the cached sample — the event loop must never block on
 //! i2c.
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use scootie_bus::state_keys_capnp::StateKey;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,11 +145,14 @@ pub struct Service {
     last_published_brightness: Option<i32>,
     last_published_lux: Option<f64>,
     last_lux: Option<f64>,
+    last_lux_error: Option<String>,
     manual_settled: Option<i32>,
     backlight_disabled: bool,
     mode: String,
     /// Latest illuminance sample, filled by the sampler thread.
     sample: SampleSlot,
+    sampler_stop: Arc<(Mutex<bool>, Condvar)>,
+    sampler: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Service {
@@ -168,10 +171,13 @@ impl Service {
             last_published_brightness: None,
             last_published_lux: None,
             last_lux: None,
+            last_lux_error: None,
             manual_settled: None,
             backlight_disabled: false,
             mode: "auto".to_string(),
             sample: Arc::new(Mutex::new(None)),
+            sampler_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            sampler: None,
         }
     }
 
@@ -187,14 +193,17 @@ impl Service {
     /// [`SAMPLE_INTERVAL`]; at 0.1 s one read takes ~0.17 s, about 17 % duty.
     /// Measured on the DBC: 2.06 s → 0.17 s. A failed write (absent or
     /// read-only node) costs power only, never correctness, so it is ignored.
-    pub fn start_sensor_sampler(&self) {
+    pub fn start_sensor_sampler(&mut self) {
         self.start_sensor_sampler_with_wake(None);
     }
 
     /// Start the off-loop illuminance sampler, invoking `wake` whenever a new
     /// sample differs noticeably from the previous reading so an idle worker
     /// wakes only when ambient light changes.
-    pub fn start_sensor_sampler_with_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn start_sensor_sampler_with_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if self.sampler.is_some() {
+            return;
+        }
         let Some(path) = self.config.sensor_path.clone() else {
             return;
         };
@@ -202,14 +211,24 @@ impl Service {
             path.with_file_name("in_illuminance_integration_time"),
             "0.1",
         );
+        *self.sampler_stop.0.lock() = false;
         let slot = Arc::clone(&self.sample);
+        let stop = Arc::clone(&self.sampler_stop);
         let spawned = std::thread::Builder::new()
             .name("illuminance-sampler".to_string())
             .spawn(move || {
+                let (lock, cvar) = &*stop;
                 let mut last_notified: Option<f64> = None;
+                let mut last_error: Option<String> = None;
                 loop {
+                    if *lock.lock() {
+                        break;
+                    }
                     match read_sensor(&path) {
                         Ok(lux) => {
+                            if last_error.take().is_some() {
+                                crate::ui_log!("illuminance sensor recovered");
+                            }
                             store_sample(&slot, lux);
                             if let Some(ref cb) = wake {
                                 if last_notified.is_none_or(|prev| (lux - prev).abs() >= 0.05) {
@@ -218,13 +237,25 @@ impl Service {
                                 }
                             }
                         }
-                        Err(e) => crate::ui_log!("failed to read illuminance: {e}"),
+                        Err(e) => {
+                            if last_error.as_deref() != Some(e.as_str()) {
+                                crate::ui_log!("failed to read illuminance: {e}");
+                                last_error = Some(e);
+                            }
+                        }
                     }
-                    std::thread::sleep(SAMPLE_INTERVAL);
+                    let mut stopped = lock.lock();
+                    if !*stopped {
+                        cvar.wait_for(&mut stopped, SAMPLE_INTERVAL);
+                    }
+                    if *stopped {
+                        break;
+                    }
                 }
             });
-        if let Err(e) = spawned {
-            crate::ui_log!("failed to start the illuminance sampler: {e}");
+        match spawned {
+            Ok(handle) => self.sampler = Some(handle),
+            Err(e) => crate::ui_log!("failed to start the illuminance sampler: {e}"),
         }
     }
 
@@ -292,18 +323,17 @@ impl Service {
         self.backlight_disabled
     }
 
-    /// Graceful stop: nothing physical is owned beyond the panel, so this puts
-    /// back the brightness a `dashboard.backlight-enabled=false` replaced. A
-    /// stopped service must not leave the DBC panel dark.
+    /// Stop the illuminance sampler thread and join it cleanly.
+    ///
+    /// Leaves the panel brightness as-is so shutdown or hibernation never
+    /// flashes a disabled backlight back on.
     pub fn stop(&mut self) {
-        if !self.backlight_disabled {
-            return;
+        let (lock, cvar) = &*self.sampler_stop;
+        *lock.lock() = true;
+        cvar.notify_all();
+        if let Some(handle) = self.sampler.take() {
+            let _ = handle.join();
         }
-        match self.manager.restore_saved() {
-            Ok(()) => crate::ui_log!("backlight restored before shutdown"),
-            Err(e) => crate::ui_log!("failed to restore backlight on shutdown: {e}"),
-        }
-        self.backlight_disabled = false;
     }
 
     /// One poll: overrides, mode refresh, adjustment and publishing. The binary
@@ -337,9 +367,15 @@ impl Service {
             }
             None => {
                 let lux = match self.read_lux(bus) {
-                    Ok(lux) => lux,
+                    Ok(lux) => {
+                        self.last_lux_error = None;
+                        lux
+                    }
                     Err(e) => {
-                        crate::ui_log!("failed to read illuminance: {e}");
+                        if self.last_lux_error.as_deref() != Some(e.as_str()) {
+                            crate::ui_log!("failed to read illuminance: {e}");
+                            self.last_lux_error = Some(e);
+                        }
                         return;
                     }
                 };
@@ -404,7 +440,6 @@ impl Service {
             }
         } else if enabled && self.backlight_disabled {
             self.backlight_disabled = false;
-            self.manager.forget_saved();
             crate::ui_log!("backlight enabled, resuming auto-adjustment");
         }
     }
@@ -454,6 +489,12 @@ impl Service {
             value,
             from_sensor: false,
         })
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

@@ -1,6 +1,5 @@
-// State-driven modal overlays and standalone maintenance surface, unified to
-// the bespoke cluster automotive design language (`design/tokens.slint` +
-// `design/chrome.slint`).
+// State-driven modal overlays and maintenance screen using `design/tokens.slint`
+// and `design/chrome.slint`.
 
 import { DesignTokens as T } from "design/tokens.slint";
 import {
@@ -196,7 +195,7 @@ export component VersionOverlay inherits Rectangle {
     private property <color> warn-col: dk ? #FF9F1A : #B85800;
     private property <color> rule-col: dk ? #1F2A38 : #D0D7E2;
 
-    // Sleek floating translucent automotive diagnostic card (bottom-right).
+    // Floating diagnostic version card (bottom-right).
     card := Rectangle {
         x: parent.width - self.width - 18px;
         y: parent.height - self.height - 62px;

@@ -60,10 +60,6 @@ pub struct Manager {
     ramp_rate: f64,
     target_deadband: i32,
     initialized: bool,
-    /// The brightness a `force_off` replaced. `stop` puts it back so a stopped
-    /// service does not leave the panel dark; cleared when the panel is
-    /// re-enabled (the normal path already resumed from 0).
-    saved: Option<i32>,
 }
 
 impl Manager {
@@ -83,7 +79,6 @@ impl Manager {
             ramp_rate,
             target_deadband: TARGET_DEADBAND,
             initialized: false,
-            saved: None,
         };
         match manager.device.read_brightness() {
             Ok(brightness) => {
@@ -189,31 +184,10 @@ impl Manager {
     }
 
     /// Force the panel off; the state becomes 0/0 so a resume ramps up from 0.
-    /// The brightness being replaced is remembered for [`Manager::restore_saved`].
     pub fn force_off(&mut self) -> io::Result<()> {
-        if self.saved.is_none() && self.output > 0 {
-            self.saved = Some(self.output);
-        }
         self.output = 0;
         self.target = 0;
         self.write_brightness(0)
-    }
-
-    /// Put back the brightness `force_off` replaced (`Service::stop`). A no-op
-    /// when the panel was never forced off; the saved value is consumed.
-    pub fn restore_saved(&mut self) -> io::Result<()> {
-        let Some(brightness) = self.saved.take() else {
-            return Ok(());
-        };
-        self.output = brightness;
-        self.target = brightness;
-        self.write_brightness(brightness)
-    }
-
-    /// The panel was re-enabled through the normal path; the pre-disable value
-    /// is no longer what the rider should see.
-    pub fn forget_saved(&mut self) {
-        self.saved = None;
     }
 
     fn write_brightness(&mut self, value: i32) -> io::Result<()> {

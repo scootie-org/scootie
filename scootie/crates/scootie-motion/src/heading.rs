@@ -63,7 +63,7 @@ pub fn tilt_from_specific_force(ax: f64, ay: f64, az: f64) -> (f64, f64) {
     ((-ay).atan2(-az), ax.atan2((ay * ay + az * az).sqrt()))
 }
 
-/// `LeveledHorizontal`: rotate the field into the horizontal plane; NaN
+/// Rotate the magnetic field vector into the horizontal plane; NaN
 /// roll/pitch (no trustworthy accelerometer) leaves the vector alone.
 pub fn leveled_horizontal(mag: [f64; 3], roll: f64, pitch: f64) -> (f64, f64) {
     if roll.is_nan() || pitch.is_nan() {
@@ -77,7 +77,7 @@ pub fn leveled_horizontal(mag: [f64; 3], roll: f64, pitch: f64) -> (f64, f64) {
     )
 }
 
-/// `HeadingFromVector` — `atan2(-by, bx)` + the yaw offset, normalised to 0..360.
+/// Compute heading from the leveled vector: `atan2(-by, bx)` + the yaw offset, normalised to 0..360.
 pub fn heading_from_vector(o: &Calibration, mag: [f64; 3], roll: f64, pitch: f64) -> f64 {
     let (bx, by) = leveled_horizontal(mag, roll, pitch);
     let mut deg = (-by).atan2(bx) * 180.0 / std::f64::consts::PI;
@@ -85,7 +85,7 @@ pub fn heading_from_vector(o: &Calibration, mag: [f64; 3], roll: f64, pitch: f64
     (deg + 360.0).rem_euclid(360.0)
 }
 
-/// `estimateAccuracyDeg` — the heuristic 1-σ, in degrees.
+/// Heuristic 1-σ heading accuracy estimate, in degrees.
 pub fn estimate_accuracy_deg(
     tilt_deg: f64,
     excess_g: f64,
@@ -109,7 +109,7 @@ pub fn tilt_compensated(accel_magnitude_g: f64) -> bool {
     (accel_magnitude_g - 1.0).abs() <= TILT_COMP_MAX_EXCESS_G
 }
 
-/// The sin/cos EMAs `smoothHeadings` keeps (fast/medium/slow). Smoothing in the
+/// Fast/medium/slow sin/cos heading EMAs. Smoothing in the
 /// sin/cos domain avoids the 359°→0° wraparound artefact.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadingFilter {
@@ -167,7 +167,7 @@ fn to_deg(sc: (f64, f64), fallback: f64) -> f64 {
     (sc.0.atan2(sc.1) * 180.0 / std::f64::consts::PI + 360.0).rem_euclid(360.0)
 }
 
-/// `tiltDeg` — the angle from level, for the accuracy estimate.
+/// Angle from level in degrees, for the accuracy estimate.
 pub fn tilt_deg(accel: [f64; 3]) -> f64 {
     let horiz = (accel[0] * accel[0] + accel[1] * accel[1]).sqrt();
     horiz.atan2(-accel[2]) * 180.0 / std::f64::consts::PI

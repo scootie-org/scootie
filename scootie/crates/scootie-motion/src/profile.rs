@@ -132,7 +132,7 @@ pub fn derive(alarm_status: &str, pm_state: &str) -> Profile {
     }
 }
 
-/// `profile.isHibernationImminent`.
+/// Whether the power-manager state indicates hibernation is imminent or active.
 pub fn is_hibernation_imminent(pm_state: &str) -> bool {
     matches!(
         pm_state,

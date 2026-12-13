@@ -315,7 +315,7 @@ fn a_fresh_sample_is_used_without_reading_the_sensor() {
 #[test]
 fn the_sampler_thread_fills_the_cache() {
     let path = temp_sensor("sampler", "5");
-    let svc = service(Some(path.clone()));
+    let mut svc = service(Some(path.clone()));
     svc.start_sensor_sampler();
     let mut sampled = None;
     for _ in 0..100 {
@@ -332,6 +332,9 @@ fn the_sampler_thread_fills_the_cache() {
         "0.1",
         "the sampler shortens the integration time best-effort"
     );
+    svc.stop();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(integration);
 }
 
 /// A bus failure with no usable sample still skips the tick: nothing is
@@ -349,11 +352,10 @@ fn a_bus_failure_without_a_sample_skips_the_tick() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// SIGTERM while `dashboard.backlight-enabled=false`: the panel was forced
-/// to 0 from a real brightness, so a stop puts that brightness back instead
-/// of leaving the DBC dark until the next start.
+/// SIGTERM while `dashboard.backlight-enabled=false`: shutdown/hibernation
+/// must leave a disabled panel off instead of flashing it back on.
 #[test]
-fn stop_restores_the_brightness_a_disable_replaced() {
+fn stop_keeps_a_disabled_panel_off() {
     let mut bus = FakeBus::default();
     let device = MemDevice::new(1000);
     let writes = device.writes.clone();
@@ -364,15 +366,92 @@ fn stop_restores_the_brightness_a_disable_replaced() {
     assert_eq!(*writes.borrow(), [0], "the disable writes 0");
 
     svc.stop();
+    assert!(svc.backlight_disabled());
+    assert_eq!(*writes.borrow(), [0], "stop must keep a disabled panel off");
+
+    svc.stop();
+    assert_eq!(*writes.borrow(), [0]);
+}
+
+/// Stopping or dropping `Service` wakes and joins the sampler thread cleanly
+/// without waiting for the full sample interval or leaking a thread.
+#[test]
+fn sampler_thread_exits_cleanly_on_stop_and_drop() {
+    let path = temp_sensor("sampler-stop", "12");
+    let integration = path.with_file_name("in_illuminance_integration_time");
+
+    // Verify `stop()` wakes and joins immediately and double-start is a no-op.
+    let marker = Arc::new(());
+    let m1 = Arc::clone(&marker);
+    let mut svc = service(Some(path.clone()));
+    svc.start_sensor_sampler_with_wake(Some(Arc::new(move || {
+        let _keep = &m1;
+    })));
+    assert!(svc.sampler.is_some());
+    assert_eq!(Arc::strong_count(&marker), 2);
+
+    // Second start must be ignored while already running.
+    let m2 = Arc::clone(&marker);
+    svc.start_sensor_sampler_with_wake(Some(Arc::new(move || {
+        let _keep = &m2;
+    })));
     assert_eq!(
-        *writes.borrow(),
-        [0, 1000],
-        "stop must restore the pre-disable brightness"
+        Arc::strong_count(&marker),
+        2,
+        "second start must not spawn another sampler thread"
     );
 
-    // A second SIGTERM is harmless: the saved value was consumed.
+    // Wait for at least one sample so the thread is parked in `wait_for`.
+    for _ in 0..100 {
+        if svc.sample.lock().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started_stop = Instant::now();
     svc.stop();
-    assert_eq!(*writes.borrow(), [0, 1000]);
+    assert!(svc.sampler.is_none());
+    assert_eq!(
+        Arc::strong_count(&marker),
+        1,
+        "stop() must join the sampler thread"
+    );
+    assert!(
+        started_stop.elapsed() < Duration::from_millis(500),
+        "stop() took {:?}, expected immediate wakeup",
+        started_stop.elapsed()
+    );
+
+    // Verify `Drop` also wakes and joins cleanly without leaking the thread.
+    let drop_marker = Arc::new(());
+    let dm = Arc::clone(&drop_marker);
+    let mut svc_drop = service(Some(path.clone()));
+    svc_drop.start_sensor_sampler_with_wake(Some(Arc::new(move || {
+        let _keep = &dm;
+    })));
+    assert_eq!(Arc::strong_count(&drop_marker), 2);
+    for _ in 0..100 {
+        if svc_drop.sample.lock().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started_drop = Instant::now();
+    drop(svc_drop);
+    assert_eq!(
+        Arc::strong_count(&drop_marker),
+        1,
+        "Drop must join the sampler thread"
+    );
+    assert!(
+        started_drop.elapsed() < Duration::from_millis(500),
+        "Drop took {:?}, expected immediate wakeup",
+        started_drop.elapsed()
+    );
+
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(integration);
 }
 
 /// A stop without a force-off writes nothing: the panel already shows the

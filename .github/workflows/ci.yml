@@ -212,6 +212,7 @@ jobs:
       - name: Check desktop UI feature set
         run: |
           cargo check -p scootie-ui --features desktop,software --locked --manifest-path scootie/Cargo.toml
+          cargo clippy -p scootie-ui --all-targets --features desktop,software,map --locked --manifest-path scootie/Cargo.toml -- -D warnings
 
       - name: Run Rust workspace tests
         run: |

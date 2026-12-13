@@ -86,7 +86,7 @@ impl Store {
         self.authorized.len()
     }
 
-    /// The master cards, sentinel excluded (`AuthManager.ListMasters`).
+    /// The master cards, sentinel excluded.
     pub fn list_masters(&self) -> Vec<String> {
         self.masters
             .iter()
@@ -95,7 +95,7 @@ impl Store {
             .collect()
     }
 
-    /// The master card count, sentinel excluded (`GetMasterCount`).
+    /// The master card count, sentinel excluded.
     pub fn master_count(&self) -> usize {
         self.masters
             .iter()
@@ -140,10 +140,9 @@ impl Store {
         Ok(true)
     }
 
-    /// Append every not-yet-known UID from a learn session (`AddAuthorized` per
-    /// tap). Existing cards are preserved — this never replaces the list — and
-    /// duplicates already queued in this batch are skipped. Returns how many
-    /// cards were added.
+    /// Append every not-yet-known UID from a learn session. Existing cards are
+    /// preserved — this never replaces the list — and duplicates already
+    /// queued in this batch are skipped. Returns how many cards were added.
     pub fn append_authorized(&mut self, uids: &[String]) -> Result<usize, StoreError> {
         let mut added = 0;
         for uid in uids {
@@ -160,9 +159,8 @@ impl Store {
         Ok(added)
     }
 
-    /// Drop a card, keeping at least one able to unlock unless `force`
-    /// (`RemoveAuthorized`). An absent card reads as not found even when it is
-    /// the final card.
+    /// Drop a card, keeping at least one able to unlock unless `force` is set.
+    /// An absent card reads as not found even when it is the final card.
     pub fn remove_authorized_with_force(
         &mut self,
         uid: &str,
@@ -180,7 +178,7 @@ impl Store {
     }
 
     /// Replace the master list with one entry (or `NONE`) and leave the
-    /// authorized list untouched (`SetMaster`). An authorized UID cannot become
+    /// authorized list untouched. An authorized UID cannot become
     /// a master until it has been removed from the authorized list.
     pub fn set_master(&mut self, uid: &str) -> Result<(), StoreError> {
         let uid = normalize_uid(uid)?;
@@ -191,7 +189,7 @@ impl Store {
         Ok(())
     }
 
-    /// Append a master (`AddMaster`). `NONE` cannot be appended; a UID known in
+    /// Append a master. `NONE` cannot be appended; a UID known in
     /// either role is not an error, it is simply not added.
     pub fn add_master(&mut self, uid: &str) -> Result<bool, StoreError> {
         let uid = normalize_uid(uid)?;
@@ -206,7 +204,7 @@ impl Store {
     }
 
     /// Drop a master. Removing the last one is allowed: a vehicle with no master
-    /// is recoverable, unlike one with no card that can unlock (`RemoveMaster`).
+    /// is recoverable, unlike one with no card that can unlock.
     pub fn remove_master(&mut self, uid: &str) -> bool {
         let Ok(uid) = normalize_uid(uid) else {
             return false;
@@ -218,13 +216,13 @@ impl Store {
         true
     }
 
-    /// Empty the master list, sentinel included (`ClearMasters`); the next
-    /// start re-arms bootstrap.
+    /// Empty the master list, sentinel included; the next start re-arms
+    /// bootstrap.
     pub fn clear_masters(&mut self) {
         self.masters.clear();
     }
 
-    /// Empty both lists (`Reset`).
+    /// Empty both lists.
     pub fn reset_all(&mut self) {
         self.masters.clear();
         self.authorized.clear();

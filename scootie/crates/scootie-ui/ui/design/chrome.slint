@@ -1,5 +1,4 @@
-// Shared automotive chrome primitives unifying secondary screens and overlays
-// with the bespoke riding cluster (`design/cluster.slint` + `menu.slint`).
+// Shared UI chrome primitives for secondary screens and overlays.
 
 import { DesignTokens as T } from "tokens.slint";
 import "../../assets/fonts/Roboto-Light.ttf";
@@ -10,9 +9,8 @@ import "../../assets/fonts/MaterialSymbolsOutlined-Filled.ttf";
 
 // ----------------------------------------------------------------- brake footer
 
-// Identical bottom brake-lever control bar used across secondary screens and
-// overlays (`y: 424px`, `height: 56px` on the 480x480 panel), matching
-// `menu.slint`'s sleek inset hairline and left/right alignment.
+// Bottom brake-lever control bar used across secondary screens and overlays
+// (`y: 424px`, `height: 56px` on the 480x480 panel).
 export component BrakeFooter inherits Rectangle {
     in property <string> left-tap: "";
     in property <string> left-hold: "";
@@ -182,7 +180,7 @@ export component StatusPill inherits Rectangle {
 
 // ------------------------------------------------------------------ design card
 
-// Translucent/graphite automotive surface card with a crisp 1px hairline ring.
+// Surface card container with a 1px border.
 export component DesignCard inherits Rectangle {
     in property <bool> elevated: false;
     in property <color> rim: T.panel-border;
@@ -246,8 +244,8 @@ export component DesignRow inherits Rectangle {
 
 // -------------------------------------------------------- circular progress ring
 
-// Concentric automotive circular gauge ring matching the cluster dial's stroke
-// language (`Path` arc swept clockwise from 12 o'clock + outer 1px hairline).
+// Circular progress ring (`Path` arc swept clockwise from 12 o'clock with outer
+// 1px border).
 export component CircularProgressRing inherits Rectangle {
     in property <length> ring-size: 148px;
     /// Normalized 0..1 fill fraction.
@@ -271,7 +269,7 @@ export component CircularProgressRing inherits Rectangle {
     height: ring-size;
     background: transparent;
 
-    // Outer concentric 1px hairline ring (signature cluster grammar).
+    // Outer concentric 1px ring.
     Rectangle {
         x: 1px;
         y: 1px;
@@ -342,7 +340,7 @@ export component CircularProgressRing inherits Rectangle {
 
 // ------------------------------------------------------------ radial arc spinner
 
-// Smooth 60 fps automotive concentric arc spinner driven by `animation-tick()`.
+// Rotating concentric arc spinner driven by `animation-tick()`.
 // Freezes cleanly at -90° when `active` is false (static captures / off-screen).
 export component RadialArcSpinner inherits Rectangle {
     in property <bool> active: true;
@@ -433,7 +431,7 @@ export component RadialArcSpinner inherits Rectangle {
         }
     }
 
-    // Primary rotating 110° automotive arc.
+    // Primary rotating arc.
     Path {
         x: 0px;
         y: 0px;
@@ -467,7 +465,7 @@ export component RadialArcSpinner inherits Rectangle {
 
 // ------------------------------------------------------------- radial pulse halo
 
-// Concentric beacon/NFC halo matching the cluster's blue accent ring.
+// Concentric pulsing status ring.
 export component RadialPulseHalo inherits Rectangle {
     in property <bool> active: false;
     in property <length> halo-size: 112px;

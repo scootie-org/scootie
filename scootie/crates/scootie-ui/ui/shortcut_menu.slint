@@ -1,6 +1,4 @@
-// Shortcut menu overlay, unified to the bespoke cluster automotive design
-// language (subtle scrim, elevated dark translucent card, 1px hairline border,
-// electric blue focus).
+// Shortcut menu overlay with action tile deck and confirmation bar.
 
 import { Theme } from "theme.slint";
 import "../assets/fonts/Roboto-Light.ttf";
@@ -44,7 +42,7 @@ export component ShortcutMenuOverlay inherits Rectangle {
     height: 100%;
     background: #00000078;
 
-    // Elevated translucent action tile deck.
+    // Action tile container.
     card := Rectangle {
         x: (parent.width - 404px) / 2;
         y: parent.height - 98px - 112px;
