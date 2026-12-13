@@ -138,6 +138,12 @@ impl OutboundState {
         self.cv.notify_one();
     }
 
+    pub(super) fn wake(&self, conn: ConnId) {
+        if let Some(wake) = &self.reactor_wake {
+            wake.notify(conn);
+        }
+    }
+
     pub(super) fn close(&self, conn: ConnId) {
         let mut g = self.inner.lock();
         if !g.closed {
@@ -545,6 +551,12 @@ impl Inner {
             return;
         };
         c.outbound.push(conn, bytes.into());
+    }
+
+    pub(super) fn wake_conn(&self, conn: ConnId) {
+        if let Some(c) = self.conns.get(&conn) {
+            c.outbound.wake(conn);
+        }
     }
 
     pub(super) fn expire_now(&mut self, key: StateKey) {

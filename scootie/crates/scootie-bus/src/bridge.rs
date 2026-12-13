@@ -232,8 +232,8 @@ struct BridgePair {
     local_hup: bool,
     remote_hup: bool,
     peer_notified_down: bool,
-    local_events: u32,
-    remote_events: u32,
+    local_events: Option<u32>,
+    remote_events: Option<u32>,
 }
 
 impl BridgePair {
@@ -276,21 +276,21 @@ impl BridgePair {
         epoll: &Epoll,
         fd: RawFd,
         token: u64,
-        current: &mut u32,
+        current: &mut Option<u32>,
         want: u32,
     ) -> io::Result<()> {
-        if want == *current {
+        if *current == Some(want) {
             return Ok(());
         }
-        if want == 0 {
-            epoll.delete(fd);
-            *current = 0;
-        } else if *current == 0 {
-            epoll.add(fd, want, token)?;
-            *current = want;
-        } else {
-            epoll.modify(fd, want, token)?;
-            *current = want;
+        match *current {
+            None => {
+                epoll.add(fd, want, token)?;
+                *current = Some(want);
+            }
+            Some(_) => {
+                epoll.modify(fd, want, token)?;
+                *current = Some(want);
+            }
         }
         Ok(())
     }
@@ -650,8 +650,8 @@ fn accept_clients(
                     local_hup: false,
                     remote_hup: false,
                     peer_notified_down: false,
-                    local_events: 0,
-                    remote_events: 0,
+                    local_events: None,
+                    remote_events: None,
                 };
                 if let Err(e) = pair.sync_epoll(epoll) {
                     epoll.delete(pair.local.as_raw_fd());
@@ -729,7 +729,7 @@ fn handle_connecting_event(
     mask: u32,
 ) -> Option<CloseCause> {
     if !is_remote {
-        if (mask & (libc::EPOLLERR as u32)) != 0 {
+        if (mask & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0 {
             return Some(CloseCause::LocalEnded);
         }
         return None;
@@ -758,6 +758,7 @@ fn handle_connecting_event(
             match start_nonblocking_tcp(next_addr) {
                 Ok((new_remote, ready)) => {
                     epoll.delete(pair.remote.as_raw_fd());
+                    pair.remote_events = None;
                     pair.remote = new_remote;
                     if ready {
                         health.mark_up();
@@ -767,17 +768,6 @@ fn handle_connecting_event(
                     } = &mut pair.phase
                     {
                         *remaining_addrs = iter.collect();
-                    }
-                    pair.remote_events = pair.desired_remote_events();
-                    if epoll
-                        .add(
-                            pair.remote.as_raw_fd(),
-                            pair.remote_events,
-                            remote_token(pair.id),
-                        )
-                        .is_err()
-                    {
-                        return Some(CloseCause::LocalEnded);
                     }
                     if pair.sync_epoll(epoll).is_err() {
                         return Some(CloseCause::LocalEnded);
@@ -1238,6 +1228,84 @@ mod tests {
         assert_eq!(got_reply.len(), expected_s2c.len(), "s2c burst truncated");
         assert_eq!(got_reply, expected_s2c, "s2c burst content mismatch");
 
+        server_thread.join().unwrap();
+        stop.stop();
+        bridge_thread.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_close_after_shut_wr_tears_down_bridge_pair_and_remote() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bridge-shutwr-close-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("bridge.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let stop = StopHandle::new().unwrap();
+        let br_stop = stop.clone();
+        let peer_str = tcp_addr.to_string();
+        let bridge_thread =
+            thread::spawn(move || serve_bridge_until(&peer_str, uds_listener, br_stop));
+
+        // Remote server accepts the relay, reads the client's half-closed request,
+        // keeps its own write half open, and later checks that the bridge tears
+        // down the TCP socket once the local client closes completely.
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_closed, rx_closed) = std::sync::mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            for incoming in tcp_listener.incoming() {
+                let mut stream = incoming.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req = Vec::new();
+                stream.read_to_end(&mut req).unwrap();
+                if req.is_empty() {
+                    continue;
+                }
+                assert_eq!(req, b"half-closed");
+                tx_ready.send(()).unwrap();
+                // Wait for the client to drop its socket after SHUT_WR, then
+                // verify writing to the remote TCP socket fails (EPIPE/ECONNRESET)
+                // because the bridge closed its remote fd.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut torn_down = false;
+                while Instant::now() < deadline {
+                    if stream.write_all(b"probe").is_err() {
+                        torn_down = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                tx_closed.send(torn_down).unwrap();
+                return;
+            }
+        });
+
+        let mut local = UnixStream::connect(&sock_path).unwrap();
+        local.write_all(b"half-closed").unwrap();
+        local.shutdown(Shutdown::Write).unwrap();
+
+        // Wait until remote observed our SHUT_WR (so bridge now has local_eof=true
+        // and local_events=Some(0)).
+        rx_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Now simulate a client crash / full close.
+        drop(local);
+
+        assert!(
+            rx_closed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "bridge leaked pair after client closed following SHUT_WR"
+        );
         server_thread.join().unwrap();
         stop.stop();
         bridge_thread.join().unwrap().unwrap();

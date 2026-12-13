@@ -269,6 +269,7 @@ impl Broker {
             }
             Ok(cap::request::Which::RpcReply(Ok(rep))) => {
                 let call_id = rep.get_call_id();
+                let payload = bytes_of(rep.get_payload().unwrap_or_default());
                 let mut inner = self.inner.lock();
                 if let Some(p) = inner.pending.get(&call_id) {
                     if p.handler != conn {
@@ -280,8 +281,16 @@ impl Broker {
                         );
                     }
                 }
+                if payload.len() > MAX_PAYLOAD_BYTES {
+                    if let Some(p) = inner.pending.remove(&call_id) {
+                        inner.send(
+                            p.caller,
+                            error_response_msg(p.req_id, "rpc reply payload too large"),
+                        );
+                    }
+                    return self.reply_err_locked(&inner, conn, id, "rpc reply payload too large");
+                }
                 if let Some(p) = inner.pending.remove(&call_id) {
-                    let payload = bytes_of(rep.get_payload().unwrap_or_default());
                     let err = text(rep.get_error());
                     let bytes = if err.is_empty() {
                         payload_response_msg(p.req_id, &payload)
@@ -342,33 +351,30 @@ impl Broker {
                 }
             }
             let durable = fields.iter().any(|(name, _)| inner.schema.is_durable(name));
-            if durable && self.settings_file.is_some() {
-                // Keep state/overlay untouched until the writer thread completes fsync().
-                self.enqueue_durable_push(conn, id, fields, seed);
+            if self.settings_file.is_some() {
+                // Serialize all file-backed settings writes on the writer thread
+                // in FIFO order alongside overlays and durable fsyncs.
+                self.enqueue_settings_push(&inner, conn, id, fields, seed, durable);
                 return;
             }
         }
 
         let mut candidate_overlay = inner.overlay.clone();
-        let overlay_base_changed = if key == StateKey::Settings {
-            intercept_settings_overlay(&inner.schema, &mut candidate_overlay, &mut fields, seed)
-        } else {
-            false
-        };
+        if key == StateKey::Settings {
+            let _ = intercept_settings_overlay(
+                &inner.schema,
+                &mut candidate_overlay,
+                &mut fields,
+                seed,
+            );
+        }
 
         inner.overlay = candidate_overlay;
         inner.expire_now(key);
         let delta = apply_push(&mut inner, key, fields, seed);
         let bytes = encode_push_response(id, seed, &delta);
         inner.emit_state_delta(key, &delta);
-        if key == StateKey::Settings
-            && self.settings_file.is_some()
-            && (overlay_base_changed || delta.iter().any(|w| w.value_changed))
-        {
-            self.enqueue_non_durable_persist(&inner, conn, bytes);
-        } else {
-            inner.send(conn, bytes);
-        }
+        inner.send(conn, bytes);
     }
 
     // ------------------------------------------------------------------- queue
@@ -523,6 +529,7 @@ impl Broker {
         // Decode and validate every op once before mutating any state: an
         // invalid key, bad payload, or rejected settings write aborts the whole
         // batch cleanly (including any staged overlay base updates).
+        let mut touches_settings = false;
         let mut durable = false;
         let mut decoded = Vec::with_capacity(ops.len() as usize);
         for op in ops.iter() {
@@ -578,6 +585,7 @@ impl Broker {
                                 return self.reply_err_locked(&inner, conn, id, &e.to_string());
                             }
                         }
+                        touches_settings = true;
                         durable |= fields.iter().any(|(name, _)| inner.schema.is_durable(name));
                     }
                     decoded.push(DecodedOp::StateWrite { key, fields, seed });
@@ -632,38 +640,34 @@ impl Broker {
             }
         }
 
-        if durable && self.settings_file.is_some() {
-            // Defer the entire transaction atomically to the writer thread so
-            // failed disk persistence never mutates any state or overlay.
-            self.enqueue_durable_transaction(conn, id, decoded);
+        if touches_settings && self.settings_file.is_some() {
+            // Serialize all file-backed settings transactions on the writer
+            // thread in FIFO order alongside settings pushes and overlays.
+            self.enqueue_settings_transaction(&inner, conn, id, decoded, durable);
             return;
         }
 
-        let mut candidate_overlay = inner.overlay.clone();
-        let mut overlay_base_changed = false;
-        for op in &mut decoded {
-            if let DecodedOp::StateWrite {
-                key: StateKey::Settings,
-                fields,
-                seed,
-            } = op
-            {
-                overlay_base_changed |= intercept_settings_overlay(
-                    &inner.schema,
-                    &mut candidate_overlay,
+        if touches_settings {
+            let mut candidate_overlay = inner.overlay.clone();
+            for op in &mut decoded {
+                if let DecodedOp::StateWrite {
+                    key: StateKey::Settings,
                     fields,
-                    *seed,
-                );
+                    seed,
+                } = op
+                {
+                    let _ = intercept_settings_overlay(
+                        &inner.schema,
+                        &mut candidate_overlay,
+                        fields,
+                        *seed,
+                    );
+                }
             }
+            inner.overlay = candidate_overlay;
         }
-        inner.overlay = candidate_overlay;
-        let settings_live_changed = apply_decoded_ops(&mut inner, decoded);
-        let reply = ok_response_msg(id);
-        if self.settings_file.is_some() && (settings_live_changed || overlay_base_changed) {
-            self.enqueue_non_durable_persist(&inner, conn, reply);
-        } else {
-            inner.send(conn, reply);
-        }
+        let _ = apply_decoded_ops(&mut inner, decoded);
+        inner.send(conn, ok_response_msg(id));
     }
 
     // ----------------------------------------------------------------- replies

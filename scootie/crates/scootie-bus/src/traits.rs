@@ -88,6 +88,13 @@ pub trait SetBus {
     fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError>;
     fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError>;
     fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError>;
+
+    /// Uncached broker `set_all` for callers requiring strict linearizability
+    /// with concurrent updates. Defaults to [`SetBus::set_all`] for direct
+    /// clients and test doubles; overridden on [`MirroredClient`].
+    fn set_all_fresh(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+        self.set_all(set)
+    }
 }
 
 /// Bounded append-only topic log publish/subscribe.
@@ -399,6 +406,10 @@ impl SetBus for MirroredClient {
 
     fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
         MirroredClient::set_all(self, set)
+    }
+
+    fn set_all_fresh(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+        MirroredClient::set_all_fresh(self, set)
     }
 }
 

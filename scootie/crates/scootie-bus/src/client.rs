@@ -1,7 +1,7 @@
 //! Typed Rust client for the scootie bus.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -145,12 +145,19 @@ enum Subscription {
 const BROKER_IDLE: &str = "broker idle";
 const EXCHANGE_TIMED_OUT: &str = "broker exchange timed out";
 
+pub(crate) type FieldGens = BTreeMap<String, u64>;
+
+enum RawInbound {
+    Response(Response),
+    Notification(Notification, FieldGens),
+    Invoke(Invoke),
+}
+
 /// A connection owns publications and registrations, never queued commands.
 /// Transport failure makes the current operation uncertain: it is NOT retried.
 /// The next operation reconnects and restores only idempotent session state.
 pub struct Client {
     stream: UnixStream,
-    reader: BufReader<UnixStream>,
     path: std::path::PathBuf,
     connected: bool,
     retry_at: Instant,
@@ -159,7 +166,7 @@ pub struct Client {
     receive_bytes: Vec<u8>,
     receive_deadline: Option<Instant>,
     next_id: u64,
-    queued: VecDeque<Notification>,
+    queued: VecDeque<(Notification, FieldGens)>,
     queued_invokes: VecDeque<Invoke>,
     subscriptions: Vec<Subscription>,
     publications: BTreeMap<u16, (StateKey, Hash)>,
@@ -220,10 +227,8 @@ fn tag_decode(mut payload: Vec<u8>) -> TaggedMessage {
 impl Client {
     pub fn connect(path: &Path) -> std::io::Result<Client> {
         let stream = super::connection::connect(path, DEFAULT_TIMEOUT)?;
-        let reader = BufReader::new(stream.try_clone()?);
         Ok(Client {
             stream,
-            reader,
             path: path.to_owned(),
             connected: true,
             retry_at: Instant::now(),
@@ -308,7 +313,6 @@ impl Client {
                 return Err(BusError::from_io(e));
             }
         };
-        self.reader = BufReader::new(stream.try_clone().map_err(BusError::from_io)?);
         self.stream = stream;
         self.connected = true;
         self.generation = self.generation.wrapping_add(1);
@@ -462,22 +466,28 @@ impl Client {
         if let Some(invoke) = self.queued_invokes.pop_front() {
             return Ok(Inbound::Invoke(invoke));
         }
-        if let Some(note) = self.queued.pop_front() {
+        if let Some((note, _)) = self.queued.pop_front() {
             return Ok(Inbound::Notification(note));
         }
         // Idle subscriptions may wait indefinitely without creating a false
         // disconnect. Once any bytes arrive, the whole frame has a deadline.
-        if self.receive_bytes.is_empty() && self.reader.buffer().is_empty() {
+        if self.receive_bytes.is_empty() {
             super::connection::wait_readable(&self.stream, Duration::from_secs(1))?;
         }
-        let result = self.read_frame(self.deadline(self.timeout));
+        let result = self
+            .read_frame_raw(self.deadline(self.timeout))
+            .map(|raw| match raw {
+                RawInbound::Response(r) => Inbound::Response(r),
+                RawInbound::Notification(n, _) => Inbound::Notification(n),
+                RawInbound::Invoke(inv) => Inbound::Invoke(inv),
+            });
         if result.is_err() {
             self.failed();
         }
         result
     }
 
-    fn read_frame(&mut self, deadline: Instant) -> Result<Inbound, BusError> {
+    fn read_frame_raw(&mut self, deadline: Instant) -> Result<RawInbound, BusError> {
         let frame_deadline = *self.receive_deadline.get_or_insert(deadline);
         let deadline = deadline.min(frame_deadline);
         let size = loop {
@@ -488,12 +498,11 @@ impl Client {
                 }
             }
             let left = remaining(deadline)?;
-            self.reader
-                .get_ref()
+            self.stream
                 .set_read_timeout(Some(left))
                 .map_err(BusError::from_io)?;
             let mut chunk = [0u8; 8192];
-            match self.reader.read(&mut chunk) {
+            match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     return Err(BusError::Disconnected(
                         "broker closed the connection".into(),
@@ -524,18 +533,20 @@ impl Client {
             .get_root::<cap::envelope::Reader>()
             .map_err(|e| BusError::Protocol(e.to_string()))?;
         match root.which() {
-            Ok(cap::envelope::Which::Response(r)) => Ok(Inbound::Response(decode_response(
+            Ok(cap::envelope::Which::Response(r)) => Ok(RawInbound::Response(decode_response(
                 r.map_err(|e| BusError::Protocol(e.to_string()))?,
             ))),
-            Ok(cap::envelope::Which::Notify(n)) => Ok(Inbound::Notification(decode_notify(
-                n.map_err(|e| BusError::Protocol(e.to_string()))?,
-            )?)),
+            Ok(cap::envelope::Which::Notify(n)) => {
+                let (note, gens) =
+                    decode_notify_with_gens(n.map_err(|e| BusError::Protocol(e.to_string()))?)?;
+                Ok(RawInbound::Notification(note, gens))
+            }
             Ok(cap::envelope::Which::Request(r)) => {
                 let r = r.map_err(|e| BusError::Protocol(e.to_string()))?;
                 match r.which() {
                     Ok(cap::request::Which::RpcInvoke(i)) => {
                         let i = i.map_err(|e| BusError::Protocol(e.to_string()))?;
-                        Ok(Inbound::Invoke(Invoke {
+                        Ok(RawInbound::Invoke(Invoke {
                             call_id: i.get_call_id(),
                             method: text(i.get_method()),
                             payload: i.get_payload().unwrap_or_default().to_vec(),
@@ -550,7 +561,7 @@ impl Client {
 
     /// Blocking `read`, returning the next notification, buffering nothing else.
     pub fn next_notification(&mut self) -> Result<Notification, BusError> {
-        if let Some(n) = self.queued.pop_front() {
+        if let Some((n, _)) = self.queued.pop_front() {
             return Ok(n);
         }
         match self.read()? {
@@ -567,10 +578,10 @@ impl Client {
     /// Blocking wait for the next notification, interruptible immediately via
     /// `stop_fd` (e.g. an `eventfd` or self-pipe).
     ///
-    /// Checks buffered `queued` notifications, partial/complete `receive_bytes`,
-    /// and `reader.buffer()` first; when idle, blocks indefinitely in `poll(2)`
-    /// on `[stream, stop_fd]`, returning `Ok(None)` immediately when `stop_fd`
-    /// is signaled, or `Ok(Some(n))` once a notification frame is read.
+    /// Checks buffered `queued` notifications and `receive_bytes` first; when
+    /// idle, blocks indefinitely in `poll(2)` on `[stream, stop_fd]`, returning
+    /// `Ok(None)` immediately when `stop_fd` is signaled, or `Ok(Some(n))` once
+    /// a notification frame is read.
     ///
     /// Does not silently reconnect on disconnect (a new socket would have no
     /// subscriptions); callers observe `Err(BusError::Disconnected(_))` and
@@ -579,8 +590,17 @@ impl Client {
         &mut self,
         stop_fd: RawFd,
     ) -> Result<Option<Notification>, BusError> {
-        if let Some(n) = self.queued.pop_front() {
-            return Ok(Some(n));
+        Ok(self
+            .next_notification_interruptible_with_gens(stop_fd)?
+            .map(|(n, _)| n))
+    }
+
+    pub(crate) fn next_notification_interruptible_with_gens(
+        &mut self,
+        stop_fd: RawFd,
+    ) -> Result<Option<(Notification, FieldGens)>, BusError> {
+        if let Some(entry) = self.queued.pop_front() {
+            return Ok(Some(entry));
         }
         if !self.connected {
             return Err(BusError::Disconnected("broker disconnected".into()));
@@ -592,7 +612,7 @@ impl Client {
                 return Err(err);
             }
         };
-        if !has_complete && self.reader.buffer().is_empty() {
+        if !has_complete {
             match super::connection::wait_readable_or_stop(&self.stream, stop_fd) {
                 Ok(false) => return Ok(None),
                 Ok(true) => {}
@@ -602,9 +622,9 @@ impl Client {
                 }
             }
         }
-        match self.read_frame(self.deadline(self.timeout)) {
-            Ok(Inbound::Notification(n)) => Ok(Some(n)),
-            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => {
+        match self.read_frame_raw(self.deadline(self.timeout)) {
+            Ok(RawInbound::Notification(n, gens)) => Ok(Some((n, gens))),
+            Ok(RawInbound::Response(_) | RawInbound::Invoke(_)) => {
                 self.failed();
                 Err(BusError::Protocol(
                     "unexpected message while awaiting a notification".into(),
@@ -624,8 +644,14 @@ impl Client {
     /// and returns `Ok(Some(n))`; when nothing is pending, returns `Ok(None)`
     /// without blocking.
     pub fn try_next_notification(&mut self) -> Result<Option<Notification>, BusError> {
-        if let Some(n) = self.queued.pop_front() {
-            return Ok(Some(n));
+        Ok(self.try_next_notification_with_gens()?.map(|(n, _)| n))
+    }
+
+    pub(crate) fn try_next_notification_with_gens(
+        &mut self,
+    ) -> Result<Option<(Notification, FieldGens)>, BusError> {
+        if let Some(entry) = self.queued.pop_front() {
+            return Ok(Some(entry));
         }
         if !self.connected {
             return Err(BusError::Disconnected("broker disconnected".into()));
@@ -637,7 +663,7 @@ impl Client {
                 return Err(err);
             }
         };
-        if !has_complete && self.reader.buffer().is_empty() {
+        if !has_complete {
             let readable = match super::connection::is_readable(&self.stream) {
                 Ok(r) => r,
                 Err(err) => {
@@ -649,9 +675,9 @@ impl Client {
                 return Ok(None);
             }
         }
-        match self.read_frame(self.deadline(self.timeout)) {
-            Ok(Inbound::Notification(n)) => Ok(Some(n)),
-            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => {
+        match self.read_frame_raw(self.deadline(self.timeout)) {
+            Ok(RawInbound::Notification(n, gens)) => Ok(Some((n, gens))),
+            Ok(RawInbound::Response(_) | RawInbound::Invoke(_)) => {
                 self.failed();
                 Err(BusError::Protocol(
                     "unexpected message while awaiting a notification".into(),
@@ -673,19 +699,19 @@ impl Client {
             }
             let deadline = self.deadline(self.timeout);
             self.ensure_connected(deadline)?;
-            if self.receive_bytes.is_empty() && self.reader.buffer().is_empty() {
+            if self.receive_bytes.is_empty() {
                 super::connection::wait_readable(&self.stream, Duration::from_secs(1))?;
             }
-            match self.read_frame(self.deadline(self.timeout)) {
-                Ok(Inbound::Invoke(inv)) => return Ok(inv),
-                Ok(Inbound::Notification(n)) => {
+            match self.read_frame_raw(self.deadline(self.timeout)) {
+                Ok(RawInbound::Invoke(inv)) => return Ok(inv),
+                Ok(RawInbound::Notification(n, gens)) => {
                     if self.queued.len() >= 1024 {
                         self.failed();
                         return Err(BusError::Protocol("notification backlog exceeded".into()));
                     }
-                    self.queued.push_back(n);
+                    self.queued.push_back((n, gens));
                 }
-                Ok(Inbound::Response(_)) => {
+                Ok(RawInbound::Response(_)) => {
                     self.failed();
                     return Err(BusError::Protocol(
                         "unexpected response while awaiting an rpcInvoke".into(),
@@ -719,7 +745,7 @@ impl Client {
                     return Err(err);
                 }
             };
-            if !has_complete && self.reader.buffer().is_empty() {
+            if !has_complete {
                 let readable = match super::connection::is_readable(&self.stream) {
                     Ok(r) => r,
                     Err(err) => {
@@ -731,16 +757,16 @@ impl Client {
                     return Ok(None);
                 }
             }
-            match self.read_frame(self.deadline(self.timeout)) {
-                Ok(Inbound::Invoke(inv)) => return Ok(Some(inv)),
-                Ok(Inbound::Notification(n)) => {
+            match self.read_frame_raw(self.deadline(self.timeout)) {
+                Ok(RawInbound::Invoke(inv)) => return Ok(Some(inv)),
+                Ok(RawInbound::Notification(n, gens)) => {
                     if self.queued.len() >= 1024 {
                         self.failed();
                         return Err(BusError::Protocol("notification backlog exceeded".into()));
                     }
-                    self.queued.push_back(n);
+                    self.queued.push_back((n, gens));
                 }
-                Ok(Inbound::Response(_)) => {
+                Ok(RawInbound::Response(_)) => {
                     self.failed();
                     return Err(BusError::Protocol(
                         "unexpected response while awaiting an rpcInvoke".into(),
@@ -845,28 +871,28 @@ impl Client {
         }
         loop {
             let frame = match read_deadline {
-                Some(d) => self.read_frame(d)?,
+                Some(d) => self.read_frame_raw(d)?,
                 None => {
                     let has_complete = super::connection::frame_size(&self.receive_bytes)?
                         .is_some_and(|size| self.receive_bytes.len() >= size);
-                    if !has_complete && self.reader.buffer().is_empty() {
+                    if !has_complete {
                         super::connection::wait_readable_indefinite(&self.stream)?;
                     }
-                    self.read_frame(self.deadline(self.timeout))?
+                    self.read_frame_raw(self.deadline(self.timeout))?
                 }
             };
             match frame {
-                Inbound::Response(r) if r.id == id => return Ok(r),
-                Inbound::Response(_) => {
+                RawInbound::Response(r) if r.id == id => return Ok(r),
+                RawInbound::Response(_) => {
                     return Err(BusError::Protocol("broker response id mismatch".into()));
                 }
-                Inbound::Notification(n) => {
+                RawInbound::Notification(n, gens) => {
                     if self.queued.len() >= 1024 {
                         return Err(BusError::Protocol("notification backlog exceeded".into()));
                     }
-                    self.queued.push_back(n);
+                    self.queued.push_back((n, gens));
                 }
-                Inbound::Invoke(invoke) => {
+                RawInbound::Invoke(invoke) => {
                     if self.queued_invokes.len() >= 128 {
                         return Err(BusError::Protocol("RPC invocation backlog exceeded".into()));
                     }
@@ -1357,35 +1383,57 @@ pub(crate) fn decode_response(r: cap::response::Reader<'_>) -> Response {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn decode_notify(n: cap::notify::Reader<'_>) -> Result<Notification, BusError> {
+    decode_notify_with_gens(n).map(|(note, _)| note)
+}
+
+pub(crate) fn decode_notify_with_gens(
+    n: cap::notify::Reader<'_>,
+) -> Result<(Notification, FieldGens), BusError> {
     match n.which() {
         Ok(cap::notify::Which::StateDelta(d)) => {
             let d = d.map_err(|e| BusError::Protocol(e.to_string()))?;
-            Ok(Notification::StateDelta {
-                key: d.get_key().map_err(|e| BusError::Protocol(e.to_string()))?,
-                changed: decode_fields(
-                    d.get_changed()
-                        .map_err(|e| BusError::Protocol(e.to_string()))?,
-                ),
-            })
+            let mut gens = FieldGens::new();
+            let changed = decode_fields_with_gens(
+                d.get_changed()
+                    .map_err(|e| BusError::Protocol(e.to_string()))?,
+                &mut gens,
+            );
+            Ok((
+                Notification::StateDelta {
+                    key: d.get_key().map_err(|e| BusError::Protocol(e.to_string()))?,
+                    changed,
+                },
+                gens,
+            ))
         }
         Ok(cap::notify::Which::TopicEntry(t)) => {
             let t = t.map_err(|e| BusError::Protocol(e.to_string()))?;
-            Ok(Notification::TopicEntry {
-                topic: text(t.get_topic()),
-                seq: t.get_seq(),
-                payload: t.get_payload().unwrap_or_default().to_vec(),
-            })
+            Ok((
+                Notification::TopicEntry {
+                    topic: text(t.get_topic()),
+                    seq: t.get_seq(),
+                    payload: t.get_payload().unwrap_or_default().to_vec(),
+                },
+                FieldGens::new(),
+            ))
         }
         Ok(cap::notify::Which::SetChange(s)) => {
             let s = s.map_err(|e| BusError::Protocol(e.to_string()))?;
-            Ok(Notification::SetChange {
-                set: text(s.get_set()),
-                member: text(s.get_member()),
-                added: s.get_added(),
-            })
+            Ok((
+                Notification::SetChange {
+                    set: text(s.get_set()),
+                    member: text(s.get_member()),
+                    added: s.get_added(),
+                },
+                FieldGens::new(),
+            ))
         }
-        Ok(cap::notify::Which::QueueReady(q)) => Ok(Notification::QueueReady { queue: text(q) }),
+        Ok(cap::notify::Which::QueueReady(q)) => Ok((
+            Notification::QueueReady { queue: text(q) },
+            FieldGens::new(),
+        )),
         // `@1` is reserved/unused on the wire (former `queueItem`); broker never emits it.
         Ok(cap::notify::Which::Reserved1(())) => Err(BusError::Protocol(
             "unexpected reserved notify variant".into(),
@@ -1411,6 +1459,14 @@ fn decode_hash_gens(h: cap::hash::Reader<'_>, gens: &mut BTreeMap<String, u64>) 
 }
 
 fn decode_fields(l: capnp::struct_list::Reader<'_, cap::field::Owned>) -> Vec<(String, Val)> {
+    let mut gens = FieldGens::new();
+    decode_fields_with_gens(l, &mut gens)
+}
+
+fn decode_fields_with_gens(
+    l: capnp::struct_list::Reader<'_, cap::field::Owned>,
+    gens: &mut FieldGens,
+) -> Vec<(String, Val)> {
     let mut out = Vec::new();
     for f in l.iter() {
         let name = f
@@ -1418,6 +1474,10 @@ fn decode_fields(l: capnp::struct_list::Reader<'_, cap::field::Owned>) -> Vec<(S
             .map(|t| t.to_str().unwrap_or_default().to_string())
             .unwrap_or_default();
         let v = f.get_value().map(decode_val).unwrap_or(Val::Absent);
+        let gen = f.get_generation();
+        if gen > 0 {
+            gens.insert(name.clone(), gen);
+        }
         out.push((name, v));
     }
     out

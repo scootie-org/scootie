@@ -360,10 +360,16 @@ struct ConnIo {
     write_off: usize,
     epollout_armed: bool,
     read_eof: bool,
+    registered_events: u32,
 }
 
 impl ConnIo {
-    fn new(conn_id: ConnId, socket: PeerSocket, outbound: Arc<OutboundState>) -> Self {
+    fn new(
+        conn_id: ConnId,
+        socket: PeerSocket,
+        outbound: Arc<OutboundState>,
+        registered_events: u32,
+    ) -> Self {
         Self {
             conn_id,
             socket,
@@ -374,6 +380,7 @@ impl ConnIo {
             write_off: 0,
             epollout_armed: false,
             read_eof: false,
+            registered_events,
         }
     }
 
@@ -602,7 +609,7 @@ pub fn serve_listeners(
                                 if let Some(io) = conns.get_mut(&conn_id) {
                                     io.read_eof = true;
                                 }
-                                if !flush_conn(&epoll, &mut conns, conn_id) {
+                                if !flush_conn(&epoll, &mut conns, conn_id, &broker) {
                                     should_close = true;
                                 }
                             }
@@ -612,7 +619,7 @@ pub fn serve_listeners(
 
                     if !should_close
                         && (mask & (libc::EPOLLOUT as u32)) != 0
-                        && !flush_conn(&epoll, &mut conns, conn_id)
+                        && !flush_conn(&epoll, &mut conns, conn_id, &broker)
                     {
                         should_close = true;
                     }
@@ -624,7 +631,7 @@ pub fn serve_listeners(
                             if let Some(io) = conns.get_mut(&conn_id) {
                                 io.read_eof = true;
                             }
-                            if !flush_conn(&epoll, &mut conns, conn_id) {
+                            if !flush_conn(&epoll, &mut conns, conn_id, &broker) {
                                 should_close = true;
                             }
                         }
@@ -753,7 +760,7 @@ fn register_conn(
         broker.disconnect(conn_id);
         return;
     }
-    conns.insert(conn_id, ConnIo::new(conn_id, socket, outbound));
+    conns.insert(conn_id, ConnIo::new(conn_id, socket, outbound, events));
 }
 
 enum ReadOutcome {
@@ -840,7 +847,12 @@ fn handle_readable(
 /// `EPOLLOUT` only while unsent bytes remain. Returns `false` if the connection
 /// should be torn down (slow-client overflow, write error, closed, or drained
 /// after peer EOF).
-fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnId) -> bool {
+fn flush_conn(
+    epoll: &Epoll,
+    conns: &mut HashMap<ConnId, ConnIo>,
+    conn_id: ConnId,
+    broker: &Broker,
+) -> bool {
     let Some(io) = conns.get_mut(&conn_id) else {
         return true;
     };
@@ -870,18 +882,19 @@ fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnI
             if io.write_buf.capacity() > 256 * 1024 {
                 io.write_buf.shrink_to(16 * 1024);
             }
-            if closed || io.read_eof {
+            if closed || (io.read_eof && !broker.has_pending_replies(conn_id)) {
                 return false;
             }
-            if io.epollout_armed {
-                io.epollout_armed = false;
-                let events = io.desired_events();
+            io.epollout_armed = false;
+            let events = io.desired_events();
+            if events != io.registered_events {
                 if epoll
                     .modify(io.socket.raw_fd(), events, io.token())
                     .is_err()
                 {
                     return false;
                 }
+                io.registered_events = events;
             }
             return true;
         }
@@ -893,16 +906,16 @@ fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnI
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let need_mod = !io.epollout_armed || io.read_eof;
                 io.epollout_armed = true;
-                if need_mod {
-                    let events = io.desired_events();
+                let events = io.desired_events();
+                if events != io.registered_events {
                     if epoll
                         .modify(io.socket.raw_fd(), events, io.token())
                         .is_err()
                     {
                         return false;
                     }
+                    io.registered_events = events;
                 }
                 return true;
             }
@@ -924,7 +937,7 @@ fn flush_dirty(
         }
         let mut to_close = Vec::new();
         for conn_id in dirty {
-            if conns.contains_key(&conn_id) && !flush_conn(epoll, conns, conn_id) {
+            if conns.contains_key(&conn_id) && !flush_conn(epoll, conns, conn_id, broker) {
                 to_close.push(conn_id);
             }
         }

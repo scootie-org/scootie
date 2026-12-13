@@ -27,9 +27,9 @@ fn buffered_complete_frames_obey_expired_receive_deadline() {
     client.receive_deadline = Some(Instant::now() - Duration::from_millis(1));
     assert_eq!(
         client
-            .read_frame(Instant::now() + Duration::from_secs(1))
-            .unwrap_err(),
-        BusError::Timeout
+            .read_frame_raw(Instant::now() + Duration::from_secs(1))
+            .err(),
+        Some(BusError::Timeout)
     );
     assert_eq!(client.receive_bytes, initial);
 }
@@ -146,11 +146,14 @@ fn try_next_notification_returns_none_without_blocking_and_some_immediately_on_a
     assert_eq!(client.try_next_notification(), Ok(None));
 
     // Buffered notification in `queued` is returned immediately.
-    client.queued.push_back(Notification::SetChange {
-        set: "buffered".into(),
-        member: "m".into(),
-        added: true,
-    });
+    client.queued.push_back((
+        Notification::SetChange {
+            set: "buffered".into(),
+            member: "m".into(),
+            added: true,
+        },
+        FieldGens::new(),
+    ));
     assert_eq!(
         client.try_next_notification(),
         Ok(Some(Notification::SetChange {

@@ -10,13 +10,17 @@ use std::time::{Duration, Instant};
 
 static SHUTDOWN_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 static SHUTDOWN_FD: AtomicI32 = AtomicI32::new(-1);
-/// Counts signal handlers currently reading `SHUTDOWN_FD` / writing to that
-/// descriptor. `ShutdownFdGuard::drop` disarms `SHUTDOWN_FD` and waits until
-/// this reaches zero before dropping its `StopHandle` (which owns the fd),
-/// closing the close-vs-signal write race without leaking descriptors.
+static SHUTDOWN_STOPPED: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+/// Counts signal handlers currently accessing `SHUTDOWN_STOPPED` /
+/// `SHUTDOWN_FD`. `ShutdownFdGuard::drop` disarms both and waits until this
+/// reaches zero before dropping its `StopHandle` (which owns `Arc<StopInner>`
+/// and the fd), closing the teardown-vs-signal race without leaking descriptors.
 static SIGNAL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    // SAFETY: `__errno_location` returns the current thread's `errno` pointer;
+    // preserving it ensures `write(2)` never clobbers an interrupted syscall's errno.
+    let saved_errno = unsafe { *libc::__errno_location() };
     let ptr = SHUTDOWN_FLAG.load(Ordering::Acquire);
     if !ptr.is_null() {
         // SAFETY: `install_shutdown_handlers` only ever stores `&'static AtomicBool`
@@ -24,6 +28,13 @@ extern "C" fn on_shutdown_signal(_: libc::c_int) {
         unsafe { &*ptr }.store(true, Ordering::SeqCst);
     }
     SIGNAL_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let stopped_ptr = SHUTDOWN_STOPPED.load(Ordering::SeqCst);
+    if !stopped_ptr.is_null() {
+        // SAFETY: `ShutdownFdGuard` retains a cloned `StopHandle` (keeping
+        // `Arc<StopInner>` alive) and clears `SHUTDOWN_STOPPED` then waits for
+        // `SIGNAL_IN_FLIGHT == 0` before dropping it.
+        unsafe { &*stopped_ptr }.store(true, Ordering::Release);
+    }
     let fd = SHUTDOWN_FD.load(Ordering::SeqCst);
     if fd >= 0 {
         let val: u64 = 1;
@@ -34,6 +45,10 @@ extern "C" fn on_shutdown_signal(_: libc::c_int) {
         }
     }
     SIGNAL_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    // SAFETY: restore the thread's original `errno`.
+    unsafe {
+        *libc::__errno_location() = saved_errno;
+    }
 }
 
 /// Install `SIGTERM` and `SIGINT` handlers via `sigaction(2)` (`sa_flags = 0`,
@@ -70,22 +85,31 @@ pub struct ShutdownFdGuard {
 
 impl Drop for ShutdownFdGuard {
     fn drop(&mut self) {
+        let stopped_ptr = &self._stop.inner.stopped as *const AtomicBool as *mut AtomicBool;
         let _ = SHUTDOWN_FD.compare_exchange(self.fd, -1, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = SHUTDOWN_STOPPED.compare_exchange(
+            stopped_ptr,
+            std::ptr::null_mut(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         while SIGNAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
         }
     }
 }
 
-/// Install `SIGTERM` and `SIGINT` handlers that both set `flag` and signal
-/// `stop`'s `eventfd` so any blocking `poll(2)`, `epoll_wait(2)`, or
-/// [`StopHandle::wait_timeout`] wakes immediately. Hold the returned
-/// [`ShutdownFdGuard`] for the lifetime of the event loop.
+/// Install `SIGTERM` and `SIGINT` handlers that set `flag`, mark `stop` as
+/// stopped, and signal `stop`'s `eventfd` so any blocking `poll(2)`,
+/// `epoll_wait(2)`, or [`StopHandle::wait_timeout`] wakes immediately. Hold
+/// the returned [`ShutdownFdGuard`] for the lifetime of the event loop.
 pub fn install_shutdown_stop(
     flag: &'static AtomicBool,
     stop: &StopHandle,
 ) -> (bool, ShutdownFdGuard) {
     let fd = stop.raw_fd();
+    let stopped_ptr = &stop.inner.stopped as *const AtomicBool as *mut AtomicBool;
+    SHUTDOWN_STOPPED.store(stopped_ptr, Ordering::SeqCst);
     SHUTDOWN_FD.store(fd, Ordering::SeqCst);
     let ok = install_shutdown_handlers(flag);
     (
@@ -445,10 +469,12 @@ pub fn try_boottime_ms() -> Option<u64> {
     clock_ms(libc::CLOCK_BOOTTIME)
 }
 
-/// Suspend-inclusive `CLOCK_BOOTTIME` in milliseconds, falling back to
-/// `CLOCK_MONOTONIC` (or `0`) if the kernel rejects `CLOCK_BOOTTIME`.
+/// Suspend-inclusive `CLOCK_BOOTTIME` in milliseconds.
+///
+/// Panics if the kernel rejects `CLOCK_BOOTTIME`; use [`try_boottime_ms`] when
+/// a fallible probe is needed.
 pub fn boottime_ms() -> u64 {
-    try_boottime_ms().or_else(try_monotonic_ms).unwrap_or(0)
+    try_boottime_ms().expect("CLOCK_BOOTTIME unavailable")
 }
 
 /// `CLOCK_MONOTONIC` in milliseconds, or `None` if unavailable.
@@ -518,8 +544,11 @@ mod tests {
         assert!(!stop3.wait_timeout(Duration::from_millis(10)));
     }
 
+    static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn install_shutdown_stop_can_be_reinstalled_and_dropped_cleanly() {
+        let _lock = SIGNAL_TEST_LOCK.lock().unwrap();
         static FLAG: AtomicBool = AtomicBool::new(false);
         for _ in 0..3 {
             let stop = StopHandle::new().unwrap();
@@ -527,7 +556,48 @@ mod tests {
             assert!(ok);
             drop(guard);
             assert_eq!(SHUTDOWN_FD.load(Ordering::SeqCst), -1);
+            assert!(SHUTDOWN_STOPPED.load(Ordering::SeqCst).is_null());
         }
+    }
+
+    #[test]
+    fn on_shutdown_signal_sets_stop_handle_and_preserves_errno() {
+        let _lock = SIGNAL_TEST_LOCK.lock().unwrap();
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        FLAG.store(false, Ordering::SeqCst);
+
+        let stop = StopHandle::new().unwrap();
+        let (ok, guard) = install_shutdown_stop(&FLAG, &stop);
+        assert!(ok);
+        assert!(!stop.is_stopped());
+
+        // Set a sentinel errno, invoke the handler, and verify both
+        // StopHandle::is_stopped() and errno preservation.
+        // SAFETY: `__errno_location` returns the current thread's errno slot.
+        unsafe {
+            *libc::__errno_location() = libc::EAGAIN;
+        }
+        on_shutdown_signal(libc::SIGTERM);
+        // SAFETY: reading the current thread's errno slot.
+        let after_ok = unsafe { *libc::__errno_location() };
+        assert_eq!(after_ok, libc::EAGAIN);
+        assert!(FLAG.load(Ordering::SeqCst));
+        assert!(stop.is_stopped());
+        assert!(stop.wait_timeout(Duration::from_millis(10)));
+
+        // Even if write(2) fails (EBADF), the handler must still preserve errno.
+        let prev_fd = SHUTDOWN_FD.swap(i32::MAX, Ordering::SeqCst);
+        unsafe {
+            *libc::__errno_location() = libc::ENOENT;
+        }
+        on_shutdown_signal(libc::SIGINT);
+        let after_err = unsafe { *libc::__errno_location() };
+        SHUTDOWN_FD.store(prev_fd, Ordering::SeqCst);
+        assert_eq!(after_err, libc::ENOENT);
+
+        drop(guard);
+        assert_eq!(SHUTDOWN_FD.load(Ordering::SeqCst), -1);
+        assert!(SHUTDOWN_STOPPED.load(Ordering::SeqCst).is_null());
     }
 
     #[test]

@@ -58,30 +58,49 @@ impl From<StoreError> for String {
 }
 
 /// Asynchronous persistence job executed serially by the broker's dedicated
-/// `settings-writer` thread so the `epoll` reactor never blocks on disk I/O.
+/// `settings-writer` thread so the `epoll` reactor never blocks on disk I/O
+/// and all `StateKey::Settings` and overlay mutations run in strict FIFO order.
 pub(super) enum WriterJob {
-    DurablePush {
+    SettingsPush {
         conn: ConnId,
         req_id: u64,
         fields: Vec<(String, Val)>,
         seed: bool,
+        durable: bool,
     },
-    DurableTransaction {
+    SettingsTransaction {
         conn: ConnId,
         req_id: u64,
         ops: Vec<DecodedOp>,
+        durable: bool,
     },
-    OverlaySidecar {
-        active: bool,
-        persist_toml: bool,
-        waiter: Option<(ConnId, Arc<[u8]>)>,
+    ApplyOverlay {
+        conn: ConnId,
+        req_id: u64,
+        name: String,
     },
+    ClearOverlay {
+        conn: ConnId,
+        req_id: u64,
+        name: String,
+    },
+}
+
+impl WriterJob {
+    fn target_conn(&self) -> Option<ConnId> {
+        let conn = match self {
+            Self::SettingsPush { conn, .. }
+            | Self::SettingsTransaction { conn, .. }
+            | Self::ApplyOverlay { conn, .. }
+            | Self::ClearOverlay { conn, .. } => *conn,
+        };
+        (conn != 0).then_some(conn)
+    }
 }
 
 struct WriterQueueState {
     jobs: VecDeque<WriterJob>,
-    non_durable_dirty: bool,
-    non_durable_waiters: Vec<(ConnId, Arc<[u8]>)>,
+    in_flight_conn: Option<ConnId>,
     shutdown: bool,
 }
 
@@ -95,8 +114,7 @@ impl WriterQueue {
         Arc::new(Self {
             state: Mutex::new(WriterQueueState {
                 jobs: VecDeque::new(),
-                non_durable_dirty: false,
-                non_durable_waiters: Vec::new(),
+                in_flight_conn: None,
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -109,11 +127,9 @@ impl WriterQueue {
         self.cv.notify_one();
     }
 
-    pub(super) fn push_non_durable(&self, waiter: (ConnId, Arc<[u8]>)) {
-        let mut g = self.state.lock();
-        g.non_durable_dirty = true;
-        g.non_durable_waiters.push(waiter);
-        self.cv.notify_one();
+    pub(super) fn has_pending_for(&self, conn: ConnId) -> bool {
+        let g = self.state.lock();
+        g.in_flight_conn == Some(conn) || g.jobs.iter().any(|j| j.target_conn() == Some(conn))
     }
 
     pub(super) fn shutdown(&self) {
@@ -149,180 +165,334 @@ fn writer_thread_loop(
 ) {
     let overlay_path = overlay_state_path_for(&settings_file);
     loop {
-        enum NextWork {
-            Job(WriterJob),
-            NonDurable(Vec<(ConnId, Arc<[u8]>)>),
-            Exit,
-        }
-
-        let work = {
+        let job = {
             let mut g = queue.state.lock();
             loop {
                 if let Some(job) = g.jobs.pop_front() {
-                    break NextWork::Job(job);
-                }
-                if g.non_durable_dirty || !g.non_durable_waiters.is_empty() {
-                    g.non_durable_dirty = false;
-                    let waiters = std::mem::take(&mut g.non_durable_waiters);
-                    break NextWork::NonDurable(waiters);
+                    g.in_flight_conn = job.target_conn();
+                    break Some(job);
                 }
                 if g.shutdown {
-                    break NextWork::Exit;
+                    break None;
                 }
                 queue.cv.wait(&mut g);
             }
         };
 
-        match work {
-            NextWork::Exit => return,
-            NextWork::Job(job) => {
-                let _io_guard = settings_writer.lock();
-                match job {
-                    WriterJob::DurablePush {
-                        conn,
-                        req_id,
-                        mut fields,
+        let Some(job) = job else {
+            return;
+        };
+
+        {
+            let _io_guard = settings_writer.lock();
+            execute_writer_job(job, &inner, &settings_file, &overlay_path);
+        }
+
+        let finished_conn = {
+            let mut g = queue.state.lock();
+            g.in_flight_conn.take()
+        };
+        if let Some(conn) = finished_conn {
+            inner.lock().wake_conn(conn);
+        }
+    }
+}
+
+fn execute_writer_job(
+    job: WriterJob,
+    inner: &Mutex<Inner>,
+    settings_file: &Path,
+    overlay_path: &Path,
+) {
+    match job {
+        WriterJob::SettingsPush {
+            conn,
+            req_id,
+            mut fields,
+            seed,
+            durable,
+        } => {
+            if durable {
+                let (candidate, candidate_overlay, schema) = {
+                    let guard = inner.lock();
+                    if !guard.settings_ready {
+                        guard.send(conn, error_response_msg(req_id, "settings not ready"));
+                        return;
+                    }
+                    let mut candidate_overlay = guard.overlay.clone();
+                    let _ = intercept_settings_overlay(
+                        &guard.schema,
+                        &mut candidate_overlay,
+                        &mut fields,
                         seed,
-                    } => {
-                        let (candidate, candidate_overlay, schema, ready) = {
-                            let guard = inner.lock();
-                            if !guard.settings_ready {
-                                guard.send(conn, error_response_msg(req_id, "settings not ready"));
-                                continue;
-                            }
-                            let mut candidate_overlay = guard.overlay.clone();
+                    );
+                    let mut candidate = guard
+                        .state
+                        .get(&StateKey::Settings)
+                        .cloned()
+                        .unwrap_or_default();
+                    stage_settings(&mut candidate, &fields, seed);
+                    apply_overlay_base_to_snapshot(&mut candidate, candidate_overlay.as_ref());
+                    (candidate, candidate_overlay, guard.schema.clone())
+                };
+                let res = persist_settings(candidate, &schema, settings_file);
+                let mut guard = inner.lock();
+                update_data_store_fault(&mut guard, &res);
+                match res {
+                    Err(e) => {
+                        guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                    }
+                    Ok(()) => {
+                        guard.overlay = candidate_overlay;
+                        guard.expire_now(StateKey::Settings);
+                        let delta = apply_push(&mut guard, StateKey::Settings, fields, seed);
+                        let reply = encode_push_response(req_id, seed, &delta);
+                        guard.emit_state_delta(StateKey::Settings, &delta);
+                        guard.send(conn, reply);
+                    }
+                }
+            } else {
+                let persist = {
+                    let mut guard = inner.lock();
+                    if !guard.settings_ready {
+                        guard.send(conn, error_response_msg(req_id, "settings not ready"));
+                        return;
+                    }
+                    let mut candidate_overlay = guard.overlay.clone();
+                    let overlay_base_changed = intercept_settings_overlay(
+                        &guard.schema,
+                        &mut candidate_overlay,
+                        &mut fields,
+                        seed,
+                    );
+                    guard.overlay = candidate_overlay;
+                    guard.expire_now(StateKey::Settings);
+                    let delta = apply_push(&mut guard, StateKey::Settings, fields, seed);
+                    let reply = encode_push_response(req_id, seed, &delta);
+                    guard.emit_state_delta(StateKey::Settings, &delta);
+                    if overlay_base_changed || delta.iter().any(|w| w.value_changed) {
+                        let mut snapshot = guard
+                            .state
+                            .get(&StateKey::Settings)
+                            .cloned()
+                            .unwrap_or_default();
+                        apply_overlay_base_to_snapshot(&mut snapshot, guard.overlay.as_ref());
+                        Some((snapshot, guard.schema.clone(), reply))
+                    } else {
+                        guard.send(conn, reply);
+                        None
+                    }
+                };
+                if let Some((snapshot, schema, reply)) = persist {
+                    let res = persist_settings(snapshot, &schema, settings_file);
+                    let mut guard = inner.lock();
+                    update_data_store_fault(&mut guard, &res);
+                    guard.send(conn, reply);
+                }
+            }
+        }
+        WriterJob::SettingsTransaction {
+            conn,
+            req_id,
+            mut ops,
+            durable,
+        } => {
+            if durable {
+                let (candidate, candidate_overlay, schema) = {
+                    let guard = inner.lock();
+                    if !guard.settings_ready {
+                        guard.send(conn, error_response_msg(req_id, "settings not ready"));
+                        return;
+                    }
+                    let mut candidate = guard
+                        .state
+                        .get(&StateKey::Settings)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut candidate_overlay = guard.overlay.clone();
+                    for op in &mut ops {
+                        if let DecodedOp::StateWrite {
+                            key: StateKey::Settings,
+                            fields,
+                            seed,
+                        } = op
+                        {
                             let _ = intercept_settings_overlay(
                                 &guard.schema,
                                 &mut candidate_overlay,
-                                &mut fields,
-                                seed,
+                                fields,
+                                *seed,
                             );
-                            let mut candidate = guard
-                                .state
-                                .get(&StateKey::Settings)
-                                .cloned()
-                                .unwrap_or_default();
-                            stage_settings(&mut candidate, &fields, seed);
-                            apply_overlay_base_to_snapshot(
-                                &mut candidate,
-                                candidate_overlay.as_ref(),
-                            );
-                            (candidate, candidate_overlay, guard.schema.clone(), true)
-                        };
-                        if !ready {
-                            continue;
-                        }
-                        let res = persist_settings(candidate, &schema, &settings_file);
-                        let mut guard = inner.lock();
-                        update_data_store_fault(&mut guard, &res);
-                        match res {
-                            Err(e) => {
-                                guard.send(conn, error_response_msg(req_id, &e.to_string()));
-                            }
-                            Ok(()) => {
-                                guard.overlay = candidate_overlay;
-                                guard.expire_now(StateKey::Settings);
-                                let delta =
-                                    apply_push(&mut guard, StateKey::Settings, fields, seed);
-                                let reply = encode_push_response(req_id, seed, &delta);
-                                guard.emit_state_delta(StateKey::Settings, &delta);
-                                guard.send(conn, reply);
-                            }
+                            stage_settings(&mut candidate, fields, *seed);
                         }
                     }
-                    WriterJob::DurableTransaction {
-                        conn,
-                        req_id,
-                        mut ops,
-                    } => {
-                        let (candidate, candidate_overlay, schema) = {
-                            let guard = inner.lock();
-                            let mut candidate = guard
-                                .state
-                                .get(&StateKey::Settings)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mut candidate_overlay = guard.overlay.clone();
-                            for op in &mut ops {
-                                if let DecodedOp::StateWrite {
-                                    key: StateKey::Settings,
-                                    fields,
-                                    seed,
-                                } = op
-                                {
-                                    let _ = intercept_settings_overlay(
-                                        &guard.schema,
-                                        &mut candidate_overlay,
-                                        fields,
-                                        *seed,
-                                    );
-                                    stage_settings(&mut candidate, fields, *seed);
-                                }
-                            }
-                            apply_overlay_base_to_snapshot(
-                                &mut candidate,
-                                candidate_overlay.as_ref(),
-                            );
-                            (candidate, candidate_overlay, guard.schema.clone())
-                        };
-                        let res = persist_settings(candidate, &schema, &settings_file);
-                        let mut guard = inner.lock();
-                        update_data_store_fault(&mut guard, &res);
-                        match res {
-                            Err(e) => {
-                                guard.send(conn, error_response_msg(req_id, &e.to_string()));
-                            }
-                            Ok(()) => {
-                                guard.overlay = candidate_overlay;
-                                let _ = apply_decoded_ops(&mut guard, ops);
-                                guard.send(conn, ok_response_msg(req_id));
-                            }
-                        }
-                    }
-                    WriterJob::OverlaySidecar {
-                        active,
-                        persist_toml,
-                        waiter,
-                    } => {
-                        if persist_toml {
-                            let (snapshot, schema) = snapshot_for_persist(&inner);
-                            let res = persist_settings(snapshot, &schema, &settings_file);
-                            let mut guard = inner.lock();
-                            update_data_store_fault(&mut guard, &res);
-                        }
-                        if let Err(e) = save_overlay_active(&overlay_path, active) {
-                            log::warn!("scootie-broker: persist service overlay flag: {e}");
-                        }
-                        if let Some((conn, reply)) = waiter {
-                            let guard = inner.lock();
-                            guard.send(conn, reply);
-                        }
-                    }
-                }
-            }
-            NextWork::NonDurable(waiters) => {
-                let _io_guard = settings_writer.lock();
-                let (snapshot, schema) = snapshot_for_persist(&inner);
-                let res = persist_settings(snapshot, &schema, &settings_file);
+                    apply_overlay_base_to_snapshot(&mut candidate, candidate_overlay.as_ref());
+                    (candidate, candidate_overlay, guard.schema.clone())
+                };
+                let res = persist_settings(candidate, &schema, settings_file);
                 let mut guard = inner.lock();
                 update_data_store_fault(&mut guard, &res);
-                for (conn, reply) in waiters {
+                match res {
+                    Err(e) => {
+                        guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                    }
+                    Ok(()) => {
+                        guard.overlay = candidate_overlay;
+                        let _ = apply_decoded_ops(&mut guard, ops);
+                        guard.send(conn, ok_response_msg(req_id));
+                    }
+                }
+            } else {
+                let persist = {
+                    let mut guard = inner.lock();
+                    if !guard.settings_ready {
+                        guard.send(conn, error_response_msg(req_id, "settings not ready"));
+                        return;
+                    }
+                    let mut candidate_overlay = guard.overlay.clone();
+                    let mut overlay_base_changed = false;
+                    for op in &mut ops {
+                        if let DecodedOp::StateWrite {
+                            key: StateKey::Settings,
+                            fields,
+                            seed,
+                        } = op
+                        {
+                            overlay_base_changed |= intercept_settings_overlay(
+                                &guard.schema,
+                                &mut candidate_overlay,
+                                fields,
+                                *seed,
+                            );
+                        }
+                    }
+                    guard.overlay = candidate_overlay;
+                    let settings_live_changed = apply_decoded_ops(&mut guard, ops);
+                    let reply = ok_response_msg(req_id);
+                    if settings_live_changed || overlay_base_changed {
+                        let mut snapshot = guard
+                            .state
+                            .get(&StateKey::Settings)
+                            .cloned()
+                            .unwrap_or_default();
+                        apply_overlay_base_to_snapshot(&mut snapshot, guard.overlay.as_ref());
+                        Some((snapshot, guard.schema.clone(), reply))
+                    } else {
+                        guard.send(conn, reply);
+                        None
+                    }
+                };
+                if let Some((snapshot, schema, reply)) = persist {
+                    let res = persist_settings(snapshot, &schema, settings_file);
+                    let mut guard = inner.lock();
+                    update_data_store_fault(&mut guard, &res);
                     guard.send(conn, reply);
+                }
+            }
+        }
+        WriterJob::ApplyOverlay { conn, req_id, name } => {
+            {
+                let guard = inner.lock();
+                if guard.schema.overlay(&name).is_none() {
+                    guard.send(
+                        conn,
+                        error_response_msg(
+                            req_id,
+                            &StoreError::UnknownOverlayCommand(format!("apply:{name}")).to_string(),
+                        ),
+                    );
+                    return;
+                }
+                if guard.overlay.is_some() {
+                    guard.send(conn, ok_response_msg(req_id));
+                    return;
+                }
+            }
+            let res = save_overlay_active(overlay_path, true);
+            let mut guard = inner.lock();
+            update_data_store_fault(&mut guard, &res);
+            match res {
+                Err(e) => {
+                    log::warn!("scootie-broker: persist service overlay flag: {e}");
+                    guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                }
+                Ok(()) => match apply_overlay_in_memory(&name, &mut guard) {
+                    Ok(()) => guard.send(conn, ok_response_msg(req_id)),
+                    Err(e) => guard.send(conn, error_response_msg(req_id, &e.to_string())),
+                },
+            }
+        }
+        WriterJob::ClearOverlay { conn, req_id, name } => {
+            let (writes, candidate, schema) = {
+                let guard = inner.lock();
+                if guard.schema.overlay(&name).is_none() {
+                    guard.send(
+                        conn,
+                        error_response_msg(
+                            req_id,
+                            &StoreError::UnknownOverlayCommand(format!("clear:{name}")).to_string(),
+                        ),
+                    );
+                    return;
+                }
+                let Some(base) = guard.overlay.as_ref() else {
+                    guard.send(conn, ok_response_msg(req_id));
+                    return;
+                };
+                let writes = build_clear_overlay_writes(&guard.schema.defaults(), base);
+                let mut candidate = guard
+                    .state
+                    .get(&StateKey::Settings)
+                    .cloned()
+                    .unwrap_or_default();
+                stage_settings(&mut candidate, &writes, false);
+                (writes, candidate, guard.schema.clone())
+            };
+            let res = match persist_settings(candidate, &schema, settings_file) {
+                Ok(()) => match save_overlay_active(overlay_path, false) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        log::warn!("scootie-broker: persist service overlay flag: {e}");
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let mut guard = inner.lock();
+            update_data_store_fault(&mut guard, &res);
+            match res {
+                Err(e) => {
+                    guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                }
+                Ok(()) => {
+                    guard.overlay = None;
+                    log::info!("service overlay disabled; restoring user settings");
+                    let delta = apply_push(&mut guard, StateKey::Settings, writes, false);
+                    guard.emit_state_delta(StateKey::Settings, &delta);
+                    guard.send(conn, ok_response_msg(req_id));
                 }
             }
         }
     }
 }
 
-fn snapshot_for_persist(inner: &Mutex<Inner>) -> (Hash, Schema) {
-    let guard = inner.lock();
-    let mut snapshot = guard
-        .state
-        .get(&StateKey::Settings)
-        .cloned()
-        .unwrap_or_default();
-    apply_overlay_base_to_snapshot(&mut snapshot, guard.overlay.as_ref());
-    (snapshot, guard.schema.clone())
+fn build_clear_overlay_writes(
+    defaults: &BTreeMap<String, String>,
+    base: &OverlayBase,
+) -> Vec<(String, Val)> {
+    let mut writes: Vec<(String, Val)> = Vec::with_capacity(base.values.len() + 1);
+    for (key, old) in &base.values {
+        let val = match old {
+            Some(v) => Val::Text(v.clone()),
+            None => match defaults.get(key) {
+                Some(d) => Val::Text(d.clone()),
+                None => Val::Absent,
+            },
+        };
+        writes.push((key.clone(), val));
+    }
+    writes.push((base.status_key.clone(), Val::Text("false".to_string())));
+    writes
 }
 
 fn apply_overlay_base_to_snapshot(candidate: &mut Hash, overlay: Option<&OverlayBase>) {
@@ -475,121 +645,137 @@ impl Broker {
         Ok(inner.seeded_fields)
     }
 
-    pub(super) fn enqueue_durable_push(
+    pub(super) fn enqueue_settings_push(
         &self,
+        inner: &Inner,
         conn: ConnId,
         req_id: u64,
         fields: Vec<(String, Val)>,
         seed: bool,
+        durable: bool,
     ) {
         if let Some(queue) = &self.writer_queue {
-            queue.push_job(WriterJob::DurablePush {
+            queue.push_job(WriterJob::SettingsPush {
                 conn,
                 req_id,
                 fields,
                 seed,
+                durable,
             });
+        } else {
+            inner.send(
+                conn,
+                error_response_msg(req_id, "settings writer unavailable"),
+            );
         }
     }
 
-    pub(super) fn enqueue_durable_transaction(
-        &self,
-        conn: ConnId,
-        req_id: u64,
-        ops: Vec<DecodedOp>,
-    ) {
-        if let Some(queue) = &self.writer_queue {
-            queue.push_job(WriterJob::DurableTransaction { conn, req_id, ops });
-        }
-    }
-
-    pub(super) fn enqueue_non_durable_persist(
+    pub(super) fn enqueue_settings_transaction(
         &self,
         inner: &Inner,
         conn: ConnId,
-        reply: Arc<[u8]>,
+        req_id: u64,
+        ops: Vec<DecodedOp>,
+        durable: bool,
     ) {
         if let Some(queue) = &self.writer_queue {
-            queue.push_non_durable((conn, reply));
-        } else {
-            inner.send(conn, reply);
-        }
-    }
-
-    /// Apply a named overlay in memory and enqueue its sidecar persist (plus
-    /// deferred response) on the background writer thread.
-    pub(super) fn apply_overlay_named(
-        &self,
-        name: &str,
-        inner: &mut MutexGuard<'_, Inner>,
-        waiter: Option<(ConnId, Arc<[u8]>)>,
-    ) -> Result<(), StoreError> {
-        if inner.schema.overlay(name).is_none() {
-            return Err(StoreError::UnknownOverlayCommand(format!("apply:{name}")));
-        }
-        if inner.overlay.is_some() {
-            if let Some((conn, reply)) = waiter {
-                inner.send(conn, reply);
-            }
-            return Ok(());
-        }
-        apply_overlay_in_memory(name, inner)?;
-        if let Some(queue) = &self.writer_queue {
-            queue.push_job(WriterJob::OverlaySidecar {
-                active: true,
-                persist_toml: false,
-                waiter,
+            queue.push_job(WriterJob::SettingsTransaction {
+                conn,
+                req_id,
+                ops,
+                durable,
             });
-        } else if let Some((conn, reply)) = waiter {
-            inner.send(conn, reply);
+        } else {
+            inner.send(
+                conn,
+                error_response_msg(req_id, "settings writer unavailable"),
+            );
         }
-        Ok(())
     }
 
-    /// Restore the captured base values of a named overlay in memory and
-    /// enqueue TOML + sidecar persistence (plus deferred response) on the
-    /// background writer thread.
-    pub(super) fn clear_overlay_named(
+    /// Apply a named overlay: on file-backed brokers, enqueue on the serial
+    /// settings-writer thread; on in-memory brokers, apply directly.
+    pub(super) fn enqueue_apply_overlay(
         &self,
         name: &str,
         inner: &mut MutexGuard<'_, Inner>,
-        waiter: Option<(ConnId, Arc<[u8]>)>,
-    ) -> Result<(), StoreError> {
+        conn: ConnId,
+        req_id: u64,
+    ) {
         if inner.schema.overlay(name).is_none() {
-            return Err(StoreError::UnknownOverlayCommand(format!("clear:{name}")));
+            inner.send(
+                conn,
+                error_response_msg(
+                    req_id,
+                    &StoreError::UnknownOverlayCommand(format!("apply:{name}")).to_string(),
+                ),
+            );
+            return;
+        }
+        if self.settings_file.is_some() {
+            if let Some(queue) = &self.writer_queue {
+                queue.push_job(WriterJob::ApplyOverlay {
+                    conn,
+                    req_id,
+                    name: name.to_string(),
+                });
+            } else {
+                inner.send(
+                    conn,
+                    error_response_msg(req_id, "settings writer unavailable"),
+                );
+            }
+            return;
+        }
+        match apply_overlay_in_memory(name, inner) {
+            Ok(()) => inner.send(conn, ok_response_msg(req_id)),
+            Err(e) => inner.send(conn, error_response_msg(req_id, &e.to_string())),
+        }
+    }
+
+    /// Clear a named overlay: on file-backed brokers, enqueue on the serial
+    /// settings-writer thread; on in-memory brokers, restore directly.
+    pub(super) fn enqueue_clear_overlay(
+        &self,
+        name: &str,
+        inner: &mut MutexGuard<'_, Inner>,
+        conn: ConnId,
+        req_id: u64,
+    ) {
+        if inner.schema.overlay(name).is_none() {
+            inner.send(
+                conn,
+                error_response_msg(
+                    req_id,
+                    &StoreError::UnknownOverlayCommand(format!("clear:{name}")).to_string(),
+                ),
+            );
+            return;
+        }
+        if self.settings_file.is_some() {
+            if let Some(queue) = &self.writer_queue {
+                queue.push_job(WriterJob::ClearOverlay {
+                    conn,
+                    req_id,
+                    name: name.to_string(),
+                });
+            } else {
+                inner.send(
+                    conn,
+                    error_response_msg(req_id, "settings writer unavailable"),
+                );
+            }
+            return;
         }
         let Some(base) = inner.overlay.take() else {
-            if let Some((conn, reply)) = waiter {
-                inner.send(conn, reply);
-            }
-            return Ok(());
+            inner.send(conn, ok_response_msg(req_id));
+            return;
         };
         log::info!("service overlay disabled; restoring user settings");
-        let defaults = inner.schema.defaults();
-        let mut writes: Vec<(String, Val)> = Vec::with_capacity(base.values.len() + 1);
-        for (key, old) in &base.values {
-            let val = match old {
-                Some(v) => Val::Text(v.clone()),
-                None => match defaults.get(key) {
-                    Some(d) => Val::Text(d.clone()),
-                    None => Val::Absent,
-                },
-            };
-            writes.push((key.clone(), val));
-        }
-        writes.push((base.status_key, Val::Text("false".to_string())));
+        let writes = build_clear_overlay_writes(&inner.schema.defaults(), &base);
         let delta = apply_push(inner, StateKey::Settings, writes, false);
         inner.emit_state_delta(StateKey::Settings, &delta);
-        if let Some(queue) = &self.writer_queue {
-            queue.push_job(WriterJob::OverlaySidecar {
-                active: false,
-                persist_toml: true,
-                waiter,
-            });
-        } else if let Some((conn, reply)) = waiter {
-            inner.send(conn, reply);
-        }
-        Ok(())
+        inner.send(conn, ok_response_msg(req_id));
     }
 
     #[cfg(test)]
@@ -597,7 +783,18 @@ impl Broker {
         &self,
         inner: &mut MutexGuard<'_, Inner>,
     ) -> Result<(), StoreError> {
-        self.apply_overlay_named("service", inner, None)
+        if inner.schema.overlay("service").is_none() {
+            return Err(StoreError::UnknownOverlayCommand("apply:service".into()));
+        }
+        if let Some(queue) = &self.writer_queue {
+            queue.push_job(WriterJob::ApplyOverlay {
+                conn: 0,
+                req_id: 0,
+                name: "service".into(),
+            });
+            return Ok(());
+        }
+        apply_overlay_in_memory("service", inner)
     }
 }
 

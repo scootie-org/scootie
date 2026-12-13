@@ -806,3 +806,161 @@ fn late_joiner_immediately_observes_preexisting_state_set_and_queues_on_tick_one
     unseeded_mc.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sync_own_writes_waits_for_pushed_field_despite_unrelated_notification_noise() {
+    let dir = unique_dir("sync-noise");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let spec = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .state_all(StateKey::AuxBattery)
+        .build();
+    let mut mc = MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FailClosed)
+        .sync_own_writes(Duration::from_secs(2))
+        .connect(&socket)
+        .unwrap();
+
+    // Spam unrelated AuxBattery notifications from another thread while pushing
+    // Vehicle.state repeatedly; every state_push must observe its own value in
+    // the mirror immediately upon return.
+    let stop_spam = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spam_flag = Arc::clone(&stop_spam);
+    let spam_sock = socket.clone();
+    let spammer = thread::spawn(move || {
+        let mut peer = connect_retry(&spam_sock);
+        let mut n = 0i64;
+        while !spam_flag.load(Ordering::Relaxed) {
+            n += 1;
+            let _ = peer.state_push(StateKey::AuxBattery, &[("voltage".into(), Val::Int(n))]);
+        }
+    });
+
+    for step in 1..=25 {
+        let val = format!("mode-{step}");
+        mc.state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text(val.clone()))],
+        )
+        .unwrap();
+        assert_eq!(
+            mc.get_field(StateKey::Vehicle, "state").unwrap().as_deref(),
+            Some(val.as_str()),
+            "sync_own_writes returned before step {step} landed in mirror"
+        );
+    }
+
+    stop_spam.store(true, Ordering::Relaxed);
+    spammer.join().unwrap();
+    mc.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mirror_exits_promptly_when_stop_fd_wakes_without_is_stopped() {
+    let dir = unique_dir("stop-fd-break");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let stop = StopHandle::new().unwrap();
+    let mirror = StateMirror::builder()
+        .state_all(StateKey::Vehicle)
+        .start(&socket, stop.clone());
+    assert!(mirror.wait_connected(Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(15));
+
+    // Write directly to stop.raw_fd() WITHOUT calling stop.stop() to exercise
+    // the `Ok(None) => break 'run` defense-in-depth exit path.
+    let one: u64 = 1;
+    // SAFETY: writing an 8-byte u64 counter increment to a valid eventfd.
+    let rc = unsafe { libc::write(stop.raw_fd(), (&one as *const u64).cast(), 8) };
+    assert_eq!(rc, 8);
+
+    // The mirror thread must exit cleanly (marking connected = false) without
+    // spinning into a reconnect loop.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while mirror.is_connected() {
+        assert!(
+            Instant::now() < deadline,
+            "StateMirror did not exit after stop_fd wakeup"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!stop.is_stopped());
+
+    mirror.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wake_waiters_unblocks_wait_change_without_advancing_generation() {
+    let dir = unique_dir("wake-waiters");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let stop = StopHandle::new().unwrap();
+    let mirror = Arc::new(
+        StateMirror::builder()
+            .state_all(StateKey::Vehicle)
+            .start(&socket, stop),
+    );
+    assert!(mirror.wait_connected(Duration::from_secs(2)));
+    let gen0 = mirror.generation();
+
+    let waker = Arc::clone(&mirror);
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        waker.wake_waiters();
+    });
+
+    let started = Instant::now();
+    let observed = mirror.wait_change(gen0, Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert_eq!(observed, gen0, "wake_waiters must not mutate generation");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "wait_change did not wake promptly on wake_waiters(): {elapsed:?}"
+    );
+
+    t.join().unwrap();
+    mirror.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_all_fresh_reads_live_broker_when_mirror_is_cached() {
+    use scootie_bus::SetBus;
+
+    let dir = unique_dir("set-all-fresh");
+    let socket = dir.join("bus.sock");
+    let settings = dir.join("settings.toml");
+    let _broker = spawn_broker(&socket, &settings);
+
+    let mut peer = connect_retry(&socket);
+    peer.set_add("pm:inhibitors", "initial").unwrap();
+
+    let spec = StateMirror::builder().set("pm:inhibitors").build();
+    let mut mc = MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::ServeCached)
+        .connect(&socket)
+        .unwrap();
+    assert_eq!(mc.set_all("pm:inhibitors").unwrap(), vec!["initial"]);
+
+    // Stop the mirror so cached set_all serves the stale snapshot, then mutate
+    // the broker set directly and verify SetBus::set_all_fresh reads live state.
+    mc.stop();
+    peer.set_add("pm:inhibitors", "fresh-member").unwrap();
+
+    assert_eq!(mc.set_all("pm:inhibitors").unwrap(), vec!["initial"]);
+    assert_eq!(
+        SetBus::set_all_fresh(&mut mc, "pm:inhibitors").unwrap(),
+        vec!["fresh-member", "initial"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

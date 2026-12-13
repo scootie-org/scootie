@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use parking_lot::MutexGuard;
 
 use super::settings_store::StoreError;
-use super::state::{ok_response_msg, ConnId, Inner, PendingCall};
+use super::state::{ConnId, Inner, PendingCall, MAX_PAYLOAD_BYTES};
 use super::value::{bytes_of, text};
 use super::Broker;
 use crate::bus_capnp as cap;
@@ -17,6 +17,9 @@ impl Broker {
     pub(super) fn on_rpc_call(&self, conn: ConnId, id: u64, c: cap::rpc_call::Reader<'_>) {
         let method = text(c.get_method());
         let payload = bytes_of(c.get_payload().unwrap_or_default());
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return self.reply_err(conn, id, "rpc payload too large");
+        }
         let deadline_ms = c.get_deadline_millis();
 
         let mut inner = self.inner.lock();
@@ -67,16 +70,13 @@ impl Broker {
     ) {
         let cmd = String::from_utf8_lossy(payload);
         let trimmed = cmd.trim();
-        let waiter = Some((conn, ok_response_msg(id)));
-        let result = if let Some(name) = trimmed.strip_prefix("apply:") {
-            self.apply_overlay_named(name, inner, waiter)
+        if let Some(name) = trimmed.strip_prefix("apply:") {
+            self.enqueue_apply_overlay(name, inner, conn, id);
         } else if let Some(name) = trimmed.strip_prefix("clear:") {
-            self.clear_overlay_named(name, inner, waiter)
+            self.enqueue_clear_overlay(name, inner, conn, id);
         } else {
-            Err(StoreError::UnknownOverlayCommand(trimmed.to_string()))
-        };
-        if let Err(e) = result {
-            self.reply_err_locked(inner, conn, id, &e.to_string());
+            let err = StoreError::UnknownOverlayCommand(trimmed.to_string());
+            self.reply_err_locked(inner, conn, id, &err.to_string());
         }
     }
 }

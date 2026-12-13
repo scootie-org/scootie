@@ -2282,10 +2282,11 @@ fn settings_dispatch_never_blocks_reactor_while_writer_thread_is_stalled() {
         "dispatch blocked reactor thread for {:?}",
         started.elapsed()
     );
-    // Durable write is not published yet; non-durable writes are visible in memory
-    // while their responses wait for the writer thread's fsync().
+    // All settings writes (durable and non-durable) are serialized in FIFO
+    // order on the writer thread, so none are published while the writer gate
+    // is held.
     assert!(!b.inner.lock().state[&StateKey::Settings].contains_key("internal.trip-counter"));
-    assert_eq!(
+    assert_ne!(
         b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
         Val::Text("333".into())
     );
@@ -2293,7 +2294,7 @@ fn settings_dispatch_never_blocks_reactor_while_writer_thread_is_stalled() {
     assert!(rx2.recv_timeout(Duration::from_millis(10)).is_err());
     assert!(rx3.recv_timeout(Duration::from_millis(10)).is_err());
 
-    // Releasing the writer gate lets the writer thread persist and answer all three.
+    // Releasing the writer gate lets the writer thread apply, persist, and answer all three.
     drop(gate);
     assert!(recv_response(&rx1).ok);
     assert!(recv_response(&rx2).ok);
@@ -2301,6 +2302,14 @@ fn settings_dispatch_never_blocks_reactor_while_writer_thread_is_stalled() {
     assert_eq!(
         b.inner.lock().state[&StateKey::Settings]["internal.trip-counter"],
         Val::Text("cp-1".into())
+    );
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("333".into())
+    );
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["alarm.duration"],
+        Val::Text("45".into())
     );
     let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
     assert_eq!(
@@ -2346,4 +2355,395 @@ fn in_memory_broker_handles_settings_and_overlays_without_disk_io() {
         c.set_deadline_millis(500);
     });
     assert!(recv_response(&rx).ok);
+}
+
+#[test]
+fn settings_writer_serializes_durable_push_and_overlay_in_fifo_order() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-writer-fifo-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = connect(&b);
+
+    // Hold the writer gate while enqueuing durable push, overlay apply,
+    // non-durable overlaid-field push, overlay clear, and a second durable push.
+    let gate = b.settings_writer.lock();
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "v1");
+    });
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "1234",
+        );
+    });
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "v2");
+    });
+
+    drop(gate);
+
+    for step in 1..=5 {
+        let resp = recv_response(&rx);
+        assert!(resp.ok, "step {step} failed: {}", resp.error);
+    }
+
+    {
+        let inner = b.inner.lock();
+        assert!(inner.overlay.is_none());
+        let st = &inner.state[&StateKey::Settings];
+        assert_eq!(st["internal.trip-counter"], Val::Text("v2".into()));
+        assert_eq!(st["scooter.auto-standby-seconds"], Val::Text("1234".into()));
+        assert_eq!(
+            st["dashboard.service-mode-active"],
+            Val::Text("false".into())
+        );
+    }
+
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(
+        stored.get("internal.trip-counter").map(String::as_str),
+        Some("v2")
+    );
+    assert_eq!(
+        stored
+            .get("scooter.auto-standby-seconds")
+            .map(String::as_str),
+        Some("1234")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_rpc_propagates_disk_error_and_raises_data_store_fault() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    // 1. ApplyOverlay fails when sidecar cannot be written; memory stays unmutated.
+    let bad_path = std::path::PathBuf::from(format!(
+        "/proc/scootie-overlay-err-{}-{nanos}/settings.toml",
+        std::process::id()
+    ));
+    let bad_broker = Broker::new(Schema::load(), bad_path);
+    bad_broker.seed_settings().unwrap();
+    let (conn, rx) = connect(&bad_broker);
+    drive(&bad_broker, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    let apply_resp = recv_response(&rx);
+    assert!(
+        !apply_resp.ok,
+        "apply:service must return error when sidecar persist fails"
+    );
+    assert!(
+        bad_broker.inner.lock().overlay.is_none(),
+        "failed apply:service must not activate in-memory overlay"
+    );
+    assert!(bad_broker.inner.lock().data_store_fault);
+
+    // 2. ClearOverlay fails when sidecar persist fails; fault is raised and overlay stays active.
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-overlay-clear-err-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok_broker = Broker::new(Schema::load(), dir.join("settings.toml"));
+    ok_broker.seed_settings().unwrap();
+    let (conn2, rx2) = connect(&ok_broker);
+    drive(&ok_broker, conn2, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx2).ok);
+
+    // Replace service-mode.json with a directory so rename() onto it fails with EISDIR.
+    let sidecar = dir.join("service-mode.json");
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+
+    drive(&ok_broker, conn2, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    let clear_resp = recv_response(&rx2);
+    assert!(
+        !clear_resp.ok,
+        "clear:service must return error when sidecar persist fails"
+    );
+    assert!(
+        ok_broker.inner.lock().overlay.is_some(),
+        "failed clear:service must keep overlay active until persisted"
+    );
+    assert!(ok_broker.inner.lock().data_store_fault);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_settings_writer_replies_with_error_instead_of_dropping() {
+    let dir = std::env::temp_dir().join(format!("scootie-no-writer-{}", std::process::id()));
+    let mut b = Broker::new_in_memory(Schema::load());
+    b.settings_file = Some(dir.join("settings.toml"));
+    b.seed_settings().unwrap();
+    let (conn, rx) = connect(&b);
+
+    // Durable push
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "x");
+    });
+    let r1 = recv_response(&rx);
+    assert!(!r1.ok);
+    assert_eq!(r1.error, "settings writer unavailable");
+
+    // Non-durable push
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "600",
+        );
+    });
+    let r2 = recv_response(&rx);
+    assert!(!r2.ok);
+    assert_eq!(r2.error, "settings writer unavailable");
+
+    // Settings transaction
+    drive(&b, conn, |r| {
+        let mut ops = r.reborrow().init_transaction().init_ops(1);
+        let mut p = ops.reborrow().get(0).init_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "600",
+        );
+    });
+    let r3 = recv_response(&rx);
+    assert!(!r3.ok);
+    assert_eq!(r3.error, "settings writer unavailable");
+
+    // Overlay apply and clear
+    for cmd in [settings::OVERLAY_APPLY, settings::OVERLAY_CLEAR] {
+        drive(&b, conn, |r| {
+            let mut c = r.reborrow().init_rpc_call();
+            c.set_method(settings::OVERLAY_METHOD);
+            c.set_payload(cmd.as_bytes());
+            c.set_deadline_millis(500);
+        });
+        let resp = recv_response(&rx);
+        assert!(!resp.ok);
+        assert_eq!(resp.error, "settings writer unavailable");
+    }
+}
+
+#[test]
+fn rpc_call_and_rpc_reply_enforce_max_payload_bytes() {
+    let b = broker();
+    let (handler, handler_rx) = connect(&b);
+    let (caller, caller_rx) = connect(&b);
+
+    drive(&b, handler, |r| r.set_rpc_register("echo"));
+    assert!(recv_response(&handler_rx).ok);
+
+    // 1. Oversized RpcCall is rejected immediately and never routed to handler.
+    let oversized = vec![0xABu8; MAX_PAYLOAD_BYTES + 1];
+    drive(&b, caller, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method("echo");
+        c.set_payload(&oversized);
+        c.set_deadline_millis(500);
+    });
+    let call_err = recv_response(&caller_rx);
+    assert!(!call_err.ok);
+    assert_eq!(call_err.error, "rpc payload too large");
+    assert!(handler_rx.recv_timeout(Duration::from_millis(20)).is_err());
+
+    // 2. Oversized RpcReply rejects handler AND notifies caller immediately.
+    drive(&b, caller, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method("echo");
+        c.set_payload(b"ping");
+        c.set_deadline_millis(5000);
+    });
+    let invoke_bytes = handler_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let invoke_msg = wire::read(&invoke_bytes[..]).unwrap().unwrap();
+    let call_id = match invoke_msg
+        .get_root::<cap::envelope::Reader>()
+        .unwrap()
+        .which()
+        .unwrap()
+    {
+        cap::envelope::Which::Request(Ok(req)) => match req.which().unwrap() {
+            cap::request::Which::RpcInvoke(Ok(inv)) => inv.get_call_id(),
+            _ => panic!("expected RpcInvoke"),
+        },
+        _ => panic!("expected Request"),
+    };
+
+    drive(&b, handler, |r| {
+        let mut rep = r.reborrow().init_rpc_reply();
+        rep.set_call_id(call_id);
+        rep.set_payload(&oversized);
+        rep.set_error("");
+    });
+    let handler_err = recv_response(&handler_rx);
+    assert!(!handler_err.ok);
+    assert_eq!(handler_err.error, "rpc reply payload too large");
+
+    let caller_err = recv_response(&caller_rx);
+    assert!(!caller_err.ok);
+    assert_eq!(caller_err.error, "rpc reply payload too large");
+    assert!(b.inner.lock().pending.is_empty());
+}
+
+#[test]
+fn half_closed_client_receives_pending_async_rpc_and_settings_replies() {
+    use std::io::Read;
+    use std::net::Shutdown;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("scootie-half-close-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_file = dir.join("settings.toml");
+    let socket = dir.join("bus.sock");
+
+    let b = Arc::new(Broker::new(Schema::load(), settings_file));
+    b.seed_settings().unwrap();
+    let listener = crate::broker::bind(&socket).unwrap();
+    let stop = crate::sys::StopHandle::new().unwrap();
+    let srv_broker = Arc::clone(&b);
+    let srv_stop = stop.clone();
+    let srv = std::thread::spawn(move || {
+        let _ = crate::broker::serve_until(srv_broker, listener, srv_stop);
+    });
+
+    // 1. Half-closed client awaiting an async routed RPC reply.
+    let mut handler = crate::client::Client::connect(&socket).unwrap();
+    handler.rpc_register("delayed.echo").unwrap();
+    let handler_thread = std::thread::spawn(move || {
+        let inv = handler.next_invoke().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        handler.rpc_reply(inv.call_id, b"async-ok", "").unwrap();
+    });
+
+    let mut raw_rpc = UnixStream::connect(&socket).unwrap();
+    raw_rpc
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let rpc_req = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(101);
+        let mut c = r.init_rpc_call();
+        c.set_method("delayed.echo");
+        c.set_payload(b"hi");
+        c.set_deadline_millis(2000);
+    });
+    raw_rpc.write_all(&rpc_req).unwrap();
+    raw_rpc.shutdown(Shutdown::Write).unwrap();
+
+    let mut rpc_bytes = Vec::new();
+    raw_rpc.read_to_end(&mut rpc_bytes).unwrap();
+    let rpc_msg = wire::read(&rpc_bytes[..]).unwrap().unwrap();
+    let rpc_resp = match rpc_msg
+        .get_root::<cap::envelope::Reader>()
+        .unwrap()
+        .which()
+        .unwrap()
+    {
+        cap::envelope::Which::Response(Ok(r)) => decode_response(r),
+        _ => panic!("expected Response for half-closed RPC"),
+    };
+    assert!(rpc_resp.ok, "half-closed RPC failed: {}", rpc_resp.error);
+    assert_eq!(rpc_resp.id, 101);
+    assert_eq!(
+        rpc_resp.body,
+        crate::client::Body::Payload(b"async-ok".to_vec())
+    );
+    handler_thread.join().unwrap();
+
+    // 2. Half-closed client awaiting an async settings-writer reply.
+    let gate = b.settings_writer.lock();
+    let mut raw_set = UnixStream::connect(&socket).unwrap();
+    raw_set
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let set_req = wire::encode(|e| {
+        let mut r = e.init_request();
+        r.set_id(202);
+        let mut p = r.init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "hc-ok");
+    });
+    raw_set.write_all(&set_req).unwrap();
+    raw_set.shutdown(Shutdown::Write).unwrap();
+
+    // Let the reactor observe EOF while the writer thread is blocked on `gate`.
+    std::thread::sleep(Duration::from_millis(40));
+    drop(gate);
+
+    let mut set_bytes = Vec::new();
+    raw_set.read_to_end(&mut set_bytes).unwrap();
+    let set_msg = wire::read(&set_bytes[..]).unwrap().unwrap();
+    let set_resp = match set_msg
+        .get_root::<cap::envelope::Reader>()
+        .unwrap()
+        .which()
+        .unwrap()
+    {
+        cap::envelope::Which::Response(Ok(r)) => decode_response(r),
+        _ => panic!("expected Response for half-closed settings push"),
+    };
+    assert!(
+        set_resp.ok,
+        "half-closed settings push failed: {}",
+        set_resp.error
+    );
+    assert_eq!(set_resp.id, 202);
+
+    stop.stop();
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

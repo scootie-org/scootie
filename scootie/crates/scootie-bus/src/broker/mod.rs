@@ -200,6 +200,27 @@ impl Broker {
     pub(crate) fn sweep_timers(&self) -> Option<Instant> {
         self.inner.lock().sweep_timers_at(Instant::now())
     }
+
+    /// Whether `conn` has any pending async broker reply (in-flight routed RPC,
+    /// queued `QueueReceive` waiter, or queued/in-flight settings-writer job).
+    pub(super) fn has_pending_replies(&self, conn: ConnId) -> bool {
+        {
+            let inner = self.inner.lock();
+            if inner.pending.values().any(|p| p.caller == conn) {
+                return true;
+            }
+            if inner
+                .queue_waiters
+                .values()
+                .any(|waiters| waiters.iter().any(|w| w.conn == conn))
+            {
+                return true;
+            }
+        }
+        self.writer_queue
+            .as_ref()
+            .is_some_and(|q| q.has_pending_for(conn))
+    }
 }
 
 impl Drop for Broker {

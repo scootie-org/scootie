@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use crate::broker::{Hash, Val};
-use crate::client::{BusError, Client, Inbound, Invoke, Notification, Op, TaggedMessage};
+use crate::client::{
+    BusError, Client, FieldGens, Inbound, Invoke, Notification, Op, TaggedMessage,
+};
 use crate::state_keys_capnp::StateKey;
 pub use crate::sys::StopHandle;
 
@@ -193,11 +195,13 @@ impl MirrorBuilder {
 
 struct MirrorInner {
     states: BTreeMap<StateKey, Hash>,
+    field_gens: BTreeMap<(StateKey, String), u64>,
     sets: BTreeMap<String, BTreeSet<String>>,
     dirty_states: BTreeSet<StateKey>,
     dirty_sets: BTreeSet<String>,
     dirty_queues: BTreeSet<String>,
     generation: u64,
+    wake_seq: u64,
     connected: bool,
 }
 
@@ -291,11 +295,13 @@ impl StateMirror {
         let shared = Arc::new(Shared {
             inner: Mutex::new(MirrorInner {
                 states: BTreeMap::new(),
+                field_gens: BTreeMap::new(),
                 sets: BTreeMap::new(),
                 dirty_states: BTreeSet::new(),
                 dirty_sets: BTreeSet::new(),
                 dirty_queues: BTreeSet::new(),
                 generation: 0,
+                wake_seq: 0,
                 connected: false,
             }),
             cvar: Condvar::new(),
@@ -329,11 +335,13 @@ impl StateMirror {
                     shared: Arc::new(Shared {
                         inner: Mutex::new(MirrorInner {
                             states: BTreeMap::new(),
+                            field_gens: BTreeMap::new(),
                             sets: BTreeMap::new(),
                             dirty_states: BTreeSet::new(),
                             dirty_sets: BTreeSet::new(),
                             dirty_queues: BTreeSet::new(),
                             generation: 0,
+                            wake_seq: 0,
                             connected: false,
                         }),
                         cvar: Condvar::new(),
@@ -388,12 +396,17 @@ impl StateMirror {
         inner.connected
     }
 
-    /// Block until [`StateMirror::generation`] differs from `since_gen`, the
-    /// mirror is stopped, or `timeout` elapses. Returns the observed generation.
+    /// Block until [`StateMirror::generation`] differs from `since_gen`,
+    /// [`StateMirror::wake_waiters`] is called, the mirror is stopped, or
+    /// `timeout` elapses. Returns the observed generation.
     pub fn wait_change(&self, since_gen: u64, timeout: Duration) -> u64 {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.inner.lock();
-        while inner.generation == since_gen && !self.shared.stop.is_stopped() {
+        let start_wake = inner.wake_seq;
+        while inner.generation == since_gen
+            && inner.wake_seq == start_wake
+            && !self.shared.stop.is_stopped()
+        {
             if self
                 .shared
                 .cvar
@@ -404,6 +417,53 @@ impl StateMirror {
             }
         }
         inner.generation
+    }
+
+    /// Wake any threads blocked in [`StateMirror::wait_change`] (and invoke the
+    /// wake callback, if configured) without mutating mirrored state or
+    /// advancing [`StateMirror::generation`].
+    pub fn wake_waiters(&self) {
+        {
+            let mut inner = self.shared.inner.lock();
+            inner.wake_seq = inner.wake_seq.wrapping_add(1);
+        }
+        self.shared.notify_change();
+    }
+
+    fn wait_fields_synced(&self, key: StateKey, targets: &[(String, u64, Val)], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.shared.inner.lock();
+        loop {
+            if !inner.connected || self.shared.stop.is_stopped() {
+                break;
+            }
+            let synced = targets.iter().all(|(name, before_gen, pushed_val)| {
+                let cur_gen = inner
+                    .field_gens
+                    .get(&(key, name.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if cur_gen > *before_gen {
+                    return true;
+                }
+                let cur_val = inner.states.get(&key).and_then(|h| h.get(name));
+                match pushed_val {
+                    Val::Absent => cur_val.is_none(),
+                    other => cur_val == Some(other),
+                }
+            });
+            if synced {
+                break;
+            }
+            if self
+                .shared
+                .cvar
+                .wait_until(&mut inner, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
     }
 
     /// Whether `key` is included in this mirror's subscription specification
@@ -777,6 +837,12 @@ impl MirroredClient {
         self.client.set_all(set)
     }
 
+    /// Bypass [`StateMirror`] and fetch the authoritative set members directly
+    /// from the broker.
+    pub fn set_all_fresh(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+        self.client.set_all(set)
+    }
+
     /// Check whether `member` belongs to `set`: served in memory from
     /// [`StateMirror`] when `set` is watched (respecting [`DisconnectPolicy`]
     /// if disconnected), otherwise fetched from the broker.
@@ -809,15 +875,37 @@ impl MirroredClient {
         key: StateKey,
         fields: &[(String, Val)],
     ) -> Result<Vec<String>, BusError> {
-        let before = self.mirror.generation();
+        let before_gens: Option<BTreeMap<String, (u64, Val)>> =
+            if self.sync_own_writes.is_some() && self.mirror.watches_state(key) {
+                let inner = self.mirror.shared.inner.lock();
+                let mut snap = BTreeMap::new();
+                for (name, val) in fields {
+                    if self.mirror.watches_field(key, name) {
+                        let gen = inner
+                            .field_gens
+                            .get(&(key, name.clone()))
+                            .copied()
+                            .unwrap_or(0);
+                        snap.insert(name.clone(), (gen, val.clone()));
+                    }
+                }
+                Some(snap)
+            } else {
+                None
+            };
         let changed = self.client.state_push(key, fields)?;
-        if let Some(wait) = self.sync_own_writes {
-            if !changed.is_empty()
-                && self.mirror.watches_state(key)
-                && changed.iter().any(|f| self.mirror.watches_field(key, f))
-                && self.mirror.is_connected()
-            {
-                self.mirror.wait_change(before, wait);
+        if let (Some(wait), Some(snap)) = (self.sync_own_writes, before_gens) {
+            if !changed.is_empty() && self.mirror.is_connected() {
+                let targets: Vec<(String, u64, Val)> = changed
+                    .iter()
+                    .filter_map(|name| {
+                        snap.get(name)
+                            .map(|(before_gen, val)| (name.clone(), *before_gen, val.clone()))
+                    })
+                    .collect();
+                if !targets.is_empty() {
+                    self.mirror.wait_fields_synced(key, &targets, wait);
+                }
             }
         }
         Ok(changed)
@@ -992,6 +1080,10 @@ impl MirroredClient {
         self.mirror.wait_change(since_gen, timeout)
     }
 
+    pub fn wake_waiters(&self) {
+        self.mirror.wake_waiters();
+    }
+
     pub fn take_dirty(&self) -> (BTreeSet<StateKey>, BTreeSet<String>) {
         self.mirror.take_dirty()
     }
@@ -1016,7 +1108,7 @@ impl MirroredClient {
 fn run_loop(path: PathBuf, spec: MirrorSpec, shared: Arc<Shared>) {
     let mut backoff = RECONNECT_BACKOFF_START;
 
-    while !shared.stop.is_stopped() {
+    'run: while !shared.stop.is_stopped() {
         let mut client = match Client::connect(&path) {
             Ok(c) => c,
             Err(e) => {
@@ -1044,9 +1136,9 @@ fn run_loop(path: PathBuf, spec: MirrorSpec, shared: Arc<Shared>) {
         backoff = RECONNECT_BACKOFF_START;
 
         while !shared.stop.is_stopped() {
-            match client.next_notification_interruptible(shared.stop.raw_fd()) {
-                Ok(Some(n)) => apply_notification(&shared, n),
-                Ok(None) => break,
+            match client.next_notification_interruptible_with_gens(shared.stop.raw_fd()) {
+                Ok(Some((n, gens))) => apply_notification(&shared, n, &gens),
+                Ok(None) => break 'run,
                 Err(err) => {
                     if !shared.stop.is_stopped() {
                         log::warn!("state-mirror: subscription lost: {err}");
@@ -1081,16 +1173,22 @@ fn subscribe_and_seed(
         client.queue_subscribe(queue)?;
     }
 
-    let mut seeded_states: BTreeMap<StateKey, Hash> = BTreeMap::new();
+    let mut seeded_states: BTreeMap<StateKey, (Hash, FieldGens)> = BTreeMap::new();
     for &key in filter.state_keys.keys() {
-        let hash = client.state_get(key)?;
+        let (hash, gens) = client.state_get_gen(key)?;
         let mut fields = Hash::new();
+        let mut key_gens = FieldGens::new();
         for (name, val) in hash {
             if val != Val::Absent && filter.matches_field(key, &name) {
+                if let Some(&gen) = gens.get(&name) {
+                    if gen > 0 {
+                        key_gens.insert(name.clone(), gen);
+                    }
+                }
                 fields.insert(name, val);
             }
         }
-        seeded_states.insert(key, fields);
+        seeded_states.insert(key, (fields, key_gens));
     }
 
     let mut seeded_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1106,22 +1204,26 @@ fn subscribe_and_seed(
     }
 
     let mut buffered = Vec::new();
-    while let Some(n) = client.try_next_notification()? {
-        buffered.push(n);
+    while let Some(entry) = client.try_next_notification_with_gens()? {
+        buffered.push(entry);
     }
 
     {
         let mut inner = shared.inner.lock();
-        for (key, fields) in seeded_states {
+        inner.field_gens.clear();
+        for (key, (fields, key_gens)) in seeded_states {
             inner.states.insert(key, fields);
+            for (name, gen) in key_gens {
+                inner.field_gens.insert((key, name), gen);
+            }
             inner.dirty_states.insert(key);
         }
         for (set, members) in seeded_sets {
             inner.sets.insert(set.clone(), members);
             inner.dirty_sets.insert(set);
         }
-        for n in buffered {
-            apply_notification_locked(&mut inner, filter, n);
+        for (n, gens) in buffered {
+            apply_notification_locked(&mut inner, filter, n, &gens);
         }
         inner.connected = true;
         inner.generation = inner.generation.wrapping_add(1);
@@ -1130,10 +1232,10 @@ fn subscribe_and_seed(
     Ok(())
 }
 
-fn apply_notification(shared: &Shared, n: Notification) {
+fn apply_notification(shared: &Shared, n: Notification, gens: &FieldGens) {
     let changed = {
         let mut inner = shared.inner.lock();
-        let changed = apply_notification_locked(&mut inner, &shared.filter, n);
+        let changed = apply_notification_locked(&mut inner, &shared.filter, n, gens);
         if changed {
             inner.generation = inner.generation.wrapping_add(1);
         }
@@ -1148,6 +1250,7 @@ fn apply_notification_locked(
     inner: &mut MirrorInner,
     filter: &WatchFilter,
     n: Notification,
+    gens: &FieldGens,
 ) -> bool {
     match n {
         Notification::StateDelta { key, changed } => {
@@ -1156,6 +1259,18 @@ fn apply_notification_locked(
             for (field, val) in changed {
                 if !filter.matches_field(key, &field) {
                     continue;
+                }
+                let incoming_gen = gens.get(&field).copied().unwrap_or(0);
+                if incoming_gen > 0 {
+                    let current_gen = inner
+                        .field_gens
+                        .get(&(key, field.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    if incoming_gen <= current_gen {
+                        continue;
+                    }
+                    inner.field_gens.insert((key, field.clone()), incoming_gen);
                 }
                 if val == Val::Absent {
                     entry.remove(&field);
@@ -1190,5 +1305,72 @@ fn apply_notification_locked(
             true
         }
         Notification::TopicEntry { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_notification_locked_ignores_stale_generations_and_applies_newer() {
+        let spec = StateMirror::builder().state_all(StateKey::Vehicle).build();
+        let filter = WatchFilter::from_spec(&spec);
+        let mut inner = MirrorInner {
+            states: BTreeMap::from([(
+                StateKey::Vehicle,
+                Hash::from([("speed".into(), Val::Int(50))]),
+            )]),
+            field_gens: BTreeMap::from([((StateKey::Vehicle, "speed".into()), 10)]),
+            sets: BTreeMap::new(),
+            dirty_states: BTreeSet::new(),
+            dirty_sets: BTreeSet::new(),
+            dirty_queues: BTreeSet::new(),
+            generation: 1,
+            wake_seq: 0,
+            connected: true,
+        };
+
+        // Stale delta (gen 9 <= 10) must be ignored.
+        let stale_gens = FieldGens::from([("speed".into(), 9)]);
+        let changed = apply_notification_locked(
+            &mut inner,
+            &filter,
+            Notification::StateDelta {
+                key: StateKey::Vehicle,
+                changed: vec![("speed".into(), Val::Int(10))],
+            },
+            &stale_gens,
+        );
+        assert!(!changed);
+        assert_eq!(inner.states[&StateKey::Vehicle]["speed"], Val::Int(50));
+        assert_eq!(inner.field_gens[&(StateKey::Vehicle, "speed".into())], 10);
+
+        // Equal generation (gen 10 <= 10) must also be ignored.
+        let eq_gens = FieldGens::from([("speed".into(), 10)]);
+        assert!(!apply_notification_locked(
+            &mut inner,
+            &filter,
+            Notification::StateDelta {
+                key: StateKey::Vehicle,
+                changed: vec![("speed".into(), Val::Int(20))],
+            },
+            &eq_gens,
+        ));
+        assert_eq!(inner.states[&StateKey::Vehicle]["speed"], Val::Int(50));
+
+        // Newer generation (gen 11 > 10) must apply and update field_gens.
+        let newer_gens = FieldGens::from([("speed".into(), 11)]);
+        assert!(apply_notification_locked(
+            &mut inner,
+            &filter,
+            Notification::StateDelta {
+                key: StateKey::Vehicle,
+                changed: vec![("speed".into(), Val::Int(65))],
+            },
+            &newer_gens,
+        ));
+        assert_eq!(inner.states[&StateKey::Vehicle]["speed"], Val::Int(65));
+        assert_eq!(inner.field_gens[&(StateKey::Vehicle, "speed".into())], 11);
     }
 }
