@@ -516,3 +516,118 @@ fn cancelled_recovery_stops_after_stabilization_without_burning_attempts() {
     assert_eq!(h.recovery_attempts, 0);
     assert_eq!(h.state, STATE_NORMAL);
 }
+
+#[test]
+fn nonblocking_step_escalates_via_deadlines_and_recovers_without_sleeping() {
+    struct AsyncDev {
+        ready_after: u32,
+        probes: u32,
+        resets: u32,
+        usb_unbinds: u32,
+        usb_binds: u32,
+        usb_present: bool,
+        power_offs: u32,
+        power_ons: u32,
+    }
+    impl RecoveryDevice for AsyncDev {
+        fn find(&mut self) -> bool {
+            true
+        }
+        fn wait_ready(&mut self, _: u64) -> bool {
+            unreachable!("non-blocking step must not call blocking wait_ready")
+        }
+        fn reset(&mut self) -> Result<(), ModemError> {
+            self.resets += 1;
+            Ok(())
+        }
+        fn usb_rebind(&mut self) -> UsbRebind {
+            unreachable!("non-blocking step must not call blocking usb_rebind")
+        }
+        fn power_cycle(&mut self) -> Result<(), ModemError> {
+            unreachable!("non-blocking step must not call blocking power_cycle")
+        }
+        fn probe_ready(&mut self) -> Option<bool> {
+            self.probes += 1;
+            Some(self.probes >= self.ready_after)
+        }
+        fn usb_exists(&mut self) -> Option<bool> {
+            Some(self.usb_present)
+        }
+        fn usb_unbind(&mut self) -> Result<(), ModemError> {
+            self.usb_unbinds += 1;
+            self.usb_present = false;
+            Ok(())
+        }
+        fn usb_bind(&mut self) -> Result<(), ModemError> {
+            self.usb_binds += 1;
+            self.usb_present = true;
+            Ok(())
+        }
+        fn power_off(&mut self) -> Option<Result<(), ModemError>> {
+            self.power_offs += 1;
+            Some(Ok(()))
+        }
+        fn power_on(&mut self) -> Result<(), ModemError> {
+            self.power_ons += 1;
+            Ok(())
+        }
+    }
+
+    let mut dev = AsyncDev {
+        ready_after: 500, // forces escalation all the way through PowerCycle
+        probes: 0,
+        resets: 0,
+        usb_unbinds: 0,
+        usb_binds: 0,
+        usb_present: true,
+        power_offs: 0,
+        power_ons: 0,
+    };
+    let mut h = Health::new();
+    let mut l = RecoveryLadder::new();
+    let mut now = 0u64;
+
+    assert_eq!(l.step(now, &mut dev, &mut h), StepOutcome::InProgress);
+    assert!(l.is_active());
+    let mut steps = 0usize;
+    let outcome = loop {
+        steps += 1;
+        assert!(steps < 2_000, "ladder did not terminate");
+        let due = l.next_deadline().expect("active ladder must arm deadline");
+        assert!(due > now);
+        now = due;
+        if dev.power_ons == 1 {
+            dev.ready_after = 0; // recover right after power_on
+        }
+        if let StepOutcome::Done(out) = l.step(now, &mut dev, &mut h) {
+            break out;
+        }
+    };
+    assert_eq!(outcome, Outcome::Recovered);
+    assert!(!l.is_active());
+    assert_eq!(dev.resets, 1);
+    assert_eq!(dev.usb_unbinds, 1);
+    assert_eq!(dev.usb_binds, 1);
+    assert_eq!(dev.power_offs, 1);
+    assert_eq!(dev.power_ons, 1);
+    assert_eq!(l.rungs_run(), Rung::ALL.to_vec());
+
+    // Abort mid-recovery must not burn an attempt.
+    let mut dev2 = AsyncDev {
+        ready_after: u32::MAX,
+        probes: 0,
+        resets: 0,
+        usb_unbinds: 0,
+        usb_binds: 0,
+        usb_present: true,
+        power_offs: 0,
+        power_ons: 0,
+    };
+    let mut h2 = Health::new();
+    let mut l2 = RecoveryLadder::new();
+    assert_eq!(l2.step(0, &mut dev2, &mut h2), StepOutcome::InProgress);
+    assert!(l2.is_active());
+    l2.abort(&mut h2);
+    assert!(!l2.is_active());
+    assert_eq!(h2.recovery_attempts, 0);
+}

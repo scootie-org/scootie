@@ -15,9 +15,10 @@
 //! panic.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Slack absorbed by the clock guard for NTP slew and initial anchor offset;
@@ -166,10 +167,74 @@ impl ClockGuard {
 /// The injectable probe boundary: the filesystem root, the `CLOCK_BOOTTIME`
 /// reading and `chronyc tracking`.
 #[derive(Clone)]
+struct AsyncChronyState {
+    in_flight: bool,
+    latest: Option<Option<String>>,
+}
+
+struct AsyncChronyProbe {
+    state: Arc<Mutex<AsyncChronyState>>,
+    probe: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl AsyncChronyProbe {
+    fn new(
+        probe: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(AsyncChronyState {
+                in_flight: false,
+                latest: None,
+            })),
+            probe,
+            wake,
+        })
+    }
+
+    fn trigger(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_flight {
+                return;
+            }
+            st.in_flight = true;
+        }
+        let state = Arc::clone(&self.state);
+        let probe = Arc::clone(&self.probe);
+        let wake = Arc::clone(&self.wake);
+        let spawned = std::thread::Builder::new()
+            .name("pm-chrony-probe".into())
+            .spawn(move || {
+                let res = (probe)();
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.latest = Some(res);
+                    st.in_flight = false;
+                }
+                (wake)();
+            });
+        if spawned.is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
+        }
+    }
+
+    fn take_result(&self) -> Option<Option<String>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            .take()
+    }
+}
+
 pub struct ClockSources {
     root: PathBuf,
     boot: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     chrony: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    async_chrony: Option<Arc<AsyncChronyProbe>>,
 }
 
 impl ClockSources {
@@ -179,6 +244,20 @@ impl ClockSources {
             root,
             boot: Arc::new(boot_elapsed_ms),
             chrony: Arc::new(|| run_tracking_cmd("chronyc")),
+            async_chrony: None,
+        }
+    }
+
+    /// Production probes with non-blocking background `chronyc` polling that wakes `wake`.
+    pub fn production_with_wake(root: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> ClockSources {
+        let probe: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            Arc::new(|| run_tracking_cmd("chronyc"));
+        let async_chrony = Some(AsyncChronyProbe::new(Arc::clone(&probe), wake));
+        ClockSources {
+            root,
+            boot: Arc::new(boot_elapsed_ms),
+            chrony: probe,
+            async_chrony,
         }
     }
 
@@ -192,6 +271,24 @@ impl ClockSources {
             root,
             boot: Arc::new(boot),
             chrony: Arc::new(chrony),
+            async_chrony: None,
+        }
+    }
+
+    /// Test helper: async chrony probe backed by an injected closure + wake callback.
+    pub fn injected_async(
+        root: PathBuf,
+        boot: impl Fn() -> Option<u64> + Send + Sync + 'static,
+        chrony: impl Fn() -> Option<String> + Send + Sync + 'static,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> ClockSources {
+        let probe: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(chrony);
+        let async_chrony = Some(AsyncChronyProbe::new(Arc::clone(&probe), wake));
+        ClockSources {
+            root,
+            boot: Arc::new(boot),
+            chrony: probe,
+            async_chrony,
         }
     }
 
@@ -210,6 +307,20 @@ impl ClockSources {
     pub fn chrony_tracking(&self) -> Option<String> {
         (self.chrony)()
     }
+
+    pub fn is_async_chrony(&self) -> bool {
+        self.async_chrony.is_some()
+    }
+
+    pub fn trigger_chrony(&self) {
+        if let Some(p) = &self.async_chrony {
+            p.trigger();
+        }
+    }
+
+    pub fn take_chrony_result(&self) -> Option<Option<String>> {
+        self.async_chrony.as_ref().and_then(|p| p.take_result())
+    }
 }
 
 /// `CLOCK_BOOTTIME` in milliseconds (suspend-inclusive).
@@ -217,8 +328,8 @@ pub fn boot_elapsed_ms() -> Option<u64> {
     scootie_bus::sys::try_boottime_ms()
 }
 
-/// Run `<bin> tracking` with a hard timeout, killing and reaping the child on
-/// timeout or wait error.
+/// Run `<bin> tracking` with a hard timeout using `poll(2)` on stdout,
+/// killing and reaping the child on timeout or error.
 fn run_tracking_with(bin: &str, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(bin)
         .arg("tracking")
@@ -229,6 +340,68 @@ fn run_tracking_with(bin: &str, timeout: Duration) -> Result<String, String> {
         .map_err(|e| format!("spawning {bin} tracking: {e}"))?;
 
     let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let fd = stdout.as_raw_fd();
+        // SAFETY: setting O_NONBLOCK on our owned stdout pipe fd.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let mut chunk = [0u8; 512];
+        'read_loop: loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{bin} tracking timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single pollfd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("polling {bin} tracking stdout: {err}"));
+            }
+            if rc == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{bin} tracking timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break 'read_loop,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("reading {bin} tracking stdout: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -241,7 +414,7 @@ fn run_tracking_with(bin: &str, timeout: Duration) -> Result<String, String> {
                         timeout.as_millis()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -255,12 +428,6 @@ fn run_tracking_with(bin: &str, timeout: Duration) -> Result<String, String> {
         return Err(format!("{bin} tracking exited with {status}"));
     }
 
-    let mut buf = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("reading {bin} tracking stdout: {e}"))?;
-    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

@@ -1,10 +1,9 @@
 use super::*;
 
 #[test]
-fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Nothing armed: sleep up to the 500 ms idle cap.
-    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 500);
-    assert_eq!(sleep_budget(Some(60_000), 1_000, IDLE_CAP_MS), 500);
+fn an_idle_loop_sleeps_up_to_idle_cap() {
+    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 60_000);
+    assert_eq!(sleep_budget(Some(120_000), 1_000, IDLE_CAP_MS), 60_000);
     // Horn/blink/suspend-hold timers still fire on time.
     assert_eq!(sleep_budget(Some(1_250), 1_000, IDLE_CAP_MS), 250);
     assert_eq!(sleep_budget(Some(900), 1_000, IDLE_CAP_MS), 1);

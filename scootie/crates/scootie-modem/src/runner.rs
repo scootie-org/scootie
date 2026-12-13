@@ -592,6 +592,30 @@ impl<C: RecoveryClock, F: UsbFs> RecoveryDevice for BoardRecovery<C, F> {
         }
         self.mm.borrow_mut().power(true)
     }
+
+    fn probe_ready(&mut self) -> Option<bool> {
+        Some(self.find() && self.mm.borrow_mut().probe_ready().is_ok())
+    }
+
+    fn usb_exists(&mut self) -> Option<bool> {
+        Some(self.usb.exists())
+    }
+
+    fn usb_unbind(&mut self) -> Result<(), ModemError> {
+        self.usb.unbind()
+    }
+
+    fn usb_bind(&mut self) -> Result<(), ModemError> {
+        self.usb.bind()
+    }
+
+    fn power_off(&mut self) -> Option<Result<(), ModemError>> {
+        Some(self.mm.borrow_mut().power(false))
+    }
+
+    fn power_on(&mut self) -> Result<(), ModemError> {
+        self.mm.borrow_mut().power(true)
+    }
 }
 
 // ---------------------------------------------------------------------- main

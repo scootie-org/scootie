@@ -54,7 +54,7 @@ const USAGE: &str = "usage: scootie-alarm [--socket PATH]";
 
 /// Idle cap: maximum wait when no timer is nearer; watched state changes and
 /// inbound topic notifications wake earlier.
-const IDLE_CAP_MS: u64 = 500;
+const IDLE_CAP_MS: u64 = 60_000;
 
 /// Initial reconnect backoff after a topic-reader disconnect.
 const READER_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
@@ -255,12 +255,13 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             break;
         }
         wake.drain();
+        let now = start.elapsed().as_millis() as u64;
+        service.advance_to(now, &mut bus);
         while let Ok(m) = rx.try_recv() {
             service.handle_inbound(&mut bus, m);
         }
-        let now = start.elapsed().as_millis() as u64;
-        service.advance_to(now, &mut bus);
         service.pump(&mut bus);
+        service.advance_to(start.elapsed().as_millis() as u64, &mut bus);
         let wait_ms = sleep_budget(
             service.next_deadline(),
             start.elapsed().as_millis() as u64,

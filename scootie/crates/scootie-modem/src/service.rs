@@ -302,7 +302,10 @@ impl Service {
         &self.journal
     }
     pub fn next_deadline(&self) -> Option<u64> {
-        self.next_tick_at
+        [self.next_tick_at, self.recovery.next_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
     pub fn iface(&self) -> &str {
         &self.link_iface
@@ -521,6 +524,7 @@ impl Service {
         link: &mut dyn LinkDevice,
     ) {
         note!(self, "disable");
+        self.recovery.abort(&mut self.health);
         self.modem_enabled = false;
         self.disable_pending = true;
 
@@ -603,6 +607,7 @@ impl Service {
     /// Stop optional work before the runner disables MM and pulses GPIO off.
     /// The suspend inhibitor remains held until that hardware work completes.
     pub(crate) fn prepare_shutdown(&mut self, bus: &mut dyn Bus) {
+        self.recovery.abort(&mut self.health);
         self.close_gps(bus);
         let _ = self.usage.flush(self.now);
         self.modem_enabled = false;
@@ -688,7 +693,21 @@ impl Service {
         if self.next_tick_at.is_none() && (self.modem_enabled || self.disable_pending) {
             self.arm_tick();
         }
-        while let Some(due) = self.next_tick_at {
+        loop {
+            if self.recovery.is_active() {
+                let Some(due) = self.recovery.next_deadline() else {
+                    break;
+                };
+                if due > now {
+                    break;
+                }
+                self.now = due;
+                self.step_recovery(bus);
+                continue;
+            }
+            let Some(due) = self.next_tick_at else {
+                break;
+            };
             if due > now {
                 break;
             }
@@ -714,6 +733,18 @@ impl Service {
         probe: &mut dyn NetProbe,
     ) {
         self.now = self.now.max(now);
+        if self.recovery.is_active() {
+            if self
+                .recovery
+                .next_deadline()
+                .is_some_and(|due| due <= self.now)
+            {
+                self.step_recovery(bus);
+            }
+            if self.recovery.is_active() {
+                return;
+            }
+        }
         if self.next_tick_at.is_none() && (self.modem_enabled || self.disable_pending) {
             self.arm_tick();
         }
@@ -1067,23 +1098,38 @@ impl Service {
         if !self.modem_enabled || self.health.is_terminal() || self.is_cancelled() {
             return;
         }
-        // Between attempts the machine reports `recovering`; clear it so the
-        // ladder may run its next round (the ladder refuses to run while the
-        // health state is mid-recovery).
-        if self.health.is_recovering() {
+        // Between completed attempts the machine reports `recovering`; clear it
+        // only when no non-blocking attempt is already in flight.
+        if !self.recovery.is_active() && self.health.is_recovering() {
             self.health.finish_recovery_attempt();
+        }
+        self.step_recovery(bus);
+    }
+
+    fn step_recovery(&mut self, bus: &mut dyn Bus) {
+        if !self.modem_enabled || self.is_cancelled() {
+            self.recovery.abort(&mut self.health);
+            return;
         }
         let Some(mut dev) = self.recovery_dev.take() else {
             log::error!("recovery requested without an attached RecoveryDevice");
             note!(self, "recovery:no-device");
             return;
         };
-        let outcome = self.recovery.poll(dev.as_mut(), &mut self.health);
+        let step = self.recovery.step(self.now, dev.as_mut(), &mut self.health);
         self.recovery_dev = Some(dev);
         if self.is_cancelled() {
+            self.recovery.abort(&mut self.health);
             log::info!("recovery preempted by disable/stop");
             return;
         }
+        let outcome = match step {
+            crate::recovery::StepOutcome::InProgress => {
+                self.publish_health(bus);
+                return;
+            }
+            crate::recovery::StepOutcome::Done(outcome) => outcome,
+        };
         log::info!("recovery outcome {}", outcome.wire());
         note!(self, "recovery:{}", outcome.wire());
         if let Some(rung) = self.recovery.rung_taken() {
@@ -1115,6 +1161,7 @@ impl Service {
                 self.health.state = crate::health::STATE_RECOVERING.to_string();
             }
         }
+        self.publish_health(bus);
     }
 
     /// GPS-side reset after a recovered modem: close the gpsd session and let

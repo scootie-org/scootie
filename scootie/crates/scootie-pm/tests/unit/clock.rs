@@ -241,3 +241,35 @@ fn chrony_is_pseudo_ref_id_rejects_lowercase_and_short_hex_pseudo_refs() {
         );
     }
 }
+
+#[test]
+fn async_chrony_probe_runs_off_thread_and_invokes_wake() {
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let woken_cb = Arc::clone(&woken);
+    let sources = ClockSources::injected_async(
+        PathBuf::from("/"),
+        || Some(1_000),
+        || {
+            std::thread::sleep(Duration::from_millis(20));
+            Some("Reference ID    : C0A80001\nLeap status     : Normal\n".to_string())
+        },
+        Arc::new(move || woken_cb.store(true, std::sync::atomic::Ordering::SeqCst)),
+    );
+    assert!(sources.is_async_chrony());
+    let t0 = Instant::now();
+    sources.trigger_chrony();
+    assert!(
+        t0.elapsed() < Duration::from_millis(15),
+        "trigger_chrony must not block caller"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !woken.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+    let out = sources
+        .take_chrony_result()
+        .expect("result populated")
+        .expect("chrony string");
+    assert!(ntp_synced(&out));
+}

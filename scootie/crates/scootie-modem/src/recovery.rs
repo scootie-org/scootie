@@ -1,17 +1,17 @@
 //! The modem recovery ladder.
 //!
-//! Four rungs in escalation order: stabilization wait → ModemManager reset →
-//! USB unbind/bind (`1-1`) → modem disable/enable. Every rung gives the modem
-//! up to [`RECOVERY_WAIT_MS`] to become ready before the next, more destructive
-//! rung runs. The service tick calls [`RecoveryLadder::poll`]; the ladder never
-//! sleeps on the wall clock — waits are expressed in milliseconds so a virtual
-//! clock can drive them in tests.
+//! Four rungs in escalation order: stabilization wait -> ModemManager reset ->
+//! USB unbind/bind (`1-1`) -> modem disable/enable. Every rung gives the modem
+//! up to [`RECOVERY_WAIT_MS`] to become ready before escalating.
+//! [`RecoveryLadder::step`] advances the ladder non-blockingly against the
+//! service clock and reports the next wakeup deadline via
+//! [`RecoveryLadder::next_deadline`].
 //!
 //! Success clears the health machine ([`Health::mark_normal`]) and signals the
-//! GPS side through a callback (the GPS module owns the GPS reset). Exhaustion
-//! marks it terminal (`recovery-failed-waiting-reboot`) once the five-round cap
-//! is spent. A rung that did not run (e.g. the reset is skipped while the modem
-//! is off the bus) is not reported as taken, so its cooldown is not re-armed.
+//! GPS side through a callback. Exhaustion marks it terminal
+//! (`recovery-failed-waiting-reboot`) once the five-round cap is spent. A rung
+//! that did not run (e.g. reset skipped while the modem is off the bus) is not
+//! reported as taken, so its cooldown is not re-armed.
 
 use crate::device::ModemError;
 use crate::health::{Health, RECOVERY_WAIT_MS};
@@ -25,6 +25,10 @@ pub const USB_BIND_PATH: &str = "/sys/bus/usb/drivers/usb/bind";
 pub const USB_STEP_MS: u64 = 2_000;
 /// Re-enumeration poll interval inside the bind wait.
 pub const USB_POLL_MS: u64 = 100;
+/// Readiness probe interval during non-blocking recovery waits.
+pub const READY_POLL_MS: u64 = 500;
+/// Pause between power-off and power-on in the PowerCycle rung.
+pub const POWER_CYCLE_PAUSE_MS: u64 = 2_000;
 
 /// The rungs of the ladder, in the order they run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +99,13 @@ pub enum UsbRebind {
     Failed(ModemError),
 }
 
+/// Result of a single non-blocking [`RecoveryLadder::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    InProgress,
+    Done(Outcome),
+}
+
 /// The hardware seam the ladder drives. The target implementation is composed
 /// from ModemManager (reset/power) and sysfs (USB); unit tests script it.
 pub trait RecoveryDevice {
@@ -107,6 +118,26 @@ pub trait RecoveryDevice {
     /// True when an external `disable` or `SIGTERM` has preempted recovery.
     fn is_cancelled(&self) -> bool {
         false
+    }
+    /// Non-blocking single readiness probe; returning `Some` opts into deadline-driven stepping.
+    fn probe_ready(&mut self) -> Option<bool> {
+        None
+    }
+    /// Non-blocking USB sysfs presence check for deadline-driven stepping.
+    fn usb_exists(&mut self) -> Option<bool> {
+        None
+    }
+    fn usb_unbind(&mut self) -> Result<(), ModemError> {
+        Err(ModemError::Unavailable)
+    }
+    fn usb_bind(&mut self) -> Result<(), ModemError> {
+        Err(ModemError::Unavailable)
+    }
+    fn power_off(&mut self) -> Option<Result<(), ModemError>> {
+        None
+    }
+    fn power_on(&mut self) -> Result<(), ModemError> {
+        Err(ModemError::Unavailable)
     }
 }
 
@@ -137,6 +168,22 @@ impl<C: Clock, F: UsbFs> UsbRecovery<C, F> {
             fs,
             device: USB_DEVICE.to_string(),
         }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.fs.exists(USB_DEVICE_PATH)
+    }
+
+    pub fn unbind(&mut self) -> Result<(), ModemError> {
+        self.fs
+            .write(USB_UNBIND_PATH, &self.device)
+            .map_err(|e| ModemError::Io(format!("usb unbind: {e}")))
+    }
+
+    pub fn bind(&mut self) -> Result<(), ModemError> {
+        self.fs
+            .write(USB_BIND_PATH, &self.device)
+            .map_err(|e| ModemError::Io(format!("usb bind: {e}")))
     }
 
     pub fn rebind(&mut self) -> UsbRebind {
@@ -209,11 +256,31 @@ impl UsbFs for Sysfs {
     }
 }
 
-/// The recovery ladder. One [`poll`](RecoveryLadder::poll) runs one attempt;
-/// the service calls it from the monitor tick on a health failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    WaitReady {
+        rung: Rung,
+        deadline_ms: u64,
+        next_poll_ms: u64,
+    },
+    UsbUnboundWait {
+        bind_at_ms: u64,
+    },
+    UsbReenumWait {
+        deadline_ms: u64,
+        next_poll_ms: u64,
+    },
+    PowerOffWait {
+        power_on_at_ms: u64,
+    },
+}
+
+/// Deadline-driven recovery ladder.
 pub struct RecoveryLadder {
     outcome: Outcome,
     ran: [bool; 4],
+    phase: Phase,
     gps_reset: Option<Box<dyn FnMut()>>,
 }
 
@@ -228,7 +295,266 @@ impl RecoveryLadder {
         RecoveryLadder {
             outcome: Outcome::Deferred,
             ran: [false; 4],
+            phase: Phase::Idle,
             gps_reset: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Idle => None,
+            Phase::WaitReady { next_poll_ms, .. } => Some(next_poll_ms),
+            Phase::UsbUnboundWait { bind_at_ms } => Some(bind_at_ms),
+            Phase::UsbReenumWait { next_poll_ms, .. } => Some(next_poll_ms),
+            Phase::PowerOffWait { power_on_at_ms } => Some(power_on_at_ms),
+        }
+    }
+
+    /// Abort an in-progress attempt (e.g. on disable or shutdown) without burning an attempt.
+    pub fn abort(&mut self, health: &mut Health) {
+        if self.phase != Phase::Idle {
+            self.phase = Phase::Idle;
+            let _ = self.aborted(health);
+        }
+    }
+
+    /// Advance the recovery ladder non-blockingly at `now_ms`.
+    pub fn step(
+        &mut self,
+        now_ms: u64,
+        dev: &mut dyn RecoveryDevice,
+        health: &mut Health,
+    ) -> StepOutcome {
+        if self.phase == Phase::Idle {
+            if health.is_terminal() {
+                self.outcome = Outcome::Exhausted;
+                return StepOutcome::Done(self.outcome);
+            }
+            if health.is_recovering() {
+                self.outcome = Outcome::Deferred;
+                return StepOutcome::Done(self.outcome);
+            }
+            if !health.can_recover() {
+                health.mark_recovery_failed();
+                self.outcome = Outcome::Exhausted;
+                return StepOutcome::Done(self.outcome);
+            }
+            // Fall back to synchronous `poll` for test doubles that do not implement `probe_ready`.
+            let Some(initial_ready) = dev.probe_ready() else {
+                return StepOutcome::Done(self.poll(dev, health));
+            };
+            self.ran = [false; 4];
+            health.start_recovery();
+            self.ran[Rung::Stabilization.index()] = true;
+            let _ = dev.find();
+            if dev.is_cancelled() {
+                return StepOutcome::Done(self.aborted(health));
+            }
+            if initial_ready {
+                return StepOutcome::Done(self.recovered(health));
+            }
+            let deadline_ms = now_ms.saturating_add(RECOVERY_WAIT_MS);
+            self.phase = Phase::WaitReady {
+                rung: Rung::Stabilization,
+                deadline_ms,
+                next_poll_ms: now_ms.saturating_add(READY_POLL_MS).min(deadline_ms),
+            };
+            return StepOutcome::InProgress;
+        }
+
+        if dev.is_cancelled() {
+            self.phase = Phase::Idle;
+            return StepOutcome::Done(self.aborted(health));
+        }
+
+        match self.phase {
+            Phase::Idle => StepOutcome::Done(self.outcome),
+            Phase::WaitReady {
+                rung,
+                deadline_ms,
+                next_poll_ms,
+            } => {
+                if now_ms < next_poll_ms && now_ms < deadline_ms {
+                    return StepOutcome::InProgress;
+                }
+                if dev.probe_ready() == Some(true) {
+                    self.phase = Phase::Idle;
+                    return StepOutcome::Done(self.recovered(health));
+                }
+                if dev.is_cancelled() {
+                    self.phase = Phase::Idle;
+                    return StepOutcome::Done(self.aborted(health));
+                }
+                if now_ms < deadline_ms {
+                    self.phase = Phase::WaitReady {
+                        rung,
+                        deadline_ms,
+                        next_poll_ms: now_ms.saturating_add(READY_POLL_MS).min(deadline_ms),
+                    };
+                    return StepOutcome::InProgress;
+                }
+                self.escalate_after(rung, now_ms, dev, health)
+            }
+            Phase::UsbUnboundWait { bind_at_ms } => {
+                if now_ms < bind_at_ms {
+                    return StepOutcome::InProgress;
+                }
+                if dev.usb_bind().is_err() {
+                    return self.start_power_cycle(now_ms, dev, health);
+                }
+                if dev.usb_exists() == Some(true) {
+                    return self.begin_wait_ready(Rung::UsbRebind, now_ms, dev, health);
+                }
+                let deadline_ms = now_ms.saturating_add(USB_STEP_MS);
+                self.phase = Phase::UsbReenumWait {
+                    deadline_ms,
+                    next_poll_ms: now_ms.saturating_add(USB_POLL_MS).min(deadline_ms),
+                };
+                StepOutcome::InProgress
+            }
+            Phase::UsbReenumWait {
+                deadline_ms,
+                next_poll_ms,
+            } => {
+                if now_ms < next_poll_ms && now_ms < deadline_ms {
+                    return StepOutcome::InProgress;
+                }
+                if dev.usb_exists() == Some(true) {
+                    return self.begin_wait_ready(Rung::UsbRebind, now_ms, dev, health);
+                }
+                if now_ms < deadline_ms {
+                    self.phase = Phase::UsbReenumWait {
+                        deadline_ms,
+                        next_poll_ms: now_ms.saturating_add(USB_POLL_MS).min(deadline_ms),
+                    };
+                    return StepOutcome::InProgress;
+                }
+                self.start_power_cycle(now_ms, dev, health)
+            }
+            Phase::PowerOffWait { power_on_at_ms } => {
+                if now_ms < power_on_at_ms {
+                    return StepOutcome::InProgress;
+                }
+                if dev.power_on().is_err() {
+                    self.phase = Phase::Idle;
+                    return StepOutcome::Done(self.failed(health));
+                }
+                self.begin_wait_ready(Rung::PowerCycle, now_ms, dev, health)
+            }
+        }
+    }
+
+    fn begin_wait_ready(
+        &mut self,
+        rung: Rung,
+        now_ms: u64,
+        dev: &mut dyn RecoveryDevice,
+        health: &mut Health,
+    ) -> StepOutcome {
+        if dev.is_cancelled() {
+            self.phase = Phase::Idle;
+            return StepOutcome::Done(self.aborted(health));
+        }
+        if dev.probe_ready() == Some(true) {
+            self.phase = Phase::Idle;
+            return StepOutcome::Done(self.recovered(health));
+        }
+        let deadline_ms = now_ms.saturating_add(RECOVERY_WAIT_MS);
+        self.phase = Phase::WaitReady {
+            rung,
+            deadline_ms,
+            next_poll_ms: now_ms.saturating_add(READY_POLL_MS).min(deadline_ms),
+        };
+        StepOutcome::InProgress
+    }
+
+    fn escalate_after(
+        &mut self,
+        rung: Rung,
+        now_ms: u64,
+        dev: &mut dyn RecoveryDevice,
+        health: &mut Health,
+    ) -> StepOutcome {
+        match rung {
+            Rung::Stabilization => {
+                if dev.find() {
+                    self.ran[Rung::Reset.index()] = true;
+                    if dev.reset().is_ok() {
+                        return self.begin_wait_ready(Rung::Reset, now_ms, dev, health);
+                    }
+                    if dev.is_cancelled() {
+                        self.phase = Phase::Idle;
+                        return StepOutcome::Done(self.aborted(health));
+                    }
+                }
+                self.start_usb_rebind(now_ms, dev, health)
+            }
+            Rung::Reset => self.start_usb_rebind(now_ms, dev, health),
+            Rung::UsbRebind => self.start_power_cycle(now_ms, dev, health),
+            Rung::PowerCycle => {
+                self.phase = Phase::Idle;
+                StepOutcome::Done(self.failed(health))
+            }
+        }
+    }
+
+    fn start_usb_rebind(
+        &mut self,
+        now_ms: u64,
+        dev: &mut dyn RecoveryDevice,
+        health: &mut Health,
+    ) -> StepOutcome {
+        self.ran[Rung::UsbRebind.index()] = true;
+        match dev.usb_exists() {
+            Some(false) => self.begin_wait_ready(Rung::UsbRebind, now_ms, dev, health),
+            Some(true) => {
+                if dev.usb_unbind().is_err() {
+                    return self.start_power_cycle(now_ms, dev, health);
+                }
+                self.phase = Phase::UsbUnboundWait {
+                    bind_at_ms: now_ms.saturating_add(USB_STEP_MS),
+                };
+                StepOutcome::InProgress
+            }
+            None => match dev.usb_rebind() {
+                UsbRebind::Rebound | UsbRebind::NotPresent => {
+                    self.begin_wait_ready(Rung::UsbRebind, now_ms, dev, health)
+                }
+                UsbRebind::Failed(_) => self.start_power_cycle(now_ms, dev, health),
+            },
+        }
+    }
+
+    fn start_power_cycle(
+        &mut self,
+        now_ms: u64,
+        dev: &mut dyn RecoveryDevice,
+        health: &mut Health,
+    ) -> StepOutcome {
+        self.ran[Rung::PowerCycle.index()] = true;
+        match dev.power_off() {
+            Some(Ok(())) => {
+                self.phase = Phase::PowerOffWait {
+                    power_on_at_ms: now_ms.saturating_add(POWER_CYCLE_PAUSE_MS),
+                };
+                StepOutcome::InProgress
+            }
+            Some(Err(_)) => {
+                self.phase = Phase::Idle;
+                StepOutcome::Done(self.failed(health))
+            }
+            None => {
+                if dev.power_cycle().is_ok() {
+                    self.begin_wait_ready(Rung::PowerCycle, now_ms, dev, health)
+                } else {
+                    self.phase = Phase::Idle;
+                    StepOutcome::Done(self.failed(health))
+                }
+            }
         }
     }
 

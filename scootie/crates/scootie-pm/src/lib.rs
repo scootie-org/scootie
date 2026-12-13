@@ -159,6 +159,10 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // rooted at `/`.
     let mut dev = Platform::new(PathBuf::from("/"));
     let mut svc = Service::new(ServiceConfig::default());
+    svc.set_clock_sources(crate::clock::ClockSources::production_with_wake(
+        PathBuf::from("/"),
+        wake_pipe.wake_callback(),
+    ));
     sync_wall(&mut svc);
     if let Err(e) = svc.start(&mut bus, &mut dev) {
         log::error!("scootie-pm: start failed: {e}");

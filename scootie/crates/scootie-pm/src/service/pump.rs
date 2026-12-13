@@ -387,6 +387,22 @@ impl Service {
     /// must not be executed every pump. A new result is taken only when the
     /// previous probe is older than the poll interval.
     pub(super) fn ntp_evidence(&mut self, now: u64) -> bool {
+        if self.clock_sync.sources.is_async_chrony() {
+            if let Some(res) = self.clock_sync.sources.take_chrony_result() {
+                self.clock_sync.ntp_ok = res.map(|out| clock::ntp_synced(&out)).unwrap_or(false);
+            }
+            if !self.clock_sync.ntp_ok {
+                let due = self
+                    .clock_sync
+                    .ntp_probed_at
+                    .is_none_or(|at| now >= at.saturating_add(NTP_POLL_INTERVAL_MS));
+                if due {
+                    self.clock_sync.ntp_probed_at = Some(now);
+                    self.clock_sync.sources.trigger_chrony();
+                }
+            }
+            return self.clock_sync.ntp_ok;
+        }
         if let Some(at) = self.clock_sync.ntp_probed_at {
             if now < at.saturating_add(NTP_POLL_INTERVAL_MS) {
                 return self.clock_sync.ntp_ok;
