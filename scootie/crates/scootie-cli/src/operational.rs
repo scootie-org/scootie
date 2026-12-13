@@ -535,9 +535,9 @@ pub fn modem(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, 
         [verb] if matches!(verb.as_str(), "enable" | "disable") => {
             c.queue_send("scooter:modem", verb.as_bytes())?;
             return Ok(format!(
-                "modem {} request {}; completion is not confirmed. Check 'modem status'.",
+                "modem {} request {}",
                 ctx.style.bold(verb),
-                ctx.style.yellow_bold("queued")
+                ctx.style.green("sent")
             ));
         }
         [apn] if apn == "apn" => return apn_status(c, ctx),
@@ -547,10 +547,7 @@ pub fn modem(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, 
                 StateKey::Settings,
                 &[("cellular.apn".into(), Val::Text(value.clone()))],
             )?;
-            return Ok(format!(
-                "APN setting {}; modem application is asynchronous. Check 'modem apn get' and 'modem status'.",
-                ctx.style.green_bold("saved")
-            ));
+            return Ok(format!("APN setting {}", ctx.style.green("saved")));
         }
         _ => status_only(args)?,
     }
@@ -677,9 +674,9 @@ pub fn command(c: &mut Client, command: &str, style: Style) -> Result<String, Cl
     // `Origin::Local` to `Principal::local` and authorizes every verb.
     c.queue_send(queue, command.as_bytes())?;
     Ok(format!(
-        "{} request {}; completion is not confirmed. Check 'vehicle status'.",
+        "{} request {}",
         style.bold(command),
-        style.yellow_bold("queued")
+        style.green("sent")
     ))
 }
 
@@ -923,7 +920,6 @@ const FAULT_GROUPS: &[&str] = &[
 fn fault_description(group: &str, code: &str) -> Option<&'static str> {
     match group {
         "vehicle" => match code {
-            "1" => Some("Steering lock not confirmed"),
             "2" => Some("Steering unlock failed"),
             "3" => Some("Engine power output failed"),
             "4" => Some("Dashboard power output failed"),

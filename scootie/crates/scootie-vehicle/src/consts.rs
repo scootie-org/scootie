@@ -168,6 +168,10 @@ pub const T_SEATBOX_PULSE: u64 = 200;
 pub const T_BLINKER_CYCLE: u64 = 800;
 /// DBC LED mirror sampling period (30 Hz).
 pub const T_DBC_LED_SAMPLE: u64 = 33;
+/// Boot-ready green LED hold before turning off.
+pub const T_BOOT_LED_OFF: u64 = 2_000;
+/// Maximum age of an ECU standstill sample accepted for steering lock.
+pub const T_MOTION_PROOF_MAX_AGE: u64 = 5_000;
 /// Keycard-tap sequence window.
 pub const T_KEYCARD_TAP_WINDOW: u64 = 3_000;
 /// Taps needed for the force-standby gesture.
@@ -376,7 +380,6 @@ pub const OTA_STATUS_IN_FLIGHT: &[&str] = &["downloading", "preparing", "install
 // ------------------------------------------------------------------- fault codes
 
 /// Vehicle fault codes published under [`FAULT_GROUP`].
-pub const FAULT_STEERING_LOCK_NOT_CONFIRMED: u8 = 1;
 pub const FAULT_STEERING_UNLOCK_FAILED: u8 = 2;
 pub const FAULT_ENGINE_POWER_OUTPUT: u8 = 3;
 pub const FAULT_DASHBOARD_POWER_OUTPUT: u8 = 4;

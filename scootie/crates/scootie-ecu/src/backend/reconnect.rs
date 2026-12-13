@@ -260,6 +260,10 @@ fn is_retry_signal(err: &io::Error) -> bool {
     )
 }
 
+fn is_transient_tx_error(err: &io::Error) -> bool {
+    is_retry_signal(err) || err.raw_os_error() == Some(libc::ENOBUFS)
+}
+
 impl<T: CanTransport> CanDevice for ReconnectingCanDevice<T> {
     fn recv(&mut self) -> Option<Frame> {
         self.refresh();
@@ -284,7 +288,11 @@ impl<T: CanTransport> CanDevice for ReconnectingCanDevice<T> {
             return;
         }
         if let Err(e) = self.transport.write(frame) {
-            self.fail(&e);
+            if is_transient_tx_error(&e) {
+                self.log(LinkLevel::Warn, format!("CAN transmit dropped: {e}"));
+            } else {
+                self.fail(&e);
+            }
         }
     }
 

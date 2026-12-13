@@ -494,13 +494,13 @@ fn raw_steering_close_requires_fresh_stopped_proof_and_never_allows_drive() {
     ] {
         r.dev.inject(&format!("in:{line}"), "1");
     }
-    r.svc.now = 1000;
+    r.svc.now = 6_000;
     for (state, sample) in [
-        (VehicleState::ReadyToDrive, Some((1000, true))),
+        (VehicleState::ReadyToDrive, Some((6_000, true))),
         (VehicleState::Standby, None),
-        (VehicleState::Standby, Some((499, true))),
-        (VehicleState::Standby, Some((1000, false))),
-        (VehicleState::Standby, Some((1001, true))),
+        (VehicleState::Standby, Some((999, true))),
+        (VehicleState::Standby, Some((6_000, false))),
+        (VehicleState::Standby, Some((6_001, true))),
     ] {
         r.svc.state = state;
         r.svc.safety.motion_sample = sample;
@@ -508,7 +508,7 @@ fn raw_steering_close_requires_fresh_stopped_proof_and_never_allows_drive() {
             .hardware_request("handlebar:lock", &mut r.bus, &mut Hw::new(&r.dev));
         assert_ne!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
     }
-    r.svc.safety.motion_sample = Some((1000, true));
+    r.svc.safety.motion_sample = Some((6_000, true));
     r.svc
         .hardware_request("handlebar:lock", &mut r.bus, &mut Hw::new(&r.dev));
     assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
@@ -2168,6 +2168,16 @@ fn handlebar_lock_waits_for_the_detent_and_publishes_the_latched_state() {
     assert_eq!(r.veh("handlebar:lock-state").as_deref(), Some("locked"));
 }
 
+#[test]
+fn boot_led_lights_green_on_start_and_turns_off_after_two_seconds() {
+    let mut r = Rig::new();
+    assert_eq!(r.dbc_writes(), vec!["green:255"]);
+    r.advance(T_BOOT_LED_OFF - 1);
+    assert_eq!(r.dbc_writes(), vec!["green:255"]);
+    r.advance(1);
+    assert_eq!(r.dbc_writes(), vec!["green:255", "off:0"]);
+}
+
 /// `enter_parked`'s brake-before-power ordering interlock: a failed brake write
 /// leaves the ECU dark and raises fault 7; the next successful engine power-up
 /// clears it.
@@ -2570,42 +2580,48 @@ fn onboarding_completed_closes_usb0_gate_in_standby_without_keycards() {
 #[test]
 fn dbc_mirror_is_silent_when_the_setting_is_not_enabled() {
     let mut r = Rig::new();
+    let base = r.dbc_writes().len();
     r.send(Q_STATE, "unlock");
     r.input(IN_BLINKER_LEFT, true);
     r.advance(500);
     assert!(
-        r.dbc_writes().is_empty(),
+        r.dbc_writes()[base..].is_empty(),
         "disabled mirror wrote {:?}",
-        r.dbc_writes()
+        &r.dbc_writes()[base..]
     );
     r.input(IN_BLINKER_LEFT, false);
-    assert!(r.dbc_writes().is_empty(), "stop with the setting off wrote");
+    assert!(
+        r.dbc_writes()[base..].is_empty(),
+        "stop with the setting off wrote"
+    );
 }
 
-/// The square fallback samples the 800 ms cycle at 33 ms, writes only when
-/// the brightness changes, and writes one 0 when the run stops.
 #[test]
 fn dbc_mirror_square_sequence_and_single_stop_zero() {
     let mut r = Rig::new();
+    let base = r.dbc_writes().len();
     r.send(Q_STATE, "unlock");
     r.write_setting(S_DBC_BLINKER_LED, "enabled");
     r.input(IN_BLINKER_LEFT, true);
     assert_eq!(
-        r.dbc_writes(),
+        &r.dbc_writes()[base..],
         ["blinker_green:255"],
         "the first sample is written immediately"
     );
     // Samples 33…396 are still first-half; no write.
     r.advance(396);
-    assert_eq!(r.dbc_writes().len(), 1);
+    assert_eq!(r.dbc_writes()[base..].len(), 1);
     // 429 crosses the midpoint.
     r.advance(33);
-    assert_eq!(r.dbc_writes(), ["blinker_green:255", "blinker_green:0"]);
+    assert_eq!(
+        &r.dbc_writes()[base..],
+        ["blinker_green:255", "blinker_green:0"]
+    );
     // The rest of the cycle is dark; the 800 ms replay re-anchors, and the
     // sample at 825 is bright again.
     r.advance(404 + 33);
     assert_eq!(
-        r.dbc_writes(),
+        &r.dbc_writes()[base..],
         ["blinker_green:255", "blinker_green:0", "blinker_green:255"]
     );
     let before = r.dbc_writes().len();
@@ -2615,19 +2631,18 @@ fn dbc_mirror_square_sequence_and_single_stop_zero() {
     assert_eq!(after.last().map(String::as_str), Some("blinker_green:0"));
 }
 
-/// Switching sides mid-run stops the old run (0) before the replacement's
-/// first sample, and a later stop still ends in 0.
 #[test]
 fn dbc_mirror_run_switch_stops_the_old_run() {
     let mut r = Rig::new();
+    let base = r.dbc_writes().len();
     r.send(Q_STATE, "unlock");
     r.write_setting(S_DBC_BLINKER_LED, "enabled");
     r.input(IN_BLINKER_LEFT, true);
-    assert_eq!(r.dbc_writes(), ["blinker_green:255"]);
+    assert_eq!(&r.dbc_writes()[base..], ["blinker_green:255"]);
     // Left held, right pressed: the Both run replaces the Left run.
     r.input(IN_BLINKER_RIGHT, true);
     assert_eq!(
-        r.dbc_writes(),
+        &r.dbc_writes()[base..],
         ["blinker_green:255", "blinker_green:0", "blinker_red:255"],
         "the old run must be zeroed before the new first sample"
     );
@@ -2636,7 +2651,7 @@ fn dbc_mirror_run_switch_stops_the_old_run() {
     let writes = r.dbc_writes();
     assert_eq!(writes.last().map(String::as_str), Some("blinker_red:0"));
     assert_eq!(
-        writes.iter().filter(|w| w.ends_with(":0")).count(),
+        writes[base..].iter().filter(|w| w.ends_with(":0")).count(),
         2,
         "one 0 for the replaced run, one for the stop: {writes:?}"
     );
@@ -2669,14 +2684,15 @@ fn dbc_mirror_uses_the_loaded_fade_and_hazard_colour() {
     std::fs::write(cues.join("cue12_both.bin"), [0u8, 0, 10, 0]).unwrap();
 
     let mut r = Rig::new();
+    let base = r.dbc_writes().len();
     r.send(Q_STATE, "unlock");
     r.svc.load_led_curves_from(&fades, &cues);
     r.write_setting(S_DBC_BLINKER_LED, "enabled");
     r.input(IN_BLINKER_LEFT, true);
-    assert_eq!(r.dbc_writes(), ["blinker_green:0"]);
+    assert_eq!(&r.dbc_writes()[base..], ["blinker_green:0"]);
     r.advance(33);
     assert_eq!(
-        r.dbc_writes(),
+        &r.dbc_writes()[base..],
         ["blinker_green:0", "blinker_green:63"],
         "gamma(duty=0.5) must be 63"
     );

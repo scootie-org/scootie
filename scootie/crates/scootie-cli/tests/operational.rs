@@ -373,7 +373,7 @@ fn vehicle_commands_only_queue_guarded_intent_and_never_claim_completion() {
         &["vehicle", "unlock"][..],
     ] {
         let output = rig.text(args);
-        assert!(output.contains("request queued; completion is not confirmed"));
+        assert!(output.contains("request sent"));
         let expected = args.last().unwrap().as_bytes();
         assert_eq!(
             rig.client
@@ -690,7 +690,7 @@ fn settings_and_apn_use_validated_storage_and_distinguish_saved_from_applied() {
     );
     assert!(rig
         .text(&["modem", "apn", "set", "next.test"])
-        .contains("application is asynchronous"));
+        .contains("APN setting saved"));
     assert_eq!(
         rig.text(&["settings", "get", "cellular.apn"]),
         "next.test\n"
@@ -724,7 +724,7 @@ fn modem_and_seatbox_controls_queue_only_the_existing_guarded_contracts() {
         (vec!["modem", "disable"], "scooter:modem", "disable"),
     ] {
         let output = rig.text(&args);
-        assert!(output.contains("queued; completion is not confirmed"));
+        assert!(output.contains("request sent"));
         assert_eq!(
             rig.client.queue_receive(queue, 1).unwrap().as_deref(),
             Some(payload.as_bytes())

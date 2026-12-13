@@ -187,6 +187,25 @@ fn retryable_errno_does_not_reconnect() {
 }
 
 #[test]
+fn transient_tx_errors_do_not_reconnect() {
+    let transport = FakeTransport::new();
+    let mut dev = accepted(&transport);
+    let opens = transport.opens();
+
+    transport.push_write(Err(io::Error::from_raw_os_error(libc::ENOBUFS)));
+    transport.push_write(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+    transport.push_write(Err(io::Error::from(io::ErrorKind::Interrupted)));
+    dev.send(&status1());
+    dev.send(&status1());
+    dev.send(&status1());
+
+    assert_eq!(dev.unavailable(), None);
+    assert_eq!(transport.closes(), 0);
+    assert_eq!(transport.opens(), opens);
+    assert_eq!(dev.retry_at_ms(), None);
+}
+
+#[test]
 fn backoff_doubles_and_caps() {
     let (now, clock) = fake_clock();
     let transport = FakeTransport::new();

@@ -295,19 +295,18 @@ impl Service {
                 | VehicleState::HibernationSeatbox
                 | VehicleState::HibernationConfirm
         ) && self.safety.motion_sample.is_some_and(|(sample, stopped)| {
-            stopped && sample <= motion_now && motion_now - sample <= 500
+            stopped && sample <= motion_now && motion_now - sample <= T_MOTION_PROOF_MAX_AGE
         }) && dev.read_input(IN_KICKSTAND) == Ok(true)
             && dev.read_input(IN_HANDLEBAR_POSITION) == Ok(true)
     }
 
-    pub(super) fn cancel_unsafe_close(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
+    pub(super) fn cancel_unsafe_close(&mut self, dev: &mut dyn VehicleHardware) {
         self.write_output(dev, OUT_HANDLEBAR_LOCK_CLOSE, false);
         if self.steering.lock_window_at.is_some() && self.state != VehicleState::ReadyToDrive {
             self.steering.lock_verify_at = Some(self.now + 100);
         } else {
             self.cancel_handlebar_lock();
         }
-        let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
         self.log_refusal("handlebar:close cancelled (stopped proof lost)");
     }
 
@@ -422,14 +421,12 @@ impl Service {
     ) {
         let Some(unlocked) = self.read_opt(dev, IN_HANDLEBAR_LOCK_SENSOR) else {
             self.log_refusal("handlebar:lock verify skipped (sensor read failed)");
-            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.cancel_handlebar_lock();
             return;
         };
         self.steering.unlocked = unlocked;
         if !unlocked {
             self.log_info("handlebar:locked (sensor confirmed)");
-            let _ = bus.fault_clear(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.set_handlebar_latch(bus, true);
             if self.state == VehicleState::HopOn || self.state == VehicleState::HopOnLearning {
                 self.steering.hop_on_lock_owned = true;
@@ -438,7 +435,6 @@ impl Service {
         } else if self.steering.lock_attempts < HANDLEBAR_LOCK_RETRIES {
             self.lock_handlebar_attempt(bus, dev);
         } else {
-            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.log_refusal("handlebar:lock failed (sensor still unlocked)");
             self.cancel_handlebar_lock();
         }
@@ -717,7 +713,7 @@ impl Service {
     pub(super) fn maintain_hardware(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.refresh_clock();
         if self.safety.lock_close_active && !self.steering_close_allowed(dev) {
-            self.cancel_unsafe_close(bus, dev);
+            self.cancel_unsafe_close(dev);
         }
         let ready = dev.ready();
         if self.safety.hardware_ready != Some(ready) {

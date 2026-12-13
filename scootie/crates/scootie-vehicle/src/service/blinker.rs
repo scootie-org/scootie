@@ -297,6 +297,7 @@ impl Service {
         if !self.blinker.dbc_led_run {
             return;
         }
+        self.blinker.boot_led_off_at = None;
         // Always write the first sample immediately, even when it is zero
         // (suppressed if a ring override currently owns the LP5562).
         let brightness = self.dbc_led_brightness();
@@ -341,7 +342,23 @@ impl Service {
         self.write_dbc_led_hw(dev, color, brightness);
     }
 
-    fn write_dbc_led_hw(&mut self, dev: &mut dyn VehicleHardware, color: &str, brightness: u8) {
+    pub(super) fn boot_led_ready(&mut self, dev: &mut dyn VehicleHardware) {
+        if self.blinker.ring_override.is_some()
+            || (self.blinker.dbc_led_run && self.blinker.blinker != Blinker::Off)
+        {
+            return;
+        }
+        self.refresh_clock();
+        self.write_dbc_led_hw(dev, "green", 255);
+        self.blinker.boot_led_off_at = Some(self.now + T_BOOT_LED_OFF);
+    }
+
+    pub(super) fn write_dbc_led_hw(
+        &mut self,
+        dev: &mut dyn VehicleHardware,
+        color: &str,
+        brightness: u8,
+    ) {
         if let Err(e) = dev.set_dbc_led(color, brightness) {
             if !self.blinker.dbc_led_warned {
                 self.blinker.dbc_led_warned = true;
@@ -357,6 +374,7 @@ impl Service {
     /// - `"blink:<color|R,G,B>:<interval_ms>"` — blink the colour via the main
     ///   service deadline loop (no extra thread).
     pub(super) fn ring_led_request(&mut self, payload: &str, dev: &mut dyn VehicleHardware) {
+        self.blinker.boot_led_off_at = None;
         if payload == "off" {
             self.ring_led_clear(dev);
             return;

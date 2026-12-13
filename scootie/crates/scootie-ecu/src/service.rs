@@ -316,7 +316,7 @@ impl Service {
     pub fn advance_to(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) {
         // The 500 ms power tick, before anything that may transmit. It owns the
         // watchdog evaluation too so both act on the same `vehicle` read.
-        if self.refresh_power(bus, dev, now) {
+        if self.refresh_power(bus, now) {
             self.watchdog_tick(bus, dev, now);
         }
         let actions = self.kers.tick(now);
@@ -349,10 +349,10 @@ impl Service {
         };
         self.motion_batch_fresh = self
             .last_pump_ms
-            .is_some_and(|last| now >= last && now - last <= 200)
+            .is_some_and(|last| now >= last && now - last <= 700)
             && self
                 .last_motion_poll_ms
-                .is_some_and(|last| poll_time >= last && poll_time - last <= 200);
+                .is_some_and(|last| poll_time >= last && poll_time - last <= 700);
         // A queued frame arrived no earlier than the previous complete drain.
         // Use that conservative lower bound, never the time after a slow bus
         // publish, so draining backlog cannot make old motion appear fresh.
@@ -959,7 +959,7 @@ impl Service {
     /// failed read is not an observation — the previous power state stands —
     /// but it still consumes the tick. Returns true when a read landed, which
     /// is when the watchdog evaluates (a read error skips evaluation).
-    fn refresh_power(&mut self, bus: &mut impl Bus, dev: &mut dyn CanDevice, now: u64) -> bool {
+    fn refresh_power(&mut self, bus: &mut impl Bus, now: u64) -> bool {
         if let Some(last) = self.last_power_read_ms {
             if now.saturating_sub(last) < POWER_READ_TICK_MS {
                 return false;
@@ -976,11 +976,8 @@ impl Service {
             && field_text(&vehicle, "main-power").as_deref() == Some("on");
         let state = if on { PowerState::On } else { PowerState::Off };
         self.ecu.set_powered(state, now);
-        // This tick owns the power-up assertion, so it must not send parked KERS
-        // while waiting for a bus polling update.
         self.ecu
             .set_parked(field_text(&vehicle, "state").as_deref() == Some("parked"));
-        self.ecu.apply_commanded_state(false, now, dev);
         true
     }
 

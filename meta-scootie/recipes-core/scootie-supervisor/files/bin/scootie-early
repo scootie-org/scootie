@@ -62,8 +62,10 @@ if [ -n "$hn" ]; then
     printf '%s\n' "$hn" > /proc/sys/kernel/hostname 2>/dev/null || true
 fi
 
-# On MDB, preload imx_pwm_led and g_ether ahead of udev coldplug for faster boot.
+# On MDB, light the boot ring LED amber and preload imx_pwm_led and g_ether ahead of udev coldplug.
 if [ "$SCOOTIE_ROLE" = mdb ]; then
+    modprobe -q i2c-dev 2>/dev/null || true
+    /usr/bin/scootie-vehicle --boot-led amber 2>/dev/null || true
     modprobe -q imx_pwm_led 2>/dev/null || true
     modprobe -q g_ether 2>/dev/null || true
 fi

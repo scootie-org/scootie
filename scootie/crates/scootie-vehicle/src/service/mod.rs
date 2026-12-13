@@ -231,6 +231,7 @@ struct BlinkerMirrorState {
     /// Active ring LED override from `scooter:led:ring` (takes priority over
     /// blinker mirroring while present).
     ring_override: Option<RingOverride>,
+    boot_led_off_at: Option<u64>,
 }
 
 impl Default for BlinkerMirrorState {
@@ -247,6 +248,7 @@ impl Default for BlinkerMirrorState {
             dbc_led_fade: None,
             dbc_led_warned: false,
             ring_override: None,
+            boot_led_off_at: None,
         }
     }
 }
@@ -427,6 +429,7 @@ impl Service {
             self.blinker.tick_at,
             self.blinker.dbc_led_at,
             self.blinker.ring_next_deadline(),
+            self.blinker.boot_led_off_at,
             self.usb0.resolve_at,
             self.usb0.failsafe_at,
             self.dbc_ota.watchdog_at,
@@ -595,7 +598,6 @@ impl Service {
         // Clear all vehicle-owned faults after re-requesting GPIO lines, before
         // state restoration, so any fault raised during restore survives boot.
         for code in [
-            FAULT_STEERING_LOCK_NOT_CONFIRMED,
             FAULT_STEERING_UNLOCK_FAILED,
             FAULT_SEATBOX_LOCK_OUTPUT,
             FAULT_ECU_HELD_UNPOWERED,
@@ -639,6 +641,7 @@ impl Service {
         // in; the early one above exists only so BLE sees the scooter sooner.
         self.publish_state(bus);
         crate::nav::startup(bus);
+        self.boot_led_ready(dev);
         Ok(seeded)
     }
 
@@ -688,6 +691,7 @@ impl Service {
         self.dbc_ota.dashboard_cut_at = None;
         self.blinker.tick_at = None;
         self.blinker.dbc_led_at = None;
+        self.blinker.boot_led_off_at = None;
 
         // Coils are outputs, not timers: drive them low explicitly.
         self.write_output(dev, OUT_SEATBOX_LOCK, false);
@@ -981,7 +985,7 @@ impl Service {
     pub fn advance_realtime(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.refresh_clock();
         if self.safety.lock_close_active && !self.steering_close_allowed(dev) {
-            self.cancel_unsafe_close(bus, dev);
+            self.cancel_unsafe_close(dev);
         }
         while let Some(due) = self.next_deadline() {
             if due > self.now {
@@ -1047,7 +1051,6 @@ impl Service {
         }
         if self.steering.lock_window_at == Some(due) {
             self.cancel_handlebar_lock();
-            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_LOCK_NOT_CONFIRMED.to_string());
             self.log_refusal("handlebar:lock window expired (position/motion proof unavailable)");
         }
         if self.steering.lock_verify_at == Some(due) {
@@ -1088,6 +1091,14 @@ impl Service {
         }
         if self.blinker.ring_next_deadline() == Some(due) {
             self.ring_led_tick(dev);
+        }
+        if self.blinker.boot_led_off_at == Some(due) {
+            self.blinker.boot_led_off_at = None;
+            if self.blinker.ring_override.is_none()
+                && !(self.blinker.dbc_led_run && self.blinker.blinker != Blinker::Off)
+            {
+                self.write_dbc_led_hw(dev, "off", 0);
+            }
         }
         if self.park_debounce_at == Some(due) {
             self.park_debounce_at = None;

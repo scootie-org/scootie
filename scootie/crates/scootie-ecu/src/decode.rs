@@ -84,13 +84,6 @@ pub enum PowerState {
 /// evidence that the controller is listening. Also the gap worth a log line.
 pub const ECU_SILENCE_MS: u64 = 2_000;
 
-/// Deferral of the first blind state assertion while the controller boots.
-pub const ASSERT_HOLD_AFTER_POWER_ON_MS: u64 = 1_500;
-
-/// Post-power-on grace after which a silent controller is the watchdog's
-/// to report and the blind assertion gives up.
-pub const POWER_ON_GRACE_MS: u64 = 8_000;
-
 /// Live motion, electrical, thermal, fault, and gear status decoded from the
 /// periodic ECU status frames (`0x7E0`–`0x7E4`).
 #[derive(Clone, Debug, Default)]
@@ -270,9 +263,7 @@ impl Ecu {
         dev.note_frame_accepted();
         self.liveness.saw_frame = true;
         self.liveness.last_frame_ms = Some(now);
-        // Frame arrival is the one thing that proves the controller is
-        // listening, so it acknowledges and re-asserts commanded state.
-        self.apply_commanded_state(true, now, dev);
+        self.apply_commanded_state(now, dev);
         (spec.decode)(self, frame, now, dev);
         true
     }
@@ -331,11 +322,8 @@ impl Ecu {
         dev.send(frame);
     }
 
-    /// Send `0x4EF`, which asks the controller to emit all status frames. It
-    /// goes through the same gate as every other transmit; a dropped probe is
-    /// still an attempt to the caller.
     pub fn request_status(&mut self, now: u64, dev: &mut dyn CanDevice) {
-        self.transmit(&Frame::new(TX_STATUS_REQUEST, &[]), now, dev);
+        self.transmit(&Frame::new(TX_STATUS_REQUEST, &[0x01]), now, dev);
     }
 
     fn handle_status1(&mut self, frame: &Frame, now: u64, dev: &mut dyn CanDevice) {
@@ -495,26 +483,11 @@ impl Ecu {
         self.kers.kers_current_ma = ma;
     }
 
-    /// Put the commanded KERS and boost state back on the wire if the
-    /// controller has not acknowledged it since the last power cycle.
-    ///
-    /// `heard` says the caller knows the controller is listening because it just
-    /// sent a frame. Without it the assertion is a blind probe: it waits out the
-    /// boot hold and then repeats on every watchdog tick until the controller
-    /// speaks, giving up at the power-on grace.
-    pub fn apply_commanded_state(&mut self, heard: bool, now: u64, dev: &mut dyn CanDevice) {
+    pub fn apply_commanded_state(&mut self, now: u64, dev: &mut dyn CanDevice) {
         if self.liveness.state_acked || !self.may_transmit(now) {
             return;
         }
-        if !heard {
-            // `may_transmit` only passes while `On`, and `On` always records the
-            // edge; the fallback keeps a broken invariant from asserting blind.
-            let since = now.saturating_sub(self.liveness.power_on_ms.unwrap_or(now));
-            if !(ASSERT_HOLD_AFTER_POWER_ON_MS..=POWER_ON_GRACE_MS).contains(&since) {
-                return;
-            }
-        }
-        self.liveness.state_acked = heard;
+        self.liveness.state_acked = true;
         self.send_kers_state(now, dev);
     }
 

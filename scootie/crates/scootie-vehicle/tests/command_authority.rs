@@ -339,10 +339,13 @@ fn remote_control_cannot_drive_local_only_hardware_verbs() {
 
     // Remote callers cannot drive `scooter:led:ring`.
     let mut rem_ring = Rig::new();
+    let before = rem_ring.dev.recorded().len();
     rem_ring.send(Q_LED_RING, remote(OWNER, SCOPE_CONTROL), "rgb:red");
     assert!(rem_ring.journaled("command refused (unknown verb)"));
     assert!(
-        !rem_ring.dev.recorded().iter().any(|a| a.line == "dbc_led"),
+        !rem_ring.dev.recorded()[before..]
+            .iter()
+            .any(|a| a.line == "dbc_led"),
         "remote scooter:led:ring must not touch LP5562"
     );
 }

@@ -93,12 +93,14 @@ fn notify_ready() -> std::io::Result<()> {
 struct VehicleArgs {
     socket: String,
     readiness_requested: bool,
+    boot_led: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<VehicleArgs, ArgError> {
     let mut parsed = VehicleArgs {
         socket: scootie_bus::DEFAULT_SOCKET.to_string(),
         readiness_requested: false,
+        boot_led: None,
     };
     let mut parser = args::Parser::from_argv(args);
     while let Some(arg) = parser.next_arg()? {
@@ -108,6 +110,7 @@ fn parse_args(args: &[String]) -> Result<VehicleArgs, ArgError> {
                 "--notify-ready" => {
                     parsed.readiness_requested = parser.take_bool("--notify-ready")?
                 }
+                "--boot-led" => parsed.boot_led = Some(parser.take_value("--boot-led")?),
                 other => return Err(parser.unknown_flag(other)),
             },
             Arg::Positional(other) => {
@@ -123,10 +126,11 @@ fn parse_args(args: &[String]) -> Result<VehicleArgs, ArgError> {
 /// `scootie_log::init_cli`, which consumes `--log-level` before dispatch.
 pub fn applet_main(args: Vec<String>) -> i32 {
     let prog = args::prog_name(&args, "scootie-vehicle");
-    let usage = format!("usage: {prog} [--socket PATH] [--notify-ready]");
+    let usage = format!("usage: {prog} [--socket PATH] [--notify-ready] [--boot-led COLOR]");
     let VehicleArgs {
         socket,
         readiness_requested,
+        boot_led,
     } = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(ArgError::Help) => {
@@ -138,6 +142,16 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             return 2;
         }
     };
+
+    if let Some(color) = boot_led {
+        let brightness = if color == "off" { 0 } else { 255 };
+        return match hw::dbc_led::DbcLed::open(hw::dbc_led::DBC_LED_I2C_DEVICE)
+            .and_then(|mut led| led.set(&color, brightness))
+        {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+    }
 
     // The folded trip counter is durable on target; the config default is the
     // in-memory store for host tests and scenarios.

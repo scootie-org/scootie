@@ -28,6 +28,7 @@ fn cli_args_parse_flags_and_reject_unknown_or_missing_values() {
         Ok(VehicleArgs {
             socket: scootie_bus::DEFAULT_SOCKET.to_string(),
             readiness_requested: false,
+            boot_led: None,
         })
     );
     assert_eq!(
@@ -40,6 +41,15 @@ fn cli_args_parse_flags_and_reject_unknown_or_missing_values() {
         Ok(VehicleArgs {
             socket: "/tmp/v.sock".to_string(),
             readiness_requested: true,
+            boot_led: None,
+        })
+    );
+    assert_eq!(
+        parse_args(&argv(&["scootie-vehicle", "--boot-led", "amber"])),
+        Ok(VehicleArgs {
+            socket: scootie_bus::DEFAULT_SOCKET.to_string(),
+            readiness_requested: false,
+            boot_led: Some("amber".to_string()),
         })
     );
     assert_eq!(

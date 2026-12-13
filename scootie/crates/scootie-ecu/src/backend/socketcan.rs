@@ -176,28 +176,33 @@ impl SocketCanDevice {
         }
     }
 
-    /// Write one frame, returning the kernel's error to the caller.
     pub fn write_frame(&self, frame: &Frame) -> io::Result<()> {
         let raw = Self::raw_from_frame(frame);
-        // SAFETY: reading exactly `size_of::<RawFrame>()` bytes from `raw`,
-        // which lives for the call.
-        let n = unsafe {
-            libc::write(
-                self.fd,
-                &raw as *const RawFrame as *const libc::c_void,
-                size_of::<RawFrame>(),
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: reading exactly `size_of::<RawFrame>()` bytes from `raw`,
+            // which lives for the call.
+            let n = unsafe {
+                libc::write(
+                    self.fd,
+                    &raw as *const RawFrame as *const libc::c_void,
+                    size_of::<RawFrame>(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n as usize != size_of::<RawFrame>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to CAN socket",
+                ));
+            }
+            return Ok(());
         }
-        if n as usize != size_of::<RawFrame>() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short write to CAN socket",
-            ));
-        }
-        Ok(())
     }
 
     /// Convert a raw kernel frame into a service frame; `None` for error and

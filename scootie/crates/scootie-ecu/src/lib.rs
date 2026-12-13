@@ -31,7 +31,7 @@
 //! # Watchdog and power gate
 //!
 //! [`CommLostWatcher`] runs on a 500 ms tick: a powered controller
-//! silent past 3 s gets up to two bounded `0x4EF` status probes, and silence
+//! silent past 6 s gets up to two bounded `0x4EF` status probes, and silence
 //! past the 8 s power-on grace raises synthetic fault E20. Every transmit
 //! passes the single gate in [`Ecu`], which follows the
 //! `engine-power`/`main-power` rails read from `vehicle` on that same tick:

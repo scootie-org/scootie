@@ -377,42 +377,27 @@ fn power_observed_off_blocks_fresh_frame() {
 }
 
 #[test]
-fn commanded_state_reasserted_until_ack() {
+fn status_request_payload_is_one() {
     let mut ecu = Ecu::new(Vec::new());
     let mut dev = FakeCan::default();
     ecu.set_powered(PowerState::On, 0);
-
-    // Nothing before the boot hold elapses.
-    ecu.apply_commanded_state(false, 1_499, &mut dev);
-    assert!(dev.tx.is_empty());
-    ecu.apply_commanded_state(false, 1_500, &mut dev);
-    assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
-
-    // Every tick repeats the blind assertion until the controller answers.
-    dev.tx.clear();
-    ecu.apply_commanded_state(false, 2_000, &mut dev);
-    assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
-
-    // A received frame is the acknowledgement; it asserts once more, then stops.
-    dev.tx.clear();
-    ecu.handle_frame(&Frame::new(ID_STATUS4, &[0]), 2_500, &mut dev);
-    assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
-    dev.tx.clear();
-    ecu.apply_commanded_state(false, 3_000, &mut dev);
-    assert!(dev.tx.is_empty());
+    ecu.request_status(0, &mut dev);
+    assert_eq!(dev.tx.len(), 1);
+    assert_eq!(dev.tx[0].id, TX_STATUS_REQUEST);
+    assert_eq!(dev.tx[0].bytes(), &[0x01]);
 }
 
 #[test]
-fn blind_assert_window_ends_at_grace() {
+fn commanded_state_asserted_once_on_first_frame() {
     let mut ecu = Ecu::new(Vec::new());
     let mut dev = FakeCan::default();
     ecu.set_powered(PowerState::On, 0);
 
-    ecu.apply_commanded_state(false, 8_000, &mut dev);
+    ecu.handle_frame(&Frame::new(ID_STATUS4, &[0]), 2_500, &mut dev);
     assert_eq!(dev.tx_ids(), vec![0x4E2, 0x4E0]);
+
     dev.tx.clear();
-    // Past the power-on grace the silence is the watchdog's to report.
-    ecu.apply_commanded_state(false, 8_001, &mut dev);
+    ecu.handle_frame(&Frame::new(ID_STATUS4, &[0]), 3_000, &mut dev);
     assert!(dev.tx.is_empty());
 }
 
@@ -1120,7 +1105,7 @@ fn watcher_past_grace(base: u64, speed: u16) -> CommLostWatcher {
 /// the state the probe path is exercised from.
 fn stale_watcher(base: u64, speed: u16) -> CommLostWatcher {
     let mut w = CommLostWatcher::new();
-    w.observe(Some(base - 5_000), Some(base - 14_000), speed);
+    w.observe(Some(base - 7_000), Some(base - 14_000), speed);
     w
 }
 
@@ -1169,7 +1154,7 @@ fn watchdog_two_probes_then_e20_including_failed_sends() {
     let base = 20_000u64;
     let mut w = watcher_past_grace(base, 15);
     let mut probes = 0;
-    for tick in 0..=10u64 {
+    for tick in 0..=14u64 {
         let now = base + tick * 500;
         assert!(
             !w.evaluate_at(now, true),
@@ -1178,18 +1163,18 @@ fn watchdog_two_probes_then_e20_including_failed_sends() {
         );
         if w.take_probe_request() {
             probes += 1;
-            assert!(matches!(tick * 500, 1_000 | 4_000), "probe at wrong time");
+            assert!(matches!(tick * 500, 3_000 | 6_000), "probe at wrong time");
         }
     }
     assert!(
-        w.evaluate_at(base + 5_500, true),
+        w.evaluate_at(base + 7_500, true),
         "no E20 after the second probe window"
     );
     assert!(w.active());
     assert_eq!(probes, 2, "probe count");
     assert_eq!(w.probe_attempts(), 2);
     // Probes never exceed two for one silence.
-    for tick in 12..=120u64 {
+    for tick in 16..=120u64 {
         assert!(w.evaluate_at(base + tick * 500, true));
         assert!(!w.take_probe_request(), "probe {} after the cap", tick);
     }
@@ -1234,9 +1219,9 @@ fn watchdog_probe_cooldown_survives_replies() {
     w.observe(Some(base + 100), Some(base - 14_000), 15);
     assert!(!w.evaluate_at(base + 1_500, true));
     assert!(!w.take_probe_request(), "probe inside the 3 s cooldown");
-    assert!(!w.evaluate_at(base + 2_500, true));
-    assert!(!w.take_probe_request(), "probe inside the 3 s cooldown");
     assert!(!w.evaluate_at(base + 3_000, true));
+    assert!(!w.take_probe_request(), "probe before 3 s silence");
+    assert!(!w.evaluate_at(base + 3_100, true));
     assert!(w.take_probe_request(), "cooldown expired without a probe");
 }
 

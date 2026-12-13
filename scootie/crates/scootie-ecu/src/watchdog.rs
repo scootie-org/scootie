@@ -15,9 +15,9 @@
 /// The check runs at 2 Hz.
 pub const COMM_LOST_TICK_MS: u64 = 500;
 /// Silence longer than this makes the ECU a candidate.
-pub const COMM_LOST_RAISE_AFTER_MS: u64 = 3_000;
+pub const COMM_LOST_RAISE_AFTER_MS: u64 = 6_000;
 /// The first status request waits for this much silence.
-pub const COMM_LOST_PROBE_AFTER_MS: u64 = 1_000;
+pub const COMM_LOST_PROBE_AFTER_MS: u64 = 3_000;
 /// How long a status request has to be answered.
 pub const COMM_LOST_PROBE_WAIT_MS: u64 = 1_500;
 /// Cooldown between status requests.
