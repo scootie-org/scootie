@@ -108,6 +108,7 @@ do_install() {
                     ${S}/bin/scootie-grow-data \
                     ${S}/bin/scootie-restart-delay \
                     ${S}/bin/scootie-bus-ready \
+                    ${S}/bin/scootie-onboot \
         ${D}${bindir}/
 
     install -d ${D}${sysconfdir}/scootie
@@ -137,5 +138,6 @@ FILES:${PN} = " \
     ${bindir}/scootie-grow-data \
     ${bindir}/scootie-restart-delay \
     ${bindir}/scootie-bus-ready \
+    ${bindir}/scootie-onboot \
     ${bindir}/dbc-standalone.sh \
 "

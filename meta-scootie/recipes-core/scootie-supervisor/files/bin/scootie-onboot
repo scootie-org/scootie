@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run optional user hook /data/onboot.sh if present and executable.
+script="${SCOOTIE_ONBOOT_SCRIPT:-/data/onboot.sh}"
+[ -f "$script" ] || exit 0
+if [ ! -x "$script" ]; then
+    echo "scootie-onboot: $script is not executable; skipping" >&2
+    exit 0
+fi
+"$script" || echo "scootie-onboot: $script exited with status $?" >&2
+exit 0
