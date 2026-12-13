@@ -541,17 +541,19 @@ fn read_trim(dev: &I2cDevice) -> Result<TrimData, ImuError> {
 
 // ------------------------------------------------------------ kernel unbind
 
-/// Unbind any kernel BMX055 I²C drivers: absent bindings are no-ops; else
-/// write the device id and wait (2 s, 10 ms poll) for sysfs to release it.
-fn unbind_kernel_driver() -> Result<(), ImuError> {
-    const DRIVERS: [(&str, &str); 5] = [
-        ("bmc150_accel_i2c", "3-0018"),
-        ("bma2x2_i2c", "3-0018"),
-        ("bmg160_i2c", "3-0068"),
-        ("bmc150_magn_i2c", "3-0010"),
-        ("bmm150_i2c", "3-0010"),
-    ];
-    for (driver, device) in DRIVERS {
+const KERNEL_DRIVERS: [(&str, &str); 5] = [
+    ("bmc150_accel_i2c", "3-0018"),
+    ("bma2x2_i2c", "3-0018"),
+    ("bmg160_i2c", "3-0068"),
+    ("bmc150_magn_i2c", "3-0010"),
+    ("bmm150_i2c", "3-0010"),
+];
+
+/// Initiate kernel driver unbind across all bound BMX055 entries without sleeping.
+/// Returns `Ok(true)` if all entries are already unbound, `Ok(false)` if sysfs is still settling.
+fn poll_unbind_kernel_driver() -> Result<bool, ImuError> {
+    let mut still_bound = false;
+    for (driver, device) in KERNEL_DRIVERS {
         let bound = PathBuf::from(format!("/sys/bus/i2c/drivers/{driver}/{device}"));
         if !bound.exists() {
             continue;
@@ -564,26 +566,46 @@ fn unbind_kernel_driver() -> Result<(), ImuError> {
             return Err(ImuError::Hal);
         };
         if let Err(e) = file.write_all(device.as_bytes()) {
-            // Treat ENODEV as already unbound.
             if e.raw_os_error() != Some(libc::ENODEV) {
                 return Err(ImuError::Hal);
             }
             continue;
         }
-        let deadline = Instant::now() + UNBIND_SETTLE;
-        while bound.exists() {
-            if Instant::now() >= deadline {
-                return Err(ImuError::Hal);
-            }
-            std::thread::sleep(UNBIND_POLL);
+        if bound.exists() {
+            still_bound = true;
         }
     }
-    Ok(())
+    Ok(!still_bound)
+}
+
+/// Unbind any kernel BMX055 I²C drivers in parallel and wait up to `UNBIND_SETTLE`
+/// total for sysfs to release them.
+fn unbind_kernel_driver() -> Result<(), ImuError> {
+    if poll_unbind_kernel_driver()? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + UNBIND_SETTLE;
+    loop {
+        let any_bound = KERNEL_DRIVERS
+            .iter()
+            .any(|(d, dev)| PathBuf::from(format!("/sys/bus/i2c/drivers/{d}/{dev}")).exists());
+        if !any_bound {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(ImuError::Hal);
+        }
+        std::thread::sleep(UNBIND_POLL);
+    }
 }
 
 impl Imu for Bmx055 {
     fn unbind_kernel_driver(&mut self) -> Result<(), ImuError> {
         unbind_kernel_driver()
+    }
+
+    fn poll_unbind_kernel_driver(&mut self) -> Result<bool, ImuError> {
+        poll_unbind_kernel_driver()
     }
 
     fn init(&mut self) -> Result<(), ImuError> {

@@ -6,15 +6,10 @@ fn sleep_budget_respects_deadlines_retries_and_idle_cap() {
         let earliest = [next, retry].into_iter().flatten().min();
         sleep_budget(earliest, now, IDLE_CAP_MS)
     };
-    // No timers or retries armed: wait up to the 500 ms idle cap.
-    assert_eq!(budget(None, None, 1_000), 500);
-    // The 60 s summary does not pull the idle loop below the cap.
-    assert_eq!(budget(Some(60_000), None, 1_000), 500);
-    // A fault debounce nearer than the cap still fires on time.
+    assert_eq!(budget(None, None, 1_000), 60_000);
+    assert_eq!(budget(Some(60_000), None, 1_000), 59_000);
     assert_eq!(budget(Some(1_200), None, 1_000), 200);
-    // A pending CAN socket reopen wakes on its retry schedule.
     assert_eq!(budget(Some(60_000), Some(1_150), 1_000), 150);
-    // An already-due retry clamps to 1 ms instead of busy-spinning.
     assert_eq!(budget(None, Some(900), 1_000), 1);
 }
 

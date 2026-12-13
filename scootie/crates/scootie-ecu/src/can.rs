@@ -267,11 +267,15 @@ impl LinkWatcher {
         std::mem::take(&mut self.events)
     }
 
-    /// Sample once per elapsed tick up to `now`.
+    pub fn next_deadline(&self) -> u64 {
+        self.next_tick_ms
+    }
+
+    /// Sample at most once per call when the tick deadline has elapsed.
     /// A failed read is skipped and does not reset the baseline.
     pub fn poll(&mut self, dev: &mut dyn CanDevice, now: u64) {
-        while self.next_tick_ms <= now {
-            self.next_tick_ms += self.tick_ms;
+        if self.next_tick_ms <= now {
+            self.next_tick_ms = now.saturating_add(self.tick_ms);
             if let Some(sample) = dev.link_sample() {
                 self.observe(sample);
                 self.sampled_at = Some(now);

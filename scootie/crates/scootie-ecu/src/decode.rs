@@ -474,6 +474,9 @@ impl Ecu {
     }
 
     pub fn set_boost_enabled(&mut self, enabled: bool, now: u64, dev: &mut dyn CanDevice) {
+        if self.kers.boost_enabled == enabled && self.liveness.state_acked {
+            return;
+        }
         self.kers.boost_enabled = enabled;
         self.send_kers_state(now, dev);
     }

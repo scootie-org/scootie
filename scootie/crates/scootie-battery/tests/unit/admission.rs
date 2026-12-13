@@ -250,3 +250,27 @@ fn higher_voltage_pack_wins_first_activation_and_ties_favor_slot_zero() {
         assert!(a.request_on(1 - winner, 3_060, 1_000).is_err());
     }
 }
+
+#[test]
+fn coordinated_poll_needed_only_when_a_slot_wants_on_or_round_is_open() {
+    let shared = dual();
+    let mut a = shared.lock();
+    assert!(!a.poll_needed(0));
+    assert!(!a.poll_needed(1));
+
+    // Slot 1 wants ON -> both slots participate in paired admission rounds.
+    let _ = a.set_want_on(1, true);
+    assert!(a.poll_needed(0));
+    assert!(a.poll_needed(1));
+
+    // Once slot 1 is Active (want_on = false) and no round is open -> both stop polling.
+    let _ = a.set_want_on(1, false);
+    assert!(!a.poll_needed(0));
+    assert!(!a.poll_needed(1));
+
+    // Dual disabled -> no polling even if want_on is set.
+    let _ = a.set_want_on(1, true);
+    a.dual(false);
+    assert!(!a.poll_needed(0));
+    assert!(!a.poll_needed(1));
+}

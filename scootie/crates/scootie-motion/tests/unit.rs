@@ -264,6 +264,7 @@ struct FakeBus {
     invoke: Option<(u64, String, Vec<u8>)>,
     replies: Vec<(u64, String)>,
     pushes: Vec<(String, String)>,
+    topics: Vec<(String, Vec<u8>)>,
     registered: Vec<String>,
     alarm: String,
     pm: String,
@@ -300,10 +301,11 @@ impl scootie_bus::StateBus for FakeBus {
 impl scootie_bus::TopicBus for FakeBus {
     fn topic_publish(
         &mut self,
-        _topic: &str,
-        _payload: &[u8],
+        topic: &str,
+        payload: &[u8],
         _max_len: u32,
     ) -> Result<u64, scootie_bus::BusError> {
+        self.topics.push((topic.to_string(), payload.to_vec()));
         Ok(0)
     }
 }
@@ -897,4 +899,57 @@ fn disarmed_hibernation_still_suspends_aux_sensors_without_resetting_accel() {
     svc.pump(&mut bus, &mut dev);
     assert!(!svc.aux_suspended());
     assert_eq!(dev.ops.iter().filter(|op| **op == "resume-aux").count(), 1);
+}
+
+#[test]
+fn idle_has_no_streaming_deadline_and_streaming_deduplicates_i2c_without_bursts() {
+    let mut bus = FakeBus::default();
+    let mut dev = FakeImu::default();
+    // Default config disables streaming while idle -> no deadline once Idle settles.
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus, &mut dev);
+    svc.advance_to(100, &mut bus, &mut dev);
+    assert_eq!(svc.next_deadline(), None);
+
+    // Enabled streaming deduplicates I2C reads on aligned 200 ms boundary and never catch-up bursts.
+    let mut bus2 = FakeBus {
+        alarm: "armed".into(),
+        pm: "running".into(),
+        ..Default::default()
+    };
+    let mut dev2 = FakeImu::default();
+    let mut svc2 = Service::new(ServiceConfig {
+        streaming_enabled: true,
+        ..ServiceConfig::default()
+    });
+    svc2.start(&mut bus2, &mut dev2);
+    svc2.advance_to(100, &mut bus2, &mut dev2);
+    svc2.pump(&mut bus2, &mut dev2);
+    svc2.advance_to(200, &mut bus2, &mut dev2); // settle ArmedAwake
+    dev2.ops.clear();
+    bus2.topics.clear();
+
+    // Jump 10 s ahead: both sensors and heading are due -> single pass, zero catch-up burst.
+    svc2.advance_to(10_200, &mut bus2, &mut dev2);
+    assert!(bus2.topics.iter().any(|(t, _)| t == "motion:sensors"));
+    assert!(bus2.topics.iter().any(|(t, _)| t == "motion:heading"));
+    assert_eq!(
+        bus2.topics
+            .iter()
+            .filter(|(t, _)| t == "motion:sensors")
+            .count(),
+        1
+    );
+    assert_eq!(
+        bus2.topics
+            .iter()
+            .filter(|(t, _)| t == "motion:heading")
+            .count(),
+        1
+    );
+
+    // Suspending aux sensors drops streaming deadlines.
+    bus2.pm = "hibernating-imminent".into();
+    svc2.pump(&mut bus2, &mut dev2);
+    assert!(svc2.aux_suspended());
 }

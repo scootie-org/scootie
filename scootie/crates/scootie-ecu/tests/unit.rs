@@ -785,12 +785,17 @@ fn link_watcher_samples_once_per_second() {
         link: vec![
             Some(sample(LinkState::ErrorActive, None)),
             Some(sample(LinkState::BusOff, None)),
+            Some(sample(LinkState::ErrorActive, None)),
         ],
         ..FakeCan::default()
     };
     let mut w = LinkWatcher::new();
-    w.poll(&mut dev, 2_500); // two ticks: t=1000, t=2000
+    w.poll(&mut dev, 1_000);
+    w.poll(&mut dev, 2_000);
     assert_eq!(w.events().len(), 2);
+    // Jumping 60 s ahead samples at most once (no catch-up burst).
+    w.poll(&mut dev, 62_000);
+    assert_eq!(w.events().len(), 3);
 }
 
 // ------------------------------------------------------------------ odometer
@@ -2267,4 +2272,61 @@ fn mirrored_client_serves_watched_keys_and_idle_ticks_skip_redundant_motion_push
 
     bus.inner.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gear_ratios_diff_seen_settings_absent_and_idle_off_deadline() {
+    let mut rig = Rig::new();
+    let mut dev = FakeCan::default();
+    rig.push_vehicle(&[("engine-power", "off"), ("main-power", "off")]);
+    rig.start(&mut dev, 0);
+    rig.advance(&mut dev, 500);
+    // With ECU power observed off and no frames, next_deadline is None (no 2 Hz wake).
+    assert_eq!(rig.svc.next_deadline(), None);
+
+    // Power on, receive gear ratios + two status1 frames -> gear ratios pushed only once.
+    rig.push_vehicle(&[
+        ("engine-power", "on"),
+        ("main-power", "on"),
+        ("state", "ready-to-drive"),
+    ]);
+    rig.advance(&mut dev, 1_000);
+    assert!(rig.svc.next_deadline().is_some());
+
+    dev.rx
+        .push(Frame::new(0x7E4, &[10, 20, 30, 40, 50, 60, 0, 0]));
+    rig.pump(&mut dev, 1_050);
+    let (_, gens1) = rig.client.state_get_gen(StateKey::EngineEcu).unwrap();
+    let g1 = gens1.get("gear:high-current-ratio").copied();
+    assert!(g1.is_some());
+
+    // Second frame with unchanged gear ratios must not re-push the 6 gear ratio fields.
+    dev.rx.push(fresh_status1());
+    rig.pump(&mut dev, 1_100);
+    let (_, gens2) = rig.client.state_get_gen(StateKey::EngineEcu).unwrap();
+    assert_eq!(gens2.get("gear:high-current-ratio").copied(), g1);
+
+    // Absent optional setting must not re-trigger boost CAN transmission every tick.
+    let tx_before = dev.tx.len();
+    for t in [1_150, 1_200, 1_250, 1_300] {
+        rig.pump(&mut dev, t);
+    }
+    assert_eq!(
+        dev.tx.len(),
+        tx_before,
+        "unchanged/absent settings must not re-trigger boost CAN transmission every tick"
+    );
+}
+
+#[test]
+fn async_file_store_persists_and_flushes_on_drop() {
+    let path = temp_path("async-odometer");
+    {
+        let mut store = scootie_ecu::AsyncFileStore::new(&path);
+        store.save(1234).unwrap();
+        store.save(5678).unwrap();
+    }
+    let mut reader = FileStore::new(&path);
+    assert_eq!(reader.load().unwrap(), Some(5678));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

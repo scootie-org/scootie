@@ -90,3 +90,47 @@ fn short_frame_round_trip() {
 fn open_unknown_interface_errors_without_panic() {
     assert!(SocketCanDevice::open("no-such-if").is_err());
 }
+
+#[test]
+fn read_frame_skips_error_and_rtr_frames_in_batch() {
+    use std::mem::size_of;
+    let mut fds = [-1i32; 2];
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut dev = SocketCanDevice {
+        fd: fds[0],
+        ifname: "test0".into(),
+        netlink: NetlinkReader::new("test0"),
+    };
+    let write_raw = |r: RawFrame| {
+        let n = unsafe {
+            libc::write(
+                fds[1],
+                &r as *const RawFrame as *const libc::c_void,
+                size_of::<RawFrame>(),
+            )
+        };
+        assert_eq!(n as usize, size_of::<RawFrame>());
+    };
+    write_raw(raw(CAN_ERR_FLAG, 4, [0; 8]));
+    write_raw(raw(CAN_RTR_FLAG | 0x7E0, 0, [0; 8]));
+    write_raw(raw(0x7E0, 2, [0xAB, 0xCD, 0, 0, 0, 0, 0, 0]));
+
+    let frame = dev
+        .read_frame()
+        .unwrap()
+        .expect("data frame after error/RTR frames must not be aborted");
+    assert_eq!(frame.id, 0x7E0);
+    assert_eq!(frame.bytes(), &[0xAB, 0xCD]);
+    assert!(dev.read_frame().unwrap().is_none());
+    unsafe {
+        libc::close(fds[1]);
+    }
+}

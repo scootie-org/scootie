@@ -146,10 +146,12 @@ impl SocketCanDevice {
         self.fd
     }
 
-    /// Read one frame; `Ok(None)` is "nothing pending" or a non-data frame.
-    /// `EAGAIN`/`EWOULDBLOCK` are the empty-queue signal and `EINTR` retries.
+    /// Read one data frame, skipping error/RTR frames so callers can drain batches cleanly.
+    /// `EAGAIN`/`EWOULDBLOCK` returns `Ok(None)` and `EINTR` retries.
     pub fn read_frame(&mut self) -> io::Result<Option<Frame>> {
+        const MAX_SKIP: usize = 256;
         let mut raw = RawFrame::zeroed();
+        let mut skipped = 0usize;
         loop {
             // SAFETY: writing at most `size_of::<RawFrame>()` bytes into the
             // stack frame we own.
@@ -168,11 +170,15 @@ impl SocketCanDevice {
                     _ => return Err(err),
                 }
             }
-            if n as usize != size_of::<RawFrame>() {
-                // Not a classic CAN frame; the socket only delivers full ones.
+            if n as usize == size_of::<RawFrame>() {
+                if let Some(frame) = Self::frame_from_raw(&raw) {
+                    return Ok(Some(frame));
+                }
+            }
+            skipped += 1;
+            if skipped >= MAX_SKIP {
                 return Ok(None);
             }
-            return Ok(Self::frame_from_raw(&raw));
         }
     }
 

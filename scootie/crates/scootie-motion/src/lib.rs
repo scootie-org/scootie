@@ -64,7 +64,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Idle cap for bus/input servicing. The sensor/heading/interrupt/apply timers
 /// are real work and pull the sleep down to their own deadline; watched state
 /// updates, hardware motion IRQs, and RPC invokes wake earlier via `poll(2)`.
-const IDLE_CAP_MS: u64 = 500;
+const IDLE_CAP_MS: u64 = 60_000;
 
 /// Unix epoch milliseconds (`CLOCK_REALTIME`) for durable cross-service wake
 /// timestamps (`motion:wake-cause`), matching `scootie-alarm::consume_wake_cause`.
@@ -85,6 +85,7 @@ fn sync_wall(svc: &mut Service) {
 /// normalizes it); logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
     let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
+    let mut streaming_enabled = false;
     let mut parser = Parser::from_argv(&args);
     loop {
         match parser.next_arg() {
@@ -95,6 +96,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                         socket = v;
                     }
                 }
+                "--stream-telemetry" => streaming_enabled = true,
                 other => {
                     let _ = parser.unknown_flag(other);
                 }
@@ -134,6 +136,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     // backend reports no edge and the I2C poller covers it.
     let cfg = ServiceConfig {
         evdev_device: Some(EVDEV_DEVICE.to_string()),
+        streaming_enabled,
         ..ServiceConfig::default()
     };
     let mut service = Service::new(cfg);
@@ -181,9 +184,11 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             extra[n] = fd;
             n += 1;
         }
-        if let Some(fd) = dev.irq_raw_fd() {
-            extra[n] = fd;
-            n += 1;
+        if service.interrupt_enabled() {
+            if let Some(fd) = dev.irq_raw_fd() {
+                extra[n] = fd;
+                n += 1;
+            }
         }
         let mask = poll_wait(&extra[..n], wake.raw_fd(), stop.raw_fd(), wait_ms);
         if (mask & scootie_bus::sys::POLL_WAKE) != 0 {

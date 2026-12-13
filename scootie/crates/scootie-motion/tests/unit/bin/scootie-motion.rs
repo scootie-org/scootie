@@ -1,13 +1,10 @@
 use super::*;
 
 #[test]
-fn an_idle_loop_sleeps_at_least_500_ms() {
-    // No telemetry/interrupt/settle deadline: sleep up to the 500 ms idle cap.
-    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 500);
-    assert_eq!(sleep_budget(Some(60_000), 1_000, IDLE_CAP_MS), 500);
-    // The 10 Hz sensor publish is real work, not an idle tick.
+fn an_idle_loop_sleeps_up_to_idle_cap() {
+    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 60_000);
+    assert_eq!(sleep_budget(Some(120_000), 1_000, IDLE_CAP_MS), 60_000);
     assert_eq!(sleep_budget(Some(1_100), 1_000, IDLE_CAP_MS), 100);
-    // An apply-settle boundary still fires on time.
     assert_eq!(sleep_budget(Some(1_040), 1_000, IDLE_CAP_MS), 40);
 }
 

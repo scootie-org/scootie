@@ -53,6 +53,7 @@ pub struct Service {
     /// (never a deadline) when the chip is not there.
     initialized: bool,
     retry_init_at: u64,
+    unbind_deadline_ms: Option<u64>,
     next_sensor_ms: u64,
     next_heading_ms: u64,
     next_interrupt_ms: u64,
@@ -83,6 +84,7 @@ impl Service {
             seen_wakeup_seq: 0,
             initialized: false,
             retry_init_at: 0,
+            unbind_deadline_ms: None,
             next_sensor_ms: sensor_interval,
             next_heading_ms: HEADING_INTERVAL_MS,
             next_interrupt_ms: 0,
@@ -115,15 +117,31 @@ impl Service {
         self.aux_suspended
     }
 
-    /// Earliest armed work (sensor/heading publish, interrupt poll, apply
-    /// settle). The telemetry timers are real 5–10 Hz work, not idle ticks.
+    fn streaming_active(&self) -> bool {
+        self.cfg.streaming_enabled
+            && !self.aux_suspended
+            && self.controller.current() != Some(Profile::Idle)
+    }
+
+    fn sensor_interval_ms(&self) -> u64 {
+        (1_000u64 / self.cfg.polling_rate_hz.max(1) as u64).max(1)
+    }
+
+    fn rebase_streaming_deadlines(&mut self) {
+        let sensor_interval = self.sensor_interval_ms();
+        self.next_sensor_ms = self.now.saturating_add(sensor_interval);
+        self.next_heading_ms = self.now.saturating_add(HEADING_INTERVAL_MS);
+    }
+
+    /// Earliest armed work (interrupt poll, apply settle, or optional streaming).
     pub fn next_deadline(&self) -> Option<u64> {
         if !self.initialized {
             return Some(self.retry_init_at);
         }
+        let streaming = self.streaming_active();
         [
-            Some(self.next_sensor_ms),
-            Some(self.next_heading_ms),
+            streaming.then_some(self.next_sensor_ms),
+            streaming.then_some(self.next_heading_ms),
             self.controller
                 .interrupt_enabled()
                 .then_some(self.next_interrupt_ms.max(self.now)),
@@ -152,8 +170,22 @@ impl Service {
     }
 
     fn initialize(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
+        match dev.poll_unbind_kernel_driver() {
+            Ok(false) => {
+                let deadline = *self
+                    .unbind_deadline_ms
+                    .get_or_insert_with(|| self.now.saturating_add(2_000));
+                if self.now < deadline {
+                    self.retry_init_at = self.now.saturating_add(50);
+                    return;
+                }
+                self.unbind_deadline_ms = None;
+            }
+            Ok(true) | Err(_) => {
+                self.unbind_deadline_ms = None;
+            }
+        }
         self.retry_init_at = self.now.saturating_add(2_000);
-        let _ = dev.unbind_kernel_driver();
         if let Err(e) = dev.init() {
             self.record_error(bus, &format!("sensor init: {e}"));
             let _ = bus.state_push(
@@ -164,6 +196,7 @@ impl Service {
         }
         self.initialized = true;
         self.aux_suspended = false;
+        self.rebase_streaming_deadlines();
         log::info!("BMX055 initialized; calibrating gyro");
         if let Err(e) = dev.calibrate_gyro(GYRO_CAL_SAMPLES) {
             self.record_error(bus, &format!("gyro calibration: {e}"));
@@ -410,7 +443,8 @@ impl Service {
             self.reply_pending(bus, programmed);
         }
         if self.controller.interrupt_enabled() && !before {
-            self.next_interrupt_ms = self.now + T_INTERRUPT_POLL_MS;
+            self.next_interrupt_ms = self.now.saturating_add(T_INTERRUPT_POLL_MS);
+            self.rebase_streaming_deadlines();
         }
     }
 
@@ -447,6 +481,10 @@ impl Service {
 
     fn tick_interrupt(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
         if !self.controller.interrupt_enabled() {
+            // Drain stray evdev events so the IRQ fd cannot stay readable while idle.
+            if self.cfg.evdev_device.is_some() {
+                let _ = dev.int_edge_pending();
+            }
             return;
         }
         // Fast path: the gpio-keys edge (ms latency). Watchdog path: the I²C
@@ -455,10 +493,10 @@ impl Service {
             self.check_interrupt(bus, dev);
         }
         if self.next_interrupt_ms == 0 {
-            self.next_interrupt_ms = self.now + T_INTERRUPT_POLL_MS;
+            self.next_interrupt_ms = self.now.saturating_add(T_INTERRUPT_POLL_MS);
         }
-        while self.now >= self.next_interrupt_ms {
-            self.next_interrupt_ms += T_INTERRUPT_POLL_MS;
+        if self.now >= self.next_interrupt_ms {
+            self.next_interrupt_ms = self.now.saturating_add(T_INTERRUPT_POLL_MS);
             self.check_interrupt(bus, dev);
         }
     }
@@ -510,6 +548,9 @@ impl Service {
         match res {
             Ok(()) => {
                 self.aux_suspended = want_suspended;
+                if !want_suspended {
+                    self.rebase_streaming_deadlines();
+                }
                 log::info!(
                     "motion aux sensors (gyro+mag) {}",
                     if want_suspended {
@@ -532,22 +573,21 @@ impl Service {
     }
 
     fn tick_streaming(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
-        let sensor_interval = (1_000u64 / self.cfg.polling_rate_hz.max(1) as u64).max(1);
-        while self.now >= self.next_sensor_ms {
-            self.next_sensor_ms += sensor_interval;
-            if !self.aux_suspended {
-                self.publish_sensors(bus, dev);
-            }
+        if !self.streaming_active() {
+            return;
         }
-        while self.now >= self.next_heading_ms {
-            self.next_heading_ms += HEADING_INTERVAL_MS;
-            if !self.aux_suspended {
-                self.publish_heading(bus, dev);
-            }
+        let need_sensors = self.now >= self.next_sensor_ms;
+        let need_heading = self.now >= self.next_heading_ms;
+        if !need_sensors && !need_heading {
+            return;
         }
-    }
-
-    fn publish_sensors(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
+        if need_sensors {
+            self.next_sensor_ms = self.now.saturating_add(self.sensor_interval_ms());
+        }
+        if need_heading {
+            self.next_heading_ms = self.now.saturating_add(HEADING_INTERVAL_MS);
+        }
+        // Single I2C sample pass shared between sensors and heading on aligned ticks.
         let accel = match self.vehicle_accel(dev) {
             Ok(v) => v,
             Err(e) => {
@@ -556,29 +596,26 @@ impl Service {
             }
         };
         let gyro = self.vehicle_gyro(dev).unwrap_or([0.0, 0.0, 0.0]);
-        let mag = self.vehicle_mag(dev).ok();
-        let ts = self.now;
-        let payload = sensor_json(ts, accel, gyro, mag);
-        let _ = bus.topic_publish(T_SENSORS, payload.as_bytes(), TOPIC_MAXLEN);
+        let mag_res = self.vehicle_mag(dev);
+        if need_sensors {
+            let payload = sensor_json(self.now, accel, gyro, mag_res.as_ref().ok().copied());
+            let _ = bus.topic_publish(T_SENSORS, payload.as_bytes(), TOPIC_MAXLEN);
+        }
+        if need_heading {
+            match mag_res {
+                Ok(mag) => self.publish_heading_sample(bus, accel, mag, magnitude(gyro)),
+                Err(e) => self.record_error(bus, &format!("read mag: {e}")),
+            }
+        }
     }
 
-    fn publish_heading(&mut self, bus: &mut dyn Bus, dev: &mut dyn Imu) {
-        let accel = match self.vehicle_accel(dev) {
-            Ok(v) => v,
-            Err(e) => {
-                self.record_error(bus, &format!("read accel: {e}"));
-                return;
-            }
-        };
-        let mag = match self.vehicle_mag(dev) {
-            Ok(m) => m,
-            Err(e) => {
-                self.record_error(bus, &format!("read mag: {e}"));
-                return;
-            }
-        };
-        let yaw_rate = self.vehicle_gyro(dev).map(magnitude).unwrap_or(0.0);
-
+    fn publish_heading_sample(
+        &mut self,
+        bus: &mut dyn Bus,
+        accel: [f64; 3],
+        mag: [f64; 3],
+        yaw_rate: f64,
+    ) {
         let accel_mag = magnitude(accel);
         let excess_g = (accel_mag - 1.0).abs();
         let tilt_ok = tilt_compensated(accel_mag);

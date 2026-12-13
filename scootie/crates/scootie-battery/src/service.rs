@@ -278,8 +278,14 @@ impl Service {
         for k in watched {
             let v = field_text(settings, k);
             if v != self.seen_settings.get(k).cloned() {
-                self.seen_settings
-                    .insert(k.to_string(), v.unwrap_or_default());
+                match v {
+                    Some(val) => {
+                        self.seen_settings.insert(k.to_string(), val);
+                    }
+                    None => {
+                        self.seen_settings.remove(k);
+                    }
+                }
                 changed.push(k);
             }
         }

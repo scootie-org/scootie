@@ -146,6 +146,8 @@ pub struct Service {
     seen_vehicle_state: Option<String>,
     /// When the `vehicle` power pair was last read; `None` until the first tick.
     last_power_read_ms: Option<u64>,
+    /// Set by `pump` when observed `vehicle` power rails differ from `ecu.power_state()`.
+    power_pending: bool,
     /// Every frame `dev.recv` returned since the last summary, by ID.
     frame_counts: BTreeMap<u32, u64>,
     /// Deadline of the next 60 s frame summary.
@@ -192,6 +194,7 @@ impl Service {
             has_dual_power: false,
             seen_vehicle_state: None,
             last_power_read_ms: None,
+            power_pending: false,
             frame_counts: BTreeMap::new(),
             next_frame_summary_ms: FRAME_SUMMARY_INTERVAL_MS,
             frame_summaries: Vec::new(),
@@ -254,12 +257,22 @@ impl Service {
         self.ecu.power_state() == PowerState::On
     }
 
-    /// Earliest armed timer the bin must wake for (idle-loop deadline). The
-    /// perpetual 500 ms power tick and the 1 s link sample are bounded by the
-    /// bin's cap, so they need no entry here.
+    /// Earliest armed timer the bin must wake for.
     pub fn next_deadline(&self) -> Option<u64> {
+        let active = self.powered()
+            || self.watchdog.active()
+            || self.ecu.power_state() == PowerState::Unknown
+            || self.power_pending;
+        let power_tick = active.then(|| {
+            self.last_power_read_ms
+                .map_or(0, |last| last.saturating_add(POWER_READ_TICK_MS))
+        });
+        let link_tick = active.then(|| self.link.next_deadline());
+        let summary = (!self.frame_counts.is_empty()).then_some(self.next_frame_summary_ms);
         [
-            Some(self.next_frame_summary_ms),
+            power_tick,
+            link_tick,
+            summary,
             self.diag.next_deadline(),
             self.kers.next_deadline(),
         ]
@@ -327,7 +340,10 @@ impl Service {
                 DiagEvent::Cleared => self.report_fault(FAULT_NONE, bus),
             }
         }
-        self.link.poll(dev, now);
+        if self.powered() || self.watchdog.active() || self.ecu.power_state() == PowerState::Unknown
+        {
+            self.link.poll(dev, now);
+        }
         self.sample_frame_summary(now);
     }
 
@@ -400,10 +416,10 @@ impl Service {
     /// Emit one summary per elapsed 60 s period and reset the counts. A period
     /// with no frames logs nothing.
     fn sample_frame_summary(&mut self, now: u64) {
-        while now >= self.next_frame_summary_ms {
-            self.next_frame_summary_ms += FRAME_SUMMARY_INTERVAL_MS;
+        if now >= self.next_frame_summary_ms {
+            self.next_frame_summary_ms = now.saturating_add(FRAME_SUMMARY_INTERVAL_MS);
             if self.frame_counts.is_empty() {
-                continue;
+                return;
             }
             let counts = std::mem::take(&mut self.frame_counts);
             let total: u64 = counts.values().sum();
@@ -739,12 +755,13 @@ impl Service {
             ));
         }
         let r = s.gear_ratios;
-        if r.high_current != 0
+        if (r.high_current != 0
             || r.mid_current != 0
             || r.low_current != 0
             || r.high_torque != 0
             || r.mid_torque != 0
-            || r.low_torque != 0
+            || r.low_torque != 0)
+            && (first || r != l.gear_ratios)
         {
             fields.push((
                 "gear:high-current-ratio".to_string(),
@@ -976,6 +993,7 @@ impl Service {
             && field_text(&vehicle, "main-power").as_deref() == Some("on");
         let state = if on { PowerState::On } else { PowerState::Off };
         self.ecu.set_powered(state, now);
+        self.power_pending = false;
         self.ecu
             .set_parked(field_text(&vehicle, "state").as_deref() == Some("parked"));
         true
@@ -1051,6 +1069,10 @@ impl Service {
         let Ok(vehicle) = bus.state_get(StateKey::Vehicle) else {
             return;
         };
+        let on = field_text(&vehicle, "engine-power").as_deref() == Some("on")
+            && field_text(&vehicle, "main-power").as_deref() == Some("on");
+        let desired = if on { PowerState::On } else { PowerState::Off };
+        self.power_pending = desired != self.ecu.power_state();
         let state = field_text(&vehicle, "state");
         if state == self.seen_vehicle_state {
             return;
@@ -1105,8 +1127,14 @@ impl Service {
                 return;
             };
             if v != self.seen_settings.get(key).cloned() {
-                self.seen_settings
-                    .insert(key.to_string(), v.clone().unwrap_or_default());
+                match &v {
+                    Some(val) => {
+                        self.seen_settings.insert(key.to_string(), val.clone());
+                    }
+                    None => {
+                        self.seen_settings.remove(key);
+                    }
+                }
                 changed.push((key, v));
             }
         }

@@ -140,6 +140,108 @@ impl Store for FileStore {
     }
 }
 
+/// Coalescing background worker wrapping [`FileStore`] so `fsync` never blocks CAN RX.
+pub struct AsyncFileStore {
+    path: PathBuf,
+    shared: std::sync::Arc<(std::sync::Mutex<AsyncState>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+struct AsyncState {
+    pending: Option<u32>,
+    shutdown: bool,
+}
+
+impl AsyncFileStore {
+    pub fn new(path: impl Into<PathBuf>) -> AsyncFileStore {
+        let path = path.into();
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(AsyncState {
+                pending: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let worker_path = path.clone();
+        let worker = std::thread::Builder::new()
+            .name("ecu-odometer".into())
+            .spawn(move || {
+                let mut inner = FileStore::new(worker_path);
+                let mut retry_backoff = std::time::Duration::from_secs(1);
+                loop {
+                    let val = {
+                        let (lock, cv) = &*worker_shared;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending.is_none() && !st.shutdown {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match st.pending.take() {
+                            Some(v) => v,
+                            None => return,
+                        }
+                    };
+                    match inner.save(val) {
+                        Ok(()) => {
+                            retry_backoff = std::time::Duration::from_secs(1);
+                        }
+                        Err(e) => {
+                            log::warn!("odometer persist failed: {e}");
+                            let (lock, cv) = &*worker_shared;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.pending.is_none() {
+                                st.pending = Some(val);
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            let _ = cv.wait_timeout(st, retry_backoff);
+                            retry_backoff =
+                                (retry_backoff * 2).min(std::time::Duration::from_secs(30));
+                        }
+                    }
+                }
+            })
+            .ok();
+        AsyncFileStore {
+            path,
+            shared,
+            worker,
+        }
+    }
+}
+
+impl Store for AsyncFileStore {
+    fn load(&mut self) -> Result<Option<u32>, OdometerError> {
+        FileStore::new(&self.path).load()
+    }
+
+    fn save(&mut self, odometer: u32) -> Result<(), OdometerError> {
+        if self.worker.is_none() {
+            return FileStore::new(&self.path).save(odometer);
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = Some(odometer);
+        cv.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for AsyncFileStore {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn sync_file(path: &Path) -> Result<(), OdometerError> {
     let f = std::fs::File::open(path).map_err(|source| OdometerError::Io {
         op: "open",

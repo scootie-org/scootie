@@ -28,6 +28,11 @@ impl std::fmt::Display for ImuError {
 pub trait Imu {
     /// Unbind the kernel driver so the service owns `/dev/i2c-3` directly.
     fn unbind_kernel_driver(&mut self) -> Result<(), ImuError>;
+    /// Non-blocking unbind step: returns `Ok(true)` once no kernel driver is bound,
+    /// `Ok(false)` while sysfs unbind is still settling.
+    fn poll_unbind_kernel_driver(&mut self) -> Result<bool, ImuError> {
+        self.unbind_kernel_driver().map(|()| true)
+    }
     /// Read both chip IDs and power the accelerometer on.
     fn init(&mut self) -> Result<(), ImuError>;
 

@@ -64,31 +64,11 @@ pub use can::{CanDevice, Frame, LinkCounters, LinkEvent, LinkLevel, LinkSample, 
 pub use decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
 pub use faults::{Diagnostics, Fault, FaultCfg};
 pub use kers::{BatteryTracker, KersActions, KersController, KersReason, RegenState, TempState};
-pub use odometer::{FileStore, OdometerError, Store};
+pub use odometer::{AsyncFileStore, FileStore, OdometerError, Store};
 pub use service::{Service, ServiceConfig};
 pub use watchdog::{CommLostWatcher, WatchdogEvent};
 
-// ---------------------------------------------------------------------------
-// Applet entry point
-// ---------------------------------------------------------------------------
-//
-// `scootie-ecu` — the shipped service entry point.
-//
-// Connects to the scootie broker, runs the ECU core on a real monotonic clock,
-// and publishes `engine-ecu` on the bus. The controller bus is the `AF_CAN`
-// raw socket in [`crate::backend::socketcan`], owned by the reconnect
-// wrapper in [`crate::backend::reconnect`]: the interface and its bitrate
-// are configured by `scootie-netcfg`, a missing interface is retried with
-// exponential backoff, and a socket killed by suspend is rebuilt rather than
-// being reported as a silent controller. Every transmit is gated on the
-// `engine-power`/`main-power` rails, the comm-lost watchdog publishes E20, and
-// the service prints the 1 Hz link transitions and the 60 s per-ID frame
-// summary.
-//
-// Host tests cover the decode, gate, watchdog, netlink and reconnect logic;
-// `tests/host_backend.rs` drives the real socket against `vcan0` and is
-// `#[ignore]`d because that link is created by the host owner. Bus timing,
-// ACK/bus-off, controller cold start and the suspend path stay board-only.
+// Applet entry point.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -102,14 +82,9 @@ use scootie_bus::{
 use crate::backend::reconnect::{ReconnectingCanDevice, SocketCanTransport};
 use crate::odometer::DEFAULT_ODOMETER_FILE;
 
-/// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the main loop
-/// checks it on its next iteration.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Idle cap: the 500 ms power/watchdog tick and 1 s link sample bound the
-/// quiet case, while incoming CAN frames and bus mirror updates wake `poll(2)`
-/// immediately.
-const IDLE_CAP_MS: u64 = 500;
+const IDLE_CAP_MS: u64 = 60_000;
 
 /// Write the comm-lost lines the watchdog decided on: E20 raises warn, clears
 /// are info, and a power-off clear is not a recovery.
@@ -219,7 +194,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         can_device,
         gear_ratios,
     };
-    let mut service = Service::new(cfg, Box::new(FileStore::new(odometer_file)));
+    let mut service = Service::new(cfg, Box::new(AsyncFileStore::new(odometer_file)));
     let stop = match StopHandle::new() {
         Ok(s) => s,
         Err(e) => {

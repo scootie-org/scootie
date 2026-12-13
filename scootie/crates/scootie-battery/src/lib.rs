@@ -387,6 +387,12 @@ fn run(opts: RunOptions) {
     // on an idle scooter.
     let mirror = crate::mirror::BusMirror::start(&opts.socket, stop.clone());
     mirror.wait_connected(Duration::from_secs(2));
+    {
+        let wake_mirror = mirror.clone();
+        admission
+            .lock()
+            .set_wake(Arc::new(move || wake_mirror.wake_waiters()));
+    }
     let mut workers = Vec::new();
     let mut next_wake: Vec<Arc<AtomicU64>> = Vec::new();
     for mut reader in readers {

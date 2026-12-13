@@ -352,8 +352,10 @@ impl Reader {
         if self.clock.is_some() {
             self.sync_now();
             self.drain(env);
+            self.sync_admission_poll(true);
             self.fire_due(env);
             self.sync_now();
+            self.sync_admission_poll(false);
             return;
         }
         let mut guard = 0;
@@ -364,6 +366,7 @@ impl Reader {
             }
             // Process any queued events first: they can arm new timers.
             self.drain(env);
+            self.sync_admission_poll(true);
             match self.next_deadline() {
                 Some(d) if d <= target => {
                     self.now = d;
@@ -372,6 +375,7 @@ impl Reader {
                 _ => {
                     self.now = target;
                     self.drain(env);
+                    self.sync_admission_poll(false);
                     // A drain can arm a timer that is already due; loop again.
                     if self.next_deadline().is_some_and(|d| d <= target) {
                         continue;
@@ -432,11 +436,7 @@ impl Reader {
             Tk::AbsentPoll => self.absent_poll(env),
             Tk::PresencePoll => self.presence_poll(env),
             Tk::AdmissionPoll => {
-                // Dual-pack admission is the only consumer of a fixed-rate
-                // tick: the round has to be opened and claimed for both slots.
-                // Single-pack operation is driven purely by the FSM's own
-                // timers, so the tick stops here.
-                if !self.admission.lock().coordinated() {
+                if !self.admission.lock().poll_needed(self.index) {
                     return;
                 }
                 // Poll in a settled state only: never interrupt a physical
@@ -463,7 +463,9 @@ impl Reader {
                     }
                 }
                 self.sync_now();
-                self.set_timer(Tk::AdmissionPoll, self.now + 250, None);
+                if self.admission.lock().poll_needed(self.index) {
+                    self.set_timer(Tk::AdmissionPoll, self.now + 250, None);
+                }
             }
         }
     }
@@ -479,12 +481,28 @@ impl Reader {
         self.timers.retain(|t| t.kind != kind);
     }
 
-    /// Arm the dual-admission tick, but only when admission is actually
-    /// coordinated. Single-pack operation has nothing to poll: the FSM's own
-    /// timers already drive every command.
+    /// Arm or disarm the dual-admission poll timer based on whether active
+    /// dual-pack admission is actually in progress.
     fn arm_admission_poll(&mut self) {
-        if self.admission.lock().coordinated() {
-            self.set_timer(Tk::AdmissionPoll, self.now + 250, None);
+        self.sync_admission_poll(false);
+    }
+
+    fn sync_admission_poll(&mut self, immediate: bool) {
+        let want_on = self.enabled && self.data.present && self.data.state != BmsState::Active;
+        let (wake, needed) = {
+            let mut a = self.admission.lock();
+            let wake = a.set_want_on(self.index, want_on);
+            let needed = a.poll_needed(self.index);
+            (wake, needed)
+        };
+        if let Some(cb) = wake {
+            cb();
+        }
+        if needed {
+            if !self.timers.iter().any(|t| t.kind == Tk::AdmissionPoll) {
+                let at = if immediate { self.now } else { self.now + 250 };
+                self.set_timer(Tk::AdmissionPoll, at, None);
+            }
         } else {
             self.clear_timer(Tk::AdmissionPoll);
         }

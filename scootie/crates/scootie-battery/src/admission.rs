@@ -36,6 +36,7 @@ struct Slot {
     off_at: Option<u64>,
     history: Vec<(u64, BmsData)>,
     round: u64,
+    want_on: bool,
 }
 impl Slot {
     fn fresh(&self, now: u64) -> bool {
@@ -108,6 +109,7 @@ pub struct Admission {
     next_id: u64,
     next_poll: u64,
     paired: Option<(u64, u64)>,
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Admission {
     pub fn new() -> SharedAdmission {
@@ -120,7 +122,26 @@ impl Admission {
             next_id: 0,
             next_poll: 0,
             paired: None,
+            wake_cb: None,
         }))
+    }
+    pub fn set_wake(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.wake_cb = Some(cb);
+    }
+    pub fn set_want_on(&mut self, index: usize, want: bool) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let prev = self.slots[index].want_on;
+        self.slots[index].want_on = want;
+        if want && !prev {
+            self.wake_cb.clone()
+        } else {
+            None
+        }
+    }
+    pub fn poll_needed(&self, index: usize) -> bool {
+        self.coordinated
+            && self.slots.iter().all(|s| s.eligible)
+            && (self.slots.iter().any(|s| s.want_on)
+                || self.round.as_ref().is_some_and(|r| !r.claimed[index]))
     }
     pub fn configure(&mut self, index: usize, eligible: bool) {
         let changed = !self.slots[index].monitored || self.slots[index].eligible != eligible;
@@ -196,6 +217,7 @@ impl Admission {
         {
             self.invalidate_pair();
         }
+        let mut opened_new = false;
         if self.round.is_none() && now >= self.next_poll {
             self.next_id += 1;
             self.next_poll = now + POLL_MS;
@@ -205,13 +227,20 @@ impl Admission {
                 claimed: [false; 2],
                 samples: [None, None],
             });
+            opened_new = true;
         }
         let r = self.round.as_mut()?;
         if r.claimed[index] {
             return None;
         }
         r.claimed[index] = true;
-        Some(r.id)
+        let id = r.id;
+        if opened_new {
+            if let Some(cb) = &self.wake_cb {
+                cb();
+            }
+        }
+        Some(id)
     }
     pub fn observe(
         &mut self,

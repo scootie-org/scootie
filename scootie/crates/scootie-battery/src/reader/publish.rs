@@ -76,7 +76,7 @@ impl Reader {
             out.push(text("present", d.present.to_string()));
         }
         if resync || self.published_power_off != Some(off) {
-            out.push(text("power-confirmed-off", off.to_string()));
+            out.push(("power-confirmed-off".to_string(), Val::Bool(off)));
         }
         if resync || d.state != prev.state {
             out.push(text("state", d.state.as_str().into()));

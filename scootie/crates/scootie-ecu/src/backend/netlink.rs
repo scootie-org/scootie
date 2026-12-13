@@ -32,8 +32,6 @@ const IFLA_CAN_BERR_COUNTER: u16 = 8;
 /// `NLA_F_NESTED | NLA_F_NET_BYTEORDER` stripped from the attribute type.
 const TYPE_MASK: u16 = 0x3fff;
 
-/// If a reply never arrives, fail instead of parking the caller forever.
-const RECV_TIMEOUT_SECS: i64 = 2;
 /// Buffer size for one `RTM_NEWLINK` reply (a device without qdiscs is ~2 KB).
 const RECV_BUF_LEN: usize = 8192;
 
@@ -98,7 +96,7 @@ impl NetlinkReader {
                 let raw = unsafe {
                     libc::socket(
                         libc::AF_NETLINK,
-                        libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                        libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                         libc::NETLINK_ROUTE,
                     )
                 };
@@ -107,25 +105,6 @@ impl NetlinkReader {
                 }
                 // SAFETY: `raw` is a newly created valid file descriptor.
                 let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-                // `time_t` is i32 on the 32-bit target and i64 on the host.
-                let timeout = libc::timeval {
-                    tv_sec: RECV_TIMEOUT_SECS as libc::time_t,
-                    tv_usec: 0,
-                };
-                // SAFETY: `timeout` outlives the call; SO_RCVTIMEO copies it into the socket.
-                let rc = unsafe {
-                    libc::setsockopt(
-                        fd.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVTIMEO,
-                        &timeout as *const libc::timeval as *const libc::c_void,
-                        size_of::<libc::timeval>() as libc::socklen_t,
-                    )
-                };
-                if rc != 0 {
-                    return Err(io::Error::last_os_error());
-                }
                 self.fd.insert(fd)
             }
         };
