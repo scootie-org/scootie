@@ -501,7 +501,7 @@ check_applets() {
         needed=$(readelf -d "$facts/bin/scootie" 2>/dev/null |
                  sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
         hits=
-        for lib in libEGL libGLESv2 libdrm libfontconfig libuv libwebp; do
+        for lib in libEGL libGLESv2 libdrm libfontconfig libuv libwebp libscootie_map; do
             printf '%s\n' "$needed" | grep -qi "^$lib" && hits="$hits $lib"
         done
         if [ -n "$hits" ]; then

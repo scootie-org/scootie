@@ -20,14 +20,11 @@
 //! On a host without that tree the build degrades via `scootie_map_unavailable`
 //! so `cargo test --workspace` still compiles.
 //!
-//! **Cross (device).** Consumes `SCOOTIE_MAP_MLN_SYSROOT`, installed by the
-//! Yocto map backend recipe:
+//! **Cross (device).** Dynamically links `libscootie_map.so` installed into
+//! `SCOOTIE_MAP_LIB_DIR` by the `scootie-map-lib` Yocto recipe (which builds
+//! `cpp/scootie_map.cpp` + `mbgl-core` into `/usr/lib/libscootie_map.so.1`).
 //!
-//! * `lib/` — `libmbgl-core.a` and the four `libmbgl-vendor-*.a` archives.
-//! * `include/mln/` — `include/`, `platform/default/include/`, and
-//!   `vendor/mapbox-base/...` from `maplibre-native`.
-//!
-//! An incomplete sysroot on a cross build is a hard error so a device
+//! A missing shared library on a cross build is a hard error so a device
 //! `scootie-ui` can never ship without the map.
 
 use std::path::{Path, PathBuf};
@@ -112,7 +109,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
     println!("cargo:rerun-if-env-changed=SCOOTIE_MAP_MLN_ROOT");
     println!("cargo:rerun-if-env-changed=SCOOTIE_MAP_MLN_BUILD");
-    println!("cargo:rerun-if-env-changed=SCOOTIE_MAP_MLN_SYSROOT");
+    println!("cargo:rerun-if-env-changed=SCOOTIE_MAP_LIB_DIR");
 
     let cross =
         std::env::var("TARGET").unwrap_or_default() != std::env::var("HOST").unwrap_or_default();
@@ -186,67 +183,28 @@ fn link_host_backend() {
 }
 
 fn link_device_backend() {
-    let sysroot = std::env::var("SCOOTIE_MAP_MLN_SYSROOT").unwrap_or_else(|_| {
+    let lib_dir = std::env::var("SCOOTIE_MAP_LIB_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "scootie-map: cross build without SCOOTIE_MAP_LIB_DIR. The scootie-map-lib \
+                 recipe must export its staging libdir; refusing to link a device binary without the map."
+            )
+        });
+    let shared = lib_dir.join("libscootie_map.so");
+    if !shared.exists() {
         panic!(
-            "scootie-map: cross build without SCOOTIE_MAP_MLN_SYSROOT. The map backend recipe \
-             must export the sysroot it installs; refusing to link a device binary without the map."
-        )
-    });
-    let sr = PathBuf::from(sysroot);
-    let lib = sr.join("lib");
-    let inc = if sr.join("include/mln/include").is_dir() {
-        sr.join("include/mln")
-    } else if sr
-        .join("include/mln/vendor/maplibre-native/include")
-        .is_dir()
-    {
-        sr.join("include/mln/vendor/maplibre-native")
-    } else {
-        sr.join("include/mln")
-    };
-
-    let archives: Vec<PathBuf> = MBGL_ARCHIVES.iter().map(|name| lib.join(name)).collect();
-    let includes = vec![inc.join("include"), inc.join("platform/default/include")];
-    let system_includes = mapbox_base_includes(&inc);
-
-    let mut missing: Vec<String> = archives
-        .iter()
-        .filter(|p| !p.exists())
-        .map(|p| p.display().to_string())
-        .collect();
-    missing.extend(
-        includes
-            .iter()
-            .chain(system_includes.iter())
-            .filter(|p| !p.is_dir())
-            .map(|p| p.display().to_string()),
-    );
-    if !missing.is_empty() {
-        panic!(
-            "scootie-map: device build: the SCOOTIE_MAP_MLN_SYSROOT at {} is incomplete. \
-             Missing:\n  {}\nThe map backend recipe must install these there.",
-            sr.display(),
-            missing.join("\n  ")
+            "scootie-map: device build: {} is missing. The scootie-map-lib recipe must install \
+             libscootie_map.so into SCOOTIE_MAP_LIB_DIR.",
+            shared.display()
         );
     }
 
-    let defines = [
-        "MBGL_RENDER_BACKEND_OPENGL=1",
-        "MBGL_USE_GLES2=1",
-        "RAPIDJSON_HAS_STDSTRING=1",
-    ];
-
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    compile_shim(&out_dir, &includes, &system_includes, &defines);
-    merge_archives(&out_dir, &archives);
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=scootie_map");
-    for l in SYSTEM_LIBS {
-        println!("cargo:rustc-link-lib=dylib={l}");
-    }
-    println!("cargo:rustc-link-lib=dylib=stdc++");
-    println!("cargo:rustc-link-lib=dylib=m");
+    println!("cargo:rerun-if-changed={}", shared.display());
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=dylib=scootie_map");
 }
 
 /// Compile `cpp/scootie_map.cpp` into `$OUT_DIR/scootie_map.o` with the given header

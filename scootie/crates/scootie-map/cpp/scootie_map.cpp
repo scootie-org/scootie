@@ -247,9 +247,15 @@ int render_frame_impl(void* renderer, const char* style_url,
 
 } // namespace
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SCOOTIE_MAP_EXPORT __attribute__((visibility("default")))
+#else
+#define SCOOTIE_MAP_EXPORT
+#endif
+
 extern "C" {
 
-void* scootie_map_create(int width, int height) {
+SCOOTIE_MAP_EXPORT void* scootie_map_create(int width, int height) {
     if (width <= 0 || height <= 0 || int64_t(width) * height * 4 > INT32_MAX) {
         return nullptr;
     }
@@ -260,24 +266,27 @@ void* scootie_map_create(int width, int height) {
     }
 }
 
-void scootie_map_destroy(void* renderer) { delete static_cast<Renderer*>(renderer); }
+SCOOTIE_MAP_EXPORT void scootie_map_destroy(void* renderer) {
+    delete static_cast<Renderer*>(renderer);
+}
 
 // Renders premultiplied RGBA8 (top-left origin) directly into `out`.
 // Returns RGBA byte count, or -1 bad arguments, -2 load timeout, -3 bad frame.
-int scootie_map_render_frame(void* renderer, const char* style_url,
-                             double lat, double lon, double zoom, double pitch,
-                             double bearing, double offset_y, int settle_ms,
-                             unsigned char* out, int out_cap) {
+SCOOTIE_MAP_EXPORT int scootie_map_render_frame(void* renderer, const char* style_url,
+                                                double lat, double lon, double zoom, double pitch,
+                                                double bearing, double offset_y, int settle_ms,
+                                                unsigned char* out, int out_cap) {
     return render_frame_impl(renderer, style_url, lat, lon, zoom, pitch, bearing, offset_y,
                              settle_ms, out, out_cap, /*flip_y=*/true);
 }
 
 // Renders premultiplied RGBA8 (bottom-left OpenGL origin) directly into `out` via glReadPixels.
 // Returns RGBA byte count, or -1 bad arguments, -2 load timeout, -3 bad frame.
-int scootie_map_render_frame_bottom_left(void* renderer, const char* style_url,
-                                         double lat, double lon, double zoom, double pitch,
-                                         double bearing, double offset_y, int settle_ms,
-                                         unsigned char* out, int out_cap) {
+SCOOTIE_MAP_EXPORT int scootie_map_render_frame_bottom_left(void* renderer, const char* style_url,
+                                                            double lat, double lon, double zoom,
+                                                            double pitch, double bearing,
+                                                            double offset_y, int settle_ms,
+                                                            unsigned char* out, int out_cap) {
     return render_frame_impl(renderer, style_url, lat, lon, zoom, pitch, bearing, offset_y,
                              settle_ms, out, out_cap, /*flip_y=*/false);
 }

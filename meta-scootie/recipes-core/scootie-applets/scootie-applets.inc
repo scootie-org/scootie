@@ -90,9 +90,9 @@ CARGO_BUILD_FLAGS:append = " -p scootie --bin scootie --no-default-features --fe
 DEPENDS:append = "${@' dbus' if 'modem' in scootie_selected_applets(d) else ''}"
 
 # UI build inputs (compat-1-18 drops libseat/libinput/libxkbcommon/libudev).
-DEPENDS:append = "${@' maplibre-native-slint fontconfig libdrm' if scootie_has_ui(d) else ''}"
-SCOOTIE_MAP_MLN_SYSROOT = "${@d.getVar('STAGING_DATADIR') + '/maplibre-native-slint/sysroot' if scootie_has_ui(d) else ''}"
-export SCOOTIE_MAP_MLN_SYSROOT
+DEPENDS:append = "${@' scootie-map-lib fontconfig libdrm virtual/egl virtual/libgles2' if scootie_has_ui(d) else ''}"
+SCOOTIE_MAP_LIB_DIR = "${@d.getVar('STAGING_LIBDIR') if scootie_has_ui(d) else ''}"
+export SCOOTIE_MAP_LIB_DIR
 
 # Non-PIE link for DBC (`ui` selected) eliminates R_ARM_RELATIVE startup relocations.
 RUSTFLAGS:append = "${@' -C relocation-model=static -C link-arg=-no-pie' if scootie_has_ui(d) else ''}"

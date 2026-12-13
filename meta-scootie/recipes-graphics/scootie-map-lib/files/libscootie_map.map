@@ -1,0 +1,9 @@
+{
+    global:
+        scootie_map_create;
+        scootie_map_destroy;
+        scootie_map_render_frame;
+        scootie_map_render_frame_bottom_left;
+    local:
+        *;
+};

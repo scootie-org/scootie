@@ -57,6 +57,7 @@ EXTRA_OECMAKE = " \
     -DOPENGL_opengl_LIBRARY=${STAGING_LIBDIR}/libGLESv2.so \
     -DBUILD_TESTING=OFF \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 "
 
 do_configure[network] = "0"
