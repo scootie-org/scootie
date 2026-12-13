@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::Client;
+use scootie_bus::client::{Client, ReadOp, ReadResult};
 use scootie_bus::state_keys_capnp::StateKey;
 use serde_json::{json, Map, Value};
 
@@ -356,13 +356,25 @@ pub fn batteries(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<Stri
 
 pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     status_only(args)?;
-    let mdb = get(c, StateKey::VersionMdb)?;
-    let dbc = get(c, StateKey::VersionDbc)?;
-    let system = get(c, StateKey::System)?;
-    let ecu = get(c, StateKey::EngineEcu)?;
-    let bat0 = get(c, StateKey::Battery0)?;
-    let bat1 = get(c, StateKey::Battery1)?;
-    let ota = get(c, StateKey::Ota)?;
+    let mut hashes = c
+        .state_get_many(&[
+            StateKey::VersionMdb,
+            StateKey::VersionDbc,
+            StateKey::System,
+            StateKey::EngineEcu,
+            StateKey::Battery0,
+            StateKey::Battery1,
+            StateKey::Ota,
+        ])
+        .map_err(|e| CliError::Runtime(format!("version: {e}")))?
+        .into_iter();
+    let mdb = hashes.next().unwrap_or_default();
+    let dbc = hashes.next().unwrap_or_default();
+    let system = hashes.next().unwrap_or_default();
+    let ecu = hashes.next().unwrap_or_default();
+    let bat0 = hashes.next().unwrap_or_default();
+    let bat1 = hashes.next().unwrap_or_default();
+    let ota = hashes.next().unwrap_or_default();
 
     let board_ver = |h: &Hash| raw_value(h, "version").or_else(|| raw_value(h, "version_id"));
     let bat_ver = |h: &Hash| {
@@ -1068,9 +1080,12 @@ fn fault_rows<'a>(
     c: &mut Client,
     groups: &'a [&'a str],
 ) -> Result<Vec<(&'a str, String)>, CliError> {
+    let sets: Vec<String> = groups.iter().map(|g| format!("{g}:fault")).collect();
+    let set_refs: Vec<&str> = sets.iter().map(String::as_str).collect();
+    let all = c.set_all_many(&set_refs)?;
     let mut rows = Vec::new();
-    for group in groups {
-        for code in c.set_all(&format!("{group}:fault"))? {
+    for (group, codes) in groups.iter().zip(all) {
+        for code in codes {
             rows.push((*group, code));
         }
     }
@@ -1087,18 +1102,47 @@ fn pad_visible(s: &str, target_width: usize) -> String {
 }
 
 pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
-    let vehicle = get(c, StateKey::Vehicle)?;
-    let ecu = get(c, StateKey::EngineEcu)?;
-    let internet = get(c, StateKey::Internet)?;
-    let modem = get(c, StateKey::Modem)?;
-    let gps = get(c, StateKey::Gps)?;
+    let mut ops = Vec::with_capacity(9 + FAULT_GROUPS.len());
+    for key in [
+        StateKey::Vehicle,
+        StateKey::EngineEcu,
+        StateKey::Internet,
+        StateKey::Modem,
+        StateKey::Gps,
+        StateKey::Battery0,
+        StateKey::Battery1,
+        StateKey::AuxBattery,
+        StateKey::CbBattery,
+    ] {
+        ops.push(ReadOp::StateGet(key));
+    }
+    for group in FAULT_GROUPS {
+        ops.push(ReadOp::SetAll(format!("{group}:fault")));
+    }
+    let mut results = c.read_batch(&ops)?.into_iter();
+    let mut next_state = || match results.next() {
+        Some(ReadResult::State(h)) => h,
+        _ => Hash::new(),
+    };
+    let vehicle = next_state();
+    let ecu = next_state();
+    let internet = next_state();
+    let modem = next_state();
+    let gps = next_state();
     let bat_hashes = [
-        ("0", "Battery 0", get(c, StateKey::Battery0)?),
-        ("1", "Battery 1", get(c, StateKey::Battery1)?),
-        ("aux", "Aux Battery", get(c, StateKey::AuxBattery)?),
-        ("cb", "CB Battery", get(c, StateKey::CbBattery)?),
+        ("0", "Battery 0", next_state()),
+        ("1", "Battery 1", next_state()),
+        ("aux", "Aux Battery", next_state()),
+        ("cb", "CB Battery", next_state()),
     ];
-    let active_faults = fault_rows(c, FAULT_GROUPS)?;
+    let mut active_faults = Vec::new();
+    for group in FAULT_GROUPS {
+        if let Some(ReadResult::Set(codes)) = results.next() {
+            for code in codes {
+                active_faults.push((*group, code));
+            }
+        }
+    }
 
     if ctx.json {
         let mut bats = Map::new();

@@ -332,3 +332,56 @@ fn checkpoint_survives_new_broker_and_reset_retry_does_not_reset_twice() {
     );
     assert!(!broker.dir.path().join("trip-counter.json").exists());
 }
+
+#[test]
+fn idle_checkpoint_does_not_persist_or_bump_updated_at() {
+    struct CountingStore {
+        saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl scootie_vehicle::trip::counter::Store for CountingStore {
+        fn load(
+            &mut self,
+        ) -> Result<
+            Option<scootie_vehicle::trip::counter::CounterState>,
+            scootie_vehicle::trip::TripError,
+        > {
+            Ok(None)
+        }
+        fn save(
+            &mut self,
+            _state: &scootie_vehicle::trip::counter::CounterState,
+        ) -> Result<(), scootie_vehicle::trip::TripError> {
+            self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let saves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut c = Counter::new(Box::new(CountingStore {
+        saves: saves.clone(),
+    }))
+    .unwrap();
+    let t0 = local(2025, 1, 1, 1, 0);
+    c.set_clock(t0);
+    c.hydrate(1000, true).unwrap();
+    let saves_after_hydrate = saves.load(std::sync::atomic::Ordering::SeqCst);
+    let updated_before = c.snapshot().updated_at;
+
+    c.set_clock(t0 + 30);
+    assert!(!c.checkpoint().unwrap());
+    assert_eq!(
+        saves.load(std::sync::atomic::Ordering::SeqCst),
+        saves_after_hydrate
+    );
+    assert_eq!(c.snapshot().updated_at, updated_before);
+
+    c.vehicle_state("ready-to-drive").unwrap();
+    let saves_after_start = saves.load(std::sync::atomic::Ordering::SeqCst);
+    c.set_clock(t0 + 60);
+    assert!(c.checkpoint().unwrap());
+    assert_eq!(
+        saves.load(std::sync::atomic::Ordering::SeqCst),
+        saves_after_start + 1
+    );
+    assert_eq!(c.snapshot().duration_s, 30);
+}

@@ -68,6 +68,7 @@ pub struct Trip {
     batteries: [Option<(bool, String)>; 2],
     dual_battery: bool,
     next_tick_mono_ms: u64,
+    counter_dirty: bool,
     pending_results: BTreeMap<String, counter::CommandResult>,
 }
 
@@ -84,6 +85,7 @@ impl Trip {
             batteries: [None, None],
             dual_battery: false,
             next_tick_mono_ms: u64::MAX,
+            counter_dirty: false,
             pending_results: BTreeMap::new(),
         }
     }
@@ -399,10 +401,14 @@ impl Trip {
             return;
         }
         if mono_ms >= self.next_tick_mono_ms {
-            if let Err(e) = self.counter.checkpoint() {
-                log::warn!("trip: checkpoint: {e}");
+            match self.counter.checkpoint() {
+                Ok(true) => self.counter_dirty = true,
+                Ok(false) => {}
+                Err(e) => log::warn!("trip: checkpoint: {e}"),
             }
-            let _ = self.publish_counter(bus);
+            if self.counter_dirty && self.publish_counter(bus).is_ok() {
+                self.counter_dirty = false;
+            }
             let _ = self.publish_ready(bus);
             self.next_tick_mono_ms = mono_ms.saturating_add(TICK_MS as u64);
         }
@@ -432,7 +438,9 @@ impl Trip {
 
     fn publish_counter(&mut self, bus: &mut dyn Bus) -> Result<(), TripError> {
         let snapshot = self.counter.snapshot();
-        self.publish_snapshot(bus, &snapshot)
+        let res = self.publish_snapshot(bus, &snapshot);
+        self.counter_dirty = res.is_err();
+        res
     }
 
     fn publish_snapshot(

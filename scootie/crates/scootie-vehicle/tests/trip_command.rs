@@ -118,6 +118,11 @@ fn periodic_budget_yield_still_offers_both_projections_and_readiness_expiry() {
     let mut svc = Service::new(None);
     let mut bus = FakeBus::default();
     svc.start(NOW_MS, 0, &mut bus).unwrap();
+    bus.hashes.insert(
+        StateKey::Vehicle,
+        BTreeMap::from([("state".into(), Val::Text("ready-to-drive".into()))]),
+    );
+    svc.pump(&mut bus).unwrap();
     bus.pushes.clear();
     bus.fail_push_once = Some(COUNTER);
     svc.advance_to(NOW_MS + 30_000, 30_000, &mut bus);

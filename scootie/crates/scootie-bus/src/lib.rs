@@ -53,7 +53,10 @@ pub mod wire;
 pub use broker::field_text;
 pub use client::{BusError, TaggedMessage};
 pub use mirror::{DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror, WakePipe};
-pub use sys::{poll_wait, sleep_budget, Epoll, StopHandle};
+pub use sys::{
+    checked_deadline, checked_deadline_ms, poll_wait, poll_wait_events, sleep_budget, Epoll,
+    StopHandle, MAX_DEADLINE_MS,
+};
 pub use traits::{
     BrokerStatus, FaultBus, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus, StatusBus, TopicBus,
     TransactionBus,

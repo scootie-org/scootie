@@ -16,6 +16,20 @@ use crate::Origin;
 /// A queue message decoded with its [`Origin`].
 pub type TaggedMessage = (Origin, Vec<u8>);
 
+/// One read operation in a pipelined [`Client::read_batch`] request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOp {
+    StateGet(StateKey),
+    SetAll(String),
+}
+
+/// One result returned by [`Client::read_batch`], matching the request order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReadResult {
+    State(Hash),
+    Set(Vec<String>),
+}
+
 /// Typed error returned by [`Client`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusError {
@@ -451,8 +465,10 @@ impl Client {
                     self.faults.insert((group.clone(), code.clone()), false);
                 }
                 Op::Expire(k, ms) => {
-                    self.expiries
-                        .insert(*k as u16, at + Duration::from_millis(*ms));
+                    self.expiries.insert(
+                        *k as u16,
+                        crate::sys::checked_deadline_ms(at, *ms, crate::sys::MAX_DEADLINE_MS),
+                    );
                 }
                 Op::TopicPublish(..) => {}
             }
@@ -935,6 +951,150 @@ impl Client {
             Body::Hash(h) => Ok(h),
             other => Err(BusError::Protocol(format!("unexpected body: {other:?}"))),
         }
+    }
+
+    /// Pipelined read batch (`StateGet` / `SetAll`) in chunked round-trips.
+    pub fn read_batch(&mut self, ops: &[ReadOp]) -> Result<Vec<ReadResult>, BusError> {
+        const CHUNK_SIZE: usize = 64;
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(ops.len());
+        for chunk in ops.chunks(CHUNK_SIZE) {
+            let deadline = self.deadline(self.timeout);
+            self.ensure_connected(deadline)?;
+            let res = self.exchange_read_batch(chunk, deadline);
+            match res {
+                Ok(mut part) => results.append(&mut part),
+                Err(e) => {
+                    self.failed();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Fetch multiple state hashes in a pipelined batch.
+    pub fn state_get_many(&mut self, keys: &[StateKey]) -> Result<Vec<Hash>, BusError> {
+        let ops: Vec<ReadOp> = keys.iter().copied().map(ReadOp::StateGet).collect();
+        self.read_batch(&ops)?
+            .into_iter()
+            .map(|r| match r {
+                ReadResult::State(h) => Ok(h),
+                other => Err(BusError::Protocol(format!(
+                    "unexpected batch body: {other:?}"
+                ))),
+            })
+            .collect()
+    }
+
+    /// Fetch multiple set member lists in a pipelined batch.
+    pub fn set_all_many(&mut self, sets: &[&str]) -> Result<Vec<Vec<String>>, BusError> {
+        let ops: Vec<ReadOp> = sets
+            .iter()
+            .map(|s| ReadOp::SetAll((*s).to_string()))
+            .collect();
+        self.read_batch(&ops)?
+            .into_iter()
+            .map(|r| match r {
+                ReadResult::Set(members) => Ok(members),
+                other => Err(BusError::Protocol(format!(
+                    "unexpected batch body: {other:?}"
+                ))),
+            })
+            .collect()
+    }
+
+    fn exchange_read_batch(
+        &mut self,
+        ops: &[ReadOp],
+        deadline: Instant,
+    ) -> Result<Vec<ReadResult>, BusError> {
+        remaining(deadline)?;
+        let first_id = self.next_id;
+        let mut wire_buf = Vec::with_capacity(ops.len() * 64);
+        for op in ops {
+            let id = self.next_id;
+            self.next_id += 1;
+            let frame = wire::encode(|e| {
+                let mut request = e.init_request();
+                request.set_id(id);
+                match op {
+                    ReadOp::StateGet(key) => {
+                        request.reborrow().init_state_get().set_key(*key);
+                    }
+                    ReadOp::SetAll(set) => {
+                        request.reborrow().init_set_all().set_set(set.as_str());
+                    }
+                }
+            });
+            wire_buf.extend_from_slice(&frame);
+        }
+        let mut sent = 0usize;
+        while sent < wire_buf.len() {
+            let left = remaining(deadline)?;
+            self.stream
+                .set_write_timeout(Some(left))
+                .map_err(BusError::from_io)?;
+            match self.stream.write(&wire_buf[sent..]) {
+                Ok(0) => return Err(BusError::Disconnected("broker write returned zero".into())),
+                Ok(n) => sent += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    remaining(deadline)?;
+                }
+                Err(e) => return Err(BusError::from_io(e)),
+            }
+        }
+        let mut slots: Vec<Option<ReadResult>> = vec![None; ops.len()];
+        let mut received = 0usize;
+        while received < ops.len() {
+            match self.read_frame_raw(deadline)? {
+                RawInbound::Response(r) => {
+                    let Some(offset) = r.id.checked_sub(first_id).map(|v| v as usize) else {
+                        return Err(BusError::Protocol("broker response id mismatch".into()));
+                    };
+                    if offset >= ops.len() || slots[offset].is_some() {
+                        return Err(BusError::Protocol("broker response id mismatch".into()));
+                    }
+                    if !r.ok {
+                        return Err(BusError::Broker(r.error));
+                    }
+                    let val = match (&ops[offset], r.body) {
+                        (ReadOp::StateGet(_), Body::Hash(h)) => ReadResult::State(h),
+                        (ReadOp::SetAll(_), Body::Members(m)) => ReadResult::Set(m),
+                        (_, other) => {
+                            return Err(BusError::Protocol(format!("unexpected body: {other:?}")));
+                        }
+                    };
+                    slots[offset] = Some(val);
+                    received += 1;
+                }
+                RawInbound::Notification(n, gens) => {
+                    if self.queued.len() >= 1024 {
+                        return Err(BusError::Protocol("notification backlog exceeded".into()));
+                    }
+                    self.queued.push_back((n, gens));
+                }
+                RawInbound::Invoke(invoke) => {
+                    if self.queued_invokes.len() >= 128 {
+                        return Err(BusError::Protocol("RPC invocation backlog exceeded".into()));
+                    }
+                    self.queued_invokes.push_back(invoke);
+                }
+            }
+        }
+        slots
+            .into_iter()
+            .map(|slot| slot.ok_or_else(|| BusError::Protocol("missing pipelined response".into())))
+            .collect()
     }
 
     /// `state_get` plus each field's write generation (`Field.generation`).

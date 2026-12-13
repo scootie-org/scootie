@@ -304,6 +304,14 @@ fn shortcut_items_format_validates_entries() {
         )
         .is_err());
     assert!(s.validate(key, r#"{"view":true}"#).is_err());
+    // Malformed unicode escapes must return Err without panicking on UTF-8 boundaries.
+    assert!(s.validate(key, "[\"\\u000é\"]").is_err());
+    assert!(s.validate(key, "[\"\\u00€\"]").is_err());
+    assert!(s.validate(key, r#"["\u+041"]"#).is_err());
+    assert!(s.validate(key, r#"["\uD83D"]"#).is_err());
+    assert!(s.validate(key, r#"["\uDE00"]"#).is_err());
+    assert!(s.validate(key, r#"["\u0076iew"]"#).is_ok());
+    assert!(parse_json_string_array_or_null(r#"["\uD83D\uDE00"]"#) == Ok(Some(vec!["😀".into()])));
 }
 
 #[test]

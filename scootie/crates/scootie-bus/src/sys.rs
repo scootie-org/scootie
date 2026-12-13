@@ -209,7 +209,7 @@ impl StopHandle {
         if self.is_stopped() {
             return true;
         }
-        let deadline = Instant::now() + dur;
+        let deadline = checked_deadline(Instant::now(), dur);
         loop {
             if self.is_stopped() {
                 return true;
@@ -353,6 +353,48 @@ pub const fn poll_extra_bit(index: usize) -> u32 {
 /// Returns a bitmask of ready descriptors (`POLL_WAKE`, `POLL_STOP`, and
 /// `poll_extra_bit(i)` for `extra_fds[i]`), or `0` on timeout / error.
 pub fn poll_wait(extra_fds: &[RawFd], wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) -> u32 {
+    let mut stack = [(0 as RawFd, libc::POLLIN); 14];
+    if extra_fds.len() <= stack.len() {
+        for (i, &fd) in extra_fds.iter().enumerate() {
+            stack[i] = (fd, libc::POLLIN);
+        }
+        return poll_wait_events(&stack[..extra_fds.len()], wake_fd, stop_fd, timeout_ms);
+    }
+    let heap: Vec<(RawFd, i16)> = extra_fds.iter().map(|&fd| (fd, libc::POLLIN)).collect();
+    poll_wait_events(&heap, wake_fd, stop_fd, timeout_ms)
+}
+
+/// Cap deadline offsets at 10 years so 32-bit `Instant` never overflows.
+pub const MAX_DEADLINE_MS: u64 = 10 * 365 * 24 * 60 * 60 * 1_000;
+
+/// Add a millisecond offset to `now`, clamped to `max_ms` and safe on 32-bit `Instant`.
+pub fn checked_deadline_ms(now: Instant, ms: u64, max_ms: u64) -> Instant {
+    checked_deadline(now, Duration::from_millis(ms.min(max_ms)))
+}
+
+/// Add a duration to `now`, clamping and saturating safely on 32-bit `Instant`.
+pub fn checked_deadline(now: Instant, dur: Duration) -> Instant {
+    let capped = dur.min(Duration::from_millis(MAX_DEADLINE_MS));
+    if let Some(t) = now.checked_add(capped) {
+        return t;
+    }
+    let mut secs = capped.as_secs();
+    while secs > 0 {
+        if let Some(t) = now.checked_add(Duration::from_secs(secs)) {
+            return t;
+        }
+        secs /= 2;
+    }
+    now
+}
+
+/// Wait up to `timeout_ms` on `wake_fd`, `stop_fd`, and any `(fd, events)` pairs using `poll(2)`.
+pub fn poll_wait_events(
+    extra_fds: &[(RawFd, i16)],
+    wake_fd: RawFd,
+    stop_fd: RawFd,
+    timeout_ms: u64,
+) -> u32 {
     let mut stack = [libc::pollfd {
         fd: -1,
         events: 0,
@@ -373,7 +415,6 @@ pub fn poll_wait(extra_fds: &[RawFd], wake_fd: RawFd, stop_fd: RawFd, timeout_ms
         );
         &mut heap[..total]
     };
-
     pfds[0] = libc::pollfd {
         fd: wake_fd,
         events: libc::POLLIN,
@@ -384,15 +425,15 @@ pub fn poll_wait(extra_fds: &[RawFd], wake_fd: RawFd, stop_fd: RawFd, timeout_ms
         events: libc::POLLIN,
         revents: 0,
     };
-    for (i, &fd) in extra_fds.iter().enumerate() {
+    for (i, &(fd, events)) in extra_fds.iter().enumerate() {
         pfds[2 + i] = libc::pollfd {
             fd,
-            events: libc::POLLIN,
+            events,
             revents: 0,
         };
     }
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = checked_deadline_ms(Instant::now(), timeout_ms, MAX_DEADLINE_MS);
     loop {
         let wait_ms = if timeout_ms == 0 {
             0
@@ -419,7 +460,8 @@ pub fn poll_wait(extra_fds: &[RawFd], wake_fd: RawFd, stop_fd: RawFd, timeout_ms
                 ready |= POLL_STOP;
             }
             for (i, p) in pfds[2..].iter().enumerate() {
-                if (p.revents & active) != 0 {
+                let want = p.events | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+                if (p.revents & want) != 0 {
                     ready |= poll_extra_bit(i);
                 }
             }

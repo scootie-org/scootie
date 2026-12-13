@@ -61,6 +61,7 @@ struct PeerHealthState {
     up: bool,
     logged_once: bool,
     shutdown: bool,
+    addrs: Vec<SocketAddr>,
 }
 
 /// Event-driven liveness state shared between the bridge reactor and `monitor_peer`.
@@ -72,15 +73,26 @@ struct PeerHealth {
 
 impl PeerHealth {
     fn new(peer: impl Into<String>) -> Self {
+        let peer = peer.into();
+        let addrs = peer.parse::<SocketAddr>().ok().into_iter().collect();
         Self {
-            peer: peer.into(),
+            peer,
             state: Mutex::new(PeerHealthState {
                 up: false,
                 logged_once: false,
                 shutdown: false,
+                addrs,
             }),
             cvar: Condvar::new(),
         }
+    }
+
+    fn cached_addrs(&self) -> Vec<SocketAddr> {
+        self.state.lock().addrs.clone()
+    }
+
+    fn set_addrs(&self, addrs: Vec<SocketAddr>) {
+        self.state.lock().addrs = addrs;
     }
 
     #[cfg(test)]
@@ -592,16 +604,14 @@ fn accept_clients(
                     log::debug!("scootie-broker bridge: local set_nonblocking failed: {e}");
                     continue;
                 }
-                let mut addrs = match resolve_peer(peer) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let was_up = health.mark_down();
-                        if was_up {
-                            log::warn!("scootie-broker bridge: peer {peer} unreachable: {e}");
-                        }
-                        continue;
+                let mut addrs = health.cached_addrs();
+                if addrs.is_empty() {
+                    let was_up = health.mark_down();
+                    if was_up {
+                        log::warn!("scootie-broker bridge: peer {peer} has no resolved address");
                     }
-                };
+                    continue;
+                }
                 let mut connected: Option<(TcpStream, bool, Vec<SocketAddr>)> = None;
                 let mut last_err = None;
                 while !addrs.is_empty() {
@@ -974,19 +984,11 @@ fn pump_write(ring: &mut RingBuf, fd: RawFd) -> io::Result<()> {
 }
 
 /// Event-driven peer monitor: sleeps with zero probes while `health.up == true`,
-/// and probes with exponential backoff (50 ms → 2 s) only while `health.up == false`.
+/// resolves hostnames off-reactor, and probes with exponential backoff (50 ms -> 2 s)
+/// only while `health.up == false`.
 fn monitor_peer(health: &PeerHealth) {
-    let addrs: Vec<SocketAddr> = match resolve_peer(&health.peer) {
-        Ok(a) => a,
-        Err(e) => {
-            log::warn!(
-                "scootie-broker: bridge: peer {} unresolvable: {e}",
-                health.peer
-            );
-            return;
-        }
-    };
     let mut backoff = BACKOFF_START;
+    let mut dns_warned = false;
     loop {
         {
             let mut st = health.state.lock();
@@ -997,6 +999,24 @@ fn monitor_peer(health: &PeerHealth) {
                 return;
             }
         }
+
+        let addrs = match resolve_peer(&health.peer) {
+            Ok(a) => {
+                dns_warned = false;
+                health.set_addrs(a.clone());
+                a
+            }
+            Err(e) => {
+                if !dns_warned {
+                    log::warn!(
+                        "scootie-broker: bridge: peer {} unresolvable: {e}",
+                        health.peer
+                    );
+                    dns_warned = true;
+                }
+                Vec::new()
+            }
+        };
 
         let reachable = addrs.iter().any(|addr| {
             TcpStream::connect_timeout(addr, CONNECT_TIMEOUT.min(CLIENT_ATTEMPT_TIMEOUT)).is_ok()
@@ -1306,6 +1326,62 @@ mod tests {
             rx_closed.recv_timeout(Duration::from_secs(2)).unwrap(),
             "bridge leaked pair after client closed following SHUT_WR"
         );
+        server_thread.join().unwrap();
+        stop.stop();
+        bridge_thread.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostname_peer_resolves_off_reactor_via_monitor() {
+        use std::io::{Read, Write};
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let peer_str = format!("localhost:{port}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bridge-dns-{}-{}",
+            std::process::id(),
+            port
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("bridge.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let stop = StopHandle::new().unwrap();
+        let br_stop = stop.clone();
+        let peer_srv = peer_str.clone();
+        let bridge_thread =
+            thread::spawn(move || serve_bridge_until(&peer_srv, uds_listener, br_stop));
+
+        let server_thread = thread::spawn(move || {
+            for incoming in tcp_listener.incoming() {
+                let mut stream = incoming.unwrap();
+                let mut buf = [0u8; 4];
+                if stream.read_exact(&mut buf).is_ok() && &buf == b"ping" {
+                    stream.write_all(b"pong").unwrap();
+                    return;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut echoed = false;
+        while Instant::now() < deadline {
+            if let Ok(mut local) = UnixStream::connect(&sock_path) {
+                let _ = local.set_read_timeout(Some(Duration::from_millis(500)));
+                if local.write_all(b"ping").is_ok() {
+                    let mut resp = [0u8; 4];
+                    if local.read_exact(&mut resp).is_ok() && &resp == b"pong" {
+                        echoed = true;
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(echoed, "bridge failed to relay via hostname {peer_str}");
+
         server_thread.join().unwrap();
         stop.stop();
         bridge_thread.join().unwrap().unwrap();

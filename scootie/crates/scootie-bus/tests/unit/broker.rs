@@ -2747,3 +2747,201 @@ fn half_closed_client_receives_pending_async_rpc_and_settings_replies() {
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn u64_max_wire_deadlines_do_not_panic_broker() {
+    let b = Broker::new_in_memory(Schema::load());
+    b.seed_settings().unwrap();
+    let (conn, rx) = connect(&b);
+    let (handler, _hrx) = connect(&b);
+
+    drive(&b, handler, |r| {
+        r.reborrow().set_rpc_register("noop");
+    });
+
+    // StateExpire with u64::MAX
+    drive(&b, conn, |r| {
+        let mut x = r.reborrow().init_state_expire();
+        x.set_key(StateKey::Vehicle);
+        x.set_ttl_millis(u64::MAX);
+    });
+    assert!(recv_response(&rx).ok);
+
+    // Transaction Expire with u64::MAX
+    drive(&b, conn, |r| {
+        let tx = r.reborrow().init_transaction();
+        let mut op = tx.init_ops(1).get(0).init_expire();
+        op.set_key(StateKey::Vehicle);
+        op.set_ttl_millis(u64::MAX);
+    });
+    assert!(recv_response(&rx).ok);
+
+    // QueueReceive with u64::MAX
+    drive(&b, conn, |r| {
+        let mut q = r.reborrow().init_queue_receive();
+        q.set_queue("q:max");
+        q.set_deadline_millis(u64::MAX);
+    });
+    drive(&b, handler, |r| {
+        let mut q = r.reborrow().init_queue_send();
+        q.set_queue("q:max");
+        q.set_payload(b"ok");
+    });
+    assert!(recv_response(&rx).ok);
+
+    // RpcCall with u64::MAX
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method("noop");
+        c.set_deadline_millis(u64::MAX);
+    });
+}
+
+#[test]
+fn transient_settings_writes_skip_disk_persistence_and_service_mode_is_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-transient-nodisk-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), toml_path.clone());
+    b.seed_settings().unwrap();
+    let (conn, rx) = connect(&b);
+
+    // First durable write creates settings.toml.
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "600",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert!(toml_path.exists());
+
+    // Make settings.toml directory read-only or remove settings.toml? Check inode/mtime via
+    // replacing settings.toml with a known sentinel file and verifying transient push doesn't overwrite it.
+    std::fs::write(&toml_path, "# sentinel\n").unwrap();
+
+    // Transient push: scooter.handlebar-unlocked must not rewrite settings.toml.
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.handlebar-unlocked",
+            "true",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(std::fs::read_to_string(&toml_path).unwrap(), "# sentinel\n");
+
+    // Transient transaction must not rewrite settings.toml.
+    drive(&b, conn, |r| {
+        let tx = r.reborrow().init_transaction();
+        let mut op = tx.init_ops(1).get(0).init_push();
+        op.set_key(StateKey::Settings);
+        set_text_field(
+            op.init_fields(1).get(0),
+            "scooter.handlebar-unlocked",
+            "false",
+        );
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(std::fs::read_to_string(&toml_path).unwrap(), "# sentinel\n");
+
+    // Identical durable push must not rewrite settings.toml.
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "v1");
+    });
+    assert!(recv_response(&rx).ok);
+    std::fs::write(&toml_path, "# sentinel2\n").unwrap();
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "v1");
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        std::fs::read_to_string(&toml_path).unwrap(),
+        "# sentinel2\n"
+    );
+
+    // service-mode.json writes valid JSON and still reads plain-text active=true.
+    let sidecar = dir.join("service-mode.json");
+    save_overlay_active(&sidecar, true).unwrap();
+    let content = std::fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(content, "{\"active\":true}\n");
+    assert!(crate::broker::settings_store::load_overlay_active(&sidecar));
+    std::fs::write(&sidecar, "active=true\n").unwrap();
+    assert!(crate::broker::settings_store::load_overlay_active(&sidecar));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_read_batch_pipelines_states_and_sets() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-batch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let b = Arc::new(Broker::new_in_memory(Schema::load()));
+    b.seed_settings().unwrap();
+    let listener = crate::broker::bind(&socket).unwrap();
+    let stop = crate::StopHandle::new().unwrap();
+    let b_srv = Arc::clone(&b);
+    let stop_srv = stop.clone();
+    let srv = std::thread::spawn(move || {
+        let _ = crate::broker::serve_until(b_srv, listener, stop_srv);
+    });
+
+    let mut c = crate::client::Client::connect(&socket).unwrap();
+    c.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("stand-by".into()))],
+    )
+    .unwrap();
+    c.state_push(StateKey::EngineEcu, &[("speed".into(), Val::Int(12))])
+        .unwrap();
+    c.set_add("vehicle:fault", "E1").unwrap();
+
+    let results = c
+        .read_batch(&[
+            crate::client::ReadOp::StateGet(StateKey::Vehicle),
+            crate::client::ReadOp::StateGet(StateKey::EngineEcu),
+            crate::client::ReadOp::SetAll("vehicle:fault".into()),
+            crate::client::ReadOp::SetAll("internet:fault".into()),
+        ])
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    assert!(
+        matches!(&results[0], crate::client::ReadResult::State(h) if h.get("state") == Some(&Val::Text("stand-by".into())))
+    );
+    assert!(
+        matches!(&results[1], crate::client::ReadResult::State(h) if h.get("speed") == Some(&Val::Int(12)))
+    );
+    assert_eq!(
+        results[2],
+        crate::client::ReadResult::Set(vec!["E1".into()])
+    );
+    assert_eq!(results[3], crate::client::ReadResult::Set(vec![]));
+
+    stop.stop();
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

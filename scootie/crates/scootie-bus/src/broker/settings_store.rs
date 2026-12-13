@@ -213,12 +213,18 @@ fn execute_writer_job(
             durable,
         } => {
             if durable {
-                let (candidate, candidate_overlay, schema) = {
-                    let guard = inner.lock();
+                let persist = {
+                    let mut guard = inner.lock();
                     if !guard.settings_ready {
                         guard.send(conn, error_response_msg(req_id, "settings not ready"));
                         return;
                     }
+                    let mut before = guard
+                        .state
+                        .get(&StateKey::Settings)
+                        .cloned()
+                        .unwrap_or_default();
+                    apply_overlay_base_to_snapshot(&mut before, guard.overlay.as_ref());
                     let mut candidate_overlay = guard.overlay.clone();
                     let _ = intercept_settings_overlay(
                         &guard.schema,
@@ -233,22 +239,37 @@ fn execute_writer_job(
                         .unwrap_or_default();
                     stage_settings(&mut candidate, &fields, seed);
                     apply_overlay_base_to_snapshot(&mut candidate, candidate_overlay.as_ref());
-                    (candidate, candidate_overlay, guard.schema.clone())
-                };
-                let res = persist_settings(candidate, &schema, settings_file);
-                let mut guard = inner.lock();
-                update_data_store_fault(&mut guard, &res);
-                match res {
-                    Err(e) => {
-                        guard.send(conn, error_response_msg(req_id, &e.to_string()));
-                    }
-                    Ok(()) => {
+                    let needs_disk = guard.data_store_fault
+                        || settings_disk_changed(&before, &candidate, &guard.schema)
+                        || needs_initial_settings_persist(&candidate, &guard.schema, settings_file);
+                    if needs_disk {
+                        Some((candidate, candidate_overlay, guard.schema.clone(), fields))
+                    } else {
                         guard.overlay = candidate_overlay;
                         guard.expire_now(StateKey::Settings);
                         let delta = apply_push(&mut guard, StateKey::Settings, fields, seed);
                         let reply = encode_push_response(req_id, seed, &delta);
                         guard.emit_state_delta(StateKey::Settings, &delta);
                         guard.send(conn, reply);
+                        None
+                    }
+                };
+                if let Some((candidate, candidate_overlay, schema, fields)) = persist {
+                    let res = persist_settings(candidate, &schema, settings_file);
+                    let mut guard = inner.lock();
+                    update_data_store_fault(&mut guard, &res);
+                    match res {
+                        Err(e) => {
+                            guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                        }
+                        Ok(()) => {
+                            guard.overlay = candidate_overlay;
+                            guard.expire_now(StateKey::Settings);
+                            let delta = apply_push(&mut guard, StateKey::Settings, fields, seed);
+                            let reply = encode_push_response(req_id, seed, &delta);
+                            guard.emit_state_delta(StateKey::Settings, &delta);
+                            guard.send(conn, reply);
+                        }
                     }
                 }
             } else {
@@ -270,7 +291,10 @@ fn execute_writer_job(
                     let delta = apply_push(&mut guard, StateKey::Settings, fields, seed);
                     let reply = encode_push_response(req_id, seed, &delta);
                     guard.emit_state_delta(StateKey::Settings, &delta);
-                    if overlay_base_changed || delta.iter().any(|w| w.value_changed) {
+                    let persistent_changed = delta
+                        .iter()
+                        .any(|w| w.value_changed && !guard.schema.is_transient(&w.name));
+                    if overlay_base_changed || persistent_changed {
                         let mut snapshot = guard
                             .state
                             .get(&StateKey::Settings)
@@ -298,12 +322,18 @@ fn execute_writer_job(
             durable,
         } => {
             if durable {
-                let (candidate, candidate_overlay, schema) = {
-                    let guard = inner.lock();
+                let persist = {
+                    let mut guard = inner.lock();
                     if !guard.settings_ready {
                         guard.send(conn, error_response_msg(req_id, "settings not ready"));
                         return;
                     }
+                    let mut before = guard
+                        .state
+                        .get(&StateKey::Settings)
+                        .cloned()
+                        .unwrap_or_default();
+                    apply_overlay_base_to_snapshot(&mut before, guard.overlay.as_ref());
                     let mut candidate = guard
                         .state
                         .get(&StateKey::Settings)
@@ -327,19 +357,31 @@ fn execute_writer_job(
                         }
                     }
                     apply_overlay_base_to_snapshot(&mut candidate, candidate_overlay.as_ref());
-                    (candidate, candidate_overlay, guard.schema.clone())
-                };
-                let res = persist_settings(candidate, &schema, settings_file);
-                let mut guard = inner.lock();
-                update_data_store_fault(&mut guard, &res);
-                match res {
-                    Err(e) => {
-                        guard.send(conn, error_response_msg(req_id, &e.to_string()));
-                    }
-                    Ok(()) => {
+                    let needs_disk = guard.data_store_fault
+                        || settings_disk_changed(&before, &candidate, &guard.schema)
+                        || needs_initial_settings_persist(&candidate, &guard.schema, settings_file);
+                    if needs_disk {
+                        Some((candidate, candidate_overlay, guard.schema.clone(), ops))
+                    } else {
                         guard.overlay = candidate_overlay;
                         let _ = apply_decoded_ops(&mut guard, ops);
                         guard.send(conn, ok_response_msg(req_id));
+                        None
+                    }
+                };
+                if let Some((candidate, candidate_overlay, schema, ops)) = persist {
+                    let res = persist_settings(candidate, &schema, settings_file);
+                    let mut guard = inner.lock();
+                    update_data_store_fault(&mut guard, &res);
+                    match res {
+                        Err(e) => {
+                            guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                        }
+                        Ok(()) => {
+                            guard.overlay = candidate_overlay;
+                            let _ = apply_decoded_ops(&mut guard, ops);
+                            guard.send(conn, ok_response_msg(req_id));
+                        }
                     }
                 }
             } else {
@@ -871,35 +913,68 @@ pub(super) fn intercept_settings_overlay(
             let existing = slot.as_ref().map(|s| Val::Text(s.clone()));
             if is_absent_or_empty(existing.as_ref()) && *slot != new_base {
                 *slot = new_base;
-                base_changed = true;
+                if !schema.is_transient(name) {
+                    base_changed = true;
+                }
             }
         } else if *slot != new_base {
             *slot = new_base;
-            base_changed = true;
+            if !schema.is_transient(name) {
+                base_changed = true;
+            }
         }
         *val = Val::Text(forced.to_string());
     }
     base_changed
 }
 
-/// Load the service-mode overlay sidecar; a missing or malformed file means
-/// "not active". Accepts both plain-text `active=true` and legacy JSON
-/// `{"active":true,...}` formats.
+fn settings_disk_changed(
+    before: &BTreeMap<String, Val>,
+    after: &BTreeMap<String, Val>,
+    schema: &Schema,
+) -> bool {
+    for (k, v) in before {
+        if !schema.is_transient(k) && after.get(k) != Some(v) {
+            return true;
+        }
+    }
+    for (k, v) in after {
+        if !schema.is_transient(k) && before.get(k) != Some(v) {
+            return true;
+        }
+    }
+    false
+}
+
+fn needs_initial_settings_persist(
+    snapshot: &BTreeMap<String, Val>,
+    schema: &Schema,
+    settings_file: &Path,
+) -> bool {
+    if !settings_file.exists() {
+        return true;
+    }
+    let has_credentials = snapshot
+        .iter()
+        .any(|(k, v)| schema.is_credential(k) && !v.to_string().trim().is_empty());
+    has_credentials && !settings_file.with_extension("toml.provisioned").exists()
+}
+
+/// Load the service-mode overlay sidecar; missing or malformed means inactive.
 pub(super) fn load_overlay_active(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("active=") {
-            return val.trim() == "true";
-        }
-    }
-    // Legacy JSON compatibility: `{"active":true,...}` or `{"active": true, ...}`.
     if let Some(idx) = text.find("\"active\"") {
         let rest = text[idx + "\"active\"".len()..].trim_start();
         if let Some(after_colon) = rest.strip_prefix(':') {
             return after_colon.trim_start().starts_with("true");
+        }
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("active=") {
+            return val.trim() == "true";
         }
     }
     false
@@ -915,9 +990,9 @@ pub(super) fn save_overlay_active(path: &Path, active: bool) -> Result<(), Store
         })?;
     }
     let body = if active {
-        "active=true\n"
+        "{\"active\":true}\n"
     } else {
-        "active=false\n"
+        "{\"active\":false}\n"
     };
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::File::create(&tmp).map_err(|e| StoreError::Io {

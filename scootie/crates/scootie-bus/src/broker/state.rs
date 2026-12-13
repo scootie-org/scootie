@@ -404,7 +404,11 @@ pub(super) fn apply_decoded_ops(inner: &mut MutexGuard<'_, Inner>, ops: Vec<Deco
             DecodedOp::StateWrite { key, fields, seed } => {
                 inner.expire_now(key);
                 let delta = apply_push(inner, key, fields, seed);
-                if key == StateKey::Settings && delta.iter().any(|w| w.value_changed) {
+                if key == StateKey::Settings
+                    && delta
+                        .iter()
+                        .any(|w| w.value_changed && !inner.schema.is_transient(&w.name))
+                {
                     settings_live_changed = true;
                 }
                 inner.emit_state_delta(key, &delta);
@@ -439,9 +443,14 @@ pub(super) fn apply_decoded_ops(inner: &mut MutexGuard<'_, Inner>, ops: Vec<Deco
                 inner.fault(&group, &code, false);
             }
             DecodedOp::Expire { key, ttl_ms } => {
-                inner
-                    .expiry
-                    .insert(key, Instant::now() + Duration::from_millis(ttl_ms));
+                inner.expiry.insert(
+                    key,
+                    crate::sys::checked_deadline_ms(
+                        Instant::now(),
+                        ttl_ms,
+                        crate::sys::MAX_DEADLINE_MS,
+                    ),
+                );
             }
         }
     }

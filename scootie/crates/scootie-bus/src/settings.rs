@@ -262,6 +262,11 @@ impl Schema {
         self.defs.get(key).is_some_and(|d| d.credential)
     }
 
+    /// True when `key` is runtime-only and excluded from persisted TOML.
+    pub fn is_transient(&self, key: &str) -> bool {
+        self.defs.get(key).is_some_and(|d| d.transient)
+    }
+
     /// Defaults for every key that carries one. Transient keys hydrate into
     /// runtime state at boot and are excluded only on the persist path.
     pub fn defaults(&self) -> BTreeMap<String, String> {
@@ -720,15 +725,26 @@ fn parse_json_string(input: &str, idx: &mut usize) -> Result<String, &'static st
                 }
                 b'u' => {
                     *idx += 1;
-                    let end = (*idx).checked_add(4).ok_or("invalid unicode escape")?;
-                    if end > bytes.len() {
-                        return Err("truncated unicode escape");
-                    }
-                    let hex = &input[*idx..end];
-                    let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid hex escape")?;
-                    let ch = char::from_u32(u32::from(code)).ok_or("invalid unicode scalar")?;
+                    let code = parse_json_hex4(input, bytes, idx)?;
+                    let ch = if (0xD800..=0xDBFF).contains(&code) {
+                        if *idx + 2 > bytes.len() || bytes[*idx] != b'\\' || bytes[*idx + 1] != b'u'
+                        {
+                            return Err("lone high surrogate in unicode escape");
+                        }
+                        *idx += 2;
+                        let low = parse_json_hex4(input, bytes, idx)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err("invalid low surrogate in unicode escape");
+                        }
+                        let cp = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        char::from_u32(cp).ok_or("invalid unicode scalar")?
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err("lone low surrogate in unicode escape");
+                    } else {
+                        char::from_u32(u32::from(code)).ok_or("invalid unicode scalar")?
+                    };
                     out.push(ch);
-                    *idx = end;
                 }
                 _ => return Err("invalid escape sequence"),
             }
@@ -741,6 +757,20 @@ fn parse_json_string(input: &str, idx: &mut usize) -> Result<String, &'static st
         }
     }
     Err("unterminated JSON string")
+}
+
+fn parse_json_hex4(input: &str, bytes: &[u8], idx: &mut usize) -> Result<u16, &'static str> {
+    let end = (*idx).checked_add(4).ok_or("invalid unicode escape")?;
+    if end > bytes.len() {
+        return Err("truncated unicode escape");
+    }
+    if !bytes[*idx..end].iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid hex escape");
+    }
+    let hex = &input[*idx..end];
+    let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid hex escape")?;
+    *idx = end;
+    Ok(code)
 }
 
 /// `dashboard.shortcut-menu.items`: a JSON array of action ids and

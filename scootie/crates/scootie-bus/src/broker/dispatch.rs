@@ -1,7 +1,7 @@
 //! Request dispatch, state/queue/topic/set/fault handlers, and transactions.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use capnp::message::Reader;
 use capnp::serialize::OwnedSegments;
@@ -109,7 +109,11 @@ impl Broker {
                 let mut inner = self.inner.lock();
                 inner.expiry.insert(
                     key,
-                    Instant::now() + Duration::from_millis(x.get_ttl_millis()),
+                    crate::sys::checked_deadline_ms(
+                        Instant::now(),
+                        x.get_ttl_millis(),
+                        crate::sys::MAX_DEADLINE_MS,
+                    ),
                 );
                 self.reply_ok_locked(&inner, conn, id);
             }
@@ -403,7 +407,11 @@ impl Broker {
         let deadline = if deadline_ms == 0 {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(deadline_ms))
+            Some(crate::sys::checked_deadline_ms(
+                Instant::now(),
+                deadline_ms,
+                crate::sys::MAX_DEADLINE_MS,
+            ))
         };
         inner
             .queue_waiters

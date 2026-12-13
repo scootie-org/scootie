@@ -353,25 +353,36 @@ impl Counter {
         self.snapshot_locked(self.now)
     }
 
+    fn save_if_changed(&mut self, before: &CounterState) -> Result<bool, TripError> {
+        if self.state == *before {
+            return Ok(false);
+        }
+        self.state.updated_at = self.now;
+        self.save()?;
+        Ok(true)
+    }
+
     pub fn policy(&mut self, value: &str) -> Result<(), TripError> {
         let next =
             parse_policy(value).ok_or_else(|| TripError::InvalidPolicy(value.to_string()))?;
         self.ensure();
+        let before = self.state.clone();
         if self.state.reset_policy != next {
             self.state.reset_policy = next.to_string();
             if next == POLICY_DAY && trustworthy(self.now) {
                 self.state.daily_anchor = local_date(self.now);
             }
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     pub fn configure_dual_battery(&mut self, enabled: bool) -> Result<(), TripError> {
         self.ensure();
+        let before = self.state.clone();
         self.state.dual_battery = enabled;
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     /// Record an identity without treating it as a replacement.
@@ -402,6 +413,7 @@ impl Counter {
         if slot == 1 && !self.state.dual_battery {
             return Ok(());
         }
+        let before = self.state.clone();
         let serial = serial.trim();
         let old = self.state.battery_serial[slot].clone();
         if present && !serial.is_empty() {
@@ -414,8 +426,8 @@ impl Counter {
             }
             self.state.battery_serial[slot] = serial.to_string();
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     pub fn odometer(&mut self, odometer: i64) -> Result<(), TripError> {
@@ -423,12 +435,13 @@ impl Counter {
             return Ok(());
         }
         self.ensure();
+        let before = self.state.clone();
         self.observe_odometer(odometer);
         if self.state.active && self.state.ready_started_at == 0 && trustworthy(self.now) {
             self.state.ready_started_at = self.now;
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     fn observe_odometer(&mut self, odometer: i64) {
@@ -447,6 +460,7 @@ impl Counter {
     /// applying the startup vehicle snapshot.
     pub fn recover_vehicle_state(&mut self, state: &str) -> Result<(), TripError> {
         self.ensure();
+        let before = self.state.clone();
         if self.state.active {
             self.state.ready_started_at = 0;
         }
@@ -463,8 +477,8 @@ impl Counter {
                 self.state.session_open = false;
             }
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -481,6 +495,7 @@ impl Counter {
         valid: bool,
     ) -> Result<(), TripError> {
         self.ensure();
+        let before = self.state.clone();
         if state == "ready-to-drive" {
             if !self.state.active {
                 self.start_ready(self.now);
@@ -494,8 +509,8 @@ impl Counter {
                 self.state.session_open = false;
             }
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let _ = self.save_if_changed(&before)?;
+        Ok(())
     }
 
     fn start_ready(&mut self, now: i64) {
@@ -513,16 +528,17 @@ impl Counter {
     }
 
     /// Make elapsed Ready-to-Drive time durable without ending it.
-    pub fn checkpoint(&mut self) -> Result<(), TripError> {
+    pub fn checkpoint(&mut self) -> Result<bool, TripError> {
         self.ensure();
-        if self.state.active {
-            self.accrue_duration(self.now);
-            if trustworthy(self.now) {
-                self.state.ready_started_at = self.now;
-            }
+        if !self.state.active {
+            return Ok(false);
         }
-        self.state.updated_at = self.now;
-        self.save()
+        let before = self.state.clone();
+        self.accrue_duration(self.now);
+        if trustworthy(self.now) {
+            self.state.ready_started_at = self.now;
+        }
+        self.save_if_changed(&before)
     }
 
     /// Apply a manual reset, recording the id so a retry cannot reset twice.

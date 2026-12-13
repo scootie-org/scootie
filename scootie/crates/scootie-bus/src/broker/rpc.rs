@@ -1,7 +1,7 @@
 //! Routed RPC calls and the broker-owned settings overlay RPC.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::MutexGuard;
 
@@ -36,7 +36,11 @@ impl Broker {
         let deadline = if deadline_ms == 0 {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(deadline_ms))
+            Some(crate::sys::checked_deadline_ms(
+                Instant::now(),
+                deadline_ms,
+                crate::sys::MAX_DEADLINE_MS,
+            ))
         };
         inner.pending.insert(
             call_id,
