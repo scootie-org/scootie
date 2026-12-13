@@ -573,6 +573,43 @@ fn normal_shutdown_keeps_ecu_until_lock_is_confirmed_then_cuts_it() {
     assert_eq!(r.state(), "stand-by");
 }
 
+#[test]
+fn normal_shutdown_cuts_dbc_at_shutdown_timeout_while_lock_window_stays_open() {
+    let mut r = Rig::new();
+    for line in [
+        IN_KICKSTAND,
+        IN_SEATBOX_LOCK_SENSOR,
+        IN_HANDLEBAR_LOCK_SENSOR,
+    ] {
+        r.dev.inject(&format!("in:{line}"), "1");
+    }
+    r.dev.inject(&format!("in:{IN_HANDLEBAR_POSITION}"), "0");
+    r.svc.safety.motion_sample = Some((0, true));
+    r.send(Q_STATE, "unlock");
+    assert_eq!(r.rail().as_deref(), Some("1"));
+    r.send(Q_STATE, "lock");
+    assert_eq!(r.state(), "shutting-down");
+    assert_eq!(r.engine_rail().as_deref(), Some("1"));
+    assert_eq!(r.rail().as_deref(), Some("1"));
+
+    // At T_SHUTDOWN_TIMEOUT (5 s), the DBC power rail must cut and the vehicle
+    // must enter stand-by even though the 60 s steering-lock window is still
+    // open (bars out of detent). The ECU rail stays on until locking finishes.
+    r.advance(T_SHUTDOWN_TIMEOUT);
+    assert_eq!(r.state(), "stand-by");
+    assert_eq!(r.rail().as_deref(), Some("0"));
+    assert_eq!(r.engine_rail().as_deref(), Some("1"));
+
+    // Turning the bars into the detent in stand-by completes locking and cuts
+    // the ECU rail.
+    r.svc.safety.motion_sample = Some((r.svc.now, true));
+    r.input(IN_HANDLEBAR_POSITION, true);
+    assert_eq!(r.out(OUT_HANDLEBAR_LOCK_CLOSE).as_deref(), Some("1"));
+    r.dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "0");
+    r.advance(1600);
+    assert_eq!(r.engine_rail().as_deref(), Some("0"));
+}
+
 /// A running broker, the service on one client and the scenario on another.
 struct Rig {
     _broker: BrokerProc,

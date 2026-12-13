@@ -95,9 +95,10 @@ export component MenuScreen inherits Rectangle {
     // take over immediately, without leaving an old menu over the new state.
     in property <bool> fade-close: true;
     width: 480px; height: 480px; background: T.background;
-    opacity: shown ? 1 : 0;
-    visible: root.shown || self.opacity > 0;
-    animate opacity { duration: Menu.animate && (root.shown || root.fade-close) ? 180ms : 0ms; easing: ease-out; }
+    // Avoid container `opacity` fade here (and on `focus-content` below):
+    // `Opacity::need_layer` allocates a `GL_STENCIL_INDEX8` offscreen FBO on
+    // GC880/etnaviv; `DesignChrome` handles the smooth dial transition.
+    visible: root.shown;
 
     property <MenuItem> focused: Menu.items[Menu.selected];
     property <MenuItem> previous: Menu.items[mod(Menu.selected + Menu.items.length - 1, max(1, Menu.items.length))];
@@ -112,7 +113,6 @@ export component MenuScreen inherits Rectangle {
             root.switching = true;
             // Commit the start values now: a short-lived binding could be
             // evaluated only after the timer, skipping the transition.
-            focus-content.opacity = 0;
             focus-content.x = 8px;
         }
     }
@@ -121,7 +121,6 @@ export component MenuScreen inherits Rectangle {
         running: root.switching;
         triggered => {
             root.switching = false;
-            focus-content.opacity = 1;
             focus-content.x = 0px;
         }
     }
@@ -151,8 +150,7 @@ export component MenuScreen inherits Rectangle {
         y: 0px;
         width: 480px; height: 325px; background: transparent;
         x: 0px;
-        opacity: 1;
-        animate x, opacity { duration: Menu.animate && !root.switching ? 120ms : 0ms; easing: ease-out; }
+        animate x { duration: Menu.animate && !root.switching ? 120ms : 0ms; easing: ease-out; }
         MenuGlyph { x: 202px; y: 137px; width: 76px; height: 76px; kind: root.focused.leading-icon; ink: root.focused.caution ? T.lamp-orange : T.accent; }
         MenuText {
             x: 150px; y: 224px; width: 180px; height: 42px;

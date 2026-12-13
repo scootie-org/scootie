@@ -40,7 +40,7 @@ component BatteryGlyph inherits Rectangle {
         width: parent.width;
         height: parent.height;
         image-fit: contain;
-        colorize: T.text-primary;
+        colorize: T.dark ? transparent : T.text-primary;
         source: !root.present
             ? @image-url("../assets/icons/scootie-main-battery-absent.svg")
             : (root.pct <= 10
@@ -61,7 +61,7 @@ component StatusIcon inherits Image {
     width: 22px;
     height: 22px;
     image-fit: contain;
-    colorize: T.text-primary;
+    colorize: T.dark ? transparent : T.text-primary;
 }
 
 // Unified 40px top status bar for secondary screens, echoing `DesignHeader`'s
@@ -205,7 +205,7 @@ export component TopBar inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 image-fit: contain;
-                colorize: T.text-primary;
+                colorize: T.dark ? transparent : T.text-primary;
                 source: Cluster.modem-state == 0 ? @image-url("../assets/icons/scootie-internet-modem-off.svg")
                     : Cluster.modem-state == 1 ? @image-url("../assets/icons/scootie-internet-modem-disconnected.svg")
                     : Cluster.modem-state == 2 ? @image-url("../assets/icons/scootie-internet-modem-connected-0.svg")

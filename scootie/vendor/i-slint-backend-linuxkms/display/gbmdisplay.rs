@@ -49,7 +49,8 @@ impl GbmDisplay {
     }
 
     pub fn config_template_builder(&self) -> glutin::config::ConfigTemplateBuilder {
-        let mut config_template_builder = glutin::config::ConfigTemplateBuilder::new();
+        let mut config_template_builder =
+            glutin::config::ConfigTemplateBuilder::new().with_stencil_size(8);
 
         // Some drivers (like mali) report BAD_MATCH when trying to create a window surface for an xrgb backed
         // gbm surface with an EGL config that has an alpha size of 8. Disable alpha explicitly to accommodate.

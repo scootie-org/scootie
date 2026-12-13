@@ -373,14 +373,16 @@ export component DesignHeader inherits Rectangle {
 
     }
 
-    // Cloud outline, using the existing vector symbol at the measured slot.
+    // Cloud outline, using pre-tinted dark/light SVGs (no runtime `colorize:`
+    // offscreen FBO on GC880/etnaviv).
     Image {
         visible: DesignState.cloud-visible;
         x: 415px + Status.cloud-dx; y: 8px; width: 24px; height: 24px;
         opacity: DesignState.cloud-connected ? 1 : 0.35;
-        colorize: T.top-cloud;
         image-fit: contain;
-        source: @image-url("../../assets/icons/scootie-internet-cloud-connected.svg");
+        source: T.dark
+            ? @image-url("../../assets/icons/scootie-internet-cloud-connected-dark.svg")
+            : @image-url("../../assets/icons/scootie-internet-cloud-connected-light.svg");
     }
 
     // Modem:
@@ -425,13 +427,19 @@ export component DesignHeader inherits Rectangle {
         visible: DesignState.modem-visible && DesignState.modem-state != 5;
         x: 445px; y: 9px; width: 21px; height: 22px;
         image-fit: contain;
-        colorize: T.top-white;
-        source: DesignState.modem-state == 0 ? @image-url("../../assets/icons/scootie-internet-modem-off.svg")
-            : DesignState.modem-state == 1 ? @image-url("../../assets/icons/scootie-internet-modem-disconnected.svg")
-            : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0.svg")
-            : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1.svg")
-            : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2.svg")
-            : @image-url("../../assets/icons/scootie-internet-modem-connected-4.svg");
+        source: T.dark
+            ? (DesignState.modem-state == 0 ? @image-url("../../assets/icons/scootie-internet-modem-off.svg")
+                : DesignState.modem-state == 1 ? @image-url("../../assets/icons/scootie-internet-modem-disconnected.svg")
+                : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0.svg")
+                : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1.svg")
+                : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2.svg")
+                : @image-url("../../assets/icons/scootie-internet-modem-connected-4.svg"))
+            : (DesignState.modem-state == 0 ? @image-url("../../assets/icons/scootie-internet-modem-off-light.svg")
+                : DesignState.modem-state == 1 ? @image-url("../../assets/icons/scootie-internet-modem-disconnected-light.svg")
+                : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0-light.svg")
+                : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1-light.svg")
+                : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2-light.svg")
+                : @image-url("../../assets/icons/scootie-internet-modem-connected-4-light.svg"));
     }
 
     // Conditional CBB/Aux glyphs + fault lamp (shown only on a problem).
@@ -441,22 +449,25 @@ export component DesignHeader inherits Rectangle {
         visible: DesignState.aux-visible;
         x: 234px + Status.aux-dx; y: 8px; width: 24px; height: 24px;
         image-fit: contain;
-        colorize: T.top-white;
-        source: @image-url("../../assets/icons/scootie-aux-battery-level-25.svg");
+        source: T.dark
+            ? @image-url("../../assets/icons/scootie-aux-battery-level-25.svg")
+            : @image-url("../../assets/icons/scootie-aux-battery-level-25-light.svg");
     }
     Image {
         visible: DesignState.cbb-visible;
         x: 262px + Status.cbb-dx; y: 8px; width: 24px; height: 24px;
         image-fit: contain;
-        colorize: T.top-white;
-        source: @image-url("../../assets/icons/scootie-cb-battery-level-25.svg");
+        source: T.dark
+            ? @image-url("../../assets/icons/scootie-cb-battery-level-25.svg")
+            : @image-url("../../assets/icons/scootie-cb-battery-level-25-light.svg");
     }
     Image {
         visible: DesignState.fault-visible;
         x: 290px + Status.fault-dx; y: 8px; width: 24px; height: 24px;
         image-fit: contain;
-        colorize: T.dark ? transparent : T.lamp-orange;
-        source: @image-url("../../assets/icons/scootie-propulsion-battery-fault.svg");
+        source: T.dark
+            ? @image-url("../../assets/icons/scootie-propulsion-battery-fault.svg")
+            : @image-url("../../assets/icons/scootie-propulsion-battery-fault-light.svg");
     }
 
 }
@@ -774,13 +785,22 @@ export component DesignCluster inherits Rectangle {
     background: T.background;
 
 
+    property <float> left-indicator-level:
+        (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+    property <float> right-indicator-level:
+        (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
+            ? DesignState.indicator-level : 0;
+
+    // Rectangular clip only (no `border-radius`): a rounded clip forces FemtoVG
+    // to allocate an offscreen `GL_STENCIL_INDEX8` layer FBO. The circular
+    // corner-mask `Path` directly below clips the corners on both backends.
     Rectangle {
         visible: root.navigation-mode;
         x: root.dial-center-x - T.nav-map-size / 2;
         y: root.dial-center-y - T.nav-map-size / 2;
         width: T.nav-map-size;
         height: T.nav-map-size;
-        border-radius: self.width / 2;
         clip: true;
         background: T.map-background;
         @children
@@ -804,20 +824,20 @@ export component DesignCluster inherits Rectangle {
     // Drawn above the map and its square-corner cover so the glow stays
     // continuous across the navigation dial instead of stopping at x391.
     Image {
+        visible: root.left-indicator-level > 0.001;
         width: T.canvas; height: T.canvas;
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-left-hazard.png")
             : @image-url("halo-left-turn.png");
-        opacity: (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
-            ? DesignState.indicator-level : 0;
+        opacity: root.left-indicator-level;
     }
     Image {
+        visible: root.right-indicator-level > 0.001;
         width: T.canvas; height: T.canvas;
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-right-hazard.png")
             : @image-url("halo-right-turn.png");
-        opacity: (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
-            ? DesignState.indicator-level : 0;
+        opacity: root.right-indicator-level;
     }
 
     if !root.shared-chrome: DesignChrome {
@@ -828,12 +848,11 @@ export component DesignCluster inherits Rectangle {
     // --- turn arrows ----------------------------------------------------
     // Left slot: bbox 40..89 x 67..115 (head 25 x 49, shaft 25 x 19).
     // Right slot: bbox 396..445 x 66..114.
-    // Opacity follows the blink envelope level; `off`/the other side are invisible.
+    // Alpha follows the blink envelope level directly on the fill color.
     Path {
+        visible: root.left-indicator-level > 0.001;
         fit: ImageFit.preserve;
-        fill: T.arrow-ink;
-        opacity: (DesignState.indicator-mode == "left" || DesignState.indicator-mode == "hazard")
-            ? DesignState.indicator-level : 0;
+        fill: T.arrow-ink.with-alpha(root.left-indicator-level);
         MoveTo { x: 39.5; y: 91.0; }
         LineTo { x: 64.5; y: 66.5; }
         LineTo { x: 64.5; y: 81.5; }
@@ -844,10 +863,9 @@ export component DesignCluster inherits Rectangle {
         LineTo { x: 39.5; y: 91.0; }
     }
     Path {
+        visible: root.right-indicator-level > 0.001;
         fit: ImageFit.preserve;
-        fill: T.arrow-ink;
-        opacity: (DesignState.indicator-mode == "right" || DesignState.indicator-mode == "hazard")
-            ? DesignState.indicator-level : 0;
+        fill: T.arrow-ink.with-alpha(root.right-indicator-level);
         MoveTo { x: 445.5; y: 89.58; }
         LineTo { x: 420.5; y: 65.08; }
         LineTo { x: 420.5; y: 80.08; }

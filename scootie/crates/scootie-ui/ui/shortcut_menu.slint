@@ -148,8 +148,9 @@ export component ShortcutMenuOverlay inherits Rectangle {
                     height: 14px;
                     y: 2px;
                     image-fit: contain;
-                    colorize: root.accent;
-                    source: @image-url("../assets/icons/scootie-seatbox-button.svg");
+                    source: root.dark
+                        ? @image-url("../assets/icons/scootie-seatbox-button-accent-dark.svg")
+                        : @image-url("../assets/icons/scootie-seatbox-button-accent-light.svg");
                 }
                 Text {
                     text: "Release to select · Press to confirm";
@@ -191,8 +192,9 @@ export component ShortcutMenuOverlay inherits Rectangle {
                     height: 18px;
                     y: 2px;
                     image-fit: contain;
-                    colorize: root.accent;
-                    source: @image-url("../assets/icons/scootie-seatbox-button.svg");
+                    source: root.dark
+                        ? @image-url("../assets/icons/scootie-seatbox-button-accent-dark.svg")
+                        : @image-url("../assets/icons/scootie-seatbox-button-accent-light.svg");
                 }
                 Text {
                     horizontal-alignment: center;

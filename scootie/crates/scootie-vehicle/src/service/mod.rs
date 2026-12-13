@@ -1104,7 +1104,14 @@ impl Service {
             self.shutdown_at = None;
             self.reconcile_pulse_hold(bus, dev);
             self.finish_engine_poweroff(bus, dev);
-            if self.safety.pending_engine_poweroff {
+            if self.hibernation.request && self.safety.pending_engine_poweroff {
+                // Cut DBC power at the normal shutdown timeout even when
+                // hibernation still waits for the steering-lock window and ECU
+                // poweroff before handing off to `scootie-pm`.
+                if self.dbc_ota.poweroff_sent {
+                    self.dbc_ota.poweroff_sent = false;
+                    self.set_power(bus, dev, OUT_DASHBOARD_POWER, false);
+                }
                 self.shutdown_at = Some(self.now + 100);
             } else {
                 self.dispatch(Event::ShutdownTimeout, bus, dev);
