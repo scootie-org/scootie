@@ -59,6 +59,7 @@ i-slint-core = { version = "=1.18.1", default-features = false, features = [
 slint-build = "1.18"
 
 [dev-dependencies]
+femtovg = { version = "0.27", default-features = false, features = ["swash"] }
 scootie-ui = { path = ".", features = ["test-support"] }
 serde_json.workspace = true
 # The font-coverage test reads the embedded faces' cmaps directly: with

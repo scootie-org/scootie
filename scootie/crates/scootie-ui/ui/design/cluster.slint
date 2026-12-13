@@ -382,13 +382,11 @@ export component DesignHeader inherits Rectangle {
             : @image-url("../../assets/icons/scootie-internet-cloud-connected-light.svg");
     }
 
-    // Modem:
+    // Modem: `4G` access-tech label + SVG signal triangle for all states.
     Rectangle {
         y: 0px; width: 480px; height: 40px;
         background: transparent;
         visible: DesignState.modem-visible;
-    // `4G` + the measured signal triangle (connected-3 even-odd geometry
-    // scaled to the 17.4 x 17.5 px triangle).
     Text {
         x: 443.45px;
         y: 9.15px;
@@ -402,26 +400,11 @@ export component DesignHeader inherits Rectangle {
         font-weight: 400;
         font-size: 14px;
     }
-    Path {
-        visible: DesignState.modem-state == 5;
-        fit: ImageFit.preserve;
-        fill: T.top-white;
-        // The software renderer implements the nonzero rule only (it ignores
-        // `fill-rule: evenodd`), so the hole sub-path is wound the opposite
-        // way to produce the connected-3 band geometry.
-        MoveTo { x: 447.0; y: 29.0; }
-        LineTo { x: 464.4; y: 29.0; }
-        LineTo { x: 464.4; y: 11.5; }
-        MoveTo { x: 458.44; y: 19.33; }
-        LineTo { x: 463.09; y: 14.65; }
-        LineTo { x: 463.09; y: 27.69; }
-        LineTo { x: 458.44; y: 27.69; }
-    }
 
     }
 
     Image {
-        visible: DesignState.modem-visible && DesignState.modem-state != 5;
+        visible: DesignState.modem-visible;
         x: 445px; y: 9px; width: 21px; height: 22px;
         image-fit: contain;
         source: T.dark
@@ -430,12 +413,14 @@ export component DesignHeader inherits Rectangle {
                 : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0.svg")
                 : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1.svg")
                 : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2.svg")
+                : DesignState.modem-state == 5 ? @image-url("../../assets/icons/scootie-internet-modem-connected-3.svg")
                 : @image-url("../../assets/icons/scootie-internet-modem-connected-4.svg"))
             : (DesignState.modem-state == 0 ? @image-url("../../assets/icons/scootie-internet-modem-off-light.svg")
                 : DesignState.modem-state == 1 ? @image-url("../../assets/icons/scootie-internet-modem-disconnected-light.svg")
                 : DesignState.modem-state == 2 ? @image-url("../../assets/icons/scootie-internet-modem-connected-0-light.svg")
                 : DesignState.modem-state == 3 ? @image-url("../../assets/icons/scootie-internet-modem-connected-1-light.svg")
                 : DesignState.modem-state == 4 ? @image-url("../../assets/icons/scootie-internet-modem-connected-2-light.svg")
+                : DesignState.modem-state == 5 ? @image-url("../../assets/icons/scootie-internet-modem-connected-3-light.svg")
                 : @image-url("../../assets/icons/scootie-internet-modem-connected-4-light.svg"));
     }
 
@@ -835,32 +820,35 @@ export component DesignCluster inherits Rectangle {
     // --- turn arrows ----------------------------------------------------
     // Left slot: bbox 40..89 x 67..115 (head 25 x 49, shaft 25 x 19).
     // Right slot: bbox 396..445 x 66..114.
-    // Alpha follows the blink envelope level directly on the fill color.
+    // Split into convex triangle head + rectangle shaft so both render via
+    // stencil-free `ConvexFill` with alpha directly on the fill color.
     Path {
         visible: root.left-indicator-level > 0.001;
         fit: ImageFit.preserve;
         fill: T.arrow-ink.with-alpha(root.left-indicator-level);
         MoveTo { x: 39.5; y: 91.0; }
-        LineTo { x: 64.5; y: 66.5; }
-        LineTo { x: 64.5; y: 81.5; }
-        LineTo { x: 89.5; y: 81.5; }
-        LineTo { x: 89.5; y: 100.5; }
-        LineTo { x: 64.5; y: 100.5; }
-        LineTo { x: 64.5; y: 115.5; }
+        LineTo { x: 64.0; y: 115.5; }
+        LineTo { x: 64.0; y: 66.5; }
         LineTo { x: 39.5; y: 91.0; }
+    }
+    Rectangle {
+        visible: root.left-indicator-level > 0.001;
+        x: 64px; y: 81.5px; width: 25.5px; height: 19px;
+        background: T.arrow-ink.with-alpha(root.left-indicator-level);
     }
     Path {
         visible: root.right-indicator-level > 0.001;
         fit: ImageFit.preserve;
         fill: T.arrow-ink.with-alpha(root.right-indicator-level);
         MoveTo { x: 445.5; y: 89.58; }
-        LineTo { x: 420.5; y: 65.08; }
-        LineTo { x: 420.5; y: 80.08; }
-        LineTo { x: 395.5; y: 80.08; }
-        LineTo { x: 395.5; y: 99.08; }
-        LineTo { x: 420.5; y: 99.08; }
-        LineTo { x: 420.5; y: 114.08; }
+        LineTo { x: 421.0; y: 65.08; }
+        LineTo { x: 421.0; y: 114.08; }
         LineTo { x: 445.5; y: 89.58; }
+    }
+    Rectangle {
+        visible: root.right-indicator-level > 0.001;
+        x: 395.5px; y: 80.08px; width: 25.5px; height: 19px;
+        background: T.arrow-ink.with-alpha(root.right-indicator-level);
     }
 
     Rectangle {

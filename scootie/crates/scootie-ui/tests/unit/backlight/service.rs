@@ -87,10 +87,12 @@ fn service(sensor_path: Option<PathBuf>) -> Service {
 }
 
 fn temp_sensor(tag: &str, value: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "scootie-backlight-sensor-{tag}-{}",
         std::process::id()
     ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("in_illuminance_input");
     std::fs::write(&path, value).unwrap();
     path
 }

@@ -3,7 +3,7 @@ resolver = "2"
 # The patched Slint backend is a path dependency, not a workspace member: it
 # keeps its own upstream manifest and is only compiled through
 # `[patch.crates-io]` below.
-exclude = ["vendor/i-slint-backend-linuxkms"]
+exclude = ["vendor/i-slint-backend-linuxkms", "vendor/femtovg"]
 members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
 
 [workspace.package]
@@ -33,6 +33,7 @@ scootie-log = { path = "crates/scootie-log" }
 # bump fails loudly rather than silently dropping the fix.
 [patch.crates-io]
 i-slint-backend-linuxkms = { path = "vendor/i-slint-backend-linuxkms" }
+femtovg = { path = "vendor/femtovg" }
 
 # Shipped release profile. `lto`/`codegen-units=1` and `opt-level="z"` trade
 # build time for flash footprint; `panic="abort"` is safe because no service
