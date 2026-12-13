@@ -515,6 +515,7 @@ fn composable_bus_traits_work_for_both_client_and_mirrored_client() {
         .build();
     let mut mirrored = MirroredClient::builder(spec)
         .disconnect_policy(DisconnectPolicy::FailClosed)
+        .sync_own_writes(Duration::from_millis(500))
         .connect(&broker.socket)
         .unwrap();
     exercise(&mut mirrored, true);

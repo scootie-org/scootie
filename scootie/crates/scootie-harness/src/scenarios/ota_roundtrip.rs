@@ -698,7 +698,7 @@ fn ssh_delivery(dev: &crate::Devices, dir: &std::path::Path) -> Result<(), Fail>
     // The stub logs to an absolute path baked in, so no process-global env is
     // touched (the harness may run scenarios in parallel threads).
     let script = format!(
-        "#!/bin/sh\nprintf 'ssh %s\\n' \"$*\" >> '{}'\nshift 2\nshift\ncmd=\"$*\"\nexec /bin/sh -c \"$cmd\"\n",
+        "#!/bin/sh\nprintf 'ssh %s\\n' \"$*\" >> '{}'\nwhile [ $# -gt 0 ]; do\n    case \"$1\" in\n        -K|-I|-p|-i|-o) shift 2 ;;\n        -*) shift ;;\n        *) break ;;\n    esac\ndone\nshift\ncmd=\"$*\"\nexec /bin/sh -c \"$cmd\"\n",
         log.display()
     );
     let ssh = tools.join("ssh");

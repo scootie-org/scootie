@@ -466,6 +466,28 @@ impl StateMirror {
         }
     }
 
+    fn wait_set_member_synced(&self, set: &str, member: &str, present: bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.shared.inner.lock();
+        loop {
+            if !inner.connected || self.shared.stop.is_stopped() {
+                break;
+            }
+            let has = inner.sets.get(set).is_some_and(|s| s.contains(member));
+            if has == present {
+                break;
+            }
+            if self
+                .shared
+                .cvar
+                .wait_until(&mut inner, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+
     /// Whether `key` is included in this mirror's subscription specification
     /// (whole-hash or field subset).
     pub fn watches_state(&self, key: StateKey) -> bool {
@@ -988,11 +1010,27 @@ impl MirroredClient {
     }
 
     pub fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
-        self.client.set_add(set, member)
+        let added = self.client.set_add(set, member)?;
+        if added {
+            if let Some(wait) = self.sync_own_writes {
+                if self.mirror.watches_set(set) && self.mirror.is_connected() {
+                    self.mirror.wait_set_member_synced(set, member, true, wait);
+                }
+            }
+        }
+        Ok(added)
     }
 
     pub fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
-        self.client.set_remove(set, member)
+        let removed = self.client.set_remove(set, member)?;
+        if removed {
+            if let Some(wait) = self.sync_own_writes {
+                if self.mirror.watches_set(set) && self.mirror.is_connected() {
+                    self.mirror.wait_set_member_synced(set, member, false, wait);
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub fn fault_raise(&mut self, group: &str, code: &str) -> Result<bool, BusError> {
