@@ -95,7 +95,13 @@ n=$(cat \"$d/ssh.attempts\" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo \"$n\" > \"$d/ssh.attempts\"
 printf 'ssh %s\\n' \"$*\" >> \"$log\"
-shift 2
+while [ $# -gt 0 ]; do
+    case \"$1\" in
+        -K|-I|-p|-i|-o) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
 host=\"$1\"
 shift
 cmd=\"$*\"
