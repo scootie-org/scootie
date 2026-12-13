@@ -92,6 +92,8 @@ do_install() {
             # On MDB, scootie-early assigns 192.168.7.1/32 to lo, so scootie-bus can start in parallel with udev/netcfg.
             sed -i '/^scootie-netcfg$/d' \
                 ${D}${sysconfdir}/s6-rc/source/scootie-bus/dependencies
+            # The MDB's clock stamp is advanced by scootie-bluetooth on trusted time.
+            rm -rf ${D}${sysconfdir}/s6-rc/source/scootie-clock-stamp
             ;;
     esac
     chmod 0755 ${D}${sysconfdir}/s6-rc/source/*/run \

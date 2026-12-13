@@ -1,0 +1,15 @@
+#!/bin/sh
+# Persist the clock to /data/scootie/hwclock once chrony has synced this boot.
+#
+# DBC only (the MDB's stamp is advanced by scootie-bluetooth on trusted time).
+# The DBC is switched off by cutting its rail, so rc.shutdown's save almost
+# never runs there. Without a stamp the next boot starts from the image floor,
+# and TLS rejects any certificate issued after the image was built.
+#
+# `chronyc waitsync` counts an unset or LOCAL reference as not synchronised.
+# Arguments: max-tries 0 (keep trying), no correction/skew limit, poll every 2 s.
+chronyc -n waitsync 0 0 0 2 >/dev/null || exit 1
+scootie-hwclock save || exit 1
+echo "scootie-clock-stamp: clock saved after chrony sync"
+# Once per boot: stay up so s6 does not restart (and re-save) the service.
+exec s6-pause

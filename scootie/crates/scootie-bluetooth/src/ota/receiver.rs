@@ -1024,7 +1024,7 @@ impl Receiver {
                 let msg = if comp == Component::Dbc {
                     "applies on next power-on"
                 } else {
-                    "reboots after 3 min in stand-by"
+                    "reboots 10 s after lock"
                 };
                 host.send_status(&status_progress(self.last_phase, self.last_percent, msg));
                 // update-service owns reboot coordination from here.

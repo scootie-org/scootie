@@ -128,21 +128,50 @@ class ImageSeedTests(unittest.TestCase):
         self.assertNotIn("date ", function)
         with tempfile.TemporaryDirectory() as directory:
             # Execute the actual postprocess function with BitBake paths
-            # expanded. ${REPRODUCIBLE_TIMESTAMP_ROOTFS} is substituted with
-            # oe-core's default (bitbake.conf), so no oe-core checkout is needed.
+            # expanded. ${SCOOTIE_CLOCK_FLOOR} is what the version parser
+            # yields for nightly-20261213T203332.
             function = function.replace("${IMAGE_ROOTFS}", directory)
             function = function.replace("${sysconfdir}", "/etc")
-            function = function.replace("${REPRODUCIBLE_TIMESTAMP_ROOTFS}",
-                                        "1520598896")
+            function = function.replace("${SCOOTIE_CLOCK_FLOOR}", "1797194012")
             runs = []
             for _ in range(2):
                 subprocess.run(["busybox", "sh", "-ec",
                                 function + "\nscootie_seed_hwclock"], check=True)
                 runs.append((Path(directory) / "etc/build-timestamp").read_text())
-            self.assertEqual(runs[0], "1520598896\n")
+            self.assertEqual(runs[0], "1797194012\n")
             self.assertEqual(runs[1], runs[0], "the seed must not depend on the clock")
             self.assertGreaterEqual(int(runs[0]), 1_000_000_000,
                                     "a missing timestamp would write an empty floor")
+
+
+class ClockFloorTests(unittest.TestCase):
+    """The floor comes from the version stamp, never oe-core's 2018 default."""
+
+    def setUp(self):
+        include = (RECIPE.parent / "images/scootie-hwclock-seed.inc").read_text()
+        start = include.index("def scootie_clock_floor_from_version(")
+        end = include.index("def scootie_clock_floor(d):")
+        scope = {}
+        exec(include[start:end], scope)
+        self.parse = scope["scootie_clock_floor_from_version"]
+        self.include = include
+
+    def test_nightly_and_testing_versions_carry_their_build_time(self):
+        self.assertEqual(self.parse("nightly-20261213T203332"), 1797194012)
+        self.assertEqual(self.parse("testing-20261213T203332"), 1797194012)
+        self.assertEqual(self.parse("custom-nightly-20261213T203332-feat-x"),
+                         1797194012)
+
+    def test_versions_without_a_stamp_fall_back(self):
+        for version in ("v1.2.3", "", None, "nightly-20261399T999999",
+                        "nightly-120261213T203332"):
+            self.assertIsNone(self.parse(version), version)
+
+    def test_floor_is_not_the_oe_core_default(self):
+        self.assertIn('SCOOTIE_CLOCK_FLOOR ??= "${@scootie_clock_floor(d)}"',
+                      self.include)
+        self.assertIn("${SCOOTIE_CLOCK_FLOOR}", self.include)
+        self.assertNotIn('"${REPRODUCIBLE_TIMESTAMP_ROOTFS}" >', self.include)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ use scootie_bus::state_keys_capnp::StateKey;
 use super::helpers::{
     artifact_path, filename, is_version_newer, sibling_zck, validate_release_tag,
 };
-use super::{Phase, Service};
+use super::{Phase, Service, CLOCK_RETRY_MS, CLOCK_SYNC_WAIT_MS};
 use crate::bus::{setting_last_check_time, Bus};
 use crate::config::{effective_channel, effective_releases_url, Channel, Method};
 use crate::device::{Release, UpdateTransport};
@@ -25,23 +25,67 @@ impl Service {
     pub(super) fn check_for_updates(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
         self.refresh_installed(bus, dev);
         if self.phase != Phase::Idle || self.gate_window_open() {
+            // Another operation owns the service: a check waiting for the
+            // clock is dropped, not resumed after it.
+            self.check_retry_at = None;
+            self.clock_wait_until = None;
             return;
         }
         self.check_for_updates_decision(bus, dev);
+    }
+
+    /// Put the current check off until the clock is trustworthy, bounded by
+    /// [`CLOCK_SYNC_WAIT_MS`] from the first deferral. Returns `false` once the
+    /// wait is used up: the caller goes ahead (and reports what happens).
+    fn defer_check_for_clock(&mut self, why: &str) -> bool {
+        let component = self.cfg.component.wire();
+        let deadline = match self.clock_wait_until {
+            Some(deadline) => deadline,
+            None => {
+                let deadline = self.now.saturating_add(CLOCK_SYNC_WAIT_MS);
+                self.clock_wait_until = Some(deadline);
+                log::info!(
+                    "OTA {component} check waiting up to {}s for the clock: {why}",
+                    CLOCK_SYNC_WAIT_MS / 1000
+                );
+                deadline
+            }
+        };
+        if self.now >= deadline {
+            log::warn!(
+                "OTA {component} clock still not trustworthy after {}s ({why}); not waiting longer",
+                CLOCK_SYNC_WAIT_MS / 1000
+            );
+            self.check_retry_at = None;
+            return false;
+        }
+        self.check_retry_at = Some(self.now.saturating_add(CLOCK_RETRY_MS).min(deadline));
+        true
     }
 
     fn check_for_updates_decision(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
         let Some(channel) = self.resolved_channel() else {
             return;
         };
+        if !dev.clock_synced() && self.defer_check_for_clock("not synchronised yet") {
+            return;
+        }
         dev.set_releases_url(&effective_releases_url(&self.live, &self.cfg));
         let index = match dev.release_index() {
             Ok(i) => i,
             Err(e) => {
+                if e.is_certificate_not_valid_yet()
+                    && self.defer_check_for_clock("server certificate not valid yet")
+                {
+                    return;
+                }
+                self.clock_wait_until = None;
                 self.fail(bus, e.download_code(), &format!("release index: {e}"));
                 return;
             }
         };
+        self.clock_wait_until = None;
+        self.check_retry_at = None;
         self.stamp_last_check(bus);
         let Some(release) = index.latest_for(channel.wire()).cloned() else {
             // No release carried for the channel is not an update.

@@ -572,13 +572,13 @@ fn ota_full_roundtrip(ctx: &mut Ctx) -> Result<(), Fail> {
 
     // =====================================================================
     // ---- boundary: reboot handoff (power seam) --------------------------
-    steps.push("the MDB is in stand-by: after 3 minutes it pushes scooter:power reboot".into());
+    steps.push("the MDB is in stand-by: after 10 seconds it pushes scooter:power reboot".into());
     dev.inject(&format!("rt:sha256:{staged_url}"), RELEASE_SHA);
     stand_by(client)?;
     step_vehicle(&mut vehicle, &mut vbus, &mut vhw, &clock, 0);
-    // The dwell the row names is 3 min (`STANDBY_REBOOT_MS`, update.md "Reboot
-    // Behavior"); advance past it and let the MDB updater push.
-    step_update(&mut mdb, &mut mbus, &mut mtr, &clock, 180_000);
+    // The dwell the row names is 10 s (`STANDBY_REBOOT_MS`); advance past it
+    // and let the MDB updater push.
+    step_update(&mut mdb, &mut mbus, &mut mtr, &clock, 10_000);
     trace.push(TraceEvent::QueuePush {
         queue: Q_POWER_WIRE.into(),
         payload: "reboot".into(),

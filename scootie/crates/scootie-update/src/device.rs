@@ -176,6 +176,14 @@ impl DeviceError {
         "download-failed"
     }
 
+    /// A TLS handshake refused a certificate that is "not valid yet": the
+    /// local clock is behind the certificate's issue time. This is what an
+    /// unsynchronised clock looks like from the network side (rustls'
+    /// `CertificateError::NotValidYet` reaches us only as text through ureq).
+    pub fn is_certificate_not_valid_yet(&self) -> bool {
+        matches!(self, DeviceError::Network(m) if m.contains("certificate not valid yet"))
+    }
+
     /// The published code for an install-phase failure.
     pub fn install_code(&self) -> &'static str {
         match self {
@@ -264,6 +272,15 @@ pub trait UpdateTransport {
     /// Apply the effective release-index base URL (live setting over CLI over
     /// default). Default is a no-op for scripted transports.
     fn set_releases_url(&mut self, _url: &str) {}
+
+    /// Whether the system clock is synchronised, so TLS certificate validity
+    /// can be judged. A channel check waits (bounded) for this before it
+    /// fetches the release index: right after boot the DBC runs on its image
+    /// floor until chrony has synced from the MDB. Default `true` for scripted
+    /// transports.
+    fn clock_synced(&mut self) -> bool {
+        true
+    }
     /// `true` when the U-Boot boot region already carries the local assets.
     fn boot_up_to_date(&mut self) -> Result<bool, DeviceError>;
 

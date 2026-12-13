@@ -108,12 +108,35 @@ struct TargetTransport {
     boot_assets: PathBuf,
 }
 
+/// Whether the kernel considers the clock synchronised (`STA_UNSYNC` clear).
+///
+/// The kernel sets `STA_UNSYNC` at boot and on every `settimeofday` (so the
+/// `scootie-hwclock` floor does not count). chronyd clears it once it is
+/// synchronised to a source, but on Linux only with `rtcsync` enabled, which
+/// both board configurations carry (`chrony-mdb.conf`, `chrony-dbc.conf`).
+#[cfg(target_os = "linux")]
+fn kernel_clock_synced() -> bool {
+    // SAFETY: `modes == 0` makes adjtimex a pure read of the kernel's NTP
+    // state into the zeroed struct we own.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::adjtimex(&mut tx) };
+    rc >= 0 && tx.status & libc::STA_UNSYNC == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_clock_synced() -> bool {
+    true
+}
+
 impl UpdateTransport for TargetTransport {
     fn release_index(&mut self) -> Result<ReleaseIndex, DeviceError> {
         self.http.release_index()
     }
     fn set_releases_url(&mut self, url: &str) {
         self.http.set_base_url(url);
+    }
+    fn clock_synced(&mut self) -> bool {
+        kernel_clock_synced()
     }
     /// A missing dir is empty (nothing staged yet), not a failure.
     fn list_staged(&mut self, dir: &str) -> Result<Vec<String>, DeviceError> {

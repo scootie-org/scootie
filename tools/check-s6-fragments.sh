@@ -45,7 +45,7 @@ meta=$root/meta-scootie
 # (mounts, devices, network, clock, console, ssh), the GPS daemon, and the
 # display holder/prefetch/routing daemon. D-Bus and ModemManager do not use
 # the scootie bus; neither does the supervised pppd process.
-non_bus="default scootie-bus scootie-bus-ready scootie-early scootie-maps scootie-netcfg scootie-chrony \
+non_bus="default scootie-bus scootie-bus-ready scootie-early scootie-maps scootie-netcfg scootie-chrony scootie-clock-stamp \
 scootie-getty scootie-ssh scootie-udev scootie-udev-trigger scootie-udhcpd gpsd scootie-drm-holder \
 scootie-ui-prefetch scootie-valhalla scootie-ppp dbus-system modemmanager"
 

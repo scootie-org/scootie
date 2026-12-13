@@ -1076,7 +1076,7 @@ fn mdb_post_reboot_return_to_committed_slot_finalizes_rollback_not_reboot_loop()
         rig.ota(Component::Mdb, "commit-gate").as_deref(),
         Some("rolled-back")
     );
-    // Wait well past the 3-minute standby reboot dwell: must NEVER reboot.
+    // Wait well past the standby reboot dwell: must NEVER reboot.
     svc.advance_to(300_000, &mut rig.client, &mut dev);
     assert!(
         rig.take_queue("scooter:power").is_empty(),

@@ -77,8 +77,9 @@ pub const DOWNLOAD_CHUNK: u64 = 1 << 20;
 /// A queue read that does not wait (`queue_receive` with a 1 ms slice).
 const NONBLOCKING_MS: u64 = 1;
 /// The MDB waits for the vehicle to have been in `stand-by` this long before a
-/// non-manual reboot.
-pub const STANDBY_REBOOT_MS: u64 = 180_000;
+/// non-manual reboot. Short on purpose: it only absorbs a lock that is
+/// immediately followed by an unlock, so the reboot does not race the rider.
+pub const STANDBY_REBOOT_MS: u64 = 10_000;
 /// Maximum asynchronous wait for the processed power block (and, on the DBC,
 /// the lifecycle acknowledgement) before a boot-region write.
 ///
@@ -89,6 +90,15 @@ pub const STANDBY_REBOOT_MS: u64 = 180_000;
 /// as `install-failed`). The wait is bounded, but it is bounded by how long a
 /// real boot needs, not by how fast the bus replies once pm is there.
 pub const BOOT_GUARD_TIMEOUT_MS: u64 = 60_000;
+/// How long a channel check waits for a synchronised clock before it fetches
+/// the release index anyway, and how long it keeps retrying a TLS certificate
+/// that is "not valid yet". The DBC boots on its image floor and chrony
+/// (`iburst minpoll 2`) steps it from the MDB within a few seconds; a check
+/// sent right after unlock would otherwise fail on every certificate issued
+/// after the image was built.
+pub const CLOCK_SYNC_WAIT_MS: u64 = 30_000;
+/// How often a waiting check re-evaluates the clock.
+pub const CLOCK_RETRY_MS: u64 = 1_000;
 
 /// The phase the service is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +210,11 @@ pub struct Service {
     pending_finish: Option<String>,
     /// Deferred commit-gate verdict to publish once `pending_finish` succeeds.
     pending_gate_verdict: Option<String>,
+    /// Deadline of the current channel check's wait for a synchronised clock
+    /// ([`CLOCK_SYNC_WAIT_MS`]); `None` when no check is waiting.
+    pub(crate) clock_wait_until: Option<u64>,
+    /// When a check waiting for the clock is re-run next.
+    pub(crate) check_retry_at: Option<u64>,
 }
 
 impl Service {
@@ -256,6 +271,8 @@ impl Service {
             dbc_peer_server: None,
             pending_finish: None,
             pending_gate_verdict: None,
+            clock_wait_until: None,
+            check_retry_at: None,
         }
     }
 
@@ -471,6 +488,8 @@ impl Service {
         // No timer may survive the process: the check is the only deadline the
         // service schedules, and the gate tick runs from `advance_work`.
         self.check_due_ms = u64::MAX;
+        self.check_retry_at = None;
+        self.clock_wait_until = None;
         self.stop_dbc_peer_server();
         self.complete_boot_dbc(bus);
         for (_, member) in std::mem::take(&mut self.held) {
@@ -565,6 +584,13 @@ impl Service {
         }
         // The commit gate's 15 s tick, independent of the phase machine.
         self.advance_commit_gate(bus, dev);
+        // A check that is waiting for the clock (see `CLOCK_SYNC_WAIT_MS`).
+        if let Some(at) = self.check_retry_at {
+            if self.now >= at && !self.busy && !self.dbc_poweroff_seen {
+                self.check_retry_at = None;
+                self.check_for_updates(bus, dev);
+            }
+        }
         // The automatic check; manual commands are not gated on this.
         let interval = effective_check_interval(&self.live, &self.cfg);
         if interval > 0 && self.phase == Phase::Idle && self.now >= self.check_due_ms {
