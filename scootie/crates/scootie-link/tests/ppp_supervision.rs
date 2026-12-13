@@ -82,13 +82,11 @@ impl Rig {
         std::fs::create_dir_all(&tools).unwrap();
         std::fs::create_dir_all(&service).unwrap();
         script(&tools.join("pppd"), pppd);
-        for name in ["s6-svc", "s6-svstat"] {
-            let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(name))
-                .find(|p| p.is_file())
-                .expect("s6 tools on PATH");
-            std::os::unix::fs::symlink(binary, tools.join(name)).unwrap();
-        }
+        let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("s6-svc"))
+            .find(|p| p.is_file())
+            .expect("s6 tools on PATH");
+        std::os::unix::fs::symlink(binary, tools.join("s6-svc")).unwrap();
         script(&service.join("run"), PPP_RUN);
         script(&service.join("finish"), PPP_FINISH);
         for (name, value) in [

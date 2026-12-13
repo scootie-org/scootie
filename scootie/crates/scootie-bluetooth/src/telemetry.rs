@@ -53,6 +53,20 @@ impl Telemetry {
         })
     }
 
+    /// An empty telemetry engine with no registered signals (fallback when the
+    /// compiled-in registry cannot be loaded).
+    pub fn empty() -> Telemetry {
+        Telemetry {
+            registry: Registry::default(),
+            subs: BTreeMap::new(),
+            last: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            full: false,
+            seq: 0,
+        }
+    }
+
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -278,15 +292,16 @@ impl Telemetry {
             } else if !fits {
                 // The newest signal overflowed this message: send the rest and
                 // leave the newcomer dirty for the next tick.
-                let (dropped, _) = batch.pop().unwrap();
-                if !batch.is_empty() {
-                    let encoded = encode_message(self.seq, now_ms, full, &batch);
-                    self.seq = self.seq.wrapping_add(1);
-                    out.push(encoded);
-                    emitted.extend(batch.iter().map(|(id, _)| *id));
-                    batch.clear();
+                if let Some((dropped, _)) = batch.pop() {
+                    if !batch.is_empty() {
+                        let encoded = encode_message(self.seq, now_ms, full, &batch);
+                        self.seq = self.seq.wrapping_add(1);
+                        out.push(encoded);
+                        emitted.extend(batch.iter().map(|(id, _)| *id));
+                        batch.clear();
+                    }
+                    self.dirty.insert(dropped);
                 }
-                self.dirty.insert(dropped);
             }
         }
         if !batch.is_empty() {

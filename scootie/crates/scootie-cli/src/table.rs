@@ -1,41 +1,117 @@
-//! Aligned key/value output for the multi-field commands.
+//! ANSI-aware aligned key/value and column output for `scootie-cli`.
 //!
-//! Every block is laid out against its own longest key: keys are left-aligned,
-//! exactly two spaces follow the widest key, and values are never padded, so no
-//! line carries trailing whitespace. Blocks are independent — a section with
-//! one row reads like a plain pair.
+//! Every block aligns against its longest visible key (ignoring ANSI CSI escape
+//! sequences), with exactly two spaces after the widest key and zero trailing
+//! whitespace on any line.
+
+use crate::style::{visible_len, Style};
 
 /// Renders `rows` as an aligned block, each line prefixed by `indent` spaces.
-pub fn render(indent: usize, rows: &[(&str, String)]) -> String {
-    let width = rows
-        .iter()
-        .map(|(key, _)| key.chars().count())
+pub fn render<K: AsRef<str>>(indent: usize, rows: &[(K, String)]) -> String {
+    let width = max_key_width(rows);
+    render_with_width(indent, width, rows)
+}
+
+/// Maximum visible key width across `rows`.
+pub fn max_key_width<K: AsRef<str>>(rows: &[(K, String)]) -> usize {
+    rows.iter()
+        .map(|(key, _)| visible_len(key.as_ref()))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Renders `rows` padded to a caller-supplied `width` (useful for global
+/// alignment across multiple sections such as `version`).
+pub fn render_with_width<K: AsRef<str>>(
+    indent: usize,
+    width: usize,
+    rows: &[(K, String)],
+) -> String {
     let lead = " ".repeat(indent);
     rows.iter()
         .map(|(key, value)| {
-            let gap = " ".repeat(width - key.chars().count() + 2);
-            format!("{lead}{key}{gap}{value}").trim_end().to_string()
+            let key_s = key.as_ref();
+            if value.is_empty() {
+                format!("{lead}{key_s}").trim_end().to_string()
+            } else {
+                let pad = width.saturating_sub(visible_len(key_s)) + 2;
+                let gap = " ".repeat(pad);
+                format!("{lead}{key_s}{gap}{value}").trim_end().to_string()
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// A titled block: `title  subtitle`, then `rows` in a block indented by two
-/// spaces. `subtitle` may be empty, leaving just the title.
-pub fn section(title: &str, subtitle: &str, rows: &[(&str, String)]) -> String {
-    let mut out = render(0, &[(title, subtitle.to_string())]);
+/// A titled block with a styled section header rule and indented aligned rows.
+pub fn section<K: AsRef<str>>(
+    style: Style,
+    title: &str,
+    subtitle: Option<&str>,
+    rows: &[(K, String)],
+) -> String {
+    let width = max_key_width(rows);
+    section_with_width(style, title, subtitle, width, rows)
+}
+
+/// A titled block whose rows align to a shared `width`.
+pub fn section_with_width<K: AsRef<str>>(
+    style: Style,
+    title: &str,
+    subtitle: Option<&str>,
+    width: usize,
+    rows: &[(K, String)],
+) -> String {
+    let mut out = style.section_header(title, subtitle);
     if !rows.is_empty() {
         out.push('\n');
-        out.push_str(&render(2, rows));
+        out.push_str(&render_with_width(2, width, rows));
     }
     out
+}
+
+/// A 2-column table with a styled header row and subtle divider (used by `keys`).
+pub fn columns<K: AsRef<str>>(style: Style, headers: (&str, &str), rows: &[(K, String)]) -> String {
+    let key_width = rows
+        .iter()
+        .map(|(k, _)| visible_len(k.as_ref()))
+        .chain(std::iter::once(visible_len(headers.0)))
+        .max()
+        .unwrap_or(0);
+    let val_width = rows
+        .iter()
+        .map(|(_, v)| visible_len(v))
+        .chain(std::iter::once(visible_len(headers.1)))
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let header_gap = " ".repeat(key_width.saturating_sub(visible_len(headers.0)) + 2);
+    lines.push(format!(
+        "{}{header_gap}{}",
+        style.cyan_bold(headers.0),
+        style.cyan_bold(headers.1)
+    ));
+    let rule_left = "─".repeat(key_width);
+    let rule_right = "─".repeat(val_width);
+    lines.push(style.dim(&format!("{rule_left}  {rule_right}")));
+
+    for (k, v) in rows {
+        let ks = k.as_ref();
+        if v.is_empty() {
+            lines.push(ks.trim_end().to_string());
+        } else {
+            let gap = " ".repeat(key_width.saturating_sub(visible_len(ks)) + 2);
+            lines.push(format!("{ks}{gap}{v}").trim_end().to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::strip_ansi;
 
     fn owned<'a>(rows: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
         rows.iter().map(|(k, v)| (*k, v.to_string())).collect()
@@ -46,23 +122,38 @@ mod tests {
         let out = render(
             2,
             &owned(&[
-                ("present", "true"),
-                ("capacity", "98 %"),
-                ("temperature", "21.5 C"),
+                ("Present", "true"),
+                ("Capacity", "98%"),
+                ("Temperature", "21.5 °C"),
             ]),
         );
         assert_eq!(
             out,
-            "  present      true\n  capacity     98 %\n  temperature  21.5 C"
+            "  Present      true\n  Capacity     98%\n  Temperature  21.5 °C"
         );
     }
 
     #[test]
-    fn a_single_row_is_just_key_gap_value() {
-        assert_eq!(
-            render(2, &owned(&[("status", "unknown")])),
-            "  status  unknown"
+    fn ansi_styled_keys_and_values_align_identically_to_plain() {
+        let plain_style = Style::plain();
+        let color_style = Style::colored();
+
+        let plain = render(
+            2,
+            &[
+                (plain_style.bold("State"), plain_style.badge_ok("parked")),
+                (plain_style.bold("Seatbox"), plain_style.badge_ok("locked")),
+            ],
         );
+        let colored = render(
+            2,
+            &[
+                (color_style.bold("State"), color_style.badge_ok("parked")),
+                (color_style.bold("Seatbox"), color_style.badge_ok("locked")),
+            ],
+        );
+        assert!(colored.contains("\x1b["));
+        assert_eq!(strip_ansi(&colored), plain);
     }
 
     #[test]
@@ -73,15 +164,49 @@ mod tests {
     }
 
     #[test]
-    fn section_aligns_its_rows_against_their_own_longest_key() {
-        assert_eq!(
-            section(
-                "Battery",
-                "0",
-                &owned(&[("present", "true"), ("temperature-state", "ok")])
-            ),
-            "Battery  0\n  present            true\n  temperature-state  ok"
+    fn section_uses_styled_header_and_indented_rows() {
+        let plain = section(
+            Style::plain(),
+            "Battery 0",
+            Some("● active"),
+            &owned(&[("Present", "true"), ("Power confirmed off", "true")]),
         );
-        assert_eq!(section("nRF", "nrf-3", &[]), "nRF  nrf-3");
+        let colored = section(
+            Style::colored(),
+            "Battery 0",
+            Some(&Style::colored().badge_ok("active")),
+            &owned(&[("Present", "true"), ("Power confirmed off", "true")]),
+        );
+        assert_eq!(strip_ansi(&colored), plain);
+        let mut lines = plain.lines();
+        assert!(lines.next().unwrap().starts_with("── Battery 0  ● active "));
+        assert_eq!(lines.next().unwrap(), "  Present              true");
+        assert_eq!(lines.next().unwrap(), "  Power confirmed off  true");
+    }
+
+    #[test]
+    fn columns_table_aligns_header_and_rows() {
+        let plain = columns(
+            Style::plain(),
+            ("KEY", "OWNER"),
+            &[
+                ("ble", "bluetooth-service".to_string()),
+                ("aux-battery", "battery-service".to_string()),
+            ],
+        );
+        let colored = columns(
+            Style::colored(),
+            ("KEY", "OWNER"),
+            &[
+                ("ble", "bluetooth-service".to_string()),
+                ("aux-battery", "battery-service".to_string()),
+            ],
+        );
+        assert_eq!(strip_ansi(&colored), plain);
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines[0], "KEY          OWNER");
+        assert_eq!(lines[1], "───────────  ─────────────────");
+        assert_eq!(lines[2], "ble          bluetooth-service");
+        assert_eq!(lines[3], "aux-battery  battery-service");
     }
 }

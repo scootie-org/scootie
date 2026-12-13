@@ -117,6 +117,19 @@ extern "C" {
         out: *mut u8,
         out_cap: i32,
     ) -> i32;
+    fn scootie_map_render_frame_bottom_left(
+        renderer: *mut std::ffi::c_void,
+        style_url: *const std::os::raw::c_char,
+        lat: f64,
+        lon: f64,
+        zoom: f64,
+        pitch: f64,
+        bearing: f64,
+        offset_y: f64,
+        settle_ms: i32,
+        out: *mut u8,
+        out_cap: i32,
+    ) -> i32;
 }
 
 /// True when the real backend is linked (not the degrade stub).
@@ -161,7 +174,7 @@ impl Renderer {
         }
     }
 
-    /// Render premultiplied RGBA8 pixels directly into `out`.
+    /// Render premultiplied RGBA8 pixels (top-left origin) directly into `out`.
     ///
     /// `out` must be exactly `width * height * 4` bytes (for example a Slint
     /// `SharedPixelBuffer`'s byte slice). Camera updates reuse the existing
@@ -173,9 +186,33 @@ impl Renderer {
         settle_ms: u32,
         out: &mut [u8],
     ) -> Result<(), MapError> {
+        self.render_into_with_origin(style_url, camera, settle_ms, out, false)
+    }
+
+    /// Render premultiplied RGBA8 pixels (bottom-left OpenGL origin) directly
+    /// into `out` via `glReadPixels`, avoiding intermediate allocation and CPU
+    /// row-flipping when uploading to an OpenGL texture.
+    pub fn render_into_bottom_left(
+        &mut self,
+        style_url: &str,
+        camera: Camera,
+        settle_ms: u32,
+        out: &mut [u8],
+    ) -> Result<(), MapError> {
+        self.render_into_with_origin(style_url, camera, settle_ms, out, true)
+    }
+
+    fn render_into_with_origin(
+        &mut self,
+        style_url: &str,
+        camera: Camera,
+        settle_ms: u32,
+        out: &mut [u8],
+        bottom_left: bool,
+    ) -> Result<(), MapError> {
         #[cfg(scootie_map_unavailable)]
         {
-            let _ = (style_url, camera, settle_ms, out);
+            let _ = (style_url, camera, settle_ms, out, bottom_left);
             Err(MapError::Unavailable)
         }
         #[cfg(not(scootie_map_unavailable))]
@@ -185,8 +222,13 @@ impl Renderer {
                 return Err(MapError::BadArgs(-1));
             }
             let c_url = CString::new(style_url).map_err(|_| MapError::BadArgs(-1))?;
+            let render_fn = if bottom_left {
+                scootie_map_render_frame_bottom_left
+            } else {
+                scootie_map_render_frame
+            };
             let n = unsafe {
-                scootie_map_render_frame(
+                render_fn(
                     self.native.as_ptr(),
                     c_url.as_ptr(),
                     camera.lat,

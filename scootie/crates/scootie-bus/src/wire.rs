@@ -17,7 +17,9 @@ where
     let mut msg = Builder::new_default();
     f(msg.init_root::<envelope::Builder>());
     let mut out = Vec::new();
-    serialize::write_message(&mut out, &msg).expect("serialize envelope");
+    if let Err(e) = serialize::write_message(&mut out, &msg) {
+        log::error!("serialize envelope: {e}");
+    }
     out
 }
 

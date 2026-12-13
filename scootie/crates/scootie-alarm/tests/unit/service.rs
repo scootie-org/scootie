@@ -28,6 +28,9 @@ impl QueueBus for DisconnectedBus {
     ) -> Result<Option<Vec<u8>>, BusError> {
         Err(BusError::Disconnected("simulated disconnect".into()))
     }
+    fn queue_try_receive(&mut self, _queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+        Err(BusError::Disconnected("simulated disconnect".into()))
+    }
 }
 impl SetBus for DisconnectedBus {
     fn set_add(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {

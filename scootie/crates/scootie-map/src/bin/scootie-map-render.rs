@@ -46,8 +46,13 @@ fn main() {
             "--offset" => cam.offset_y = next().parse().unwrap_or_else(|_| usage()),
             "--route" => {
                 let f = next();
-                route =
-                    Some(std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("read {f}: {e}")));
+                route = Some(match std::fs::read_to_string(&f) {
+                    Ok(content) => content,
+                    Err(e) => {
+                        eprintln!("scootie-map-render: read {f}: {e}");
+                        std::process::exit(1);
+                    }
+                });
             }
             "--2d" => view2d = true,
             "--light" => dark = false,
@@ -74,8 +79,13 @@ fn main() {
 
     let style = scootie_map::style::compose(dark, view2d, &mbtiles, route.as_deref());
     let (_path, url) =
-        scootie_map::style::write_temp_style(&style, if view2d { "2d" } else { "3d" })
-            .expect("write style");
+        match scootie_map::style::write_temp_style(&style, if view2d { "2d" } else { "3d" }) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("scootie-map-render: write style: {e}");
+                std::process::exit(1);
+            }
+        };
 
     let frame = match scootie_map::render(&url, cam, w, h, settle) {
         Ok(f) => f,
@@ -90,7 +100,10 @@ fn main() {
     for px in frame.rgba.as_chunks::<4>().0 {
         ppm.extend_from_slice(&px[..3]);
     }
-    std::fs::write(&out, &ppm).unwrap_or_else(|e| panic!("write {out}: {e}"));
+    if let Err(e) = std::fs::write(&out, &ppm) {
+        eprintln!("scootie-map-render: write {out}: {e}");
+        std::process::exit(1);
+    }
     println!(
         "scootie-map-render: wrote {out} ({}x{}, {} mode, zoom {}, pitch {}, bearing {})",
         frame.width,

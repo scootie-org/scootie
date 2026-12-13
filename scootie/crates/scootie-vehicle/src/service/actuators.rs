@@ -112,31 +112,35 @@ impl Service {
         self.set_handlebar_latch(bus, !unlocked);
     }
 
-    // ACK the hold, then read the PM announcement. PM publishes that announcement
-    // before its final inhibitor check, closing the check/suspend race in either order.
-    //
-    // Bookkeeping must never veto a physical control: a failed inhibit write
-    // or an unreadable pm state only costs the hold — logged, pulse continues.
-    // The one refusal is a pm already committed to sleeping, where the coil
-    // would stay energised across the suspend; the caller publishes that reason
-    // so a refused press is never silent.
+    // Acquire the suspend inhibitor and confirm via a fresh power-manager read
+    // that the board is not entering sleep/hibernation/reboot before energizing
+    // any 12 V solenoid. Fails closed: if either the inhibitor write or the PM
+    // read fails, refuse the pulse so a solenoid can never remain energized
+    // across a suspend.
     fn permit_pulse(&mut self, bus: &mut dyn Bus) -> Result<(), &'static str> {
         self.safety.pulse_permitted = false;
         self.safety.pulse_inhibit_owned = true; // even a failed call may have been applied/cached
-        if bus.set_add(SET_POWER_INHIBITS, "vehicle-actuator").is_err() {
-            self.record_journal(
-                "power:inhibits: vehicle-actuator not acquired (bus error); pulsing without the hold",
+        if let Err(err) = bus.set_add(SET_POWER_INHIBITS, "vehicle-actuator") {
+            log::warn!(
+                "power:inhibits: vehicle-actuator not acquired ({err}); refusing 12 V actuator pulse"
             );
+            self.record_journal(
+                "power:inhibits: vehicle-actuator not acquired (bus error); pulse refused",
+            );
+            return Err("inhibit-unavailable");
         }
         let state = match bus.state_get_fresh(StateKey::PowerManager) {
             Ok(pm) => field_text(&pm, "state").unwrap_or_default(),
-            Err(_) => {
-                // Unknown is not sleeping: a failed read must not disable a
-                // user-facing button.
-                self.record_journal(
-                    "power-manager state unreadable; pulsing without the sleep check",
-                );
-                String::new()
+            Err(err) => {
+                log::warn!("power-manager state unreadable ({err}); refusing 12 V actuator pulse");
+                self.record_journal("power-manager state unreadable; pulse refused");
+                if bus
+                    .set_remove(SET_POWER_INHIBITS, "vehicle-actuator")
+                    .is_ok()
+                {
+                    self.safety.pulse_inhibit_owned = false;
+                }
+                return Err("pm-unreadable");
             }
         };
         let reason = match state.as_str() {
@@ -148,6 +152,13 @@ impl Service {
             _ => None,
         };
         if let Some(reason) = reason {
+            log::warn!("actuator pulse refused: power-manager={reason}");
+            if bus
+                .set_remove(SET_POWER_INHIBITS, "vehicle-actuator")
+                .is_ok()
+            {
+                self.safety.pulse_inhibit_owned = false;
+            }
             return Err(reason);
         }
         self.safety.pulse_permitted = true;
@@ -325,13 +336,12 @@ impl Service {
         let sample =
             field_text(&h, "motion:sample-boottime-ms").and_then(|v| v.parse::<u64>().ok());
         let stopped = field_text(&h, "motion:stopped").as_deref() == Some("true");
-        if source.is_none() || sample.is_none() || sequence.is_none() {
+        let (Some(source), Some(sequence), Some(sample)) = (source, sequence, sample) else {
             self.safety.motion_sample = None;
             return;
-        }
-        let sequence = sequence.unwrap();
-        if source != self.safety.motion_source {
-            self.safety.motion_source = source;
+        };
+        if Some(source.as_str()) != self.safety.motion_source.as_deref() {
+            self.safety.motion_source = Some(source);
             self.safety.motion_sequence = sequence;
             self.safety.motion_sample = None; // first observation after restart is not continuity proof
             return;
@@ -344,7 +354,7 @@ impl Service {
             return;
         }
         self.safety.motion_sequence = sequence;
-        self.safety.motion_sample = Some((sample.unwrap(), stopped));
+        self.safety.motion_sample = Some((sample, stopped));
     }
 
     /// Drop any active handlebar positioning window and pending lock
@@ -434,10 +444,9 @@ impl Service {
         }
     }
 
-    /// Unlock the handlebar: pulse, verify after the settle delay, retry the
-    /// first three attempts back-to-back and then with a growing (capped at
-    /// 5 s) backoff for as long as the vehicle stays in parked or
-    /// ready-to-drive.
+    /// Unlock the handlebar: pulse, verify after the settle delay, and retry up
+    /// to [`HANDLEBAR_UNLOCK_MAX_ATTEMPTS`] total attempts before raising
+    /// [`FAULT_STEERING_UNLOCK_FAILED`] and cancelling verification.
     pub(super) fn unlock_handlebar(&mut self, bus: &mut dyn Bus, dev: &mut dyn VehicleHardware) {
         self.cancel_handlebar_unlock();
         self.log_info("handlebar:unlock");
@@ -460,6 +469,7 @@ impl Service {
         self.steering.unlocked = unlocked;
         if unlocked {
             self.log_info("handlebar:unlocked (sensor confirmed)");
+            let _ = bus.fault_clear(FAULT_GROUP, &FAULT_STEERING_UNLOCK_FAILED.to_string());
             self.set_handlebar_latch(bus, false);
             self.cancel_handlebar_unlock();
             return;
@@ -472,6 +482,12 @@ impl Service {
             self.cancel_handlebar_unlock();
             return;
         }
+        if self.steering.unlock_attempts >= HANDLEBAR_UNLOCK_MAX_ATTEMPTS {
+            let _ = bus.fault_raise(FAULT_GROUP, &FAULT_STEERING_UNLOCK_FAILED.to_string());
+            self.log_refusal("handlebar:unlock failed (sensor still locked)");
+            self.cancel_handlebar_unlock();
+            return;
+        }
         let delay = if self.steering.unlock_attempts <= HANDLEBAR_UNLOCK_RETRIES {
             T_HANDLEBAR_UNLOCK_DELAY
         } else {
@@ -479,7 +495,9 @@ impl Service {
         };
         self.steering.unlock_attempts += 1;
         let attempts = self.steering.unlock_attempts;
-        self.log_info(&format!("handlebar:unlock retry {attempts} in {delay} ms"));
+        self.log_info(&format!(
+            "handlebar:unlock retry {attempts}/{HANDLEBAR_UNLOCK_MAX_ATTEMPTS} in {delay} ms"
+        ));
         self.pulse_handlebar_lock(bus, dev, false);
         self.steering.unlock_at = Some(self.now + self.cfg.handlebar_lock_pulse_ms + delay);
     }

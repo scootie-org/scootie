@@ -27,6 +27,12 @@
 #include <mbgl/util/run_loop.hpp>
 #include <mbgl/util/size.hpp>
 
+#if defined(MBGL_USE_GLES2)
+#include <GLES2/gl2.h>
+#else
+#include <GL/gl.h>
+#endif
+
 namespace {
 
 // Share one mbgl RunLoop per thread so multiple Renderers on the same thread
@@ -132,29 +138,15 @@ struct Renderer : mbgl::MapObserver {
     }
 };
 
-} // namespace
-
-extern "C" {
-
-void* scootie_map_create(int width, int height) {
-    if (width <= 0 || height <= 0 || int64_t(width) * height * 4 > INT32_MAX) {
-        return nullptr;
-    }
-    try {
-        return new Renderer(width, height);
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-void scootie_map_destroy(void* renderer) { delete static_cast<Renderer*>(renderer); }
-
 // Renders premultiplied RGBA8 directly into `out`.
+// When `flip_y` is true, reads via `readStillImage()` (top-left origin for software/PPM).
+// When `flip_y` is false, reads directly via `glReadPixels()` (bottom-left origin,
+// zero intermediate allocation, zero CPU row-flip, zero extra memcpy).
 // Returns RGBA byte count, or -1 bad arguments, -2 load timeout, -3 bad frame.
-int scootie_map_render_frame(void* renderer, const char* style_url,
-                             double lat, double lon, double zoom, double pitch,
-                             double bearing, double offset_y, int settle_ms,
-                             unsigned char* out, int out_cap) {
+int render_frame_impl(void* renderer, const char* style_url,
+                      double lat, double lon, double zoom, double pitch,
+                      double bearing, double offset_y, int settle_ms,
+                      unsigned char* out, int out_cap, bool flip_y) {
     auto* r = static_cast<Renderer*>(renderer);
     if (!r || !style_url || !out || out_cap < int64_t(r->width) * r->height * 4) {
         return -1;
@@ -183,8 +175,10 @@ int scootie_map_render_frame(void* renderer, const char* style_url,
         // Pump the run loop every 5 ms while tiles decode, coalescing GPU render
         // passes and avoiding any glReadPixels() until the frame is ready.
         bool rendered_once = false;
+        bool rendered_since_pump = false;
         auto last_render = std::chrono::steady_clock::now();
         do {
+            rendered_since_pump = false;
             pump_run_loop();
             if (r->load_failed) return -3;
             if (r->style_loaded) {
@@ -200,6 +194,7 @@ int scootie_map_render_frame(void* renderer, const char* style_url,
                         r->frontend->renderOnce(*r->map);
                     }
                     rendered_once = true;
+                    rendered_since_pump = true;
                     last_render = std::chrono::steady_clock::now();
                 }
             }
@@ -214,27 +209,77 @@ int scootie_map_render_frame(void* renderer, const char* style_url,
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         } while (true);
 
-        // Flush any final pending tile update and read back premultiplied RGBA8 once.
+        // Flush any final pending tile update (only when not already rendered after the
+        // last run-loop pump) and read back premultiplied RGBA8 once.
         auto* backend = r->frontend->getBackend();
         if (!backend) return -3;
-        mbgl::PremultipliedImage rendered;
-        {
-            mbgl::gfx::BackendScope scope{*backend};
-            r->frontend->renderOnce(*r->map);
-            rendered = r->frontend->readStillImage();
-        }
-        if (!rendered.valid() || rendered.size.width != uint32_t(r->width) ||
-            rendered.size.height != uint32_t(r->height)) {
-            return -3;
-        }
         const int bytes = r->width * r->height * 4;
-        if (rendered.bytes() != static_cast<size_t>(bytes)) return -3;
-        std::memcpy(out, rendered.data.get(), static_cast<size_t>(bytes));
+        if (flip_y) {
+            mbgl::PremultipliedImage rendered;
+            {
+                mbgl::gfx::BackendScope scope{*backend};
+                if (!rendered_since_pump || r->render_hint) {
+                    r->render_hint = false;
+                    r->frontend->renderOnce(*r->map);
+                }
+                rendered = r->frontend->readStillImage();
+            }
+            if (!rendered.valid() || rendered.size.width != uint32_t(r->width) ||
+                rendered.size.height != uint32_t(r->height)) {
+                return -3;
+            }
+            if (rendered.bytes() != static_cast<size_t>(bytes)) return -3;
+            std::memcpy(out, rendered.data.get(), static_cast<size_t>(bytes));
+        } else {
+            mbgl::gfx::BackendScope scope{*backend};
+            if (!rendered_since_pump || r->render_hint) {
+                r->render_hint = false;
+                r->frontend->renderOnce(*r->map);
+            }
+            glReadPixels(0, 0, r->width, r->height, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        }
         r->style = style_url;
         return bytes;
     } catch (...) {
         return -3;
     }
+}
+
+} // namespace
+
+extern "C" {
+
+void* scootie_map_create(int width, int height) {
+    if (width <= 0 || height <= 0 || int64_t(width) * height * 4 > INT32_MAX) {
+        return nullptr;
+    }
+    try {
+        return new Renderer(width, height);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void scootie_map_destroy(void* renderer) { delete static_cast<Renderer*>(renderer); }
+
+// Renders premultiplied RGBA8 (top-left origin) directly into `out`.
+// Returns RGBA byte count, or -1 bad arguments, -2 load timeout, -3 bad frame.
+int scootie_map_render_frame(void* renderer, const char* style_url,
+                             double lat, double lon, double zoom, double pitch,
+                             double bearing, double offset_y, int settle_ms,
+                             unsigned char* out, int out_cap) {
+    return render_frame_impl(renderer, style_url, lat, lon, zoom, pitch, bearing, offset_y,
+                             settle_ms, out, out_cap, /*flip_y=*/true);
+}
+
+// Renders premultiplied RGBA8 (bottom-left OpenGL origin) directly into `out` via glReadPixels.
+// Returns RGBA byte count, or -1 bad arguments, -2 load timeout, -3 bad frame.
+int scootie_map_render_frame_bottom_left(void* renderer, const char* style_url,
+                                         double lat, double lon, double zoom, double pitch,
+                                         double bearing, double offset_y, int settle_ms,
+                                         unsigned char* out, int out_cap) {
+    return render_frame_impl(renderer, style_url, lat, lon, zoom, pitch, bearing, offset_y,
+                             settle_ms, out, out_cap, /*flip_y=*/false);
 }
 
 } // extern "C"

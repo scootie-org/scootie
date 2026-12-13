@@ -1,11 +1,24 @@
 //! Single-destination navigation and persistent saved locations.
-//! Navigation lives in the broker's state hash and resets on broker restart.
+//!
+//! Navigation lives in the broker's `Navigation` state hash and resets on boot.
+//! Saved locations live in the broker's `Settings` capability under
+//! `dashboard.saved-locations.N.*`. `scootie-vehicle` hosts the five RPC
+//! methods (`navigation.destination.{set,clear}` and
+//! `settings:destinations.destination.{save,delete,touch}`), heals missing or
+//! malformed saved-location UUIDs on startup, and publishes the initial empty
+//! `Navigation` projection.
 
-use crate::broker::{Hash, Val};
-use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
+
+use scootie_bus::broker::{Hash, Val};
+use scootie_bus::client::Invoke;
+pub use scootie_bus::is_canonical_uuid as valid_uuid;
+use scootie_bus::state_keys_capnp::StateKey;
+use serde::{Deserialize, Serialize};
+
+use crate::bus::Bus;
 
 pub const NAV_CHANNEL: &str = "navigation";
 pub const DEST_CHANNEL: &str = "settings:destinations";
@@ -13,17 +26,129 @@ const MAX_LOCATIONS: i64 = 30;
 const SETTINGS_SHORTCUT_ITEMS: &str = "dashboard.shortcut-menu.items";
 const RECORD_PREFIX: &str = "dashboard.saved-locations";
 
+/// Every navigation and saved-location RPC method registered by `scootie-vehicle`.
+pub const RPC_METHODS: &[&str] = &[
+    "navigation.destination.set",
+    "navigation.destination.clear",
+    "settings:destinations.destination.save",
+    "settings:destinations.destination.delete",
+    "settings:destinations.destination.touch",
+];
+
 pub fn method(channel: &str, name: &str) -> String {
     format!("{channel}.{name}")
 }
+
 fn channel_method<'a>(method: &'a str, channel: &str) -> Option<&'a str> {
     method.strip_prefix(channel)?.strip_prefix('.')
 }
+
 pub fn is_navigation(method: &str) -> bool {
     channel_method(method, NAV_CHANNEL).is_some()
 }
+
 pub fn is_builtin(method: &str) -> bool {
     is_navigation(method) || channel_method(method, DEST_CHANNEL).is_some()
+}
+
+/// Startup hook run by `scootie-vehicle`: heal missing/invalid saved-location
+/// UUIDs in `Settings`, publish the initial empty `Navigation` projection, and
+/// register all navigation/destination RPC handlers with the broker.
+pub fn startup(bus: &mut dyn Bus) {
+    match bus.state_get_fresh(StateKey::Settings) {
+        Ok(old) => {
+            let mut next = old.clone();
+            if heal_settings(&mut next) {
+                let ops = diff_hash(&old, &next);
+                if !ops.is_empty() {
+                    if let Err(e) = bus.state_push(StateKey::Settings, &ops) {
+                        log::warn!("nav: failed to persist healed saved-location UUIDs: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => log::warn!("nav: failed to read settings for UUID healing: {e}"),
+    }
+
+    if let Err(e) = bus.state_push(StateKey::Navigation, &projection(None)) {
+        log::warn!("nav: failed to publish initial empty navigation state: {e}");
+    }
+
+    for &rpc in RPC_METHODS {
+        if let Err(e) = bus.rpc_register(rpc) {
+            log::warn!("nav: failed to register RPC {rpc}: {e}");
+        }
+    }
+}
+
+/// Non-blockingly drain and serve all pending navigation/destination RPC
+/// invocations routed to this connection.
+pub fn drain_rpcs(bus: &mut dyn Bus) {
+    loop {
+        match bus.try_next_invoke() {
+            Ok(Some(invoke)) => handle_invoke(bus, &invoke),
+            Ok(None) => break,
+            Err(e) => {
+                log::debug!("nav: try_next_invoke stopped: {e}");
+                break;
+            }
+        }
+    }
+}
+
+/// Handle one routed RPC invocation and send its reply to the broker.
+pub fn handle_invoke(bus: &mut dyn Bus, invoke: &Invoke) {
+    let result: Result<Vec<u8>, String> = if is_navigation(&invoke.method) {
+        navigation_call(&invoke.method, &invoke.payload).and_then(|fields| {
+            bus.state_push(StateKey::Navigation, &fields)
+                .map(|_| b"{}".to_vec())
+                .map_err(|e| e.to_string())
+        })
+    } else if channel_method(&invoke.method, DEST_CHANNEL).is_some() {
+        bus.state_get_fresh(StateKey::Settings)
+            .map_err(|e| e.to_string())
+            .and_then(|old| {
+                let mut next = old.clone();
+                let reply = destination_call(&mut next, &invoke.method, &invoke.payload)?;
+                let ops = diff_hash(&old, &next);
+                if !ops.is_empty() {
+                    bus.state_push(StateKey::Settings, &ops)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(reply)
+            })
+    } else {
+        Err(format!("unknown method: {}", invoke.method))
+    };
+
+    let reply_res = match result {
+        Ok(payload) => bus.rpc_reply(invoke.call_id, &payload, ""),
+        Err(err) => bus.rpc_reply(invoke.call_id, &[], &err),
+    };
+    if let Err(e) = reply_res {
+        log::warn!(
+            "nav: failed to reply to {} (call {}): {e}",
+            invoke.method,
+            invoke.call_id
+        );
+    }
+}
+
+/// Compute the minimal `(key, Val)` diff transforming `old` into `next`, using
+/// [`Val::Absent`] for deleted keys.
+fn diff_hash(old: &Hash, next: &Hash) -> Vec<(String, Val)> {
+    let mut ops = Vec::new();
+    for (k, v) in next {
+        if old.get(k) != Some(v) {
+            ops.push((k.clone(), v.clone()));
+        }
+    }
+    for k in old.keys() {
+        if !next.contains_key(k) {
+            ops.push((k.clone(), Val::Absent));
+        }
+    }
+    ops
 }
 
 #[derive(Debug, Deserialize)]
@@ -350,19 +475,6 @@ pub fn new_uuid() -> Result<String, String> {
         let _ = write!(out, "{b:02x}");
     }
     Ok(out)
-}
-
-/// A canonical 8-4-4-4-12 UUID (`destination.ValidUUID`).
-pub fn valid_uuid(value: &str) -> bool {
-    let b = value.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                *c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
 }
 
 #[cfg(test)]

@@ -141,9 +141,10 @@ impl BrokerProc {
             match Client::connect(&self.socket) {
                 Ok(mut c) => {
                     // Harness scenarios run under heavy parallel `cargo test`
-                    // disk/CPU contention on CI runners, where a broker
-                    // settings `fsync()` can briefly exceed the 250 ms
-                    // production default.
+                    // CPU/scheduling contention on CI runners (settings
+                    // `fsync()` now runs off the broker reactor thread, but
+                    // durable writes and slow CI runners can still exceed the
+                    // 250 ms production default).
                     c.set_io_timeout(Duration::from_secs(2));
                     return Ok(c);
                 }

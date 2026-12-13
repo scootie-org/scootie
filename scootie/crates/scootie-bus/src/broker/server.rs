@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::state::{ConnId, OutboundState, ReactorWake};
 use super::Broker;
-use crate::sys::{drain_eventfd, StopHandle};
+use crate::sys::{drain_eventfd, Epoll, StopHandle};
 use crate::wire;
 
 /// Maximum concurrent client connections accepted by one reactor.
@@ -322,76 +322,6 @@ pub fn serve_tcp(broker: Arc<Broker>, listener: TcpListener) -> io::Result<()> {
     serve_tcp_until(broker, listener, StopHandle::new()?)
 }
 
-/// Minimal safe wrapper around a Linux `epoll` instance (`EPOLL_CLOEXEC`).
-struct Epoll {
-    fd: OwnedFd,
-}
-
-impl Epoll {
-    fn new() -> io::Result<Self> {
-        // SAFETY: valid flag for epoll_create1(2).
-        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: newly created valid epoll descriptor.
-        Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        })
-    }
-
-    fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event { events, u64: token };
-        // SAFETY: valid epoll fd and initialized epoll_event pointer.
-        let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn modify(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event { events, u64: token };
-        // SAFETY: valid epoll fd and initialized epoll_event pointer.
-        let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn delete(&self, fd: RawFd) {
-        // SAFETY: valid epoll fd; deleting before closing fd ignores ENOENT/EBADF.
-        unsafe {
-            let _ = libc::epoll_ctl(
-                self.fd.as_raw_fd(),
-                libc::EPOLL_CTL_DEL,
-                fd,
-                std::ptr::null_mut(),
-            );
-        }
-    }
-
-    fn wait(&self, events: &mut [libc::epoll_event], timeout_ms: i32) -> io::Result<usize> {
-        // SAFETY: `events` is a valid writable slice of `epoll_event`.
-        let rc = unsafe {
-            libc::epoll_wait(
-                self.fd.as_raw_fd(),
-                events.as_mut_ptr(),
-                events.len() as i32,
-                timeout_ms,
-            )
-        };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(rc as usize)
-        }
-    }
-}
-
 enum PeerSocket {
     Unix(UnixStream),
     Tcp(TcpStream),
@@ -429,6 +359,7 @@ struct ConnIo {
     write_buf: Vec<u8>,
     write_off: usize,
     epollout_armed: bool,
+    read_eof: bool,
 }
 
 impl ConnIo {
@@ -442,11 +373,23 @@ impl ConnIo {
             write_buf: Vec::new(),
             write_off: 0,
             epollout_armed: false,
+            read_eof: false,
         }
     }
 
     fn token(&self) -> u64 {
         TOKEN_CONN_BASE + self.conn_id
+    }
+
+    fn desired_events(&self) -> u32 {
+        let mut ev = 0u32;
+        if !self.read_eof {
+            ev |= (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+        }
+        if self.epollout_armed {
+            ev |= libc::EPOLLOUT as u32;
+        }
+        ev
     }
 
     fn compact_read_buf(&mut self) {
@@ -655,6 +598,14 @@ pub fn serve_listeners(
                         match handle_readable(&epoll, &mut conns, conn_id, &broker) {
                             ReadOutcome::Ok => {}
                             ReadOutcome::MoreBuffered => more_buffered = true,
+                            ReadOutcome::Eof => {
+                                if let Some(io) = conns.get_mut(&conn_id) {
+                                    io.read_eof = true;
+                                }
+                                if !flush_conn(&epoll, &mut conns, conn_id) {
+                                    should_close = true;
+                                }
+                            }
                             ReadOutcome::Close => should_close = true,
                         }
                     }
@@ -666,12 +617,17 @@ pub fn serve_listeners(
                         should_close = true;
                     }
 
-                    if !should_close
-                        && ((mask & (libc::EPOLLERR as u32)) != 0
-                            || (!more_buffered
-                                && (mask & ((libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0))
-                    {
-                        should_close = true;
+                    if !should_close {
+                        if (mask & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0 {
+                            should_close = true;
+                        } else if !more_buffered && (mask & (libc::EPOLLRDHUP as u32)) != 0 {
+                            if let Some(io) = conns.get_mut(&conn_id) {
+                                io.read_eof = true;
+                            }
+                            if !flush_conn(&epoll, &mut conns, conn_id) {
+                                should_close = true;
+                            }
+                        }
                     }
 
                     if should_close {
@@ -803,12 +759,13 @@ fn register_conn(
 enum ReadOutcome {
     Ok,
     MoreBuffered,
+    Eof,
     Close,
 }
 
 /// Read available bytes and dispatch every complete Cap'n Proto frame.
 fn handle_readable(
-    epoll: &Epoll,
+    _epoll: &Epoll,
     conns: &mut HashMap<ConnId, ConnIo>,
     conn_id: ConnId,
     broker: &Broker,
@@ -870,9 +827,7 @@ fn handle_readable(
     }
 
     if eof {
-        // Best-effort flush of any replies produced before closing the peer.
-        let _ = flush_conn(epoll, conns, conn_id);
-        return ReadOutcome::Close;
+        return ReadOutcome::Eof;
     }
     if hit_cap {
         ReadOutcome::MoreBuffered
@@ -883,7 +838,8 @@ fn handle_readable(
 
 /// Drain outbound queue into the non-blocking socket for `conn_id`, toggling
 /// `EPOLLOUT` only while unsent bytes remain. Returns `false` if the connection
-/// should be torn down (slow-client overflow, write error, or closed).
+/// should be torn down (slow-client overflow, write error, closed, or drained
+/// after peer EOF).
 fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnId) -> bool {
     let Some(io) = conns.get_mut(&conn_id) else {
         return true;
@@ -914,18 +870,18 @@ fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnI
             if io.write_buf.capacity() > 256 * 1024 {
                 io.write_buf.shrink_to(16 * 1024);
             }
-            if closed {
+            if closed || io.read_eof {
                 return false;
             }
             if io.epollout_armed {
-                let events = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                io.epollout_armed = false;
+                let events = io.desired_events();
                 if epoll
                     .modify(io.socket.raw_fd(), events, io.token())
                     .is_err()
                 {
                     return false;
                 }
-                io.epollout_armed = false;
             }
             return true;
         }
@@ -937,15 +893,16 @@ fn flush_conn(epoll: &Epoll, conns: &mut HashMap<ConnId, ConnIo>, conn_id: ConnI
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if !io.epollout_armed {
-                    let events = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP) as u32;
+                let need_mod = !io.epollout_armed || io.read_eof;
+                io.epollout_armed = true;
+                if need_mod {
+                    let events = io.desired_events();
                     if epoll
                         .modify(io.socket.raw_fd(), events, io.token())
                         .is_err()
                     {
                         return false;
                     }
-                    io.epollout_armed = true;
                 }
                 return true;
             }

@@ -427,17 +427,17 @@ impl FakeGpsd {
 }
 
 impl GpsdSession for FakeGpsd {
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), crate::gps::GpsError> {
         self.connected = true;
         Ok(())
     }
     fn close(&mut self) {
         self.connected = false;
     }
-    fn poll(&mut self) -> Result<Vec<Report>, String> {
+    fn poll(&mut self) -> Result<Vec<Report>, crate::gps::GpsError> {
         self.polls += 1;
         if !self.connected {
-            return Err("not connected".into());
+            return Err(crate::gps::GpsError::Gpsd("not connected".into()));
         }
         Ok(self.reports.drain(..).collect())
     }
@@ -460,10 +460,10 @@ impl FakeAt {
 }
 
 impl AtChannel for FakeAt {
-    fn command(&mut self, command: &str) -> Result<String, String> {
+    fn command(&mut self, command: &str) -> Result<String, crate::gps::GpsError> {
         self.commands.borrow_mut().push(command.to_string());
         if self.fail {
-            return Err("AT port unavailable".into());
+            return Err(crate::gps::GpsError::At("AT port unavailable".into()));
         }
         match command {
             "AT+CGPS=0" => {
@@ -492,7 +492,7 @@ struct FakeClock {
 }
 
 impl ClockSetter for FakeClock {
-    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), String> {
+    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), crate::gps::GpsError> {
         self.calls.push(unix_ms);
         Ok(())
     }
@@ -504,7 +504,7 @@ struct FakeRestarter {
 }
 
 impl ServiceRestarter for FakeRestarter {
-    fn restart_gpsd(&mut self) -> Result<(), String> {
+    fn restart_gpsd(&mut self) -> Result<(), crate::gps::GpsError> {
         self.restarts += 1;
         Ok(())
     }
@@ -990,20 +990,20 @@ fn gps_is_published_every_tick_and_its_fault_tracks_the_state() {
 /// Sharing the AT fake with the service requires an owned box.
 struct SharedAt(Rc<RefCell<FakeAt>>);
 impl AtChannel for SharedAt {
-    fn command(&mut self, command: &str) -> Result<String, String> {
+    fn command(&mut self, command: &str) -> Result<String, crate::gps::GpsError> {
         self.0.borrow_mut().command(command)
     }
 }
 
 struct SharedGpsd(Rc<RefCell<FakeGpsd>>);
 impl GpsdSession for SharedGpsd {
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), crate::gps::GpsError> {
         self.0.borrow_mut().connect()
     }
     fn close(&mut self) {
         self.0.borrow_mut().close()
     }
-    fn poll(&mut self) -> Result<Vec<Report>, String> {
+    fn poll(&mut self) -> Result<Vec<Report>, crate::gps::GpsError> {
         self.0.borrow_mut().poll()
     }
 }
@@ -2005,8 +2005,12 @@ fn the_journal_is_capped() {
 }
 
 #[test]
-fn esc_escapes_json_controls_and_probe_backoff_clamps() {
-    assert_eq!(esc("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
+fn received_sms_json_escapes_controls_and_probe_backoff_clamps() {
+    let raw = received_sms_json("+49123", "a\"b\\c\nd\re\tf\x01", "2026-01-01T00:00:00Z");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(parsed["from"], "+49123");
+    assert_eq!(parsed["text"], "a\"b\\c\nd\re\tf\x01");
+    assert_eq!(parsed["timestamp"], "2026-01-01T00:00:00Z");
     assert_eq!(next_probe_interval(30_000, 30_000, 300_000), 60_000);
     assert_eq!(next_probe_interval(1_000, 30_000, 300_000), 30_000);
     assert_eq!(next_probe_interval(200_000, 30_000, 300_000), 300_000);

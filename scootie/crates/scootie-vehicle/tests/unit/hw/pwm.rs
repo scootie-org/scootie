@@ -130,10 +130,7 @@ fn missing_directory_is_an_error_not_a_panic() {
 
 struct FakeOps {
     ready: bool,
-    modprobe_ok: bool,
     opens: Vec<SharedFd>,
-    run: Vec<(String, Vec<String>)>,
-    sleeps: Vec<u64>,
     node_exists: bool,
     fades: PathBuf,
     cues: PathBuf,
@@ -143,23 +140,6 @@ struct FakeOps {
 impl PwmOps for FakeOps {
     fn driver_ready(&mut self) -> bool {
         self.ready
-    }
-    fn run(&mut self, program: &str, args: &[&str]) -> Result<(), HwError> {
-        self.run.push((
-            program.to_string(),
-            args.iter().map(|a| a.to_string()).collect(),
-        ));
-        if program == "modprobe" && !self.modprobe_ok {
-            Err(HwError::LineFailed)
-        } else {
-            Ok(())
-        }
-    }
-    fn device_exists(&mut self, _index: usize) -> bool {
-        self.node_exists
-    }
-    fn sleep(&mut self, ms: u64) {
-        self.sleeps.push(ms);
     }
     fn open_device(&mut self, index: usize) -> Option<Box<dyn PwmFd>> {
         if !self.node_exists {
@@ -194,10 +174,7 @@ fn fake_ops() -> FakeOps {
     std::fs::write(cues.join("cue0"), [0u8; 4]).unwrap();
     FakeOps {
         ready: true,
-        modprobe_ok: true,
         opens: Vec::new(),
-        run: Vec::new(),
-        sleeps: Vec::new(),
         node_exists: true,
         fades,
         cues,
@@ -240,37 +217,18 @@ fn init_configures_adaptive_channels_and_plays_cue_zero() {
 }
 
 #[test]
-fn init_reloads_the_module_when_not_ready() {
+fn init_defers_non_blockingly_when_driver_not_ready() {
     let mut ops = fake_ops();
     ops.ready = false;
-    Pwm::init(&mut ops).unwrap();
-    assert_eq!(
-        ops.run,
-        [
-            ("rmmod".to_string(), vec!["imx_pwm_led".to_string()]),
-            ("modprobe".to_string(), vec!["imx_pwm_led".to_string()]),
-        ]
-    );
-    // No 100 ms poll sleep when node 0 is already present.
-    assert!(!ops.sleeps.contains(&100));
-}
-
-#[test]
-fn modprobe_failure_is_line_failed() {
-    let mut ops = fake_ops();
-    ops.ready = false;
-    ops.modprobe_ok = false;
     assert_eq!(Pwm::init(&mut ops).err(), Some(HwError::LineFailed));
+    assert!(ops.opens.is_empty());
 }
 
 #[test]
-fn init_waits_up_to_one_second_for_node_zero() {
+fn init_fails_when_node_zero_cannot_be_opened() {
     let mut ops = fake_ops();
-    ops.ready = false;
     ops.node_exists = false;
-    let result = Pwm::init(&mut ops);
-    assert_eq!(result.err(), Some(HwError::LineFailed));
-    assert_eq!(ops.sleeps.iter().filter(|ms| **ms == 100).count(), 10);
+    assert_eq!(Pwm::init(&mut ops).err(), Some(HwError::LineFailed));
 }
 
 #[test]
@@ -340,15 +298,11 @@ fn system_ops_report_the_host_device_surface() {
     log::set_max_level(log::LevelFilter::Trace);
     assert!(!module_loaded());
     assert!(!devices_ready());
-    let mut ops = SystemOps {
-        runner: SystemRunner,
-    };
+    let mut ops = SystemOps;
     assert!(!ops.driver_ready());
-    assert!(!ops.device_exists(0));
     assert!(ops.open_device(0).is_none());
     assert_eq!(ops.fades_dir(), PathBuf::from(FADES_DIR));
     assert_eq!(ops.cues_dir(), PathBuf::from(CUES_DIR));
-    ops.sleep(0);
 }
 
 #[test]

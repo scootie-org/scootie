@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn an_idle_loop_sleeps_at_least_500_ms() {
     // No telemetry/interrupt/settle deadline: sleep up to the 500 ms idle cap.
-    assert_eq!(sleep_budget(None, 1_000), 500);
-    assert_eq!(sleep_budget(Some(60_000), 1_000), 500);
+    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 500);
+    assert_eq!(sleep_budget(Some(60_000), 1_000, IDLE_CAP_MS), 500);
     // The 10 Hz sensor publish is real work, not an idle tick.
-    assert_eq!(sleep_budget(Some(1_100), 1_000), 100);
+    assert_eq!(sleep_budget(Some(1_100), 1_000, IDLE_CAP_MS), 100);
     // An apply-settle boundary still fires on time.
-    assert_eq!(sleep_budget(Some(1_040), 1_000), 40);
+    assert_eq!(sleep_budget(Some(1_040), 1_000, IDLE_CAP_MS), 40);
 }
 
 #[test]
@@ -267,8 +267,13 @@ fn prepare_hibernation_rpc_serves_and_replies_on_single_command_connection() {
         let wait_ms = sleep_budget(
             svc.next_deadline(),
             150 + start.elapsed().as_millis() as u64,
+            IDLE_CAP_MS,
         );
-        poll_wait(bus.cmd_raw_fd(), &wake, stop.raw_fd(), wait_ms.min(25));
+        let extra = bus.cmd_raw_fd().into_iter().collect::<Vec<_>>();
+        let mask = poll_wait(&extra, wake.raw_fd(), stop.raw_fd(), wait_ms.min(25));
+        if (mask & scootie_bus::sys::POLL_WAKE) != 0 {
+            wake.drain();
+        }
     }
 
     let (first, second) = caller.join().expect("caller thread joined");

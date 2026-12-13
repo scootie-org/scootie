@@ -39,6 +39,19 @@ struct SettingDef {
   url         @13 :Bool;   # must parse as an absolute URL
   duration    @14 :Bool;   # duration string (e.g. "10s", "6h")
   format      @15 :Text;   # validated format: "shortcut-items"
+  durable     @16 :Bool;   # must fsync to store before publishing/acknowledging
+  credential  @17 :Bool;   # ownership credential (creates provisioned marker)
+}
+
+struct SettingOverlayField {
+  key   @0 :Text;
+  value @1 :Text;
+}
+
+struct SettingOverlay {
+  name      @0 :Text;
+  statusKey @1 :Text;
+  fields    @2 :List(SettingOverlayField);
 }
 
 enum ScalarKind {
@@ -84,10 +97,10 @@ const defaults :List(SettingDef) = [
   (key = "engine-ecu.kers", kind = str, defaultText = "enabled", hasDefault = true, owner = "ecu-service", transient = false, readOnly = false, values = ["enabled", "disabled"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "engine-ecu.kers-power", kind = integer, defaultText = "", hasDefault = false, owner = "ecu-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = true, max = 65535, url = false, duration = false, format = ""),
   (key = "engine-ecu.kers-power-dual", kind = integer, defaultText = "", hasDefault = false, owner = "ecu-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = true, max = 65535, url = false, duration = false, format = ""),
-  (key = "keycard.authorized", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "internal.trip-counter", kind = str, defaultText = "", hasDefault = false, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "keycard.phone-keys", kind = str, defaultText = "", hasDefault = false, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "keycard.masters", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "keycard.authorized", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),
+  (key = "internal.trip-counter", kind = str, defaultText = "", hasDefault = false, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
+  (key = "keycard.phone-keys", kind = str, defaultText = "", hasDefault = false, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),
+  (key = "keycard.masters", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),
   (key = "pm.default-state", kind = str, defaultText = "suspend", hasDefault = true, owner = "pm-service", transient = false, readOnly = false, values = ["run", "suspend"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "pm.hibernation-timer", kind = integer, defaultText = "259200", hasDefault = true, owner = "pm-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "pm.last-ditch-hibernate-enabled", kind = boolean, defaultText = "true", hasDefault = true, owner = "pm-service", transient = true, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
@@ -97,21 +110,21 @@ const defaults :List(SettingDef) = [
   (key = "pm.suspend-when-online", kind = boolean, defaultText = "true", hasDefault = true, owner = "pm-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "pm.wake-timer-ack-timeout", kind = str, defaultText = "10s", hasDefault = true, owner = "pm-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = true, format = ""),
   (key = "pm.wake-timer-max-seconds", kind = integer, defaultText = "604800", hasDefault = true, owner = "pm-service", transient = false, readOnly = false, values = [], hasMin = true, min = 60, hasMax = true, max = 604800, url = false, duration = false, format = ""),
-  (key = "scooter.auto-standby-seconds", kind = integer, defaultText = "900", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.auto-standby-seconds", kind = integer, defaultText = "900", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "scooter.battery-aux-low-keep-active-enter-mv", kind = integer, defaultText = "11500", hasDefault = true, owner = "battery-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "scooter.battery-aux-low-keep-active-exit-mv", kind = integer, defaultText = "12000", hasDefault = true, owner = "battery-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "scooter.battery-keep-active-on-seatbox-open", kind = boolean, defaultText = "false", hasDefault = true, owner = "battery-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.brake-hibernation", kind = str, defaultText = "enabled", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = ["enabled", "disabled"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.dbc-blinker-led", kind = str, defaultText = "disabled", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = ["enabled", "disabled"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.brake-hibernation", kind = str, defaultText = "enabled", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = ["enabled", "disabled"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.dbc-blinker-led", kind = str, defaultText = "disabled", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = ["enabled", "disabled"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "scooter.dual-battery", kind = boolean, defaultText = "false", hasDefault = true, owner = "battery-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.enable-horn", kind = str, defaultText = "true", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = ["true", "false", "in-drive"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.handlebar-unlocked", kind = boolean, defaultText = "false", hasDefault = true, owner = "vehicle-service", transient = true, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.horn-when-seatbox-open", kind = boolean, defaultText = "false", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.lock-on-bluetooth-disconnect-seconds", kind = integer, defaultText = "0", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.enable-horn", kind = str, defaultText = "true", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = ["true", "false", "in-drive"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.handlebar-unlocked", kind = boolean, defaultText = "false", hasDefault = true, owner = "scootie-vehicle", transient = true, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.horn-when-seatbox-open", kind = boolean, defaultText = "false", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.lock-on-bluetooth-disconnect-seconds", kind = integer, defaultText = "0", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "scooter.max-voltage-delta", kind = integer, defaultText = "1000", hasDefault = true, owner = "battery-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.onboarding-completed", kind = boolean, defaultText = "false", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.open-seatbox-on-unlock", kind = boolean, defaultText = "false", hasDefault = true, owner = "vehicle-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
-  (key = "scooter.usb0-policy", kind = str, defaultText = "auto", hasDefault = true, owner = "vehicle-service", transient = true, readOnly = false, values = ["always-on", "auto"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.onboarding-completed", kind = boolean, defaultText = "false", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.open-seatbox-on-unlock", kind = boolean, defaultText = "false", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
+  (key = "scooter.usb0-policy", kind = str, defaultText = "auto", hasDefault = true, owner = "scootie-vehicle", transient = true, readOnly = false, values = ["always-on", "auto"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "trip.counter-reset", kind = str, defaultText = "ride", hasDefault = true, owner = "scootie-vehicle", transient = false, readOnly = false, values = ["ride", "day", "battery", "manual"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.dbc.channel", kind = str, defaultText = "None", hasDefault = true, owner = "update-service", transient = true, readOnly = false, values = ["None", "stable", "testing", "nightly"], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.dbc.check-interval", kind = str, defaultText = "6h", hasDefault = true, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = false, max = 0, url = false, duration = true, format = ""),
@@ -123,4 +136,22 @@ const defaults :List(SettingDef) = [
   (key = "updates.mdb.dry-run", kind = boolean, defaultText = "false", hasDefault = true, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.mdb.last-check-time", kind = str, defaultText = "", hasDefault = false, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.mdb.releases-url", kind = str, defaultText = "https://scootie-org.github.io/scootie/releases", hasDefault = true, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = true, duration = false, format = ""),
+];
+
+# Named temporary overlays applied via `settings:overlay`. Forced values are
+# never persisted to /data/settings.toml; external writes update the captured
+# base and `clear:<name>` restores it.
+const overlays :List(SettingOverlay) = [
+  (
+    name = "service",
+    statusKey = "dashboard.service-mode-active",
+    fields = [
+      (key = "scooter.auto-standby-seconds", value = "0"),
+      (key = "pm.hibernation-timer", value = "0"),
+      (key = "pm.default-state", value = "run"),
+      (key = "alarm.enabled", value = "false"),
+      (key = "scooter.usb0-policy", value = "always-on"),
+      (key = "scooter.handlebar-unlocked", value = "true"),
+    ],
+  ),
 ];

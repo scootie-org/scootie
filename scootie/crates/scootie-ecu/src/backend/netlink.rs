@@ -91,44 +91,46 @@ impl NetlinkReader {
             }
         };
 
-        if self.fd.is_none() {
-            // SAFETY: plain socket(2); the returned fd is immediately wrapped in `OwnedFd`.
-            let raw = unsafe {
-                libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_ROUTE,
-                )
-            };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `raw` is a newly created valid file descriptor.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let fd = match &self.fd {
+            Some(fd) => fd,
+            None => {
+                // SAFETY: plain socket(2); the returned fd is immediately wrapped in `OwnedFd`.
+                let raw = unsafe {
+                    libc::socket(
+                        libc::AF_NETLINK,
+                        libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                        libc::NETLINK_ROUTE,
+                    )
+                };
+                if raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `raw` is a newly created valid file descriptor.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
-            // `time_t` is i32 on the 32-bit target and i64 on the host.
-            let timeout = libc::timeval {
-                tv_sec: RECV_TIMEOUT_SECS as libc::time_t,
-                tv_usec: 0,
-            };
-            // SAFETY: `timeout` outlives the call; SO_RCVTIMEO copies it into the socket.
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    &timeout as *const libc::timeval as *const libc::c_void,
-                    size_of::<libc::timeval>() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
+                // `time_t` is i32 on the 32-bit target and i64 on the host.
+                let timeout = libc::timeval {
+                    tv_sec: RECV_TIMEOUT_SECS as libc::time_t,
+                    tv_usec: 0,
+                };
+                // SAFETY: `timeout` outlives the call; SO_RCVTIMEO copies it into the socket.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVTIMEO,
+                        &timeout as *const libc::timeval as *const libc::c_void,
+                        size_of::<libc::timeval>() as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.fd.insert(fd)
             }
-            self.fd = Some(fd);
-        }
+        };
 
-        let raw_fd = self.fd.as_ref().expect("opened above").as_raw_fd();
-        Ok((raw_fd, ifindex))
+        Ok((fd.as_raw_fd(), ifindex))
     }
 
     fn read_link_once(&mut self) -> io::Result<LinkSample> {
@@ -196,6 +198,26 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_u16_ne(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_ne_bytes(bytes))
+}
+
+fn read_u32_ne(buf: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(bytes))
+}
+
+fn read_i32_ne(buf: &[u8], offset: usize) -> Option<i32> {
+    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_ne_bytes(bytes))
+}
+
+fn read_u64_ne(buf: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_ne_bytes(bytes))
+}
+
 /// Decode one netlink reply: header validation, then `NLMSG_ERROR` or
 /// `RTM_NEWLINK`.
 fn parse_reply(buf: &[u8], seq: u32, ifname: &str) -> io::Result<LinkSample> {
@@ -205,25 +227,28 @@ fn parse_reply(buf: &[u8], seq: u32, ifname: &str) -> io::Result<LinkSample> {
             buf.len()
         )));
     }
-    let msg_len = u32::from_ne_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
+    let msg_len = read_u32_ne(buf, 0)
+        .ok_or_else(|| invalid("netlink reply missing length".to_string()))?
+        as usize;
     if msg_len < NLMSGHDR_LEN || msg_len > buf.len() {
         return Err(invalid(format!(
             "netlink reply has bad length {msg_len} (buffer {})",
             buf.len()
         )));
     }
-    let msg_type = u16::from_ne_bytes(buf[4..6].try_into().expect("2 bytes"));
-    let got_seq = u32::from_ne_bytes(buf[8..12].try_into().expect("4 bytes"));
+    let msg_type =
+        read_u16_ne(buf, 4).ok_or_else(|| invalid("netlink reply missing type".to_string()))?;
+    let got_seq =
+        read_u32_ne(buf, 8).ok_or_else(|| invalid("netlink reply missing seq".to_string()))?;
     if got_seq != seq {
         return Err(invalid(format!("netlink reply seq {got_seq}, want {seq}")));
     }
     let payload = &buf[NLMSGHDR_LEN..msg_len];
     match msg_type {
         NLMSG_ERROR => {
-            if payload.len() < 4 {
+            let Some(errno) = read_i32_ne(payload, 0) else {
                 return Err(invalid("short NLMSG_ERROR reply".to_string()));
-            }
-            let errno = i32::from_ne_bytes(payload[0..4].try_into().expect("4 bytes"));
+            };
             if errno != 0 {
                 return Err(io::Error::from_raw_os_error(-errno));
             }
@@ -257,41 +282,58 @@ fn parse_newlink(payload: &[u8], ifname: &str) -> io::Result<LinkSample> {
                 }
                 IFLA_INFO_DATA => walk_attrs(value, |atype, value| match atype {
                     IFLA_CAN_STATE => state = fixed_uint(value),
-                    IFLA_CAN_BERR_COUNTER if value.len() >= 4 => {
-                        berr = Some(BerrCounter {
-                            tx: u16::from_ne_bytes(value[0..2].try_into().expect("2 bytes")),
-                            rx: u16::from_ne_bytes(value[2..4].try_into().expect("2 bytes")),
-                        });
+                    IFLA_CAN_BERR_COUNTER => {
+                        if let (Some(tx), Some(rx)) = (read_u16_ne(value, 0), read_u16_ne(value, 2))
+                        {
+                            berr = Some(BerrCounter { tx, rx });
+                        }
                     }
                     _ => {}
                 }),
                 // struct can_device_stats: six u32 in uapi order.
-                IFLA_INFO_XSTATS if value.len() >= 24 => {
-                    let word = |at: usize| {
-                        u32::from_ne_bytes(value[at..at + 4].try_into().expect("4 bytes"))
-                    };
-                    stats = Some(DeviceStats {
-                        bus_error: word(0),
-                        error_warning: word(4),
-                        error_passive: word(8),
-                        bus_off: word(12),
-                        arbitration_lost: word(16),
-                        restarts: word(20),
-                    });
+                IFLA_INFO_XSTATS => {
+                    if let (
+                        Some(bus_error),
+                        Some(error_warning),
+                        Some(error_passive),
+                        Some(bus_off),
+                        Some(arbitration_lost),
+                        Some(restarts),
+                    ) = (
+                        read_u32_ne(value, 0),
+                        read_u32_ne(value, 4),
+                        read_u32_ne(value, 8),
+                        read_u32_ne(value, 12),
+                        read_u32_ne(value, 16),
+                        read_u32_ne(value, 20),
+                    ) {
+                        stats = Some(DeviceStats {
+                            bus_error,
+                            error_warning,
+                            error_passive,
+                            bus_off,
+                            arbitration_lost,
+                            restarts,
+                        });
+                    }
                 }
                 _ => {}
             }
         }),
         // struct rtnl_link_stats64: rx_errors=4, tx_errors=5, rx_dropped=7,
         // tx_dropped=8.
-        IFLA_STATS64 if value.len() >= 9 * 8 => {
-            let word = |at: usize| {
-                u64::from_ne_bytes(value[at * 8..at * 8 + 8].try_into().expect("8 bytes"))
-            };
-            counters.rx_errors = word(4);
-            counters.tx_errors = word(5);
-            counters.rx_dropped = word(7);
-            counters.tx_dropped = word(8);
+        IFLA_STATS64 => {
+            if let (Some(rx_errors), Some(tx_errors), Some(rx_dropped), Some(tx_dropped)) = (
+                read_u64_ne(value, 4 * 8),
+                read_u64_ne(value, 5 * 8),
+                read_u64_ne(value, 7 * 8),
+                read_u64_ne(value, 8 * 8),
+            ) {
+                counters.rx_errors = rx_errors;
+                counters.tx_errors = tx_errors;
+                counters.rx_dropped = rx_dropped;
+                counters.tx_dropped = tx_dropped;
+            }
         }
         _ => {}
     });
@@ -315,12 +357,12 @@ fn parse_newlink(payload: &[u8], ifname: &str) -> io::Result<LinkSample> {
 /// Iterate rtattr records (also the layout of nested attributes), stripping
 /// `NLA_F_NESTED`/`NLA_F_NET_BYTEORDER`; a malformed tail ends the walk.
 fn walk_attrs(mut b: &[u8], mut f: impl FnMut(u16, &[u8])) {
-    while b.len() >= 4 {
-        let len = u16::from_ne_bytes(b[0..2].try_into().expect("2 bytes")) as usize;
+    while let (Some(raw_len), Some(raw_type)) = (read_u16_ne(b, 0), read_u16_ne(b, 2)) {
+        let len = raw_len as usize;
         if len < 4 || len > b.len() {
             return;
         }
-        let atype = u16::from_ne_bytes(b[2..4].try_into().expect("2 bytes")) & TYPE_MASK;
+        let atype = raw_type & TYPE_MASK;
         f(atype, &b[4..len]);
         let advance = (len + 3) & !3;
         if advance > b.len() {
@@ -335,7 +377,7 @@ fn walk_attrs(mut b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 fn fixed_uint(value: &[u8]) -> Option<u32> {
     match value.len() {
         1 => Some(value[0] as u32),
-        4 => Some(u32::from_ne_bytes(value.try_into().expect("4 bytes"))),
+        4 => read_u32_ne(value, 0),
         _ => None,
     }
 }

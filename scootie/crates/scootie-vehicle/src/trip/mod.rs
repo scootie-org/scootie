@@ -26,6 +26,7 @@ use scootie_bus::{MirrorMeta, QueueBus, StateBus};
 use command::{
     bounded_error, expired_command_deadline, valid_command_deadline, ResetRequest, OP_COUNTER_RESET,
 };
+pub use counter::TripError;
 use counter::{Counter, MemoryStore, Snapshot, POLICY_BATTERY, POLICY_RIDE};
 
 /// The command queue the Bluetooth bridge writes a reset request to.
@@ -97,15 +98,14 @@ impl Trip {
     }
 
     /// Hydrate from the bus and start publishing trip state and readiness.
-    pub fn start(&mut self, now_ms: i64, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn start(&mut self, now_ms: i64, bus: &mut dyn Bus) -> Result<(), TripError> {
         if self.started {
             return Ok(());
         }
-        if let Some(store) = &self.loading_store {
-            if !store.loaded() {
-                return Ok(());
-            }
-            let store = self.loading_store.take().unwrap();
+        if self.loading_store.as_ref().is_some_and(|s| !s.loaded()) {
+            return Ok(());
+        }
+        if let Some(store) = self.loading_store.take() {
             self.counter = Counter::new(Box::new(store))?;
         }
         self.now_ms = now_ms;
@@ -201,7 +201,7 @@ impl Trip {
 
     /// Diff all watched hashes, flush any newly durable reset results, and
     /// drain the `scooter:trip` command queue.
-    pub fn pump(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn pump(&mut self, bus: &mut dyn Bus) -> Result<(), TripError> {
         let dirty_queues = bus.take_dirty_queues();
         self.pump_dirty(bus, None, dirty_queues.as_ref())
     }
@@ -214,7 +214,7 @@ impl Trip {
         bus: &mut dyn Bus,
         dirty_keys: Option<&BTreeSet<StateKey>>,
         dirty_queues: Option<&BTreeSet<String>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TripError> {
         if !self.started {
             return Ok(());
         }
@@ -271,7 +271,7 @@ impl Trip {
         self.drain_commands(bus, dirty_queues)
     }
 
-    fn apply(&mut self, key: &StateKey, field: &str, value: &str) -> Result<bool, String> {
+    fn apply(&mut self, key: &StateKey, field: &str, value: &str) -> Result<bool, TripError> {
         match (*key, field) {
             (StateKey::Vehicle, "state") => {
                 self.counter.vehicle_state_with_odometer(value, 0, false)?;
@@ -311,7 +311,7 @@ impl Trip {
         }
     }
 
-    fn seed_configured_batteries(&mut self) -> Result<(), String> {
+    fn seed_configured_batteries(&mut self) -> Result<(), TripError> {
         if let Some((present, serial)) = self.batteries[0].clone() {
             self.counter.seed_battery(0, present, &serial)?;
         }
@@ -327,7 +327,7 @@ impl Trip {
         &mut self,
         bus: &mut dyn Bus,
         dirty_queues: Option<&BTreeSet<String>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TripError> {
         if dirty_queues.is_some_and(|qs| !qs.contains(Q_TRIP)) {
             return Ok(());
         }
@@ -339,7 +339,7 @@ impl Trip {
     }
 
     /// Apply one `scooter:trip` request and publish its correlated result.
-    pub fn handle_command(&mut self, raw: &str, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn handle_command(&mut self, raw: &str, bus: &mut dyn Bus) -> Result<(), TripError> {
         let request: ResetRequest = match serde_json::from_str(raw) {
             Ok(request) => request,
             Err(_) => {
@@ -420,21 +420,25 @@ impl Trip {
 
     // ---------------------------------------------------------------- publishing
 
-    fn publish_counter(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
+    fn publish_counter(&mut self, bus: &mut dyn Bus) -> Result<(), TripError> {
         let snapshot = self.counter.snapshot();
         self.publish_snapshot(bus, &snapshot)
     }
 
-    fn publish_snapshot(&mut self, bus: &mut dyn Bus, snapshot: &Snapshot) -> Result<(), String> {
+    fn publish_snapshot(
+        &mut self,
+        bus: &mut dyn Bus,
+        snapshot: &Snapshot,
+    ) -> Result<(), TripError> {
         let counter = bus
             .state_push(COUNTER, &snapshot.fields())
             .map(|_| ())
-            .map_err(String::from);
+            .map_err(TripError::from);
         let trip = self.publish_trip(bus, snapshot);
         counter.and(trip)
     }
 
-    fn publish_trip(&self, bus: &mut dyn Bus, snapshot: &Snapshot) -> Result<(), String> {
+    fn publish_trip(&self, bus: &mut dyn Bus, snapshot: &Snapshot) -> Result<(), TripError> {
         // Publish the dashboard bottom-bar `trip` summary derived from the
         // counter snapshot.
         let text = |v: String| Val::Text(v);
@@ -466,7 +470,7 @@ impl Trip {
         op: &str,
         status: &str,
         error: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), TripError> {
         bus.state_push(
             COMMAND_RESULT,
             &[
@@ -479,12 +483,14 @@ impl Trip {
         Ok(())
     }
 
-    fn publish_ready(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
+    fn publish_ready(&mut self, bus: &mut dyn Bus) -> Result<(), TripError> {
         let ready = bus
             .state_push(READY, &[("value".to_string(), Val::Int(1))])
             .map(|_| ())
-            .map_err(String::from);
-        let expiry = bus.state_expire(READY, READY_TTL_MS).map_err(String::from);
+            .map_err(TripError::from);
+        let expiry = bus
+            .state_expire(READY, READY_TTL_MS)
+            .map_err(TripError::from);
         ready.and(expiry)
     }
 }

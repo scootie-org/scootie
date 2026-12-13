@@ -121,7 +121,7 @@ impl NrfLink for RecordingLink {
 /// encoder adds the message type).
 fn frame(msg_type: u16, subtype: u16, value: &Value) -> Vec<u8> {
     let payload = cbor::encode(msg_type, subtype, value);
-    usock::encode_frame((msg_type & 0xFF) as u8, &payload)
+    usock::encode_frame((msg_type & 0xFF) as u8, &payload).unwrap()
 }
 
 /// Drive CAPS → BAUD_SET → reopen → PING to the verified 1 Mbaud keepalive.

@@ -35,9 +35,36 @@ use clock::{ClockSetter, SetOutcome};
 use gpsd::{GpsdSession, Report, Tpv};
 use model::{FixMode, Location, Quality, State, Status};
 
+/// Typed errors across the GPS receiver, gpsd transport, clock-sync, and
+/// service-restart seams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpsError {
+    At(String),
+    Gpsd(String),
+    Clock(String),
+    Restart(String),
+    Timeout(String),
+    Protocol(String),
+}
+
+impl std::fmt::Display for GpsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpsError::At(m)
+            | GpsError::Gpsd(m)
+            | GpsError::Clock(m)
+            | GpsError::Restart(m)
+            | GpsError::Timeout(m)
+            | GpsError::Protocol(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for GpsError {}
+
 /// gpsd restart seam. On target, [`S6Restarter`] restarts the s6 service.
 pub trait ServiceRestarter {
-    fn restart_gpsd(&mut self) -> Result<(), String>;
+    fn restart_gpsd(&mut self) -> Result<(), GpsError>;
 }
 
 /// s6 adapter: `s6-svc -wr -T 5000 -r /run/service/gpsd`. On-target only.
@@ -60,20 +87,20 @@ impl Default for S6Restarter {
 }
 
 impl ServiceRestarter for S6Restarter {
-    fn restart_gpsd(&mut self) -> Result<(), String> {
+    fn restart_gpsd(&mut self) -> Result<(), GpsError> {
         let out = std::process::Command::new(&self.program)
             .args(&self.args)
             .output()
-            .map_err(|e| format!("{} spawn: {e}", self.program))?;
+            .map_err(|e| GpsError::Restart(format!("{} spawn: {e}", self.program)))?;
         if out.status.success() {
             Ok(())
         } else {
-            Err(format!(
+            Err(GpsError::Restart(format!(
                 "{} {}: {}",
                 self.program,
                 self.args.join(" "),
                 String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            )))
         }
     }
 }
@@ -299,7 +326,7 @@ impl GpsService {
                             r
                         }
                         Err(e) => {
-                            self.fail(now_ms, restarter, &e);
+                            self.fail(now_ms, restarter, &e.to_string());
                             return false;
                         }
                     }
@@ -313,7 +340,7 @@ impl GpsService {
             }
             if let Err(e) = at::start_standalone(at) {
                 self.pending_restart_at = None;
-                self.fail(now_ms, restarter, &e);
+                self.fail(now_ms, restarter, &e.to_string());
                 return false;
             }
             self.pending_restart_at = None;
@@ -324,7 +351,7 @@ impl GpsService {
             self.awaiting_gpsd = true;
         }
         if let Err(e) = gpsd.connect() {
-            self.fail(now_ms, restarter, &e);
+            self.fail(now_ms, restarter, &e.to_string());
             return false;
         }
         log::info!("GPS configured and connected to gpsd");

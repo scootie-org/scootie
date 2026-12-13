@@ -397,6 +397,9 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         ) -> Result<Option<Vec<u8>>, BusError> {
             self.inner.queue_receive(queue, deadline_ms)
         }
+        fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_try_receive(queue)
+        }
     }
     impl<B: MirrorMeta> MirrorMeta for CountingBus<B> {
         fn take_dirty_states(&mut self) -> Option<BTreeSet<StateKey>> {
@@ -645,6 +648,232 @@ fn outbound_frames_use_wall_clock_utc_timestamps_while_timers_stay_monotonic() {
             "frame leaked 1970 epoch timestamp: {frame}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subsample_handles_odd_and_even_lengths_without_duplicating_endpoint() {
+    let make = |n: usize| -> Vec<Buffered> {
+        (0..n)
+            .map(|i| Buffered {
+                data: Json::str(i.to_string()),
+                ts: format!("t{i}"),
+            })
+            .collect()
+    };
+    let labels =
+        |items: &[Buffered]| -> Vec<String> { items.iter().map(|b| b.ts.clone()).collect() };
+
+    let odd = subsample(make(5));
+    assert_eq!(labels(&odd), vec!["t0", "t2", "t4"]);
+
+    let even = subsample(make(6));
+    assert_eq!(labels(&even), vec!["t0", "t2", "t4", "t5"]);
+
+    let three = subsample(make(3));
+    assert_eq!(labels(&three), vec!["t0", "t2"]);
+
+    let four = subsample(make(4));
+    assert_eq!(labels(&four), vec!["t0", "t2", "t3"]);
+}
+
+#[test]
+fn flush_buffered_retains_buffer_and_disconnects_on_send_error() {
+    use crate::device::LinkError;
+    use scootie_bus::client::Client;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailAfterLink {
+        fail_on_send: usize,
+        sends: usize,
+        closes: usize,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for FailAfterLink {
+        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
+            Ok(())
+        }
+        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
+            self.sends += 1;
+            if self.sends == self.fail_on_send {
+                return Err(LinkError::Io("broken pipe".into()));
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {
+            self.closes += 1;
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-flush-buf-err-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut bus = Client::connect(&socket).unwrap();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    svc.start(&mut bus).unwrap();
+    // Buffer two offline snapshots before connecting.
+    svc.buffer_snapshot(Json::obj().set("seq", Json::str("1")));
+    svc.buffer_snapshot(Json::obj().set("seq", Json::str("2")));
+    assert_eq!(svc.buffer.len(), 2);
+
+    // Send 1 = auth (ok), Send 2 = initial state snapshot (ok), Send 3 = telemetry_batch (fail!).
+    let mut link = FailAfterLink {
+        fail_on_send: 3,
+        sends: 0,
+        closes: 0,
+        inbound: vec![r#"{"type":"auth_response","status":"success"}"#.into()],
+    };
+    svc.advance_to(0, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+
+    assert!(
+        !svc.connected(),
+        "failed telemetry_batch send must transition to disconnected"
+    );
+    assert_eq!(
+        svc.buffer.len(),
+        2,
+        "offline buffer must be retained when batch send fails"
+    );
+    assert!(link.closes >= 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
+    use crate::device::LinkError;
+    use scootie_bus::broker::Val;
+    use scootie_bus::client::Client;
+    use scootie_bus::state_keys_capnp::StateKey;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailAfterLink {
+        fail_on_send: usize,
+        sends: usize,
+        closes: usize,
+        inbound: Vec<String>,
+    }
+    impl CloudLink for FailAfterLink {
+        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
+            Ok(())
+        }
+        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
+            self.sends += 1;
+            if self.sends == self.fail_on_send {
+                return Err(LinkError::Io("connection reset".into()));
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+            Ok(if self.inbound.is_empty() {
+                None
+            } else {
+                Some(self.inbound.remove(0))
+            })
+        }
+        fn close(&mut self) {
+            self.closes += 1;
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-uplink-flush-err-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus.sock");
+    let broker = scootie_bus::broker::Broker::new(
+        scootie_bus::settings::Schema::load(),
+        dir.join("settings.toml"),
+    );
+    broker.seed_settings().unwrap();
+    let listener = scootie_bus::broker::bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = scootie_bus::broker::serve(broker, listener);
+    });
+
+    let mut bus = Client::connect(&socket).unwrap();
+    bus.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("parked".into()))],
+    )
+    .unwrap();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    svc.start(&mut bus).unwrap();
+
+    // Send 1 = auth (ok), Send 2 = initial full state (ok), Send 3 = delta (fail!).
+    let mut link = FailAfterLink {
+        fail_on_send: 3,
+        sends: 0,
+        closes: 0,
+        inbound: vec![r#"{"type":"auth_response","status":"success"}"#.into()],
+    };
+    svc.advance_to(0, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert_eq!(svc.flushes_since_full, 0);
+    let prev_vehicle_state = svc.last_vehicle_state.clone();
+
+    // Mutate battery charge so a delta flush runs, and fail that send.
+    bus.state_push(
+        StateKey::Battery0,
+        &[("charge".into(), Val::Text("77".into()))],
+    )
+    .unwrap();
+    svc.flush(&mut bus, &mut link, false);
+
+    assert!(!svc.connected(), "failed delta send must disconnect");
+    assert!(
+        svc.sent_flat.is_none(),
+        "sent_flat must be cleared on disconnect"
+    );
+    assert_eq!(svc.flushes_since_full, 0);
+    assert_eq!(svc.last_vehicle_state, prev_vehicle_state);
+    assert!(link.closes >= 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

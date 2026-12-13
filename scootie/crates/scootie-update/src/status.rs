@@ -14,6 +14,40 @@ use scootie_bus::state_keys_capnp::StateKey;
 use crate::bus::*;
 use crate::config::Component;
 
+/// Typed error returned by [`Reporter`] bus publication operations.
+#[derive(Debug)]
+pub enum StatusError {
+    Bus(scootie_bus::BusError),
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StatusError::Bus(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for StatusError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StatusError::Bus(err) => Some(err),
+        }
+    }
+}
+
+impl From<scootie_bus::BusError> for StatusError {
+    fn from(err: scootie_bus::BusError) -> Self {
+        StatusError::Bus(err)
+    }
+}
+
+impl From<StatusError> for String {
+    fn from(err: StatusError) -> Self {
+        err.to_string()
+    }
+}
+
 /// The published status values (`status.Status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -113,7 +147,7 @@ impl Reporter {
         field(name, self.component)
     }
 
-    fn push(&self, bus: &mut dyn Bus, fields: Vec<(String, Val)>) -> Result<(), String> {
+    fn push(&self, bus: &mut dyn Bus, fields: Vec<(String, Val)>) -> Result<(), StatusError> {
         let phase = fields
             .iter()
             .find(|(key, _)| key == &self.field(F_STATUS))
@@ -129,12 +163,12 @@ impl Reporter {
                 log::warn!("OTA {} phase publication failed", self.component.wire());
             }
         }
-        result.map_err(Into::into)
+        result.map_err(StatusError::from)
     }
 
     /// A terminal transition: set the status and clear everything else, with a
     /// `reset` stream event in the same batch.
-    fn terminal(&self, bus: &mut dyn Bus, st: Status) -> Result<(), String> {
+    fn terminal(&self, bus: &mut dyn Bus, st: Status) -> Result<(), StatusError> {
         log::info!("OTA {} terminal phase={}", self.component.wire(), st.wire());
         let mut fields = self.cleared_fields();
         fields[0] = (self.field(F_STATUS), Val::Text(st.wire().to_string()));
@@ -146,7 +180,7 @@ impl Reporter {
                 TOPIC_OTA_ERRORS_MAX_LEN,
             ),
         ];
-        bus.transaction(&ops).map_err(Into::into)
+        bus.transaction(&ops).map_err(StatusError::from)
     }
 
     fn cleared_fields(&self) -> Vec<(String, Val)> {
@@ -172,7 +206,7 @@ impl Reporter {
     }
 
     /// Startup: `status=idle` and the plan default method (`Initialize`).
-    pub fn initialize(&self, bus: &mut dyn Bus, method: &str) -> Result<(), String> {
+    pub fn initialize(&self, bus: &mut dyn Bus, method: &str) -> Result<(), StatusError> {
         let mut fields = self.cleared_fields();
         fields[0] = (
             self.field(F_STATUS),
@@ -182,11 +216,11 @@ impl Reporter {
         self.push(bus, fields)
     }
 
-    pub fn set_idle(&self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn set_idle(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         self.terminal(bus, Status::Idle)
     }
 
-    pub fn set_staged_noop(&self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn set_staged_noop(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         self.terminal(bus, Status::StagedNoop)
     }
 
@@ -196,7 +230,7 @@ impl Reporter {
         bus: &mut dyn Bus,
         version: &str,
         method: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -214,7 +248,7 @@ impl Reporter {
         )
     }
 
-    pub fn set_preparing(&self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn set_preparing(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -228,7 +262,7 @@ impl Reporter {
         )
     }
 
-    pub fn set_installing(&self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn set_installing(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -247,7 +281,7 @@ impl Reporter {
         &self,
         bus: &mut dyn Bus,
         target: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         let mut fields = vec![
             (self.field(F_STATUS), t(Status::PendingReboot.wire())),
@@ -273,7 +307,7 @@ impl Reporter {
         state: &str,
         reason: &str,
         deadline_ms: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         log::debug!("OTA {} commit gate={state}", self.component.wire());
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
@@ -292,7 +326,11 @@ impl Reporter {
     /// `SetPreviewChecking`: a preview of `channel` is in flight. The previous
     /// answer's fields are cleared in the same batch, so a consumer cannot read
     /// a stale result for another channel as if it answered this one.
-    pub fn set_preview_checking(&self, bus: &mut dyn Bus, channel: &str) -> Result<(), String> {
+    pub fn set_preview_checking(
+        &self,
+        bus: &mut dyn Bus,
+        channel: &str,
+    ) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         self.push(
             bus,
@@ -324,7 +362,7 @@ impl Reporter {
         size: u64,
         method: &str,
         download_size: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
         let result = match (status, method) {
             (PREVIEW_READY, "none") => "up-to-date",
@@ -357,7 +395,12 @@ impl Reporter {
     }
 
     /// Failure: the error fields and the `ota:errors` entry in one batch.
-    pub fn set_error(&self, bus: &mut dyn Bus, code: &str, message: &str) -> Result<(), String> {
+    pub fn set_error(
+        &self,
+        bus: &mut dyn Bus,
+        code: &str,
+        message: &str,
+    ) -> Result<(), StatusError> {
         // Transport errors may contain signed URLs or credentials. The stable
         // error code identifies the failed operation without exposing payloads.
         log::error!("OTA {} failed code={code}", self.component.wire());
@@ -391,7 +434,7 @@ impl Reporter {
                 TOPIC_OTA_ERRORS_MAX_LEN,
             ),
         ];
-        bus.transaction(&ops).map_err(Into::into)
+        bus.transaction(&ops).map_err(StatusError::from)
     }
 
     /// Partial progress update: `status` is untouched.
@@ -400,7 +443,7 @@ impl Reporter {
         bus: &mut dyn Bus,
         done: u64,
         total: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         let pct = (done * 100).checked_div(total).unwrap_or(0);
         self.push(
             bus,
@@ -413,7 +456,7 @@ impl Reporter {
     }
 
     /// Partial install progress update (`0..=100`): `status` is untouched.
-    pub fn set_install_progress(&self, bus: &mut dyn Bus, pct: u8) -> Result<(), String> {
+    pub fn set_install_progress(&self, bus: &mut dyn Bus, pct: u8) -> Result<(), StatusError> {
         let pct = pct.min(100);
         self.push(
             bus,
@@ -427,11 +470,11 @@ impl Reporter {
         &self,
         bus: &mut dyn Bus,
         stats: &TransferStats,
-    ) -> Result<(), String> {
+    ) -> Result<(), StatusError> {
         self.push(bus, stats.fields(self.component))
     }
 
-    pub fn set_heartbeat(&self, bus: &mut dyn Bus, at_ms: u64) -> Result<(), String> {
+    pub fn set_heartbeat(&self, bus: &mut dyn Bus, at_ms: u64) -> Result<(), StatusError> {
         self.push(
             bus,
             vec![(self.field(F_HEARTBEAT), Val::Text(at_ms.to_string()))],
@@ -448,8 +491,7 @@ pub fn json_obj(pairs: &[(&str, &str)]) -> Vec<u8> {
             serde_json::Value::String((*v).to_string()),
         );
     }
-    serde_json::to_vec(&serde_json::Value::Object(map))
-        .expect("serializing string map to JSON cannot fail")
+    serde_json::Value::Object(map).to_string().into_bytes()
 }
 
 #[cfg(test)]

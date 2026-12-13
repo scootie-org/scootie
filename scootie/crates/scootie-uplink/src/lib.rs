@@ -40,9 +40,11 @@ pub use service::{Service, ServiceConfig};
 
 use crate::config::FileConfig;
 use crate::ws::WsCloud;
-use scootie_bus::{DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
+use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
+use scootie_bus::{
+    poll_wait, sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe,
+};
 use std::fs;
-use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,33 +61,6 @@ fn system_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn poll_wait(ws_fd: Option<RawFd>, wake: &WakePipe, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: wake.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: ws_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds = if ws_fd.is_some() { 3 } else { 2 };
-    let timeout = timeout_ms.min(i32::MAX as u64) as libc::c_int;
-    // SAFETY: `fds[..nfds]` is a valid array of `pollfd` structs.
-    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
-    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-        wake.drain();
-    }
 }
 
 /// Read the YAML config file. An explicitly requested file must exist and be
@@ -105,59 +80,61 @@ fn load_config(path: &str, explicit: bool) -> FileConfig {
     }
 }
 
-/// The applet name from `args[0]`, for usage lines (`cargo run` passes a path).
-fn prog_name(args: &[String]) -> &str {
-    args.first()
-        .and_then(|a| a.rsplit('/').next())
-        .unwrap_or("scootie-uplink")
-}
-
 /// The uplink applet. `args[0]` is `scootie-uplink` (the multicall binary
 /// normalizes it); logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!(
-            "usage: {} [--socket PATH] [--config PATH] [--server-url URL] \
-[--identifier ID] [--token TOKEN]",
-            prog_name(&args)
-        );
-        return 0;
-    }
     let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
     let mut server_url = String::new();
     let mut identifier = String::new();
     let mut token = String::new();
     let mut config_path: Option<String> = None;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => {
-                socket = args[i + 1].clone();
-                i += 1;
-            }
-            "--server-url" if i + 1 < args.len() => {
-                server_url = args[i + 1].clone();
-                i += 1;
-            }
-            "--identifier" if i + 1 < args.len() => {
-                identifier = args[i + 1].clone();
-                i += 1;
-            }
-            "--token" if i + 1 < args.len() => {
-                token = args[i + 1].clone();
-                i += 1;
-            }
-            "--config" if i + 1 < args.len() => {
-                config_path = Some(args[i + 1].clone());
-                i += 1;
-            }
-            other => {
-                if !other.starts_with('-') {
-                    socket = other.to_string();
+    let mut parser = Parser::from_argv(&args);
+    loop {
+        match parser.next_arg() {
+            Ok(None) => break,
+            Ok(Some(Arg::Flag(flag))) => match flag.as_ref() {
+                "--socket" => {
+                    if let Ok(v) = parser.take_value("--socket") {
+                        socket = v;
+                    }
                 }
+                "--server-url" => {
+                    if let Ok(v) = parser.take_value("--server-url") {
+                        server_url = v;
+                    }
+                }
+                "--identifier" => {
+                    if let Ok(v) = parser.take_value("--identifier") {
+                        identifier = v;
+                    }
+                }
+                "--token" => {
+                    if let Ok(v) = parser.take_value("--token") {
+                        token = v;
+                    }
+                }
+                "--config" => {
+                    if let Ok(v) = parser.take_value("--config") {
+                        config_path = Some(v);
+                    }
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                }
+            },
+            Ok(Some(Arg::Positional(pos))) => {
+                socket = pos.to_string();
             }
+            Err(ArgError::Help) => {
+                println!(
+                    "usage: {} [--socket PATH] [--config PATH] [--server-url URL] \
+[--identifier ID] [--token TOKEN]",
+                    prog_name(&args, "scootie-uplink")
+                );
+                return 0;
+            }
+            Err(_) => {}
         }
-        i += 1;
     }
 
     let stop = match StopHandle::new() {
@@ -252,11 +229,13 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
         service.pump(&mut bus, &mut link);
         let after = start.elapsed().as_millis() as u64;
-        let wait_ms = service
-            .next_deadline()
-            .map(|due| due.saturating_sub(after).clamp(1, IDLE_CAP_MS))
-            .unwrap_or(IDLE_CAP_MS);
-        poll_wait(link.raw_fd(), &wake, stop.raw_fd(), wait_ms);
+        let wait_ms = sleep_budget(service.next_deadline(), after, IDLE_CAP_MS);
+        let extra = link.raw_fd();
+        let extra_slice = extra.as_slice();
+        let mask = poll_wait(extra_slice, wake.raw_fd(), stop.raw_fd(), wait_ms);
+        if (mask & scootie_bus::sys::POLL_WAKE) != 0 {
+            wake.drain();
+        }
     }
     drop(topics);
     drop(bus);

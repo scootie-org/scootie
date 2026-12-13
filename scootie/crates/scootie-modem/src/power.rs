@@ -45,10 +45,32 @@ struct GpioHandleData {
     values: [u8; 64],
 }
 
+/// Errors from driving the modem GPIO power line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PowerError {
+    Open { path: String, detail: String },
+    NotRequested,
+    Ioctl { op: &'static str, detail: String },
+    Line(String),
+}
+
+impl std::fmt::Display for PowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PowerError::Open { path, detail } => write!(f, "open {path}: {detail}"),
+            PowerError::NotRequested => f.write_str("power line not requested"),
+            PowerError::Ioctl { op, detail } => write!(f, "{op}: {detail}"),
+            PowerError::Line(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PowerError {}
+
 /// The line, as the service needs it: request it as a low output, then drive it.
 pub trait PowerLine {
-    fn request_output_low(&mut self) -> Result<(), String>;
-    fn set(&mut self, high: bool) -> Result<(), String>;
+    fn request_output_low(&mut self) -> Result<(), PowerError>;
+    fn set(&mut self, high: bool) -> Result<(), PowerError>;
 }
 
 /// The clock seam, so a test does not sleep for real pulses.
@@ -88,7 +110,7 @@ impl LinuxPowerLine {
 }
 
 impl PowerLine for LinuxPowerLine {
-    fn request_output_low(&mut self) -> Result<(), String> {
+    fn request_output_low(&mut self) -> Result<(), PowerError> {
         if self.handle.is_some() {
             return Ok(());
         }
@@ -97,7 +119,10 @@ impl PowerLine for LinuxPowerLine {
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(|e| format!("open {path}: {e}"))?;
+            .map_err(|e| PowerError::Open {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
         let mut request = GpioHandleRequest {
             lineoffsets: [0; 64],
             flags: GPIOHANDLE_REQUEST_OUTPUT,
@@ -117,22 +142,18 @@ impl PowerLine for LinuxPowerLine {
             )
         };
         if rc < 0 {
-            return Err(format!(
-                "request {path}:{}: {}",
-                self.line,
-                std::io::Error::last_os_error()
-            ));
+            return Err(PowerError::Ioctl {
+                op: "request gpio line",
+                detail: format!("{path}:{}: {}", self.line, std::io::Error::last_os_error()),
+            });
         }
         // The handle is an independent fd; the chip fd can be dropped.
         self.handle = Some(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(request.fd) });
         Ok(())
     }
 
-    fn set(&mut self, high: bool) -> Result<(), String> {
-        let handle = self
-            .handle
-            .as_ref()
-            .ok_or_else(|| "power line not requested".to_string())?;
+    fn set(&mut self, high: bool) -> Result<(), PowerError> {
+        let handle = self.handle.as_ref().ok_or(PowerError::NotRequested)?;
         let mut data = GpioHandleData { values: [0; 64] };
         data.values[0] = u8::from(high);
         let rc = unsafe {
@@ -143,11 +164,10 @@ impl PowerLine for LinuxPowerLine {
             )
         };
         if rc < 0 {
-            return Err(format!(
-                "set line {}: {}",
-                self.line,
-                std::io::Error::last_os_error()
-            ));
+            return Err(PowerError::Ioctl {
+                op: "set gpio line",
+                detail: format!("line {}: {}", self.line, std::io::Error::last_os_error()),
+            });
         }
         Ok(())
     }
@@ -169,7 +189,7 @@ impl<L: PowerLine, C: PulseClock> ModemPower<L, C> {
         }
     }
 
-    fn ensure_requested(&mut self) -> Result<(), String> {
+    fn ensure_requested(&mut self) -> Result<(), PowerError> {
         if !self.requested {
             self.line.request_output_low()?;
             self.requested = true;
@@ -178,7 +198,7 @@ impl<L: PowerLine, C: PulseClock> ModemPower<L, C> {
     }
 
     /// High for 500 ms, then low: the module latches on. Idempotent by request.
-    pub fn power_on(&mut self) -> Result<(), String> {
+    pub fn power_on(&mut self) -> Result<(), PowerError> {
         self.ensure_requested()?;
         self.line.set(true)?;
         self.clock.sleep_ms(ON_PULSE_MS);
@@ -186,7 +206,7 @@ impl<L: PowerLine, C: PulseClock> ModemPower<L, C> {
     }
 
     /// High for 3.5 s, then low: the module powers off.
-    pub fn power_off(&mut self) -> Result<(), String> {
+    pub fn power_off(&mut self) -> Result<(), PowerError> {
         self.ensure_requested()?;
         self.line.set(true)?;
         self.clock.sleep_ms(OFF_PULSE_MS);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::consts::*;
 
@@ -57,12 +57,41 @@ impl Grant {
 
 /// The HMAC-SHA256 share proof over one session's challenge.
 pub fn proof(secret: &[u8], scooter_id: &str, id: &[u8], challenge: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(SHARE_DOMAIN_PREFIX);
-    mac.update(scooter_id.as_bytes());
-    mac.update(id);
-    mac.update(challenge);
-    mac.finalize().into_bytes().into()
+    if let Ok(mut mac) = HmacSha256::new_from_slice(secret) {
+        mac.update(SHARE_DOMAIN_PREFIX);
+        mac.update(scooter_id.as_bytes());
+        mac.update(id);
+        mac.update(challenge);
+        return mac.finalize().into_bytes().into();
+    }
+    // HMAC accepts keys of any length; keep an infallible RFC 2104 fallback
+    // so this function never panics.
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(secret);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(SHARE_DOMAIN_PREFIX);
+    inner.update(scooter_id.as_bytes());
+    inner.update(id);
+    inner.update(challenge);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }
 
 /// `/etc/machine-id` trimmed to 32 hex characters.
@@ -107,16 +136,21 @@ struct Document {
 }
 
 impl GrantStore {
-    /// Load and prune. A missing file is an empty store; a malformed one is
-    /// refused so a corrupted file cannot silently drop every grant.
-    pub fn load(path: impl Into<PathBuf>, now_s: u64) -> Result<GrantStore, ShareError> {
-        let path = path.into();
-        let mut store = GrantStore {
-            path,
+    /// Construct an empty in-memory grant store backed by `path` without
+    /// touching the filesystem.
+    pub fn empty(path: impl Into<PathBuf>, now_s: u64) -> GrantStore {
+        GrantStore {
+            path: path.into(),
             grants: Vec::new(),
             high_water_s: now_s,
             persisted_high_water_s: 0,
-        };
+        }
+    }
+
+    /// Load and prune. A missing file is an empty store; a malformed one is
+    /// refused so a corrupted file cannot silently drop every grant.
+    pub fn load(path: impl Into<PathBuf>, now_s: u64) -> Result<GrantStore, ShareError> {
+        let mut store = GrantStore::empty(path, now_s);
         match std::fs::read_to_string(&store.path) {
             Ok(text) => {
                 let doc: Document = serde_json::from_str(&text).map_err(|e| {

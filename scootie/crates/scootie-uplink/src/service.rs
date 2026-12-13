@@ -332,7 +332,7 @@ impl Service {
                         deltas.len()
                     );
                     let ts = self.frame_timestamp_ms();
-                    self.send(
+                    let _ = self.send(
                         link,
                         &protocol::command_response(
                             "config_update",
@@ -361,7 +361,7 @@ impl Service {
         log::info!("cloud connected and authenticated");
         note!(self, "connected");
         self.flush(bus, link, true);
-        self.flush_buffered(link);
+        self.flush_buffered(bus, link);
         self.flush_events(link);
     }
 
@@ -450,7 +450,7 @@ impl Service {
         if let Some(t) = self.next_keepalive_at {
             if now >= t {
                 let ts = self.frame_timestamp_ms();
-                self.send(link, &protocol::keepalive(ts));
+                let _ = self.send(link, &protocol::keepalive(ts));
                 self.next_keepalive_at = Some(now + self.cfg.keepalive_ms);
                 note!(self, "keepalive-sent");
             }
@@ -525,19 +525,28 @@ impl Service {
             || self.flushes_since_full >= self.cfg.full_resync_every;
         if full {
             let ts = self.frame_timestamp_ms();
-            self.send(link, &protocol::state(st, ts));
+            if let Err(e) = self.send(link, &protocol::state(st, ts)) {
+                self.on_disconnect(bus, link, &e.to_string());
+                return;
+            }
             self.sent_flat = Some(flat);
             self.last_vehicle_state = vehicle_state;
             self.flushes_since_full = 0;
             note!(self, "state-sent");
             return;
         }
-        let (changed, removed) = diff(self.sent_flat.as_ref().expect("baseline"), &flat);
+        let Some(prev) = self.sent_flat.as_ref() else {
+            return;
+        };
+        let (changed, removed) = diff(prev, &flat);
         if changed.is_empty() && removed.is_empty() {
             return;
         }
         let frame = protocol::telemetry_delta(nest(&changed), &removed, self.frame_timestamp_ms());
-        self.send(link, &frame);
+        if let Err(e) = self.send(link, &frame) {
+            self.on_disconnect(bus, link, &e.to_string());
+            return;
+        }
         self.sent_flat = Some(flat);
         self.last_vehicle_state = vehicle_state;
         self.flushes_since_full += 1;
@@ -561,7 +570,7 @@ impl Service {
     }
 
     /// Drain the offline buffer as one `telemetry_batch` (`Buffer.Flush`).
-    fn flush_buffered(&mut self, link: &mut dyn CloudLink) {
+    fn flush_buffered(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         if self.buffer.is_empty() || self.conn != Conn::Connected {
             return;
         }
@@ -571,7 +580,10 @@ impl Service {
             .map(|b| (b.data.clone(), b.ts.clone()))
             .collect();
         let frame = protocol::telemetry_batch(&snaps, self.frame_timestamp_ms());
-        self.send(link, &frame);
+        if let Err(e) = self.send(link, &frame) {
+            self.on_disconnect(bus, link, &e.to_string());
+            return;
+        }
         note!(self, "batch-sent:{}", snaps.len());
         self.buffer.clear();
     }
@@ -909,7 +921,7 @@ impl Service {
             "get_state" => {
                 let st = self.collect(bus);
                 let ts = self.frame_timestamp_ms();
-                self.send(link, &protocol::state(st, ts));
+                let _ = self.send(link, &protocol::state(st, ts));
                 self.respond(link, request_id, "success", None);
             }
             other => match bus::command_target(other) {
@@ -931,16 +943,22 @@ impl Service {
     ) {
         let frame =
             protocol::command_response(request_id, status, error, self.frame_timestamp_ms());
-        self.send(link, &frame);
+        let _ = self.send(link, &frame);
     }
 
     // ---------------------------------------------------------------- plumbing
 
-    fn send(&mut self, link: &mut dyn CloudLink, frame: &str) {
+    fn send(
+        &mut self,
+        link: &mut dyn CloudLink,
+        frame: &str,
+    ) -> Result<(), crate::device::LinkError> {
         if let Err(e) = link.send(frame) {
             log::warn!("cloud frame send failed");
             note!(self, "send-failed:{e}");
+            return Err(e);
         }
+        Ok(())
     }
 }
 
@@ -1045,11 +1063,13 @@ fn subsample(items: Vec<Buffered>) -> Vec<Buffered> {
         });
         i += 2;
     }
-    if let Some(last) = items.last() {
-        out.push(Buffered {
-            data: last.data.clone(),
-            ts: last.ts.clone(),
-        });
+    if n.is_multiple_of(2) {
+        if let Some(last) = items.last() {
+            out.push(Buffered {
+                data: last.data.clone(),
+                ts: last.ts.clone(),
+            });
+        }
     }
     out
 }

@@ -7,10 +7,10 @@ struct SlowStore {
     saved: Arc<Mutex<Vec<i64>>>,
 }
 impl Store for SlowStore {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         Ok(None)
     }
-    fn save(&mut self, state: &CounterState) -> Result<(), String> {
+    fn save(&mut self, state: &CounterState) -> Result<(), TripError> {
         self.entered.send(()).unwrap();
         self.release.recv().unwrap();
         self.saved.lock().push(state.distance_m);
@@ -57,7 +57,7 @@ struct SlowLoad {
     release: mpsc::Receiver<()>,
 }
 impl Store for SlowLoad {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         self.entered.send(()).unwrap();
         self.release.recv().unwrap();
         Ok(Some(CounterState {
@@ -65,7 +65,7 @@ impl Store for SlowLoad {
             ..CounterState::default()
         }))
     }
-    fn save(&mut self, _: &CounterState) -> Result<(), String> {
+    fn save(&mut self, _: &CounterState) -> Result<(), TripError> {
         Ok(())
     }
 }
@@ -98,23 +98,23 @@ struct RetryStore {
     allow_save: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Store for RetryStore {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         self.loads += 1;
         if self.loads == 1 {
-            return Err("broker unavailable".into());
+            return Err(TripError::Store("broker unavailable".into()));
         }
         Ok(Some(CounterState {
             distance_m: 456,
             ..CounterState::default()
         }))
     }
-    fn save(&mut self, _: &CounterState) -> Result<(), String> {
+    fn save(&mut self, _: &CounterState) -> Result<(), TripError> {
         let allowed = self.allow_save.load(std::sync::atomic::Ordering::SeqCst);
         self.writes.send(allowed).unwrap();
         if allowed {
             Ok(())
         } else {
-            Err("durable ACK failed".into())
+            Err(TripError::Store("durable ACK failed".into()))
         }
     }
 }

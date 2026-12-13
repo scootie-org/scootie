@@ -362,13 +362,19 @@ impl Reader<'_> {
         Ok(s)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], CborError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| CborError("truncated".into()))
+    }
+
     fn argument(&mut self, info: u8) -> Result<u64, CborError> {
         Ok(match info {
             0..=23 => info as u64,
             24 => self.byte()? as u64,
-            25 => u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as u64,
-            26 => u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as u64,
-            27 => u64::from_be_bytes(self.take(8)?.try_into().unwrap()),
+            25 => u16::from_be_bytes(self.take_array()?) as u64,
+            26 => u32::from_be_bytes(self.take_array()?) as u64,
+            27 => u64::from_be_bytes(self.take_array()?),
             _ => return err(format!("reserved additional info {info}")),
         })
     }
@@ -436,15 +442,15 @@ impl Reader<'_> {
                 21 => Ok(Value::Bool(true)),
                 22 => Ok(Value::Null),
                 25 => {
-                    let bits = u16::from_be_bytes(self.take(2)?.try_into().unwrap());
+                    let bits = u16::from_be_bytes(self.take_array()?);
                     Ok(Value::Float(f16_to_f64(bits)))
                 }
                 26 => {
-                    let bits = u32::from_be_bytes(self.take(4)?.try_into().unwrap());
+                    let bits = u32::from_be_bytes(self.take_array()?);
                     Ok(Value::Float(f32::from_bits(bits) as f64))
                 }
                 27 => {
-                    let bits = u64::from_be_bytes(self.take(8)?.try_into().unwrap());
+                    let bits = u64::from_be_bytes(self.take_array()?);
                     Ok(Value::Float(f64::from_bits(bits)))
                 }
                 24 => {

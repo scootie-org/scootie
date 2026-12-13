@@ -44,13 +44,15 @@ pub(super) struct DbcWait {
 impl Service {
     /// Feed the bus's `StateDelta` notifications into telemetry without blocking.
     pub(super) fn drain_bus_notifications(&mut self, bus: &mut Client) {
-        if !self.session.has_scope(SCOPE_VIEW) || self.telemetry.subscription().is_empty() {
+        if !self.phone.session.has_scope(SCOPE_VIEW)
+            || self.phone.telemetry.subscription().is_empty()
+        {
             return;
         }
         loop {
             match bus.try_next_notification() {
                 Ok(Some(Notification::StateDelta { key, changed })) => {
-                    self.telemetry.on_state_delta(key, &changed);
+                    self.phone.telemetry.on_state_delta(key, &changed);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
@@ -62,19 +64,19 @@ impl Service {
     /// the `ble-files` inhibitor. Fragments the mux produced go out as `0xB7`.
     pub(super) fn poll_tunnel(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
         self.drain_bus_notifications(bus);
-        self.dbc_handoff.poll(bus, self.now_ms);
-        let now = self.now_ms;
+        self.update.dbc_handoff.poll(bus, self.lifecycle.now_ms);
+        let now = self.lifecycle.now_ms;
         let timed_out = {
             let mut host = TunnelHost {
                 bus: &mut *bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                mux: &mut self.mux,
-                dbc: &mut self.dbc_handoff,
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                mux: &mut self.phone.mux,
+                dbc: &mut self.update.dbc_handoff,
                 now_ms: now,
-                bulk_busy: self.bulk.busy(),
+                bulk_busy: self.phone.bulk.busy(),
             };
-            self.ota_tunnel.poll(now, &mut host);
-            let events = self.mux.tick(now);
+            self.update.ota_tunnel.poll(now, &mut host);
+            let events = self.phone.mux.tick(now);
             let mut ended = false;
             for event in events {
                 if matches!(event, Inbound::Timeout { .. } | Inbound::Silence) {
@@ -88,10 +90,13 @@ impl Service {
             self.end_tunnel_session(bus, link);
         }
         // TELEM rides its own tick; only authenticated sessions with SCOPE_VIEW receive telemetry.
-        if self.session.has_scope(SCOPE_VIEW) {
-            let payloads = self.telemetry.tick(now, self.session.max_fragment());
+        if self.phone.session.has_scope(SCOPE_VIEW) {
+            let payloads = self
+                .phone
+                .telemetry
+                .tick(now, self.phone.session.max_fragment());
             for payload in payloads {
-                self.mux.send_telem(&payload);
+                self.phone.mux.send_telem(&payload);
             }
         }
         self.poll_keycard(bus);
@@ -107,21 +112,21 @@ impl Service {
     /// two messages queued in the mux (one transmitting, one ahead) so
     /// fragment credits bound the pipeline without overflowing the backlog.
     fn pump_bulk_reads(&mut self) {
-        if !self.tunnel_ready {
+        if !self.phone.tunnel_ready {
             return;
         }
-        while let Some(session) = self.bulk.active_read_session() {
+        while let Some(session) = self.phone.bulk.active_read_session() {
             // Always reap an already-finished read session even when CH_BULK
             // is at its in-flight cap; otherwise wait for peer ACKs.
-            if self.mux.queued(CH_BULK) >= 2 && !self.bulk.read_at_eof(session) {
+            if self.phone.mux.queued(CH_BULK) >= 2 && !self.phone.bulk.read_at_eof(session) {
                 break;
             }
-            match self.bulk.read_chunk(session) {
+            match self.phone.bulk.read_chunk(session) {
                 Ok(Some((offset, data))) => {
                     let frame = bulk::encode_data_frame(session, offset, &data);
-                    if let Err(e) = self.mux.send(CH_BULK, &frame) {
+                    if let Err(e) = self.phone.mux.send(CH_BULK, &frame) {
                         log::warn!("queueing BULK read chunk failed: {e}");
-                        let _ = self.bulk.abort(session);
+                        let _ = self.phone.bulk.abort(session);
                         break;
                     }
                 }
@@ -130,7 +135,7 @@ impl Service {
                 }
                 Err(code) => {
                     log::warn!("reading BULK session {session} failed: error {code}");
-                    let _ = self.bulk.abort(session);
+                    let _ = self.phone.bulk.abort(session);
                 }
             }
         }
@@ -138,13 +143,13 @@ impl Service {
 
     /// Write every queued fragment as one `0xB7` USOCK frame.
     pub(super) fn flush_outbound(&mut self, link: &mut dyn NrfLink) {
-        if !self.tunnel_ready {
+        if !self.phone.tunnel_ready {
             return;
         }
-        self.mux.flush(self.now_ms);
-        for fragment in self.mux.take_outbound() {
+        self.phone.mux.flush(self.lifecycle.now_ms);
+        for fragment in self.phone.mux.take_outbound() {
             let mut payload = Vec::with_capacity(1 + fragment.len());
-            payload.push(self.session.path);
+            payload.push(self.phone.session.path);
             payload.extend_from_slice(&fragment);
             if let Ok(frame) = usock::try_encode_frame(T_BLE_TUNNEL_OUT, &payload) {
                 if let Err(e) = link.write(&frame) {
@@ -155,8 +160,8 @@ impl Service {
     }
 
     fn apply_bulk_inhibitor(&mut self, bus: &mut Client) {
-        let active = self.bulk.busy();
-        if active == self.bulk_inhibited {
+        let active = self.phone.bulk.busy();
+        if active == self.phone.bulk_inhibited {
             return;
         }
         let result = if active {
@@ -165,7 +170,7 @@ impl Service {
             bus.set_remove("power:inhibits", "ble-files")
         };
         match result {
-            Ok(_) => self.bulk_inhibited = active,
+            Ok(_) => self.phone.bulk_inhibited = active,
             Err(e) => log::warn!("ble-files inhibitor update failed: {e}"),
         }
     }
@@ -175,7 +180,7 @@ impl Service {
     /// tick does not mistake stale pre-install `idle`/`error`/`pending-reboot`
     /// values for an outcome of the install that was just queued.
     fn snapshot_ota_seen(&mut self, bus: &mut Client) {
-        self.ota_seen.clear();
+        self.update.ota_seen.clear();
         let Ok(hash) = self.read_state(bus, StateKey::Ota) else {
             return;
         };
@@ -187,7 +192,8 @@ impl Service {
                 format!("update-version:{component}"),
             ] {
                 if let Some(value) = hash.get(&field) {
-                    self.ota_seen
+                    self.update
+                        .ota_seen
                         .insert(format!("ota.{field}"), value.to_string());
                 }
             }
@@ -196,9 +202,9 @@ impl Service {
 
     /// Relay update-service's install progress (`ota` hash) to the phone.
     fn poll_ota_install_fields(&mut self, bus: &mut Client) {
-        let receiver = &self.ota_tunnel.receiver;
+        let receiver = &self.update.ota_tunnel.receiver;
         if receiver.state() != ota::State::Installing && !receiver.waiting_outcome() {
-            self.ota_seen.clear();
+            self.update.ota_seen.clear();
             return;
         }
         let Ok(hash) = self.read_state(bus, StateKey::Ota) else {
@@ -214,8 +220,8 @@ impl Service {
                 if let Some(value) = hash.get(&meta) {
                     let value = value.to_string();
                     let slot = format!("ota.{meta}");
-                    if self.ota_seen.get(&slot) != Some(&value) {
-                        self.ota_seen.insert(slot, value);
+                    if self.update.ota_seen.get(&slot) != Some(&value) {
+                        self.update.ota_seen.insert(slot, value);
                         meta_changed = true;
                     }
                 }
@@ -229,7 +235,7 @@ impl Service {
                 };
                 let value = value.to_string();
                 let slot = format!("ota.{field}");
-                let unchanged = self.ota_seen.get(&slot) == Some(&value);
+                let unchanged = self.update.ota_seen.get(&slot) == Some(&value);
                 // If an install fails so fast that `status:<c>` went
                 // `error -> downloading -> error` between two polls, a changed
                 // `error-message` or `update-version` still lets us relay the
@@ -241,7 +247,7 @@ impl Service {
                 if unchanged && !fast_repeat_error {
                     continue;
                 }
-                self.ota_seen.insert(slot, value.clone());
+                self.update.ota_seen.insert(slot, value.clone());
                 changes.push((component, field, value));
             }
         }
@@ -251,14 +257,14 @@ impl Service {
         for (component, field, value) in changes {
             let mut host = TunnelHost {
                 bus: &mut *bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                mux: &mut self.mux,
-                dbc: &mut self.dbc_handoff,
-                now_ms: self.now_ms,
-                bulk_busy: self.bulk.busy(),
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                mux: &mut self.phone.mux,
+                dbc: &mut self.update.dbc_handoff,
+                now_ms: self.lifecycle.now_ms,
+                bulk_busy: self.phone.bulk.busy(),
             };
-            self.ota_tunnel.receiver.on_install_field(
-                self.now_ms,
+            self.update.ota_tunnel.receiver.on_install_field(
+                self.lifecycle.now_ms,
                 component,
                 &field,
                 &value,
@@ -272,6 +278,7 @@ impl Service {
     /// outbound `ota.range_req` CTRL event (Contract 1).
     pub(super) fn poll_ota_range_requests(&mut self, bus: &mut Client) -> bool {
         let Some(component) = self
+            .update
             .ota_tunnel
             .receiver
             .range_session()
@@ -281,7 +288,7 @@ impl Service {
         };
         let queue = ota::handoff::range_req_queue(component);
         let mut emitted = false;
-        while self.ota_tunnel.receiver.range_slots_available() > 0 {
+        while self.update.ota_tunnel.receiver.range_slots_available() > 0 {
             let payload = match bus.queue_try_receive(&queue) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -298,7 +305,7 @@ impl Service {
                 log::warn!("OTA: ignoring malformed request on {queue}: {text:?}");
                 continue;
             };
-            if self.ota_tunnel.receiver.enqueue_range_req(req) {
+            if self.update.ota_tunnel.receiver.enqueue_range_req(req) {
                 let event = ble_cbor::map([
                     ("offset", ble_cbor::Value::U64(req.offset)),
                     ("len", ble_cbor::Value::U64(u64::from(req.len))),
@@ -318,23 +325,23 @@ impl Service {
         {
             let mut host = TunnelHost {
                 bus: &mut *bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                mux: &mut self.mux,
-                dbc: &mut self.dbc_handoff,
-                now_ms: self.now_ms,
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                mux: &mut self.phone.mux,
+                dbc: &mut self.update.dbc_handoff,
+                now_ms: self.lifecycle.now_ms,
                 bulk_busy: false,
             };
-            self.ota_tunnel.disconnect(&mut host);
+            self.update.ota_tunnel.disconnect(&mut host);
         }
-        self.mux.on_disconnect();
-        self.session.reset();
-        self.telemetry.reset();
-        self.bulk.disconnect();
-        self.dbc_wait = None;
-        self.keycard_wait = None;
-        if self.bulk_inhibited {
+        self.phone.mux.on_disconnect();
+        self.phone.session.reset();
+        self.phone.telemetry.reset();
+        self.phone.bulk.disconnect();
+        self.bridge.dbc_wait = None;
+        self.bridge.keycard_wait = None;
+        if self.phone.bulk_inhibited {
             let _ = bus.set_remove("power:inhibits", "ble-files");
-            self.bulk_inhibited = false;
+            self.phone.bulk_inhibited = false;
         }
         clear_owned_inhibitors(bus, self.state_mirror());
     }
@@ -358,14 +365,14 @@ impl Service {
                 // prior session so nothing carries over (OTA, inhibitors, waits).
                 self.end_tunnel_session(bus, link);
                 let mtu = mtu_of(rest).unwrap_or(23);
-                self.session.set_mtu(mtu);
-                self.mux.set_mtu(mtu);
-                self.bulk.set_max_fragment(mux::max_fragment(mtu));
+                self.phone.session.set_mtu(mtu);
+                self.phone.mux.set_mtu(mtu);
+                self.phone.bulk.set_max_fragment(mux::max_fragment(mtu));
                 if rest.len() >= 8 {
                     let addr = &rest[2..8];
                     // SoftDevice ble_gap_addr_t.addr is LSB-first on the wire;
                     // format MSB-first (`addr[5]:addr[4]:...:addr[0]`).
-                    self.session.peer = addr
+                    self.phone.session.peer = addr
                         .iter()
                         .rev()
                         .map(|b| format!("{b:02x}"))
@@ -374,29 +381,32 @@ impl Service {
                 }
                 // CONNECTED's security level is always 1; ownership waits for
                 // SEC_CHANGED.
-                self.sec = (0, 1, 0);
+                self.phone.sec = (0, 1, 0);
             }
             LINK_EV_DISCONNECTED => {
-                if self.session.hello_received || self.ota_tunnel.busy() {
+                if self.phone.session.hello_received || self.update.ota_tunnel.busy() {
                     log::info!("tunnel peer disconnected");
                 }
                 self.end_tunnel_session(bus, link);
             }
             LINK_EV_TX_READY => {
-                if !self.tunnel_ready {
+                if !self.phone.tunnel_ready {
                     log::warn!("TX_READY before LINK_CAP_TUNNEL; the tunnel stays off");
                 }
                 if let Some(path) = rest.first() {
-                    self.session.path = *path;
+                    self.phone.session.path = *path;
                 }
-                let mtu = mtu_of(rest.get(1..).unwrap_or(&[])).unwrap_or(self.session.mtu);
-                self.session.set_mtu(mtu);
-                self.mux.on_tx_ready(mtu);
-                self.bulk.set_max_fragment(mux::max_fragment(mtu));
+                let mtu = mtu_of(rest.get(1..).unwrap_or(&[])).unwrap_or(self.phone.session.mtu);
+                self.phone.session.set_mtu(mtu);
+                self.phone.mux.on_tx_ready(mtu);
+                self.phone.bulk.set_max_fragment(mux::max_fragment(mtu));
             }
             LINK_EV_TX_DISABLED => {
-                if rest.first().is_none_or(|&path| path == self.session.path) {
-                    if self.session.hello_received || self.ota_tunnel.busy() {
+                if rest
+                    .first()
+                    .is_none_or(|&path| path == self.phone.session.path)
+                {
+                    if self.phone.session.hello_received || self.update.ota_tunnel.busy() {
                         log::info!("tunnel TX notifications disabled by peer");
                     }
                     self.end_tunnel_session(bus, link);
@@ -404,14 +414,14 @@ impl Service {
             }
             LINK_EV_MTU_CHANGED => {
                 if let Some(mtu) = mtu_of(rest) {
-                    self.session.set_mtu(mtu);
-                    self.mux.set_mtu(mtu);
-                    self.bulk.set_max_fragment(mux::max_fragment(mtu));
+                    self.phone.session.set_mtu(mtu);
+                    self.phone.mux.set_mtu(mtu);
+                    self.phone.bulk.set_max_fragment(mux::max_fragment(mtu));
                 }
             }
             LINK_EV_SEC_CHANGED => {
                 if rest.len() >= 3 {
-                    self.sec = (rest[0], rest[1], rest[2]);
+                    self.phone.sec = (rest[0], rest[1], rest[2]);
                 }
             }
             LINK_EV_DROP => {
@@ -436,15 +446,15 @@ impl Service {
         let Some((path, fragment)) = payload.split_first() else {
             return;
         };
-        if !self.tunnel_ready {
+        if !self.phone.tunnel_ready {
             // Never answer a tunnel frame before the caps gate opens: the peer
             // does not speak this protocol yet.
             return;
         }
-        if !self.session.hello_received {
-            self.session.path = *path;
+        if !self.phone.session.hello_received {
+            self.phone.session.path = *path;
         }
-        let events = match self.mux.ingest(fragment, self.now_ms) {
+        let events = match self.phone.mux.ingest(fragment, self.lifecycle.now_ms) {
             Ok(events) => events,
             Err(e) => {
                 log::warn!("dropping malformed tunnel fragment: {e}");
@@ -462,7 +472,7 @@ impl Service {
                     payload,
                 } => match bulk::decode_data_frame(&payload) {
                     Ok((session, offset, data)) => {
-                        if let Err(code) = self.bulk.write_data(session, offset, data) {
+                        if let Err(code) = self.phone.bulk.write_data(session, offset, data) {
                             log::warn!("bulk write rejected: error {code}");
                         }
                     }
@@ -474,15 +484,16 @@ impl Service {
                 } => {
                     let mut host = TunnelHost {
                         bus: &mut *bus,
-                        mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                        mux: &mut self.mux,
-                        dbc: &mut self.dbc_handoff,
-                        now_ms: self.now_ms,
-                        bulk_busy: self.bulk.busy(),
+                        mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                        mux: &mut self.phone.mux,
+                        dbc: &mut self.update.dbc_handoff,
+                        now_ms: self.lifecycle.now_ms,
+                        bulk_busy: self.phone.bulk.busy(),
                     };
                     if self
+                        .update
                         .ota_tunnel
-                        .on_data(&payload, self.now_ms, &mut host)
+                        .on_data(&payload, self.lifecycle.now_ms, &mut host)
                         .is_err()
                     {
                         log::warn!("OTA data frame rejected");
@@ -493,7 +504,7 @@ impl Service {
                 } => {}
                 Inbound::Message { .. } => {}
                 Inbound::Link(LinkFrame::Ping { nonce }) => {
-                    self.mux.send_link(&LinkFrame::Pong { nonce });
+                    self.phone.mux.send_link(&LinkFrame::Pong { nonce });
                 }
                 Inbound::Link(other) => log::debug!("LINK event: {other:?}"),
                 Inbound::Timeout { channel, msg_id } => {
@@ -529,7 +540,7 @@ impl Service {
         // an id absent from the table is `e=2` before any handler,
         // a known id outside the session's scopes is `e=3`. `authorize` owns
         // both codes in that order; nothing below re-checks a scope.
-        let principal = self.session.principal();
+        let principal = self.phone.session.principal();
         if let Err(code) = scootie_access::authorize(&principal, scootie_access::MethodId(method)) {
             self.send_ctrl_response(req_id, Err(code));
             return;
@@ -545,7 +556,7 @@ impl Service {
         }
         // Methods intercepted below never reach `rpc::dispatch`, so their
         // grant re-check happens here.
-        if self.session.grant.is_some()
+        if self.phone.session.grant.is_some()
             && matches!(
                 method,
                 M_OTA_START
@@ -561,8 +572,10 @@ impl Service {
             )
         {
             let now_s = self.effective_grant_now_s();
-            if let Some(code) = rpc::recheck_grant(&mut self.session, &self.shares, now_s) {
-                self.telemetry.reset();
+            if let Some(code) =
+                rpc::recheck_grant(&mut self.phone.session, &self.phone.shares, now_s)
+            {
+                self.phone.telemetry.reset();
                 self.send_ctrl_event(scootie_access::SESSION_REVOKED_EVENT, &ble_cbor::map([]));
                 let unscoped = METHODS
                     .iter()
@@ -587,20 +600,20 @@ impl Service {
             M_ACCESS_PAIRING_OPEN => self.pairing_open(&p, link).map(Some),
             _ => {
                 let now_s = self.effective_grant_now_s();
-                let scooter_id = self.session.scooter_id.clone();
+                let scooter_id = self.phone.session.scooter_id.clone();
                 let mut ctx = rpc::RpcCtx {
                     bus: &mut *bus,
-                    session: &mut self.session,
-                    telemetry: &mut self.telemetry,
-                    shares: &mut self.shares,
-                    bulk: &mut self.bulk,
+                    session: &mut self.phone.session,
+                    telemetry: &mut self.phone.telemetry,
+                    shares: &mut self.phone.shares,
+                    bulk: &mut self.phone.bulk,
                     scooter_id,
-                    now_ms: self.now_ms,
+                    now_ms: self.lifecycle.now_ms,
                     now_s,
                     events: &mut rpc_events,
                     end_session: &mut rpc_end_session,
-                    origin: self.frame_origin,
-                    root_password: &self.cfg.root_password,
+                    origin: self.lifecycle.frame_origin,
+                    root_password: &self.lifecycle.cfg.root_password,
                 };
                 rpc::dispatch(&mut ctx, method, &p).map(Some)
             }
@@ -639,13 +652,13 @@ impl Service {
         link: &mut dyn NrfLink,
     ) {
         let now_s = self.effective_grant_now_s();
-        if let Some(code) = rpc::recheck_grant(&mut self.session, &self.shares, now_s) {
+        if let Some(code) = rpc::recheck_grant(&mut self.phone.session, &self.phone.shares, now_s) {
             self.send_ctrl_event(scootie_access::SESSION_REVOKED_EVENT, &ble_cbor::map([]));
             self.send_ctrl_response(req_id, Err(code));
             self.flush_outbound(link);
             return;
         }
-        if self.keycard_wait.is_some() {
+        if self.bridge.keycard_wait.is_some() {
             self.send_ctrl_response(req_id, Err(E_UNAVAILABLE));
             return;
         }
@@ -678,9 +691,12 @@ impl Service {
             self.send_ctrl_response(req_id, Err(E_UNAVAILABLE));
             return;
         }
-        self.keycard_wait = Some(KeycardWait {
+        self.bridge.keycard_wait = Some(KeycardWait {
             req_id,
-            deadline_ms: self.now_ms.saturating_add(KEYCARD_RESULT_TIMEOUT_MS),
+            deadline_ms: self
+                .lifecycle
+                .now_ms
+                .saturating_add(KEYCARD_RESULT_TIMEOUT_MS),
             generation,
             phone,
         });
@@ -689,7 +705,7 @@ impl Service {
     /// Complete a serialized keycard command once the driver changed
     /// `command-result` (or the five-second deadline expired).
     fn poll_keycard(&mut self, bus: &mut Client) {
-        let Some(wait) = self.keycard_wait.as_ref() else {
+        let Some(wait) = self.bridge.keycard_wait.as_ref() else {
             return;
         };
         let observed = bus
@@ -704,15 +720,15 @@ impl Service {
                 })
             });
         let Some((result, error)) = observed else {
-            if self.now_ms >= wait.deadline_ms {
+            if self.lifecycle.now_ms >= wait.deadline_ms {
                 let req_id = wait.req_id;
-                self.keycard_wait = None;
+                self.bridge.keycard_wait = None;
                 self.send_ctrl_response(req_id, Err(E_TIMEOUT));
             }
             return;
         };
         let (req_id, phone) = (wait.req_id, wait.phone.clone());
-        self.keycard_wait = None;
+        self.bridge.keycard_wait = None;
         let reply = keycard_outcome(&result, &error, phone.as_deref(), bus);
         self.send_ctrl_response(req_id, reply);
     }
@@ -724,7 +740,7 @@ impl Service {
             ("p", payload.clone()),
         ]);
         let bytes = ble_cbor::encode(&event);
-        if let Err(e) = self.mux.send(CH_CTRL, &bytes) {
+        if let Err(e) = self.phone.mux.send(CH_CTRL, &bytes) {
             log::warn!("queueing a CTRL event failed: {e}");
         }
     }
@@ -741,7 +757,7 @@ impl Service {
             ("p", payload),
         ]);
         let bytes = ble_cbor::encode(&response);
-        if let Err(e) = self.mux.send(CH_CTRL, &bytes) {
+        if let Err(e) = self.phone.mux.send(CH_CTRL, &bytes) {
             log::warn!("queueing a CTRL response failed: {e}");
         }
     }
@@ -755,33 +771,33 @@ impl Service {
         if p.u16_field("ver") != Some(PROTO_VERSION) {
             return Err(E_BAD_VERSION);
         }
-        let challenge = if self.session.path == PATH_OWNER {
-            let (sm, lv, bonded) = self.sec;
+        let challenge = if self.phone.session.path == PATH_OWNER {
+            let (sm, lv, bonded) = self.phone.sec;
             if !(sm == 1 && lv >= 3 && bonded == 1) {
                 log::warn!(
                     "owner HELLO without an authenticated bond (sm={sm} lv={lv} bonded={bonded}): denied"
                 );
                 return Err(E_DENIED);
             }
-            self.session.role = mux::Role::Owner;
-            self.session.scopes = SCOPE_ALL;
+            self.phone.session.role = mux::Role::Owner;
+            self.phone.session.scopes = SCOPE_ALL;
             None
         } else {
-            self.session.role = mux::Role::Anonymous;
-            self.session.scopes = 0;
+            self.phone.session.role = mux::Role::Anonymous;
+            self.phone.session.scopes = 0;
             Some(Self::random32()?)
         };
-        self.session.challenge = challenge;
-        self.session.hello_received = true;
-        self.session.hello_ms = self.now_ms;
+        self.phone.session.challenge = challenge;
+        self.phone.session.hello_received = true;
+        self.phone.session.hello_ms = self.lifecycle.now_ms;
         // Telemetry is installed only once the peer holds SCOPE_VIEW (bonded owner at HELLO,
         // or guest after access.redeem succeeds). Unauthenticated peers receive zero vehicle data.
-        if self.session.has_scope(SCOPE_VIEW) {
-            self.telemetry.install_defaults();
-            let _ = self.telemetry.subscribe_bus(bus);
-            self.telemetry.prime(bus);
+        if self.phone.session.has_scope(SCOPE_VIEW) {
+            self.phone.telemetry.install_defaults();
+            let _ = self.phone.telemetry.subscribe_bus(bus);
+            self.phone.telemetry.prime(bus);
         } else {
-            self.telemetry.reset();
+            self.phone.telemetry.reset();
         }
 
         let mut fields = vec![
@@ -789,7 +805,7 @@ impl Service {
             (
                 "path",
                 ble_cbor::Value::Text(
-                    if self.session.path == PATH_OWNER {
+                    if self.phone.session.path == PATH_OWNER {
                         "owner"
                     } else {
                         "share"
@@ -799,25 +815,31 @@ impl Service {
             ),
             (
                 "role",
-                ble_cbor::Value::Text(self.session.role.as_str().to_string()),
+                ble_cbor::Value::Text(self.phone.session.role.as_str().to_string()),
             ),
-            ("scopes", ble_cbor::Value::U64(self.session.scopes as u64)),
+            (
+                "scopes",
+                ble_cbor::Value::U64(self.phone.session.scopes as u64),
+            ),
             (
                 "scooter",
-                ble_cbor::Value::Text(self.session.scooter_id.clone()),
+                ble_cbor::Value::Text(self.phone.session.scooter_id.clone()),
             ),
-            ("peer", ble_cbor::Value::Text(self.session.peer.clone())),
-            ("mtu", ble_cbor::Value::U64(self.session.mtu as u64)),
+            (
+                "peer",
+                ble_cbor::Value::Text(self.phone.session.peer.clone()),
+            ),
+            ("mtu", ble_cbor::Value::U64(self.phone.session.mtu as u64)),
             (
                 "max_fragment",
-                ble_cbor::Value::U64(self.session.max_fragment() as u64),
+                ble_cbor::Value::U64(self.phone.session.max_fragment() as u64),
             ),
             (
                 "t",
                 ble_cbor::Value::U64((self.rtc.epoch_source)() as u64 * 1_000),
             ),
         ];
-        if let Some(challenge) = self.session.challenge {
+        if let Some(challenge) = self.phone.session.challenge {
             fields.push(("challenge", ble_cbor::Value::Bytes(challenge.to_vec())));
         }
         Ok(ble_cbor::map(fields))
@@ -836,30 +858,32 @@ impl Service {
         if method == M_OTA_COMPLETE {
             self.snapshot_ota_seen(bus);
         }
-        let now = self.now_ms;
+        let now = self.lifecycle.now_ms;
         let result = {
             let mut host = TunnelHost {
                 bus: &mut *bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                mux: &mut self.mux,
-                dbc: &mut self.dbc_handoff,
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                mux: &mut self.phone.mux,
+                dbc: &mut self.update.dbc_handoff,
                 now_ms: now,
-                bulk_busy: self.bulk.busy(),
+                bulk_busy: self.phone.bulk.busy(),
             };
             match method {
-                M_OTA_START => self.ota_tunnel.start(p, now, &mut host),
-                M_OTA_COMPLETE => self.ota_tunnel.complete(p, now, &mut host),
+                M_OTA_START => self.update.ota_tunnel.start(p, now, &mut host),
+                M_OTA_COMPLETE => self.update.ota_tunnel.complete(p, now, &mut host),
                 M_OTA_ABORT => self
+                    .update
                     .ota_tunnel
                     .abort(p, now, &mut host)
                     .map(|_| ble_cbor::map([])),
-                M_OTA_STATUS => Ok(self.ota_tunnel.status()),
-                M_OTA_RANGE_OPEN => self.ota_tunnel.range_open(p, now, &mut host),
+                M_OTA_STATUS => Ok(self.update.ota_tunnel.status()),
+                M_OTA_RANGE_OPEN => self.update.ota_tunnel.range_open(p, now, &mut host),
                 M_OTA_RANGE_REQ => self
+                    .update
                     .ota_tunnel
                     .range_req(p, now, &mut host)
                     .map(|_| ble_cbor::map([])),
-                M_OTA_RANGE_END => self.ota_tunnel.range_end(p, now, &mut host),
+                M_OTA_RANGE_END => self.update.ota_tunnel.range_end(p, now, &mut host),
                 _ => Err(E_UNKNOWN_METHOD),
             }
         };
@@ -881,12 +905,12 @@ impl Service {
             "status" => (S_LTC_STATUS, 0),
             _ => return Err(E_INVALID),
         };
-        self.ltc_pending = true;
+        self.bridge.ltc_pending = true;
         self.w_u16(link, T_LTC_CONTROL, subtype, value)
             .map_err(|_| E_UNAVAILABLE)?;
         Ok(ble_cbor::map([(
             "status",
-            ble_cbor::Value::Text(self.ltc_status.clone()),
+            ble_cbor::Value::Text(self.bridge.ltc_status.clone()),
         )]))
     }
 
@@ -940,11 +964,11 @@ impl Service {
                 let item = format!("dashboard:{}", if want_on { "on" } else { "off" });
                 self.bus_command(bus, "scooter:hardware", item.as_bytes())
                     .map_err(|_| E_UNAVAILABLE)?;
-                self.dbc_wait = Some(DbcWait {
+                self.bridge.dbc_wait = Some(DbcWait {
                     req_id,
                     on: want_on,
-                    deadline_ms: self.now_ms + DBC_WAIT_TIMEOUT_MS,
-                    next_poll_ms: self.now_ms,
+                    deadline_ms: self.lifecycle.now_ms + DBC_WAIT_TIMEOUT_MS,
+                    next_poll_ms: self.lifecycle.now_ms,
                 });
                 let _ = link;
                 Ok(None)
@@ -962,7 +986,7 @@ impl Service {
         p: &ble_cbor::Value,
         link: &mut dyn NrfLink,
     ) -> Result<ble_cbor::Value, u16> {
-        scootie_access::authorize_owner_path(&self.session.principal())?;
+        scootie_access::authorize_owner_path(&self.phone.session.principal())?;
         let ttl = p
             .u64_field("ttl_s")
             .and_then(|v| u32::try_from(v).ok())
@@ -976,15 +1000,15 @@ impl Service {
 
     /// Finish a deferred `system.dbc_power` wait.
     fn poll_dbc_response(&mut self, bus: &mut Client) {
-        let Some(wait) = &self.dbc_wait else {
+        let Some(wait) = &self.bridge.dbc_wait else {
             return;
         };
-        if self.now_ms < wait.next_poll_ms {
+        if self.lifecycle.now_ms < wait.next_poll_ms {
             return;
         }
         let (req_id, on, deadline_ms) = (wait.req_id, wait.on, wait.deadline_ms);
         let Some((power, ready)) = dbc_power_state(bus, self.state_mirror()) else {
-            self.dbc_wait = None;
+            self.bridge.dbc_wait = None;
             self.send_ctrl_response(req_id, Err(E_UNAVAILABLE));
             return;
         };
@@ -993,13 +1017,13 @@ impl Service {
         } else {
             power == "off"
         };
-        if !reached && self.now_ms < deadline_ms {
-            if let Some(wait) = &mut self.dbc_wait {
-                wait.next_poll_ms = self.now_ms + DBC_WAIT_POLL_INTERVAL_MS;
+        if !reached && self.lifecycle.now_ms < deadline_ms {
+            if let Some(wait) = &mut self.bridge.dbc_wait {
+                wait.next_poll_ms = self.lifecycle.now_ms + DBC_WAIT_POLL_INTERVAL_MS;
             }
             return;
         }
-        self.dbc_wait = None;
+        self.bridge.dbc_wait = None;
         if reached {
             let status = ble_cbor::Value::Text(if on { "on" } else { "off" }.into());
             self.send_ctrl_response(req_id, Ok(ble_cbor::map([("status", status)])));
@@ -1009,34 +1033,34 @@ impl Service {
     }
 
     /// Monotonic effective wall time in seconds for share-grant operations.
-    /// Advances by monotonic `self.now_ms` elapsed seconds even if
+    /// Advances by monotonic `self.lifecycle.now_ms` elapsed seconds even if
     /// `epoch_source()` stalls or jumps backwards, and never falls below
-    /// `self.shares.high_water_s()`.
+    /// `self.phone.shares.high_water_s()`.
     pub(super) fn effective_grant_now_s(&mut self) -> u64 {
         let wall_s = (self.rtc.epoch_source)().max(0) as u64;
-        let floor_s = self.shares.high_water_s();
-        let now_ms = self.now_ms;
-        let effective = match self.grant_clock {
+        let floor_s = self.phone.shares.high_water_s();
+        let now_ms = self.lifecycle.now_ms;
+        let effective = match self.phone.grant_clock {
             Some((last_s, last_ms)) => {
                 let elapsed_s = now_ms.saturating_sub(last_ms) / 1_000;
                 let mono_s = last_s.saturating_add(elapsed_s);
                 let candidate = wall_s.max(floor_s);
                 if candidate > mono_s {
-                    self.grant_clock = Some((candidate, now_ms));
+                    self.phone.grant_clock = Some((candidate, now_ms));
                     candidate
                 } else {
                     let advanced_ms = last_ms.saturating_add(elapsed_s.saturating_mul(1_000));
-                    self.grant_clock = Some((mono_s, advanced_ms));
+                    self.phone.grant_clock = Some((mono_s, advanced_ms));
                     mono_s
                 }
             }
             None => {
                 let initial = wall_s.max(floor_s);
-                self.grant_clock = Some((initial, now_ms));
+                self.phone.grant_clock = Some((initial, now_ms));
                 initial
             }
         };
-        self.shares.observe_time(effective);
+        self.phone.shares.observe_time(effective);
         effective
     }
 
@@ -1045,23 +1069,23 @@ impl Service {
         {
             let mut host = TunnelHost {
                 bus: &mut *bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
-                mux: &mut self.mux,
-                dbc: &mut self.dbc_handoff,
-                now_ms: self.now_ms,
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
+                mux: &mut self.phone.mux,
+                dbc: &mut self.update.dbc_handoff,
+                now_ms: self.lifecycle.now_ms,
                 bulk_busy: false,
             };
-            self.ota_tunnel.disconnect(&mut host);
+            self.update.ota_tunnel.disconnect(&mut host);
         }
-        self.mux.on_disconnect();
-        self.session.reset();
-        self.telemetry.reset();
-        self.bulk.disconnect();
-        self.dbc_wait = None;
-        self.keycard_wait = None;
-        if self.bulk_inhibited {
+        self.phone.mux.on_disconnect();
+        self.phone.session.reset();
+        self.phone.telemetry.reset();
+        self.phone.bulk.disconnect();
+        self.bridge.dbc_wait = None;
+        self.bridge.keycard_wait = None;
+        if self.phone.bulk_inhibited {
             let _ = bus.set_remove("power:inhibits", "ble-files");
-            self.bulk_inhibited = false;
+            self.phone.bulk_inhibited = false;
         }
         let _ = link;
     }

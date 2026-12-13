@@ -5,13 +5,13 @@ use slint::ComponentHandle;
 
 pub fn seed(ui: &Dashboard) {
     let map = ui.global::<Map>();
-    map.set_map_image(
-        slint::Image::load_from_data(
-            include_bytes!("../assets/simulator/navigation-preview.png"),
-            Some("png"),
-        )
-        .expect("embedded navigation preview"),
-    );
+    match slint::Image::load_from_data(
+        include_bytes!("../assets/simulator/navigation-preview.png"),
+        Some("png"),
+    ) {
+        Ok(img) => map.set_map_image(img),
+        Err(e) => eprintln!("scootie-ui: embedded navigation preview: {e}"),
+    }
     map.set_map_ready(true);
     map.set_vehicle_offset_y(60.0);
     // This static fixture was rendered at 60°, independently of live policy.

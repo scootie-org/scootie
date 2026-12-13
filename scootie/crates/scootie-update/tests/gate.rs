@@ -797,7 +797,8 @@ fn gate_reboot_mid_window_is_adopted() {
         restarted.start(&mut rig.client, &mut dev);
     }
     assert_eq!(rig.marker().boot_id, "boot-b");
-    assert_eq!(rig.marker().waiting_ms, gate::TICK_MS);
+    assert_eq!(rig.marker().boot_attempts, 2);
+    assert_eq!(rig.marker().waiting_ms, gate::TICK_MS * 2);
     assert_eq!(rig.ota("commit-gate").as_deref(), Some("waiting"));
 }
 

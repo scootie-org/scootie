@@ -36,6 +36,7 @@ pub mod device;
 pub mod fsm;
 pub mod hw;
 pub mod led_curves;
+pub mod nav;
 pub mod service;
 pub mod trip;
 
@@ -53,6 +54,8 @@ pub use service::{Service, ServiceConfig, Usb0Gate};
 // stays inhibited while unavailable devices are retried.
 
 use crate::hw::BoardHardware;
+use scootie_bus::args::{self, Arg, ArgError};
+use scootie_bus::sleep_budget;
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,13 +68,6 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// [`scootie_bus::MirroredClient`] + `WakePipe`, and evdev/SIGTERM wake
 /// `poll(2)` immediately, so an idle service sleeps up to 60 s.
 const IDLE_CAP_MS: u64 = 60_000;
-
-/// Sleep before the next pass: to the earliest armed timer, bounded by the cap.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
-}
 
 /// s6 supplies fd 3 only when the service is launched with --notify-ready.
 /// Verify it is a pipe so a manual invocation cannot write into a broker socket
@@ -93,42 +89,55 @@ fn notify_ready() -> std::io::Result<()> {
     pipe.write_all(b"\n")
 }
 
-/// The applet name from `args[0]`, for usage lines (`cargo run` passes a path).
-fn prog_name(args: &[String]) -> &str {
-    args.first()
-        .and_then(|a| a.rsplit('/').next())
-        .unwrap_or("scootie-vehicle")
+#[derive(Debug, PartialEq, Eq)]
+struct VehicleArgs {
+    socket: String,
+    readiness_requested: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<VehicleArgs, ArgError> {
+    let mut parsed = VehicleArgs {
+        socket: scootie_bus::DEFAULT_SOCKET.to_string(),
+        readiness_requested: false,
+    };
+    let mut parser = args::Parser::from_argv(args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Flag(flag) => match flag.as_ref() {
+                "--socket" => parsed.socket = parser.take_value("--socket")?,
+                "--notify-ready" => {
+                    parsed.readiness_requested = parser.take_bool("--notify-ready")?
+                }
+                other => return Err(parser.unknown_flag(other)),
+            },
+            Arg::Positional(other) => {
+                return Err(ArgError::UnexpectedPositional(other.to_string()));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// The vehicle applet. `args[0]` is `scootie-vehicle` (the multicall binary
 /// normalizes it); logging is already initialised by the caller via
 /// `scootie_log::init_cli`, which consumes `--log-level` before dispatch.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!(
-            "usage: {} [--socket PATH] [--notify-ready]",
-            prog_name(&args)
-        );
-        return 0;
-    }
-    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
-    let mut readiness_requested = false;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--notify-ready" => readiness_requested = true,
-            "--socket" if i + 1 < args.len() => {
-                socket = args[i + 1].clone();
-                i += 1;
-            }
-            other => {
-                if !other.starts_with('-') {
-                    socket = other.to_string();
-                }
-            }
+    let prog = args::prog_name(&args, "scootie-vehicle");
+    let usage = format!("usage: {prog} [--socket PATH] [--notify-ready]");
+    let VehicleArgs {
+        socket,
+        readiness_requested,
+    } = match parse_args(&args) {
+        Ok(parsed) => parsed,
+        Err(ArgError::Help) => {
+            println!("{usage}");
+            return 0;
         }
-        i += 1;
-    }
+        Err(err) => {
+            eprintln!("{prog}: {err}\n{usage}");
+            return 2;
+        }
+    };
 
     // The folded trip counter is durable on target; the config default is the
     // in-memory store for host tests and scenarios.
@@ -197,8 +206,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             .into_iter()
             .flatten()
             .min();
-        let sleep = sleep_budget(next, crate::service::monotonic_ms());
-        dev.wait_with_wake_and_stop(sleep, bus.wake_fd(), Some(stop.raw_fd()));
+        let sleep = sleep_budget(next, crate::service::monotonic_ms(), IDLE_CAP_MS);
+        dev.wait_with_fds(sleep, bus.wake_fd(), Some(stop.raw_fd()), bus.cmd_raw_fd());
     }
     0
 }

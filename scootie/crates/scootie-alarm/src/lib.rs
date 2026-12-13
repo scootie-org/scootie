@@ -22,7 +22,7 @@ pub mod fsm;
 pub mod service;
 
 pub use fsm::{Event, Flags, State, Timer, VehicleState};
-pub use service::{is_hibernating_imminent, Service, ServiceConfig};
+pub use service::{is_hibernating_imminent, AlarmError, Service, ServiceConfig};
 
 // ---------------------------------------------------------------------------
 // Applet entry point
@@ -36,73 +36,143 @@ pub use service::{is_hibernating_imminent, Service, ServiceConfig};
 // watched-hash diff, the command queue and every timer — runs in the main loop,
 // so the horn pattern keeps its cadence while no bus message is in flight.
 
-use crate::bus::live_bus_builder;
+use crate::bus::{live_bus_builder, T_INTERRUPT, T_VEHICLE};
+use scootie_bus::args::{parse_socket_only, ParseOutcome};
+use scootie_bus::{poll_wait, sleep_budget, BusError, StopHandle, WakePipe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The process-wide stop flag. `SIGTERM`/`SIGINT` only store it; the loop
-/// notices at its next pass and runs `Service::stop` in normal context.
+/// The process-wide stop flag. `SIGTERM`/`SIGINT` set it and signal the
+/// `StopHandle` eventfd so `poll_wait` and the topic reader wake immediately.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+const USAGE: &str = "usage: scootie-alarm [--socket PATH]";
 
 /// Idle cap: maximum wait when no timer is nearer; watched state changes and
 /// inbound topic notifications wake earlier.
 const IDLE_CAP_MS: u64 = 500;
 
-/// Sleep before the next pass: to the earliest armed deadline, capped.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
+/// Initial reconnect backoff after a topic-reader disconnect.
+const READER_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+/// Maximum reconnect backoff for the topic-reader thread.
+const READER_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+fn subscribe_topics(client: &mut scootie_bus::client::Client) -> Result<(), BusError> {
+    client.topic_subscribe(T_INTERRUPT, 0)?;
+    client.topic_subscribe(T_VEHICLE, 0)?;
+    Ok(())
 }
 
-/// The socket the applet is told to use: a `--socket PATH` pair or a bare
-/// (non-flag) argument, last one winning. `args[0]` is the applet name.
-fn parse_socket(args: &[String]) -> String {
-    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" => {
-                if let Some(path) = scootie_bus::socket_arg(&args[i..]) {
-                    socket = path.to_string();
-                    i += 1;
-                }
+/// Spawn the background topic reader. On any read error it drops the dead
+/// connection, waits with exponential backoff (50 ms..2 s, immediately woken on
+/// `stop` / `SIGTERM`), reconnects a fresh [`scootie_bus::client::Client`], and
+/// re-subscribes to `motion:interrupt` and `vehicle`.
+fn spawn_topic_reader(
+    path: PathBuf,
+    initial_reader: scootie_bus::client::Client,
+    tx: mpsc::Sender<scootie_bus::client::Inbound>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    stop: StopHandle,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = Some(initial_reader);
+        let mut backoff = READER_BACKOFF_INITIAL;
+
+        loop {
+            if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
+                break;
             }
-            other => {
-                // Bare argument: treat as the socket path.
-                if !other.starts_with('-') {
-                    socket = other.to_string();
+            let client = match reader.as_mut() {
+                Some(c) => c,
+                None => match scootie_bus::client::Client::connect(&path)
+                    .map_err(|e| BusError::Disconnected(e.to_string()))
+                    .and_then(|mut c| {
+                        subscribe_topics(&mut c)?;
+                        Ok(c)
+                    }) {
+                    Ok(c) => {
+                        log::info!("scootie-alarm: topic reader reconnected");
+                        backoff = READER_BACKOFF_INITIAL;
+                        reader.insert(c)
+                    }
+                    Err(err) => {
+                        if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
+                            break;
+                        }
+                        log::warn!(
+                            "scootie-alarm: topic reader reconnect failed ({err}); retrying in {} ms",
+                            backoff.as_millis()
+                        );
+                        if stop.wait_timeout(backoff) {
+                            break;
+                        }
+                        backoff = (backoff * 2).min(READER_BACKOFF_MAX);
+                        continue;
+                    }
+                },
+            };
+
+            match client.next_notification_interruptible(stop.raw_fd()) {
+                Ok(Some(n)) => {
+                    backoff = READER_BACKOFF_INITIAL;
+                    if tx
+                        .send(scootie_bus::client::Inbound::Notification(n))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake();
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    // Drop the disconnected client so the next iteration dials
+                    // a fresh socket and re-subscribes to all topics.
+                    reader = None;
+                    if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
+                        break;
+                    }
+                    log::warn!(
+                        "scootie-alarm: topic reader error ({err}); reconnecting in {} ms",
+                        backoff.as_millis()
+                    );
+                    if stop.wait_timeout(backoff) {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(READER_BACKOFF_MAX);
                 }
             }
         }
-        i += 1;
-    }
-    socket
+    })
 }
 
 /// Run the `alarm` applet. `args` is the full argv, `args[0]` being the applet
 /// name; logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!("usage: {} [--socket PATH]", args[0]);
-        return 0;
-    }
-    log::info!("starting alarm service");
-    let socket = parse_socket(&args);
-
-    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let wake_for_mirror = Arc::clone(&wake);
-    let mirror_wake = Arc::new(move || {
-        let (lock, cvar) = &*wake_for_mirror;
-        if let Ok(mut seq) = lock.lock() {
-            *seq = seq.wrapping_add(1);
-            cvar.notify_all();
+    let socket = match parse_socket_only(&args, "scootie-alarm", None, USAGE) {
+        ParseOutcome::Parsed(s) => s,
+        ParseOutcome::Help => {
+            println!("{USAGE}");
+            return 0;
         }
-    });
+        ParseOutcome::Error(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    log::info!("starting alarm service");
 
-    let stop = match scootie_bus::StopHandle::new() {
+    let wake = match WakePipe::new() {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("scootie-alarm: cannot create wake pipe: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let stop = match StopHandle::new() {
         Ok(s) => s,
         Err(e) => {
             log::error!("scootie-alarm: cannot create stop handle: {e}");
@@ -110,9 +180,9 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         }
     };
 
-    let path = std::path::PathBuf::from(&socket);
+    let path = PathBuf::from(&socket);
     let mut bus = match live_bus_builder()
-        .wake(mirror_wake)
+        .wake(wake.wake_callback())
         .stop(stop.clone())
         .connect(&path)
     {
@@ -150,85 +220,39 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     }
 
     let (tx, rx) = mpsc::channel();
-    let wake_for_reader = Arc::clone(&wake);
-    let stop_for_reader = stop.clone();
-    thread::spawn(move || loop {
-        if SHUTDOWN.load(Ordering::SeqCst) || stop_for_reader.is_stopped() {
-            break;
-        }
-        match reader.next_notification_interruptible(stop_for_reader.raw_fd()) {
-            Ok(Some(n)) => {
-                if tx
-                    .send(scootie_bus::client::Inbound::Notification(n))
-                    .is_err()
-                {
-                    break;
-                }
-                let (lock, cvar) = &*wake_for_reader;
-                if let Ok(mut seq) = lock.lock() {
-                    *seq = seq.wrapping_add(1);
-                    cvar.notify_all();
-                }
-            }
-            Ok(None) => break,
-            Err(scootie_bus::BusError::Idle) => {
-                continue;
-            }
-            Err(err) => {
-                if SHUTDOWN.load(Ordering::SeqCst) || stop_for_reader.is_stopped() {
-                    break;
-                }
-                log::warn!("scootie-alarm: reader error: {err}");
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    });
+    let reader_handle = spawn_topic_reader(path, reader, tx, wake.wake_callback(), stop.clone());
 
-    log::info!("scootie-alarm: running");
     let (sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SHUTDOWN, &stop);
     if !sig_ok {
         log::error!("scootie-alarm: could not install SIGTERM/SIGINT handlers");
     }
+    log::info!("scootie-alarm: running");
 
     let start = Instant::now();
     loop {
-        if SHUTDOWN.load(Ordering::SeqCst) {
+        if SHUTDOWN.load(Ordering::SeqCst) || stop.is_stopped() {
             log::info!("scootie-alarm: shutting down");
+            stop.stop();
             service.stop(&mut bus);
             bus.stop();
+            let _ = reader_handle.join();
             break;
         }
-        let wake_seq = wake.0.lock().map(|g| *g).unwrap_or(0);
+        wake.drain();
         while let Ok(m) = rx.try_recv() {
             service.handle_inbound(&mut bus, m);
         }
         let now = start.elapsed().as_millis() as u64;
         service.advance_to(now, &mut bus);
         service.pump(&mut bus);
-        let wait_ms = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        wait_wake(&wake, wake_seq, Duration::from_millis(wait_ms));
+        let wait_ms = sleep_budget(
+            service.next_deadline(),
+            start.elapsed().as_millis() as u64,
+            IDLE_CAP_MS,
+        );
+        poll_wait(&[], wake.raw_fd(), stop.raw_fd(), wait_ms);
     }
     0
-}
-
-fn wait_wake(wake: &(Mutex<u64>, Condvar), since_seq: u64, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let Ok(mut seq) = wake.0.lock() else {
-        return;
-    };
-    while *seq == since_seq && !SHUTDOWN.load(Ordering::SeqCst) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let Ok((guard, res)) = wake.1.wait_timeout(seq, remaining) else {
-            break;
-        };
-        seq = guard;
-        if res.timed_out() {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]

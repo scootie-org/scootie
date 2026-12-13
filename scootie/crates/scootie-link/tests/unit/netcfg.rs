@@ -35,30 +35,23 @@ fn auto_recognises_the_shipped_scootie_vehicle() {
 }
 
 #[test]
-fn auto_recognises_the_fallback_vehicle_service() {
-    let root = temp_root("vehicle-service");
+fn auto_ignores_legacy_vehicle_service_binary() {
+    let root = temp_root("legacy-vehicle-service");
     install(&root, "/usr/bin/vehicle-service");
     let n = netcfg(&root, None);
-    assert_eq!(n.detected_owner(), Some("/usr/bin/vehicle-service"));
-    assert!(!n.owns_gate(), "vehicle-service owns the keycard gate");
+    assert_eq!(n.detected_owner(), None);
+    assert!(
+        n.owns_gate(),
+        "only scootie-vehicle owns the keycard gate; legacy vehicle-service is ignored"
+    );
 }
 
 #[test]
-fn auto_raises_the_link_when_neither_binary_exists() {
+fn auto_raises_the_link_when_no_vehicle_binary_exists() {
     let root = temp_root("no-vehicle");
     let n = netcfg(&root, None);
     assert_eq!(n.detected_owner(), None);
     assert!(n.owns_gate(), "the bootstrap image has no gate owner");
-}
-
-#[test]
-fn auto_prefers_scootie_vehicle_when_both_names_exist() {
-    let root = temp_root("both");
-    install(&root, "/usr/bin/scootie-vehicle");
-    install(&root, "/usr/bin/vehicle-service");
-    let n = netcfg(&root, None);
-    assert_eq!(n.detected_owner(), Some("/usr/bin/scootie-vehicle"));
-    assert!(!n.owns_gate());
 }
 
 #[test]
@@ -112,7 +105,12 @@ fn mdb_link_ups(root: &Path, link_owner: Option<bool>) -> usize {
         "#!/bin/sh\ncat >/dev/null\nexit 0\n",
     );
     stub_tool(&tools, "wg", "#!/bin/sh\nexit 0\n");
-    stub_tool(&tools, "udhcpd", "#!/bin/sh\nexit 0\n");
+    let udhcpd_log = root.join("udhcpd.log");
+    stub_tool(
+        &tools,
+        "udhcpd",
+        &format!("#!/bin/sh\necho spawned >> '{}'\n", udhcpd_log.display()),
+    );
 
     let n = Netcfg {
         role: Role::Mdb,
@@ -122,6 +120,14 @@ fn mdb_link_ups(root: &Path, link_owner: Option<bool>) -> usize {
         link_owner,
     };
     assert_eq!(n.run(), 0);
+    assert!(
+        !udhcpd_log.exists(),
+        "netcfg must not spawn unsupervised udhcpd (supervised by scootie-udhcpd)"
+    );
+    assert!(
+        root.join("var/volatile/misc/udhcpd.leases").exists(),
+        "netcfg must still prepare the udhcpd leases file"
+    );
     std::fs::read_to_string(&log)
         .unwrap_or_default()
         .lines()
@@ -169,11 +175,11 @@ fn failed_ipv6_policy_prevents_forwarding_and_network_bringup() {
 #[test]
 fn a_gate_owner_on_the_image_leaves_the_link_down() {
     let root = temp_root("gate-owner-run");
-    install(&root, "/usr/bin/vehicle-service");
+    install(&root, "/usr/bin/scootie-vehicle");
     assert_eq!(
         mdb_link_ups(&root, None),
         0,
-        "vehicle-service owns the gate"
+        "scootie-vehicle owns the gate"
     );
 }
 
@@ -186,7 +192,7 @@ fn the_bootstrap_image_raises_the_link_exactly_once() {
 #[test]
 fn an_explicit_netcfg_gate_raises_the_link_once_even_with_an_owner() {
     let root = temp_root("explicit-netcfg-run");
-    install(&root, "/usr/bin/vehicle-service");
+    install(&root, "/usr/bin/scootie-vehicle");
     assert_eq!(mdb_link_ups(&root, Some(false)), 1);
 }
 

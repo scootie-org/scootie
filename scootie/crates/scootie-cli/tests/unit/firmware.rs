@@ -28,7 +28,7 @@ fn force_install_queues_the_absolute_path_without_version_logic() {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let indirect = dir.join("sub").join("..").join("my-image.zip");
 
-    let request = force_request(&indirect.display().to_string()).expect("accepted");
+    let request = force_request(&indirect.display().to_string(), Style::plain()).expect("accepted");
     let absolute = zip.canonicalize().unwrap();
     assert_eq!(request.queue, "scooter:bluetooth");
     assert_eq!(
@@ -37,7 +37,7 @@ fn force_install_queues_the_absolute_path_without_version_logic() {
         "the payload carries the resolved absolute path and nothing else"
     );
     assert!(absolute.is_absolute());
-    assert!(request.summary.contains("force-install accepted"));
+    assert!(request.summary.contains("Firmware Force-Install Accepted"));
     assert!(request.summary.contains("no version comparison"));
     assert!(request.summary.contains(&absolute.display().to_string()));
 }
@@ -48,7 +48,7 @@ fn a_named_half_reports_the_pair_the_service_will_flash() {
     let bl = file(&dir, "nrf-fw-bl-v2.1.0.zip");
     let app = file(&dir, "nrf-fw-app-v2.1.0.zip");
 
-    let request = force_request(&bl.display().to_string()).expect("accepted");
+    let request = force_request(&bl.display().to_string(), Style::plain()).expect("accepted");
     assert_eq!(
         request.command,
         format!(
@@ -68,7 +68,7 @@ fn a_lone_half_is_flashed_as_a_single_zip() {
     let dir = scratch();
     let bl = file(&dir, "nrf-fw-bl-v2.1.0.zip");
 
-    let request = force_request(&bl.display().to_string()).expect("accepted");
+    let request = force_request(&bl.display().to_string(), Style::plain()).expect("accepted");
     assert!(request.summary.contains("single zip"));
     assert!(request.summary.contains("no version comparison"));
 }
@@ -78,24 +78,32 @@ fn unusable_paths_are_refused_with_a_reason() {
     let dir = scratch();
 
     let missing = dir.join("absent.zip");
-    let err = force_request(&missing.display().to_string()).unwrap_err();
+    let err = force_request(&missing.display().to_string(), Style::plain())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("no such file"), "{err}");
     assert!(err.contains("absent.zip"), "{err}");
 
     // A directory is not a file even when it is named `.zip`.
     let as_dir = dir.join("folder.zip");
     std::fs::create_dir_all(&as_dir).unwrap();
-    let err = force_request(&as_dir.display().to_string()).unwrap_err();
+    let err = force_request(&as_dir.display().to_string(), Style::plain())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("not a regular file"), "{err}");
 
     let wrong = file(&dir, "image.img");
-    let err = force_request(&wrong.display().to_string()).unwrap_err();
+    let err = force_request(&wrong.display().to_string(), Style::plain())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("expected .zip"), "{err}");
 
-    let empty = force_request("").unwrap_err();
+    let empty = force_request("", Style::plain()).unwrap_err().to_string();
     assert!(empty.contains("must not be empty"), "{empty}");
 
-    let blank = force_request("   ").unwrap_err();
+    let blank = force_request("   ", Style::plain())
+        .unwrap_err()
+        .to_string();
     assert!(blank.contains("must not be empty"), "{blank}");
 }
 
@@ -106,10 +114,10 @@ fn an_unreadable_file_is_refused() {
     let dir = scratch();
     let zip = file(&dir, "secret.zip");
     std::fs::set_permissions(&zip, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let result = force_request(&zip.display().to_string());
+    let result = force_request(&zip.display().to_string(), Style::plain());
     // Restore before asserting so a failure leaves a clean fixture.
     std::fs::set_permissions(&zip, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = result.unwrap_err();
+    let err = result.unwrap_err().to_string();
     assert!(err.contains("cannot read"), "{err}");
 }
 
@@ -122,17 +130,20 @@ fn force_install_takes_exactly_one_path() {
         only_path(&owned(&[&zip.display().to_string()])).unwrap(),
         zip.display().to_string().as_str()
     );
-    let err = only_path(&[]).unwrap_err();
+    let err = only_path(&[]).unwrap_err().to_string();
     assert!(err.contains("exactly one <path>"), "{err}");
-    let err = only_path(&owned(&["a.zip", "b.zip"])).unwrap_err();
+    let err = only_path(&owned(&["a.zip", "b.zip"]))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("exactly one <path>"), "{err}");
 }
 
 #[test]
 fn update_queues_the_force_command() {
-    let request = update_request();
+    let request = update_request(Style::plain());
     assert_eq!(request.queue, "scooter:bluetooth");
     assert_eq!(request.command, "firmware-update");
+    assert!(request.summary.contains("Firmware Update Queued"));
     assert!(request.summary.contains("no version comparison"));
     assert!(request.summary.contains("firmware-update"));
 }

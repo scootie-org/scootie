@@ -109,7 +109,7 @@ impl NrfLink for WireLink {
 
 impl WireLink {
     fn feed(&mut self, id: u8, payload: &[u8]) {
-        self.rx.push_back(usock::encode_frame(id, payload));
+        self.rx.push_back(usock::encode_frame(id, payload).unwrap());
     }
 
     fn of(&self, id: u8) -> Vec<Vec<u8>> {

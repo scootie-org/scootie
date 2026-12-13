@@ -12,10 +12,9 @@ use crate::plan::{mdb_firewall, Plan, Role};
 use crate::tools::{ip, Paths, Tools};
 use crate::wireguard;
 
-/// The binaries that own the `usb0` keycard gate, in probe order. Either binary
-/// owns the gate; a bootstrap image ships neither, which is the only case where
-/// `netcfg` raises `usb0` itself.
-pub const VEHICLE_BINARIES: [&str; 2] = ["/usr/bin/scootie-vehicle", "/usr/bin/vehicle-service"];
+/// The binary that owns the `usb0` keycard gate. A bootstrap image ships no
+/// vehicle binary, which is the only case where `netcfg` raises `usb0` itself.
+pub const VEHICLE_BINARIES: [&str; 1] = ["/usr/bin/scootie-vehicle"];
 
 pub struct Netcfg {
     pub role: Role,
@@ -115,7 +114,8 @@ impl Netcfg {
             self.tools.call("ip", &ip(&["link", "set", "usb0", "up"]));
         }
 
-        // The MDB is the USB-ethernet DHCP server for the dashboard link.
+        // The MDB is the USB-ethernet DHCP server for the dashboard link
+        // (supervised separately by the `scootie-udhcpd` s6-rc longrun service).
         // Runtime state: the rootfs is read-only (squashfs on both boards), so
         // the lease file goes on the volatile side, where /etc/udhcpd-usb0.conf
         // points udhcpd too. scootie-early creates the directory.
@@ -124,9 +124,6 @@ impl Netcfg {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::File::create(&leases);
-        let _ = self
-            .tools
-            .spawn("udhcpd", &ip(&["-f", "-S", "/etc/udhcpd-usb0.conf"]));
 
         // CAN, 125 kbit/s, with the bus-off recovery the ECU side needs.
         self.tools.call(

@@ -290,40 +290,81 @@ fn eta_hhmm(remaining_s: i64) -> String {
     }
 }
 
+const USAGE: &str =
+    "usage: scootie-ui [--socket PATH] [--sensor-path PATH] [--backlight-path PATH]";
+
+struct AppletArgs {
+    socket: PathBuf,
+    backlight_cfg: BacklightConfig,
+    #[cfg(all(feature = "desktop", not(feature = "map")))]
+    navigation_preview: bool,
+}
+
+fn parse_applet_args(args: &[String]) -> Result<AppletArgs, scootie_bus::args::ArgError> {
+    let mut socket = PathBuf::from(scootie_bus::DEFAULT_SOCKET);
+    let mut backlight_cfg = BacklightConfig::default();
+    #[cfg(all(feature = "desktop", not(feature = "map")))]
+    let mut navigation_preview = false;
+
+    let mut parser = scootie_bus::args::Parser::from_argv(args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            scootie_bus::args::Arg::Flag(flag) => match flag.as_ref() {
+                "--socket" => socket = PathBuf::from(parser.take_value("--socket")?),
+                #[cfg(all(feature = "desktop", not(feature = "map")))]
+                "--navigation-preview" => {
+                    navigation_preview = parser.take_bool("--navigation-preview")?;
+                }
+                "--sensor-path" => {
+                    backlight_cfg.sensor_path =
+                        Some(PathBuf::from(parser.take_value("--sensor-path")?));
+                }
+                "--backlight-path" => {
+                    backlight_cfg.backlight_path =
+                        PathBuf::from(parser.take_value("--backlight-path")?);
+                }
+                other => return Err(parser.unknown_flag(other)),
+            },
+            scootie_bus::args::Arg::Positional(other) => {
+                return Err(scootie_bus::args::ArgError::UnexpectedPositional(
+                    other.to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(AppletArgs {
+        socket,
+        backlight_cfg,
+        #[cfg(all(feature = "desktop", not(feature = "map")))]
+        navigation_preview,
+    })
+}
+
 /// The applet entry point.
 pub fn applet_main(args: Vec<String>) -> i32 {
+    let AppletArgs {
+        socket,
+        mut backlight_cfg,
+        #[cfg(all(feature = "desktop", not(feature = "map")))]
+        navigation_preview,
+    } = match parse_applet_args(&args) {
+        Ok(parsed) => parsed,
+        Err(scootie_bus::args::ArgError::Help) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Err(err) => {
+            let prog = scootie_bus::args::prog_name(&args, "scootie-ui");
+            eprintln!("{prog}: {err}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
     eprintln!(
         "scootie-ui: main entered after {} ms (since exec)",
         ms_since_exec()
     );
-    let mut socket = PathBuf::from("/run/scootie/bus.sock");
-    let mut backlight_cfg = BacklightConfig::default();
-    #[cfg(all(feature = "desktop", not(feature = "map")))]
-    let mut navigation_preview = false;
-    let mut args = args.into_iter().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--socket" => socket = args.next().unwrap_or_default().into(),
-            #[cfg(all(feature = "desktop", not(feature = "map")))]
-            "--navigation-preview" => navigation_preview = true,
-            "--sensor-path" => {
-                backlight_cfg.sensor_path = Some(args.next().unwrap_or_default().into())
-            }
-            "--backlight-path" => {
-                backlight_cfg.backlight_path = args.next().unwrap_or_default().into()
-            }
-            "--help" | "-h" => {
-                eprintln!(
-                    "usage: scootie-ui [--socket PATH] [--sensor-path PATH] [--backlight-path PATH]"
-                );
-                return 0;
-            }
-            other => {
-                eprintln!("scootie-ui: unknown argument {other}");
-                std::process::exit(2);
-            }
-        }
-    }
 
     if backlight_cfg.sensor_path.is_none() {
         let iio = PathBuf::from(crate::backlight::DEFAULT_SENSOR_PATH);
@@ -339,7 +380,13 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     };
     let (_sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&SIGTERM, &stop);
 
-    let ui = Dashboard::new().expect("slint window");
+    let ui = match Dashboard::new() {
+        Ok(ui) => ui,
+        Err(e) => {
+            eprintln!("scootie-ui: slint window: {e}");
+            return 1;
+        }
+    };
     eprintln!(
         "scootie-ui: fonts registered after {} ms (since exec)",
         ms_since_exec()
@@ -375,7 +422,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 
     #[cfg(feature = "map")]
     let map_worker = Arc::new(start_map_worker(
-        ui.as_weak(),
+        &ui,
         Arc::clone(&map_ready),
         worker_tx.clone(),
     ));

@@ -151,6 +151,7 @@ fn closed_socket_is_an_error_not_a_silent_stall() {
     // EOF and RST are both disconnects; either must surface as an error
     // rather than an endless empty poll.
     let err = result.expect_err("closed socket must be reported");
+    let err = err.to_string();
     assert!(err.contains("closed") || err.contains("reset"), "{err}");
 }
 
@@ -176,7 +177,7 @@ fn a_silent_socket_is_an_empty_poll_not_a_disconnect() {
 fn an_overlong_buffered_line_is_a_failure() {
     let mut session = TcpSession::new("127.0.0.1:1");
     session.pending = vec![b'a'; MAX_LINE + 1];
-    assert!(session.poll().unwrap_err().contains("too long"));
+    assert!(session.poll().unwrap_err().to_string().contains("too long"));
 }
 
 #[test]

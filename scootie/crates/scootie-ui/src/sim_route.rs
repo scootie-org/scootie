@@ -28,30 +28,48 @@ pub(super) struct RouteProgress<'a> {
 
 impl SimRoute {
     pub fn berlin() -> Self {
-        let mut route = Self::from_geojson(include_str!(
+        let Ok(mut route) = Self::from_geojson(include_str!(
             "../../scootie-map/assets/routes/route1.geojson"
-        ))
-        .expect("embedded Berlin route is a valid LineString");
-        let data: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/simulator/route1-maneuvers.json"))
-                .expect("embedded Berlin maneuver data");
-        for m in data["maneuvers"].as_array().unwrap() {
-            let index = m["begin_shape_index"].as_u64().unwrap() as usize;
-            let kind = match m["type"].as_u64().unwrap() {
-                5 => "arrive",
-                10 => "turn-right",
-                13 => "u-turn-left",
-                24 => "keep-left",
-                26 => "roundabout",
-                27 => "roundabout-exit",
-                _ => "straight",
+        )) else {
+            return Self {
+                geojson: String::new(),
+                points: vec![(52.520008, 13.404954, 0.0), (52.520008, 13.404954, 1.0)],
+                shape_distances: vec![0.0, 1.0],
+                maneuvers: Vec::new(),
             };
-            route.maneuvers.push(Maneuver {
-                distance: route.shape_distances[index],
-                kind,
-                instruction: m["instruction"].as_str().unwrap().into(),
-                street: m["street_names"][0].as_str().unwrap_or("").into(),
-            });
+        };
+        if let Ok(data) = serde_json::from_str::<serde_json::Value>(include_str!(
+            "../assets/simulator/route1-maneuvers.json"
+        )) {
+            if let Some(maneuvers) = data["maneuvers"].as_array() {
+                for m in maneuvers {
+                    let (Some(index), Some(kind_code), Some(instruction)) = (
+                        m["begin_shape_index"].as_u64(),
+                        m["type"].as_u64(),
+                        m["instruction"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let Some(&distance) = route.shape_distances.get(index as usize) else {
+                        continue;
+                    };
+                    let kind = match kind_code {
+                        5 => "arrive",
+                        10 => "turn-right",
+                        13 => "u-turn-left",
+                        24 => "keep-left",
+                        26 => "roundabout",
+                        27 => "roundabout-exit",
+                        _ => "straight",
+                    };
+                    route.maneuvers.push(Maneuver {
+                        distance,
+                        kind,
+                        instruction: instruction.into(),
+                        street: m["street_names"][0].as_str().unwrap_or("").into(),
+                    });
+                }
+            }
         }
         route
     }
@@ -120,7 +138,7 @@ impl SimRoute {
     }
 
     pub fn length_m(&self) -> f64 {
-        self.points.last().unwrap().2
+        self.points.last().map_or(0.0, |p| p.2)
     }
 
     pub(super) fn progress(&self, distance: f64) -> RouteProgress<'_> {

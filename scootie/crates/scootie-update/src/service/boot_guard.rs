@@ -287,7 +287,7 @@ impl Service {
             let what = match self.cfg.component {
                 Component::Mdb => "power-manager did not report the boot block as processed",
                 Component::Dbc => {
-                    "power-manager/vehicle-service did not acknowledge the boot lifecycle"
+                    "power-manager/scootie-vehicle did not acknowledge the boot lifecycle"
                 }
             };
             self.abort_boot_before_write(
@@ -312,7 +312,7 @@ impl Service {
                 if bus.queue_send(Q_UPDATE, b"start-dbc").is_err() {
                     self.abort_boot_before_write(bus, "start DBC boot lifecycle failed");
                 }
-                // Wait for vehicle-service to process the request, not merely
+                // Wait for scootie-vehicle to process the request, not merely
                 // for the broker to accept the queue entry.
                 return;
             }

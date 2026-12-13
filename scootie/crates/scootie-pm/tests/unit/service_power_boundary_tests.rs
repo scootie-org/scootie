@@ -368,7 +368,7 @@ fn operational_power_events_reach_the_logger_without_debug_poll_noise() {
     let mut dev = Device::default();
     let mut service = issuing(T_REBOOT);
     service.commit_issue(&mut bus.client, &mut dev);
-    service.log("no transition running/poll");
+    service.log_debug("no transition running/poll");
     service.abort_low_power(&mut bus.client, "vehicle left stand-by");
     let text = CAPTURE.0.lock().unwrap().join("\n");
     assert!(text.contains("INFO issue:reboot"), "{text}");

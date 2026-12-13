@@ -1,0 +1,6 @@
+#!/bin/sh
+# Supervised DHCP server for the MDB usb0 link to the DBC and bench hosts.
+set -e
+mkdir -p /var/volatile/misc
+touch /var/volatile/misc/udhcpd.leases
+exec /usr/sbin/udhcpd -f -S /etc/udhcpd-usb0.conf

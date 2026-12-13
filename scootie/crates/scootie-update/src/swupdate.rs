@@ -298,7 +298,8 @@ pub fn run(
     component: Component,
     source: SourceKind,
 ) -> Result<Outcome, SwupdateError> {
-    let collection = boot::inactive_collection(boot_env).map_err(SwupdateError::BootEnvironment)?;
+    let collection = boot::inactive_collection(boot_env)
+        .map_err(|e| SwupdateError::BootEnvironment(e.to_string()))?;
     log::info!(
         "OTA {} swupdate install {} into {} (source {})",
         component.wire(),
@@ -327,9 +328,10 @@ pub fn flip_if_success(
     }
     let collection = match outcome.target {
         Some(collection) => collection,
-        None => boot::inactive_collection(boot_env).map_err(SwupdateError::BootEnvironment)?,
+        None => boot::inactive_collection(boot_env)
+            .map_err(|e| SwupdateError::BootEnvironment(e.to_string()))?,
     };
-    boot::activate(boot_env, collection).map_err(SwupdateError::Activate)?;
+    boot::activate(boot_env, collection).map_err(|e| SwupdateError::Activate(e.to_string()))?;
     Ok(true)
 }
 

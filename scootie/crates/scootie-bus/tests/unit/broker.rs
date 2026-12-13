@@ -890,6 +890,11 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     let before = settings(&mut c);
     let before_key = |m: &Hash, k: &str| m.get(k).map(|v| v.to_string()).unwrap_or_default();
 
+    let schema = Schema::load();
+    let overlay = schema
+        .overlay("service")
+        .expect("service overlay in schema");
+
     c.rpc_call(
         settings::OVERLAY_METHOD,
         settings::OVERLAY_APPLY.as_bytes(),
@@ -898,15 +903,15 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     .expect("apply returns ok");
     let applied = settings(&mut c);
     assert_eq!(
-        before_key(&applied, settings::OVERLAY_STATUS),
+        before_key(&applied, &overlay.status_key),
         "true",
         "apply must set the internal status key"
     );
-    for (key, forced) in settings::OVERLAY_FIELDS {
-        assert_eq!(before_key(&applied, key), forced, "{key} not forced");
+    for (key, forced) in &overlay.fields {
+        assert_eq!(before_key(&applied, key), *forced, "{key} not forced");
         assert_ne!(
             before_key(&before, key),
-            forced,
+            *forced,
             "{key} was already at its overlay value"
         );
     }
@@ -918,8 +923,8 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     )
     .expect("clear returns ok");
     let restored = settings(&mut c);
-    assert_eq!(before_key(&restored, settings::OVERLAY_STATUS), "false");
-    for (key, _) in settings::OVERLAY_FIELDS {
+    assert_eq!(before_key(&restored, &overlay.status_key), "false");
+    for (key, _) in &overlay.fields {
         assert_eq!(
             before_key(&restored, key),
             before_key(&before, key),
@@ -937,10 +942,7 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
 
     let external = c.state_push(
         StateKey::Settings,
-        &[(
-            settings::OVERLAY_STATUS.to_string(),
-            Val::Text("true".to_string()),
-        )],
+        &[(overlay.status_key.clone(), Val::Text("true".to_string()))],
     );
     assert!(
         matches!(&external, Err(crate::client::BusError::Broker(msg)) if msg.contains("read-only")),
@@ -976,12 +978,12 @@ fn service_overlay_reapplies_after_a_boot() {
     save_overlay_active(&dir.join("service-mode.json"), true).unwrap();
     let second = Broker::new(Schema::load(), settings_file);
     second.seed_settings().unwrap();
+    let schema = Schema::load();
+    let status_key = schema.overlay("service").unwrap().status_key.clone();
     let state = second.inner.lock();
     let hash = state.state.get(&StateKey::Settings).cloned().unwrap();
     assert_eq!(
-        hash.get(settings::OVERLAY_STATUS)
-            .map(|v| v.to_string())
-            .as_deref(),
+        hash.get(&status_key).map(|v| v.to_string()).as_deref(),
         Some("true"),
         "boot re-apply must set service-mode-active"
     );
@@ -1184,9 +1186,9 @@ fn duplicate_subscriptions_are_deduplicated() {
     }
 
     assert_eq!(
-        b.inner.lock().subs.len(),
+        b.inner.lock().sub_count(),
         3,
-        "repeated subscribes must not grow inner.subs"
+        "repeated subscribes must not grow subscriptions"
     );
 
     // Each mutation yields exactly one notification.
@@ -2232,4 +2234,116 @@ fn queue_subscribe_notifies_immediately_on_non_empty_and_on_send_and_try_once_ne
     let resp = recv_response(&srx);
     assert!(!resp.ok);
     assert!(b.inner.lock().queue_waiters.is_empty());
+}
+
+#[test]
+fn settings_dispatch_never_blocks_reactor_while_writer_thread_is_stalled() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-async-writer-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let b = Broker::new(Schema::load(), path.clone());
+    b.seed_settings().unwrap();
+    let (c1, rx1) = connect(&b);
+    let (c2, rx2) = connect(&b);
+    let (c3, rx3) = connect(&b);
+
+    // Block the background settings-writer thread before dispatching durable
+    // and coalesced non-durable writes on the calling ("reactor") thread.
+    let gate = b.settings_writer.lock();
+    let started = std::time::Instant::now();
+    drive(&b, c1, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "cp-1");
+    });
+    drive(&b, c2, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(
+            p.init_fields(1).get(0),
+            "scooter.auto-standby-seconds",
+            "333",
+        );
+    });
+    drive(&b, c3, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "alarm.duration", "45");
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "dispatch blocked reactor thread for {:?}",
+        started.elapsed()
+    );
+    // Durable write is not published yet; non-durable writes are visible in memory
+    // while their responses wait for the writer thread's fsync().
+    assert!(!b.inner.lock().state[&StateKey::Settings].contains_key("internal.trip-counter"));
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["scooter.auto-standby-seconds"],
+        Val::Text("333".into())
+    );
+    assert!(rx1.recv_timeout(Duration::from_millis(10)).is_err());
+    assert!(rx2.recv_timeout(Duration::from_millis(10)).is_err());
+    assert!(rx3.recv_timeout(Duration::from_millis(10)).is_err());
+
+    // Releasing the writer gate lets the writer thread persist and answer all three.
+    drop(gate);
+    assert!(recv_response(&rx1).ok);
+    assert!(recv_response(&rx2).ok);
+    assert!(recv_response(&rx3).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["internal.trip-counter"],
+        Val::Text("cp-1".into())
+    );
+    let stored = settings::load_overrides(&path, &Schema::load()).unwrap();
+    assert_eq!(
+        stored.get("internal.trip-counter").map(String::as_str),
+        Some("cp-1")
+    );
+    assert_eq!(
+        stored
+            .get("scooter.auto-standby-seconds")
+            .map(String::as_str),
+        Some("333")
+    );
+    assert_eq!(stored.get("alarm.duration").map(String::as_str), Some("45"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_memory_broker_handles_settings_and_overlays_without_disk_io() {
+    let b = Broker::new_in_memory(Schema::load());
+    assert!(b.seed_settings().unwrap() > 0);
+    let (conn, rx) = connect(&b);
+    drive(&b, conn, |r| {
+        let mut p = r.reborrow().init_state_push();
+        p.set_key(StateKey::Settings);
+        set_text_field(p.init_fields(1).get(0), "internal.trip-counter", "mem-1");
+    });
+    assert!(recv_response(&rx).ok);
+    assert_eq!(
+        b.inner.lock().state[&StateKey::Settings]["internal.trip-counter"],
+        Val::Text("mem-1".into())
+    );
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_APPLY.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
+    drive(&b, conn, |r| {
+        let mut c = r.reborrow().init_rpc_call();
+        c.set_method(settings::OVERLAY_METHOD);
+        c.set_payload(settings::OVERLAY_CLEAR.as_bytes());
+        c.set_deadline_millis(500);
+    });
+    assert!(recv_response(&rx).ok);
 }

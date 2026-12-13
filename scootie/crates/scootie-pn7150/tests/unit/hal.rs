@@ -544,3 +544,73 @@ fn transfer_reads_full_255_byte_nci_payload_without_overflow() {
         libc::close(ctl)
     };
 }
+
+#[test]
+fn failed_initialize_resets_state_to_uninitialized() {
+    let (dev_fd, ctl) = socket_pair();
+    let owned = unsafe { OwnedFd::from_raw_fd(dev_fd) };
+    let mut dev = Pn7150::from_owned_fd(owned);
+    assert_eq!(dev.state, State::Uninitialized);
+
+    // On a UNIX socket, the vendor PN5XX power ioctl fails with ENOTTY -> Error::Hal.
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(
+        dev.state,
+        State::Uninitialized,
+        "failed initialize must reset state instead of trapping the chip in Initializing"
+    );
+
+    // Retrying initialize() must attempt init again (Err::Hal), not reject with Err::Transient.
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(dev.state, State::Uninitialized);
+
+    drop(dev);
+    unsafe { libc::close(ctl) };
+}
+
+#[test]
+fn peer_eof_exits_transfer_and_flush_immediately_without_spinning() {
+    // 1. Peer closes completely: notification read and flush_read_buffer must return immediately.
+    let (dev_fd, ctl) = socket_pair();
+    let owned = unsafe { OwnedFd::from_raw_fd(dev_fd) };
+    let mut dev = Pn7150::from_owned_fd(owned);
+    unsafe { libc::close(ctl) };
+
+    let t0 = Instant::now();
+    assert_eq!(dev.transfer(None, Duration::from_secs(2)), Err(Error::Hal));
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "transfer(None) spun on EOF for {:?}",
+        t0.elapsed()
+    );
+
+    let t1 = Instant::now();
+    dev.flush_read_buffer();
+    assert!(
+        t1.elapsed() < Duration::from_millis(50),
+        "flush_read_buffer() spun on EOF for {:?}",
+        t1.elapsed()
+    );
+    drop(dev);
+
+    // 2. Peer shuts down its write side (EOF on reader, write still succeeds):
+    // expecting_response transfer must return immediately instead of spinning until deadline.
+    let (dev_fd, ctl) = socket_pair();
+    let owned = unsafe { OwnedFd::from_raw_fd(dev_fd) };
+    let mut dev = Pn7150::from_owned_fd(owned);
+    assert_eq!(unsafe { libc::shutdown(ctl, libc::SHUT_WR) }, 0);
+
+    let t2 = Instant::now();
+    assert_eq!(
+        dev.transfer(Some(&[0x20, 0x00, 0x01, 0x01]), Duration::from_secs(2)),
+        Err(Error::Hal)
+    );
+    assert!(
+        t2.elapsed() < Duration::from_millis(50),
+        "transfer(Some) spun on EOF for {:?}",
+        t2.elapsed()
+    );
+
+    drop(dev);
+    unsafe { libc::close(ctl) };
+}

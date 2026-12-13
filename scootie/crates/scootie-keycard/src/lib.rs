@@ -46,12 +46,15 @@ use std::time::{Duration, Instant};
 
 use crate::bus::{Bus, Q_LED_FADE, Q_LED_RING};
 use crate::device::{LedDevice, NfcDevice, NfcError, NfcTag, Rgb, TagProtocol};
-use scootie_bus::{StopHandle, WakePipe};
+use scootie_bus::args::{parse_socket_only, ParseOutcome};
+use scootie_bus::{poll_wait, sleep_budget, StopHandle, WakePipe};
 use scootie_pn7150::hal::Pn7150 as Reader;
 use scootie_pn7150::Error as PnError;
 
 /// Process-wide shutdown flag set by `SIGTERM`/`SIGINT`.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+const USAGE: &str = "usage: scootie-keycard [--socket PATH]";
 
 /// Presence probe cadence while a tag is actively `Present` in the field.
 const PRESENCE_PROBE_MS: u64 = 100;
@@ -59,47 +62,11 @@ const PRESENCE_PROBE_MS: u64 = 100;
 /// `StopHandle` all wake `poll(2)` immediately.
 const IDLE_CAP_MS: u64 = 60_000;
 
-/// Sleep before the next pass: bounded by [`PRESENCE_PROBE_MS`] only while a
-/// tag is actively `Present` in the field, and by [`IDLE_CAP_MS`] otherwise.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64, tag_present: bool) -> u64 {
-    let cap = if tag_present {
+fn idle_cap(tag_present: bool) -> u64 {
+    if tag_present {
         PRESENCE_PROBE_MS
     } else {
         IDLE_CAP_MS
-    };
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, cap))
-        .unwrap_or(cap)
-}
-
-/// Wait in `poll(2)` for a PN7150 IRQ (when discovering), a bus mirror update,
-/// a shutdown signal, or `timeout_ms`.
-fn poll_wait(nfc_fd: Option<RawFd>, wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: nfc_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    // SAFETY: `fds` is a valid array of `pollfd` descriptors; negative fds are
-    // ignored by POSIX `poll(2)`.
-    unsafe {
-        libc::poll(
-            fds.as_mut_ptr(),
-            fds.len() as libc::nfds_t,
-            timeout_ms.min(i32::MAX as u64) as i32,
-        );
     }
 }
 
@@ -312,23 +279,17 @@ impl LedDevice for BusLed {
 /// Run the `keycard` applet. `args` is the full argv, `args[0]` being the applet
 /// name; logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!("usage: {} [--socket PATH]", args[0]);
-        return 0;
-    }
-    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => {
-                socket = args[i + 1].clone();
-                i += 1;
-            }
-            other if !other.starts_with('-') => socket = other.to_string(),
-            _ => {}
+    let socket = match parse_socket_only(&args, "scootie-keycard", None, USAGE) {
+        ParseOutcome::Parsed(s) => s,
+        ParseOutcome::Help => {
+            println!("{USAGE}");
+            return 0;
         }
-        i += 1;
-    }
+        ParseOutcome::Error(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
 
     log::info!("keycard service starting");
     let stop = match StopHandle::new() {
@@ -387,14 +348,15 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         let sleep = sleep_budget(
             service.next_deadline(),
             start.elapsed().as_millis() as u64,
-            nfc.tag_present(),
+            idle_cap(nfc.tag_present()),
         );
         let irq_fd = if nfc.tag_present() {
             None
         } else {
             nfc.raw_fd()
         };
-        poll_wait(irq_fd, wake.raw_fd(), stop.raw_fd(), sleep);
+        let extra = irq_fd.as_slice();
+        poll_wait(extra, wake.raw_fd(), stop.raw_fd(), sleep);
     }
     0
 }

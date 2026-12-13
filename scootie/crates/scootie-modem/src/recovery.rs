@@ -166,15 +166,29 @@ impl<C: Clock, F: UsbFs> UsbRecovery<C, F> {
     }
 }
 
-/// The wall clock the on-target USB wait uses.
-pub struct SystemClock;
+/// Monotonic clock anchored at construction for on-target USB recovery waits
+/// (immune to NTP/GPS wall-clock jumps).
+pub struct SystemClock {
+    origin: std::time::Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+        self.origin.elapsed().as_millis() as u64
     }
 
     fn sleep_ms(&mut self, ms: u64) {

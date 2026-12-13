@@ -147,7 +147,7 @@ fn asset_verifies_manifest_then_structure() {
     data[0xc00] ^= 0xff;
     fs::write(dir.path().join(UBOOT_ASSET), &data).expect("rewrite");
     let err = load_asset(dir.path()).expect_err("checksum mismatch");
-    assert!(err.contains("checksum"), "{err}");
+    assert!(err.to_string().contains("checksum"), "{err}");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn user_area_write_must_stay_ahead_of_the_first_partition() {
         Some(UBOOT_OFFSET + extent - 1),
     )
     .expect_err("reaches into the partition");
-    assert!(err.contains("first partition"), "{err}");
+    assert!(err.to_string().contains("first partition"), "{err}");
     assert!(write_offset(extent, TargetKind::UserArea, None).is_err());
     assert!(write_offset(extent, TargetKind::Unknown, Some(1 << 20)).is_err());
     // A boot partition has its own size, checked separately.
@@ -305,7 +305,7 @@ fn manifest_refusals_are_exact() {
 fn write_offset_refuses_overflow() {
     let err = write_offset(u64::MAX, TargetKind::BootPartition, None)
         .expect_err("an extent that overflows the offset");
-    assert!(err.contains("overflows"), "{err}");
+    assert!(err.to_string().contains("overflows"), "{err}");
 }
 
 #[test]
@@ -333,7 +333,7 @@ fn first_partition_start_ignores_non_partitions_and_refuses_bad_sysfs() {
     fs::write(base.join("mmcblk7p1").join("start"), "not a number\n").expect("bad start");
     let err = first_partition_start_in(root.path(), "/dev/mmcblk7")
         .expect_err("an unparsable start sector");
-    assert!(err.contains("invalid start sector"), "{err}");
+    assert!(err.to_string().contains("invalid start sector"), "{err}");
     fs::write(
         base.join("mmcblk7p1").join("start"),
         "18446744073709551615\n",
@@ -341,7 +341,7 @@ fn first_partition_start_ignores_non_partitions_and_refuses_bad_sysfs() {
     .expect("overflowing start");
     let err = first_partition_start_in(root.path(), "/dev/mmcblk7")
         .expect_err("an overflowing start sector");
-    assert!(err.contains("overflows"), "{err}");
+    assert!(err.to_string().contains("overflows"), "{err}");
     assert!(first_partition_start_in(root.path(), "mmcblk7").is_err());
 
     // Unrelated and non-numeric entries are skipped, not fatal.
@@ -440,12 +440,12 @@ fn store_reports_io_faults_and_incomplete_records() {
     let as_dir = Store::at(dir.path().join("as-dir"));
     fs::create_dir(dir.path().join("as-dir")).expect("dir");
     let err = as_dir.load().expect_err("a directory is not a record");
-    assert!(err.contains("read"), "{err}");
+    assert!(err.to_string().contains("read"), "{err}");
     // A record without a boot ID is incomplete, never the empty state.
     let incomplete = Store::at(dir.path().join("incomplete.json"));
     fs::write(dir.path().join("incomplete.json"), br#"{"boot_id":"  "}"#).expect("write");
     let err = incomplete.load().expect_err("incomplete record");
-    assert!(err.contains("incomplete"), "{err}");
+    assert!(err.to_string().contains("incomplete"), "{err}");
     // Removing a non-empty directory fails rather than reporting success.
     let clear_dir = Store::at(dir.path().join("clear-dir"));
     fs::create_dir(dir.path().join("clear-dir")).expect("dir");
@@ -471,14 +471,14 @@ impl FakeEnv {
 }
 
 impl BootEnv for FakeEnv {
-    fn get(&mut self, name: &str) -> Result<String, String> {
+    fn get(&mut self, name: &str) -> Result<String, BootError> {
         match name {
             BOOT_PART_ENV => Ok(self.part.clone()),
-            other => Err(format!("unexpected variable {other}")),
+            other => Err(BootError::BootEnv(format!("unexpected variable {other}"))),
         }
     }
 
-    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, name: &str, value: &str) -> Result<(), BootError> {
         self.writes.push((name.to_string(), value.to_string()));
         if name == BOOT_PART_ENV {
             self.part = value.to_string();
@@ -674,20 +674,23 @@ fn fw_setenv_script_with_verifies_readback_and_catches_silent_noop() {
         &[(UPGRADE_AVAILABLE_ENV, "0"), (BOOTCOUNT_ENV, "0")],
     )
     .expect_err("silent no-op must fail read-back verification");
-    assert!(err.contains("verify upgrade_available"), "{err}");
+    assert!(
+        err.to_string().contains("verify upgrade_available"),
+        "{err}"
+    );
 }
 
 #[test]
 fn commit_slot_and_is_upgrade_armed_track_uboot_state() {
     struct MapEnv(std::collections::BTreeMap<String, String>);
     impl BootEnv for MapEnv {
-        fn get(&mut self, name: &str) -> Result<String, String> {
+        fn get(&mut self, name: &str) -> Result<String, BootError> {
             self.0
                 .get(name)
                 .cloned()
-                .ok_or_else(|| format!("missing {name}"))
+                .ok_or_else(|| BootError::BootEnv(format!("missing {name}")))
         }
-        fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        fn set(&mut self, name: &str, value: &str) -> Result<(), BootError> {
             self.0.insert(name.to_string(), value.to_string());
             Ok(())
         }

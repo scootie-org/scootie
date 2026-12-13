@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-use super::counter::{BusStore, CounterState, Store};
+use super::counter::{BusStore, CounterState, Store, TripError};
 
 #[derive(Default)]
 struct Pending {
@@ -37,10 +37,12 @@ impl AsyncStore {
     fn with_store(store: Box<dyn Store + Send>) -> Self {
         let shared = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let worker = Arc::clone(&shared);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("trip-store".into())
             .spawn(move || run(store, worker))
-            .expect("create trip persistence worker");
+        {
+            log::error!("failed to spawn trip persistence worker: {err}");
+        }
         Self {
             shared,
             last_active: false,
@@ -55,16 +57,16 @@ impl AsyncStore {
 }
 
 impl Store for AsyncStore {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         self.shared
             .0
             .lock()
             .initial
             .take()
-            .ok_or_else(|| "trip checkpoint still loading".into())
+            .ok_or(TripError::StillLoading)
     }
 
-    fn save(&mut self, state: &CounterState) -> Result<(), String> {
+    fn save(&mut self, state: &CounterState) -> Result<(), TripError> {
         let urgent = (self.last_active && !state.active)
             || self.last_generation != state.generation
             || self.last_commands != state.commands.len();

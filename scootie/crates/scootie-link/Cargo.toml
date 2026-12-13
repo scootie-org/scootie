@@ -6,6 +6,7 @@ license.workspace = true
 description = "scootie-link — board-to-board link and boot steps: netcfg, version reporting, PPP link, route hooks, SSH transfer"
 
 [dependencies]
+libc.workspace = true
 log = { workspace = true }
 scootie-log = { workspace = true }
 scootie-bus = { workspace = true }

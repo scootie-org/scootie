@@ -37,7 +37,7 @@ pub enum Op {
     /// `Queue.send` — `scooter:hop-on` (`engage`/`release`).
     Queue(String, Vec<u8>),
     /// `Topic.publish` — a momentary button edge on the vehicle port's `buttons`
-    /// topic (`"<input>:on"`/`"<input>:off"`). The real `vehicle-service`
+    /// topic (`"<input>:on"`/`"<input>:off"`). The real `scootie-vehicle`
     /// publishes this alongside the hash level; the sim mirrors both so the UI's
     /// edge path is exercised the way the device drives it.
     Topic(String, Vec<u8>),

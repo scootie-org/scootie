@@ -652,15 +652,7 @@ fn apply_pack(pack: &mut MainBatteryPack, fields: &Hash) {
 }
 
 /// `Hash` field as text (`Val::Absent` → `None`).
-pub fn field_text(h: &Hash, key: &str) -> Option<String> {
-    match h.get(key) {
-        None | Some(Val::Absent) => None,
-        Some(Val::Text(s)) => Some(s.clone()),
-        Some(Val::Int(i)) => Some(i.to_string()),
-        Some(Val::Bool(b)) => Some(b.to_string()),
-        Some(Val::Float(f)) => Some(f.to_string()),
-    }
-}
+pub use scootie_bus::field_text;
 
 /// `Hash` field as an integer, tolerating the text encoding of the wire.
 pub fn field_int(h: &Hash, key: &str) -> Option<i64> {

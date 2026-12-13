@@ -16,7 +16,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::device::HwError;
-use crate::hw::usb0::{CommandRunner, SystemRunner};
 
 pub const PWM_LED_COUNT: usize = 8;
 pub const MAX_FADE_SIZE: usize = 4096;
@@ -25,7 +24,6 @@ pub const MAX_CUES: usize = 16;
 pub const FADES_DIR: &str = "/usr/share/led-curves/fades";
 pub const CUES_DIR: &str = "/usr/share/led-curves/cues";
 const PWM_MODULE_DIR: &str = "/sys/module/imx_pwm_led";
-const PWM_MODULE: &str = "imx_pwm_led";
 
 const PWM_LED_CONFIGURE: u64 = 0x7540;
 const PWM_LED_OPEN_FADE: u64 = 0x7541;
@@ -68,18 +66,13 @@ impl PwmFd for File {
 /// device set.
 pub trait PwmOps {
     fn driver_ready(&mut self) -> bool;
-    fn run(&mut self, program: &str, args: &[&str]) -> Result<(), HwError>;
-    fn device_exists(&mut self, index: usize) -> bool;
-    fn sleep(&mut self, ms: u64);
     fn open_device(&mut self, index: usize) -> Option<Box<dyn PwmFd>>;
     fn fades_dir(&self) -> PathBuf;
     fn cues_dir(&self) -> PathBuf;
 }
 
 /// Production operations.
-pub struct SystemOps {
-    runner: SystemRunner,
-}
+pub struct SystemOps;
 
 fn module_loaded() -> bool {
     Path::new(PWM_MODULE_DIR).exists()
@@ -97,18 +90,6 @@ pub(crate) fn devices_ready() -> bool {
 impl PwmOps for SystemOps {
     fn driver_ready(&mut self) -> bool {
         module_loaded() && devices_ready()
-    }
-
-    fn run(&mut self, program: &str, args: &[&str]) -> Result<(), HwError> {
-        self.runner.run(program, args)
-    }
-
-    fn device_exists(&mut self, index: usize) -> bool {
-        Path::new(&format!("/dev/pwm_led{index}")).exists()
-    }
-
-    fn sleep(&mut self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     fn open_device(&mut self, index: usize) -> Option<Box<dyn PwmFd>> {
@@ -259,30 +240,21 @@ pub struct Pwm {
 }
 
 impl Pwm {
-    /// Production init: real module, nodes and curves.
+    /// Production init: real nodes and curves (`imx_pwm_led` is autoloaded at
+    /// boot by `KERNEL_MODULE_AUTOLOAD` + `scootie-early`).
     pub fn open() -> Result<Pwm, HwError> {
-        let mut ops = SystemOps {
-            runner: SystemRunner,
-        };
+        let mut ops = SystemOps;
         Pwm::init(&mut ops)
     }
 
+    /// Initialize PWM channels non-blockingly. If `/dev/pwm_led*` is not ready
+    /// yet, returns [`HwError::LineFailed`] immediately so
+    /// [`crate::hw::BoardHardware::recover`] retries on its backoff deadline
+    /// without shelling out or sleeping.
     pub fn init(ops: &mut dyn PwmOps) -> Result<Pwm, HwError> {
         if !ops.driver_ready() {
-            log::info!("imx_pwm_led not ready; reloading the module");
-            // Module removal is non-fatal; a failure to load is.
-            if let Err(e) = ops.run("rmmod", &[PWM_MODULE]) {
-                log::info!("rmmod {PWM_MODULE} failed (continuing): {e:?}");
-            }
-            ops.run("modprobe", &[PWM_MODULE])
-                .map_err(|_| HwError::LineFailed)?;
-            // Wait up to 10 × 100 ms for the first device node to appear.
-            for _ in 0..10 {
-                if ops.device_exists(0) {
-                    break;
-                }
-                ops.sleep(100);
-            }
+            log::info!("imx_pwm_led devices not ready; deferring PWM init to recovery");
+            return Err(HwError::LineFailed);
         }
 
         let mut devices: [Option<Box<dyn PwmFd>>; PWM_LED_COUNT] = std::array::from_fn(|_| None);
@@ -294,7 +266,6 @@ impl Pwm {
                 log::warn!("failed to configure PWM for LED {index}: {e}");
                 continue;
             }
-            ops.sleep(10);
 
             // Non-blinker channels are adaptive.
             if !matches!(index, 3 | 4 | 6 | 7) {
@@ -302,15 +273,12 @@ impl Pwm {
                 if let Err(e) = device.ioctl(PWM_LED_SET_ADAPT, 1) {
                     log::warn!("failed to set adaptive mode for LED {index}: {e}");
                 }
-                ops.sleep(5);
             }
 
-            *slot = Some(device);
-            ops.sleep(5);
-            if let Err(e) = set_active(slot.as_mut().unwrap().as_mut(), true) {
+            if let Err(e) = set_active(device.as_mut(), true) {
                 log::warn!("failed to activate LED {index}: {e}");
             }
-            ops.sleep(10);
+            *slot = Some(device);
         }
 
         if devices[0].is_none() {
@@ -318,18 +286,21 @@ impl Pwm {
             return Err(HwError::LineFailed);
         }
 
+        let fades = ops.fades_dir();
+        let cues = ops.cues_dir();
+        if let Some(dev0) = devices[0].as_mut() {
+            if let Err(e) = load_fades(dev0.as_mut(), &fades) {
+                log::warn!("failed to load fades: {e}");
+            }
+            if let Err(e) = load_cues(dev0.as_mut(), &cues) {
+                log::warn!("failed to load cues: {e}");
+            }
+        }
+
         let mut pwm = Pwm {
             devices,
             enabled: true,
         };
-        let fades = ops.fades_dir();
-        if let Err(e) = load_fades(pwm.devices[0].as_mut().unwrap().as_mut(), &fades) {
-            log::warn!("failed to load fades: {e}");
-        }
-        let cues = ops.cues_dir();
-        if let Err(e) = load_cues(pwm.devices[0].as_mut().unwrap().as_mut(), &cues) {
-            log::warn!("failed to load cues: {e}");
-        }
         if let Err(e) = pwm.play_cue(0) {
             log::warn!("failed to play initial cue: {e:?}");
         } else {

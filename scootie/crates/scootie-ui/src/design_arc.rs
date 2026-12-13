@@ -17,14 +17,7 @@
 
 /// Energy-output percentages at the scale knots.
 pub const KNOT_PCT: [f32; 7] = [0.0, 10.0, 25.0, 50.0, 75.0, 90.0, 100.0];
-/// Screen angles (degrees) at the knots, measured from the cluster reference art.
-///
-/// Method: the seven white tick dashes are isolated at r 115–138 (480 px
-/// units) with a ≥ 185/255 brightness threshold, and each dash's angular
-/// centroid is taken about the fitted hairline centre (238.79, 244.50).
-/// Both finals agree to ≤ 0.02°; the 480 px video frame 60 agrees to ≤ 0.6°.
-/// This supersedes the planner's first pass, which clustered at 0.5°
-/// resolution and reported the sweep endpoints 2.9–5.4° too far out.
+/// Screen angles (degrees) at the scale knots about the dial centre (238.79, 244.50).
 pub const KNOT_ANGLE: [f32; 7] = [91.13, 130.43, 169.35, 208.16, 247.16, 286.57, 326.47];
 /// Total sweep of the labelled ring (`KNOT_ANGLE[6] - KNOT_ANGLE[0]`).
 pub const SWEEP: f32 = 235.34;
@@ -70,20 +63,18 @@ pub fn point(radius: f32, a: f32) -> (f32, f32) {
 // ------------------------------------------------------- boot self-test -----
 // Boot self-test sweep: the blue arc sweeps 0 → 317° → rest, and the charging
 // state repeats the same pattern while charging.
-// The endpoints below are the measured blue-arc angles at every second
-// video frame from f28 to f60 (`trace.csv` at 25 fps): up in 14 frames, down in
-// 18, rest at 100.5° (the round cap at the 0 tick). Frames between two samples
-// interpolate linearly. The table is degrees, not percent, because that is how
-// the oracle was measured; [`sweep_pct`] feeds the value seam.
+// Sampled every 80 ms (1.28 s total: 14 frames up, 18 frames down, resting at
+// 100.5°, the round cap at the 0 tick) with linear interpolation between
+// samples. Stored in screen degrees; [`sweep_pct`] maps to energy %.
 
-/// Measured arc endpoints, one per 2-frame sample (`f28, f30, … f60`).
+/// Arc endpoints in screen degrees, sampled every 80 ms across the 1.28 s sweep.
 pub const BOOT_SWEEP_DEG: [f32; 17] = [
     103.5, 128.0, 164.0, 206.5, 248.0, 282.5, 307.0, 317.0, 286.0, 222.0, 179.0, 151.5, 132.5,
     119.0, 110.0, 104.5, 100.5,
 ];
-/// Time between two samples at the measured 25 fps (2 frames).
+/// Interval between consecutive sweep samples (ms).
 pub const BOOT_SWEEP_STEP_MS: f32 = 80.0;
-/// One full sweep (`f28` → `f60`, 32 frames = 1.28 s).
+/// Total duration of one full sweep (1.28 s).
 pub const BOOT_SWEEP_MS: f32 = BOOT_SWEEP_STEP_MS * (BOOT_SWEEP_DEG.len() - 1) as f32;
 /// Rest endpoint after the sweep: the round cap at the 0 tick.
 pub const BOOT_REST_DEG: f32 = BOOT_SWEEP_DEG[BOOT_SWEEP_DEG.len() - 1];
@@ -113,8 +104,7 @@ pub fn sweep_pct(ms: f32) -> f32 {
     pct(boot_angle(ms))
 }
 
-/// Turn indicator envelope measured from the 25 fps reference video: 440 ms
-/// fade in, 120 ms hold, 440 ms fade out.
+/// Turn indicator 1 s envelope: 440 ms fade in, 120 ms hold, 440 ms fade out.
 pub fn blink_level(ms: u64) -> f32 {
     let t = (ms % 1000) as f32;
     if t < 440.0 {

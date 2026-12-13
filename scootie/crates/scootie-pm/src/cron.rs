@@ -2,11 +2,8 @@
 //! `pm.scheduled-hibernate-cron`, supporting wildcards, steps (`*/5`), ranges,
 //! and comma-separated lists.
 //!
-//! Match and `next_after` are computed by a bounded linear minute scan (up to
-//! two years) on **wall** milliseconds.
-//!
-//! `next_after` walks the civil calendar via `gmtime_r`, so it needs no
-//! timezone database and no locale: the input is epoch milliseconds interpreted
+//! `next_after` jumps directly across matching months, days, hours, and minutes
+//! (bounded to an 8-year leap-year cycle) on **wall** milliseconds interpreted
 //! as UTC.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +26,48 @@ impl Field {
     fn matches(&self, v: u32) -> bool {
         self.values.binary_search(&v).is_ok()
     }
+
+    fn first(&self) -> u32 {
+        self.values[0]
+    }
+
+    fn next_ge(&self, v: u32) -> Option<u32> {
+        let idx = self.values.partition_point(|&x| x < v);
+        self.values.get(idx).copied()
+    }
+}
+
+fn max_days_in_month(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn has_possible_dom_month(dom: &Field, month: &Field) -> bool {
+    month
+        .values
+        .iter()
+        .any(|&m| dom.values.iter().any(|&d| d <= max_days_in_month(m)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,13 +88,52 @@ impl Cron {
                 fields.len()
             )));
         }
+        let minutes = parse_field(fields[0], 0, 59)?;
+        let hours = parse_field(fields[1], 0, 23)?;
+        let dom = parse_field(fields[2], 1, 31)?;
+        let month = parse_field(fields[3], 1, 12)?;
+        let dow = parse_dow(fields[4])?;
+        if dow.wildcard && !has_possible_dom_month(&dom, &month) {
+            return Err(CronError(
+                "impossible day-of-month/month combination".into(),
+            ));
+        }
         Ok(Cron {
-            minutes: parse_field(fields[0], 0, 59)?,
-            hours: parse_field(fields[1], 0, 23)?,
-            dom: parse_field(fields[2], 1, 31)?,
-            month: parse_field(fields[3], 1, 12)?,
-            dow: parse_dow(fields[4])?,
+            minutes,
+            hours,
+            dom,
+            month,
+            dow,
         })
+    }
+
+    fn next_matching_day(&self, year: i64, month: u32, start_day: u32) -> Option<u32> {
+        let dim = days_in_month(year, month);
+        if start_day > dim {
+            return None;
+        }
+        let next_dom = || self.dom.next_ge(start_day).filter(|&d| d <= dim);
+        let next_dow = || {
+            let cur_dow = dow_from_ymd(year, month, start_day);
+            let delta = match self.dow.next_ge(cur_dow) {
+                Some(w) => w - cur_dow,
+                None => 7 - cur_dow + self.dow.first(),
+            };
+            let cand = start_day + delta;
+            (cand <= dim).then_some(cand)
+        };
+        if self.dow.wildcard {
+            next_dom()
+        } else if self.dom.wildcard {
+            next_dow()
+        } else {
+            match (next_dom(), next_dow()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
     }
 
     fn matches_parts(&self, min: u32, hour: u32, dom: u32, month: u32, dow: u32) -> bool {
@@ -75,16 +153,94 @@ impl Cron {
             && day_matches
     }
 
-    /// The first matching minute strictly after `after_ms`.
+    /// The first matching minute strictly after `after_ms`, jumping directly
+    /// across fields within an 8-year leap-year cycle.
     pub fn next_after(&self, after_ms: i64) -> Option<i64> {
-        let mut t = floor_minute(after_ms) + 60_000;
-        let limit = 2 * 366 * 24 * 60; // two years of minutes
-        for _ in 0..limit {
-            let (min, hour, dom, month, dow) = civil(t);
-            if self.matches_parts(min, hour, dom, month, dow) {
-                return Some(t);
+        let start = floor_minute(after_ms).checked_add(60_000)?;
+        let (mut year, mut month, mut day, mut hour, mut minute, _) = civil_ymd(start);
+        let max_year = year.saturating_add(8);
+
+        while year <= max_year {
+            match self.month.next_ge(month) {
+                Some(m) if m == month => {}
+                Some(m) => {
+                    month = m;
+                    day = 1;
+                    hour = self.hours.first();
+                    minute = self.minutes.first();
+                }
+                None => {
+                    year = year.checked_add(1)?;
+                    month = self.month.first();
+                    day = 1;
+                    hour = self.hours.first();
+                    minute = self.minutes.first();
+                    continue;
+                }
             }
-            t += 60_000;
+
+            let dim = days_in_month(year, month);
+            match self.next_matching_day(year, month, day) {
+                Some(d) if d == day => {}
+                Some(d) => {
+                    day = d;
+                    hour = self.hours.first();
+                    minute = self.minutes.first();
+                }
+                None => {
+                    month += 1;
+                    day = 1;
+                    hour = self.hours.first();
+                    minute = self.minutes.first();
+                    if month > 12 {
+                        year = year.checked_add(1)?;
+                        month = self.month.first();
+                    }
+                    continue;
+                }
+            }
+
+            match self.hours.next_ge(hour) {
+                Some(h) if h == hour => {}
+                Some(h) => {
+                    hour = h;
+                    minute = self.minutes.first();
+                }
+                None => {
+                    day += 1;
+                    hour = self.hours.first();
+                    minute = self.minutes.first();
+                    if day > dim {
+                        month += 1;
+                        day = 1;
+                        if month > 12 {
+                            year = year.checked_add(1)?;
+                            month = self.month.first();
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            match self.minutes.next_ge(minute) {
+                Some(m) => return utc_ms(year, month, day, hour, m),
+                None => {
+                    hour += 1;
+                    minute = self.minutes.first();
+                    if hour > 23 {
+                        hour = self.hours.first();
+                        day += 1;
+                        if day > dim {
+                            month += 1;
+                            day = 1;
+                            if month > 12 {
+                                year = year.checked_add(1)?;
+                                month = self.month.first();
+                            }
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -210,8 +366,8 @@ fn civil(ms: i64) -> (u32, u32, u32, u32, u32) {
 }
 
 /// Howard Hinnant's civil_from_days over the full `i64` epoch-millisecond
-/// range: the fallback for instants a 32-bit `time_t` cannot carry.
-fn civil_arith(ms: i64) -> (u32, u32, u32, u32, u32) {
+/// range: returns `(year, month, day, hour, minute, dow)` with `dow` 0=Sunday.
+fn civil_ymd(ms: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = ms.div_euclid(86_400_000);
     let secs = ms.rem_euclid(86_400_000) / 1000;
     let hour = (secs / 3600) as u32;
@@ -227,6 +383,39 @@ fn civil_arith(ms: i64) -> (u32, u32, u32, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, minute, dow)
+}
+
+/// Howard Hinnant's days_from_civil: inverse of `civil_ymd` for UTC epoch days.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn dow_from_ymd(year: i64, month: u32, day: u32) -> u32 {
+    (days_from_civil(year, month, day) + 4).rem_euclid(7) as u32
+}
+
+fn utc_ms(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> Option<i64> {
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600)?
+        .checked_add(i64::from(minute) * 60)?;
+    secs.checked_mul(1_000)
+}
+
+/// Howard Hinnant's civil_from_days over the full `i64` epoch-millisecond
+/// range: the fallback for instants a 32-bit `time_t` cannot carry.
+fn civil_arith(ms: i64) -> (u32, u32, u32, u32, u32) {
+    let (_, m, d, hour, minute, dow) = civil_ymd(ms);
     (minute, hour, d, m, dow)
 }
 

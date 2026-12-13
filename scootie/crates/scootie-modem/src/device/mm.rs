@@ -96,8 +96,13 @@ impl MmControl {
         }
         // A replacement daemon can reuse object path numbers. Associate every
         // cached path with the unique bus owner, not merely its well-known name.
+        let channel = self
+            .connection
+            .as_ref()
+            .ok_or(ModemError::Unavailable)?
+            .channel();
         let result: Result<(String,), CallErr> = send_cancellable(
-            self.connection.as_ref().unwrap().channel(),
+            channel,
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
@@ -138,8 +143,13 @@ impl MmControl {
         }
         // Bind the call to the verified unique owner. A daemon replacement
         // between discovery and transmission must not receive stale commands.
+        let channel = self
+            .connection
+            .as_ref()
+            .ok_or(ModemError::Unavailable)?
+            .channel();
         let result = send_cancellable(
-            self.connection.as_ref().unwrap().channel(),
+            channel,
             self.owner.as_str(),
             path,
             interface,

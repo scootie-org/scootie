@@ -164,7 +164,7 @@ fn version_request_frame_is_byte_exact() {
         payload,
         vec![0xA1, 0x19, 0xA0, 0x00, 0xA1, 0x19, 0xA0, 0x02, 0x00]
     );
-    let frame = usock::encode_frame((T_BLE_VERSION & 0xFF) as u8, &payload);
+    let frame = usock::encode_frame((T_BLE_VERSION & 0xFF) as u8, &payload).unwrap();
     assert_eq!(
         frame,
         vec![
@@ -176,8 +176,8 @@ fn version_request_frame_is_byte_exact() {
 
 #[test]
 fn decoder_round_trips_back_to_back_frames() {
-    let a = usock::encode_frame(0x20, b"\x01\x02");
-    let b = usock::encode_frame(0x00, b"hello");
+    let a = usock::encode_frame(0x20, b"\x01\x02").unwrap();
+    let b = usock::encode_frame(0x00, b"hello").unwrap();
     let mut chunk = a.clone();
     chunk.extend_from_slice(&b);
     let mut d = Decoder::new();
@@ -201,8 +201,8 @@ fn decoder_round_trips_back_to_back_frames() {
 
 #[test]
 fn decoder_drops_a_corrupt_header_and_resyncs() {
-    let good = usock::encode_frame(0x20, b"payload");
-    let mut bad = usock::encode_frame(0x20, b"payload");
+    let good = usock::encode_frame(0x20, b"payload").unwrap();
+    let mut bad = usock::encode_frame(0x20, b"payload").unwrap();
     bad[5] ^= 0xFF; // header CRC
     let mut chunk = bad;
     chunk.extend_from_slice(&good);
@@ -221,7 +221,7 @@ fn decoder_drops_a_corrupt_header_and_resyncs() {
 
 #[test]
 fn decoder_drops_a_corrupt_payload_and_counts_garbage() {
-    let mut bad = usock::encode_frame(0x20, b"payload");
+    let mut bad = usock::encode_frame(0x20, b"payload").unwrap();
     let n = bad.len();
     bad[n - 1] ^= 0xFF; // payload CRC
     let mut d = Decoder::new();

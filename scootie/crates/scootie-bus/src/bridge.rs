@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::thread;
@@ -31,7 +31,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::broker::{
     classify_accept_error, AcceptBackoff, AcceptErrorKind, LogRateLimit, MAX_CONNECTIONS,
 };
-use crate::sys::{drain_eventfd, StopHandle};
+use crate::sys::{drain_eventfd, Epoll, StopHandle};
 
 /// Per-attempt TCP connect timeout for background peer monitor probes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -210,75 +210,6 @@ impl RingBuf {
     }
 }
 
-struct Epoll {
-    fd: OwnedFd,
-}
-
-impl Epoll {
-    fn new() -> io::Result<Self> {
-        // SAFETY: valid flag for epoll_create1(2).
-        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: freshly created valid epoll fd.
-        Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        })
-    }
-
-    fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event { events, u64: token };
-        // SAFETY: valid epoll fd and initialized epoll_event pointer.
-        let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn modify(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event { events, u64: token };
-        // SAFETY: valid epoll fd and initialized epoll_event pointer.
-        let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn delete(&self, fd: RawFd) {
-        // SAFETY: valid epoll fd.
-        unsafe {
-            let _ = libc::epoll_ctl(
-                self.fd.as_raw_fd(),
-                libc::EPOLL_CTL_DEL,
-                fd,
-                std::ptr::null_mut(),
-            );
-        }
-    }
-
-    fn wait(&self, events: &mut [libc::epoll_event], timeout_ms: i32) -> io::Result<usize> {
-        // SAFETY: `events` is a valid writable slice of `epoll_event`.
-        let rc = unsafe {
-            libc::epoll_wait(
-                self.fd.as_raw_fd(),
-                events.as_mut_ptr(),
-                events.len() as i32,
-                timeout_ms,
-            )
-        };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(rc as usize)
-        }
-    }
-}
-
 enum PairPhase {
     Connecting {
         deadline: Instant,
@@ -294,6 +225,13 @@ struct BridgePair {
     phase: PairPhase,
     l2r: RingBuf,
     r2l: RingBuf,
+    local_eof: bool,
+    remote_eof: bool,
+    local_shut_wr: bool,
+    remote_shut_wr: bool,
+    local_hup: bool,
+    remote_hup: bool,
+    peer_notified_down: bool,
     local_events: u32,
     remote_events: u32,
 }
@@ -301,13 +239,16 @@ struct BridgePair {
 impl BridgePair {
     fn desired_local_events(&self) -> u32 {
         match self.phase {
-            PairPhase::Connecting { .. } => libc::EPOLLRDHUP as u32,
+            // Do not arm EPOLLRDHUP while dialing the remote peer: a client
+            // that sends a burst + SHUT_WR immediately after connect must not
+            // be torn down before TCP connects and we drain its data.
+            PairPhase::Connecting { .. } => 0,
             PairPhase::Relaying => {
-                let mut ev = libc::EPOLLRDHUP as u32;
-                if !self.l2r.is_full() {
-                    ev |= libc::EPOLLIN as u32;
+                let mut ev = 0u32;
+                if !self.local_eof && !self.l2r.is_full() {
+                    ev |= (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
                 }
-                if !self.r2l.is_empty() {
+                if !self.r2l.is_empty() && !self.local_hup {
                     ev |= libc::EPOLLOUT as u32;
                 }
                 ev
@@ -319,11 +260,11 @@ impl BridgePair {
         match self.phase {
             PairPhase::Connecting { .. } => (libc::EPOLLOUT | libc::EPOLLRDHUP) as u32,
             PairPhase::Relaying => {
-                let mut ev = libc::EPOLLRDHUP as u32;
-                if !self.r2l.is_full() {
-                    ev |= libc::EPOLLIN as u32;
+                let mut ev = 0u32;
+                if !self.remote_eof && !self.r2l.is_full() {
+                    ev |= (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
                 }
-                if !self.l2r.is_empty() {
+                if !self.l2r.is_empty() && !self.remote_hup {
                     ev |= libc::EPOLLOUT as u32;
                 }
                 ev
@@ -331,17 +272,46 @@ impl BridgePair {
         }
     }
 
+    fn sync_fd(
+        epoll: &Epoll,
+        fd: RawFd,
+        token: u64,
+        current: &mut u32,
+        want: u32,
+    ) -> io::Result<()> {
+        if want == *current {
+            return Ok(());
+        }
+        if want == 0 {
+            epoll.delete(fd);
+            *current = 0;
+        } else if *current == 0 {
+            epoll.add(fd, want, token)?;
+            *current = want;
+        } else {
+            epoll.modify(fd, want, token)?;
+            *current = want;
+        }
+        Ok(())
+    }
+
     fn sync_epoll(&mut self, epoll: &Epoll) -> io::Result<()> {
         let want_local = self.desired_local_events();
-        if want_local != self.local_events {
-            epoll.modify(self.local.as_raw_fd(), want_local, local_token(self.id))?;
-            self.local_events = want_local;
-        }
+        Self::sync_fd(
+            epoll,
+            self.local.as_raw_fd(),
+            local_token(self.id),
+            &mut self.local_events,
+            want_local,
+        )?;
         let want_remote = self.desired_remote_events();
-        if want_remote != self.remote_events {
-            epoll.modify(self.remote.as_raw_fd(), want_remote, remote_token(self.id))?;
-            self.remote_events = want_remote;
-        }
+        Self::sync_fd(
+            epoll,
+            self.remote.as_raw_fd(),
+            remote_token(self.id),
+            &mut self.remote_events,
+            want_remote,
+        )?;
         Ok(())
     }
 }
@@ -673,25 +643,20 @@ fn accept_clients(
                     phase,
                     l2r: RingBuf::new(),
                     r2l: RingBuf::new(),
+                    local_eof: false,
+                    remote_eof: false,
+                    local_shut_wr: false,
+                    remote_shut_wr: false,
+                    local_hup: false,
+                    remote_hup: false,
+                    peer_notified_down: false,
                     local_events: 0,
                     remote_events: 0,
                 };
-                pair.local_events = pair.desired_local_events();
-                pair.remote_events = pair.desired_remote_events();
-
-                if let Err(e) =
-                    epoll.add(pair.local.as_raw_fd(), pair.local_events, local_token(id))
-                {
-                    log::debug!("scootie-broker bridge: epoll ADD local failed: {e}");
-                    continue;
-                }
-                if let Err(e) = epoll.add(
-                    pair.remote.as_raw_fd(),
-                    pair.remote_events,
-                    remote_token(id),
-                ) {
+                if let Err(e) = pair.sync_epoll(epoll) {
                     epoll.delete(pair.local.as_raw_fd());
-                    log::debug!("scootie-broker bridge: epoll ADD remote failed: {e}");
+                    epoll.delete(pair.remote.as_raw_fd());
+                    log::debug!("scootie-broker bridge: epoll ADD pair failed: {e}");
                     continue;
                 }
                 pairs.insert(id, pair);
@@ -734,7 +699,9 @@ fn handle_pair_event(
             PairPhase::Connecting { .. } => {
                 handle_connecting_event(epoll, health, pair, is_remote, mask)
             }
-            PairPhase::Relaying => handle_relaying_event(epoll, pair, is_remote, mask),
+            PairPhase::Relaying => {
+                handle_relaying_event(epoll, health, peer, pair, is_remote, mask)
+            }
         }
     };
 
@@ -762,7 +729,7 @@ fn handle_connecting_event(
     mask: u32,
 ) -> Option<CloseCause> {
     if !is_remote {
-        if (mask & ((libc::EPOLLERR | libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0 {
+        if (mask & (libc::EPOLLERR as u32)) != 0 {
             return Some(CloseCause::LocalEnded);
         }
         return None;
@@ -833,6 +800,8 @@ fn handle_connecting_event(
 
 fn handle_relaying_event(
     epoll: &Epoll,
+    health: &PeerHealth,
+    peer: &str,
     pair: &mut BridgePair,
     is_remote: bool,
     mask: u32,
@@ -840,16 +809,27 @@ fn handle_relaying_event(
     let local_fd = pair.local.as_raw_fd();
     let remote_fd = pair.remote.as_raw_fd();
 
+    if (mask & (libc::EPOLLERR as u32)) != 0 {
+        return if is_remote {
+            Some(CloseCause::PeerFailed("peer socket error".into()))
+        } else {
+            Some(CloseCause::LocalEnded)
+        };
+    }
+
     if !is_remote {
-        let mut drained = true;
-        if (mask & (libc::EPOLLIN as u32)) != 0 {
+        if !pair.local_eof
+            && (mask & ((libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP) as u32)) != 0
+        {
             for _ in 0..16 {
                 match pump_read(&mut pair.l2r, local_fd) {
                     PumpRead::Drained => {
                         if let Err(e) = pump_write(&mut pair.l2r, remote_fd) {
                             return Some(CloseCause::PeerFailed(format!("peer write: {e}")));
                         }
-                        drained = true;
+                        if (mask & ((libc::EPOLLRDHUP | libc::EPOLLHUP) as u32)) != 0 {
+                            pair.local_eof = true;
+                        }
                         break;
                     }
                     PumpRead::Full => {
@@ -857,12 +837,17 @@ fn handle_relaying_event(
                             return Some(CloseCause::PeerFailed(format!("peer write: {e}")));
                         }
                         if !pair.l2r.is_empty() {
-                            drained = false;
                             break;
                         }
-                        drained = false;
                     }
-                    PumpRead::Eof | PumpRead::Err(_) => {
+                    PumpRead::Eof => {
+                        pair.local_eof = true;
+                        if let Err(e) = pump_write(&mut pair.l2r, remote_fd) {
+                            return Some(CloseCause::PeerFailed(format!("peer write: {e}")));
+                        }
+                        break;
+                    }
+                    PumpRead::Err(_) => {
                         let _ = pump_write(&mut pair.l2r, remote_fd);
                         return Some(CloseCause::LocalEnded);
                     }
@@ -872,21 +857,22 @@ fn handle_relaying_event(
         if (mask & (libc::EPOLLOUT as u32)) != 0 && pump_write(&mut pair.r2l, local_fd).is_err() {
             return Some(CloseCause::LocalEnded);
         }
-        if (mask & (libc::EPOLLERR as u32)) != 0
-            || (drained && (mask & ((libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0)
-        {
-            return Some(CloseCause::LocalEnded);
+        if pair.local_eof && (mask & (libc::EPOLLHUP as u32)) != 0 {
+            pair.local_hup = true;
         }
     } else {
-        let mut drained = true;
-        if (mask & (libc::EPOLLIN as u32)) != 0 {
+        if !pair.remote_eof
+            && (mask & ((libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP) as u32)) != 0
+        {
             for _ in 0..16 {
                 match pump_read(&mut pair.r2l, remote_fd) {
                     PumpRead::Drained => {
                         if pump_write(&mut pair.r2l, local_fd).is_err() {
                             return Some(CloseCause::LocalEnded);
                         }
-                        drained = true;
+                        if (mask & ((libc::EPOLLRDHUP | libc::EPOLLHUP) as u32)) != 0 {
+                            pair.remote_eof = true;
+                        }
                         break;
                     }
                     PumpRead::Full => {
@@ -894,14 +880,15 @@ fn handle_relaying_event(
                             return Some(CloseCause::LocalEnded);
                         }
                         if !pair.r2l.is_empty() {
-                            drained = false;
                             break;
                         }
-                        drained = false;
                     }
                     PumpRead::Eof => {
-                        let _ = pump_write(&mut pair.r2l, local_fd);
-                        return Some(CloseCause::PeerFailed("peer closed connection".into()));
+                        pair.remote_eof = true;
+                        if pump_write(&mut pair.r2l, local_fd).is_err() {
+                            return Some(CloseCause::LocalEnded);
+                        }
+                        break;
                     }
                     PumpRead::Err(e) => {
                         let _ = pump_write(&mut pair.r2l, local_fd);
@@ -915,11 +902,41 @@ fn handle_relaying_event(
                 return Some(CloseCause::PeerFailed(format!("peer write: {e}")));
             }
         }
-        if (mask & (libc::EPOLLERR as u32)) != 0
-            || (drained && (mask & ((libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0)
-        {
-            return Some(CloseCause::PeerFailed("peer closed connection".into()));
+        if pair.remote_eof && (mask & (libc::EPOLLHUP as u32)) != 0 {
+            pair.remote_hup = true;
         }
+    }
+
+    if pair.local_eof && pair.l2r.is_empty() && !pair.remote_shut_wr {
+        // SAFETY: `remote_fd` is a valid open TCP socket descriptor.
+        unsafe {
+            let _ = libc::shutdown(remote_fd, libc::SHUT_WR);
+        }
+        pair.remote_shut_wr = true;
+    }
+    if pair.remote_eof && pair.r2l.is_empty() && !pair.local_shut_wr {
+        // SAFETY: `local_fd` is a valid open Unix socket descriptor.
+        unsafe {
+            let _ = libc::shutdown(local_fd, libc::SHUT_WR);
+        }
+        pair.local_shut_wr = true;
+    }
+
+    if pair.remote_eof && !pair.local_eof && !pair.peer_notified_down {
+        pair.peer_notified_down = true;
+        let was_up = health.mark_down();
+        if was_up {
+            log::warn!("scootie-broker bridge: peer {peer} unreachable: peer closed connection");
+        } else {
+            log::debug!("scootie-broker bridge: relay to {peer} ended: peer closed connection");
+        }
+    }
+
+    if (pair.local_eof && pair.remote_eof && pair.l2r.is_empty() && pair.r2l.is_empty())
+        || (pair.local_hup && pair.local_eof && pair.l2r.is_empty())
+        || (pair.remote_hup && pair.remote_eof && pair.r2l.is_empty())
+    {
+        return Some(CloseCause::LocalEnded);
     }
 
     if pair.sync_epoll(epoll).is_err() {
@@ -1146,5 +1163,84 @@ mod tests {
         stop_accept.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);
         accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn large_burst_plus_immediate_fin_under_backpressure_delivers_all_bytes() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        // 128 KiB (> 8x the 16 KiB bridge ring buffer) guarantees ring-full
+        // backpressure while the peer FIN is already queued in the kernel.
+        const BURST_LEN: usize = 128 * 1024;
+        let expected_c2s: Vec<u8> = (0..BURST_LEN).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let expected_s2c: Vec<u8> = (0..BURST_LEN)
+            .map(|i| ((i * 17 + 5) & 0xff) as u8)
+            .collect();
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("scootie-bridge-fin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("bridge.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let stop = StopHandle::new().unwrap();
+        let br_stop = stop.clone();
+        let peer_str = tcp_addr.to_string();
+        let bridge_thread =
+            thread::spawn(move || serve_bridge_until(&peer_str, uds_listener, br_stop));
+
+        // Server accepts one real client connection (skipping monitor_peer probe),
+        // deliberately pauses to build ring-buffer backpressure, reads until EOF,
+        // then blasts 128 KiB back + immediate FIN.
+        let exp_c2s = expected_c2s.clone();
+        let exp_s2c = expected_s2c.clone();
+        let server_thread = thread::spawn(move || {
+            for incoming in tcp_listener.incoming() {
+                let mut stream = incoming.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                // Wait briefly so the client's burst + FIN fills the bridge ring
+                // buffer and exercises EPOLLRDHUP suppression under backpressure.
+                thread::sleep(Duration::from_millis(60));
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).unwrap();
+                if got.is_empty() {
+                    // monitor_peer probe closed immediately; wait for the client relay.
+                    continue;
+                }
+                assert_eq!(got.len(), exp_c2s.len(), "c2s burst truncated");
+                assert_eq!(got, exp_c2s, "c2s burst content mismatch");
+
+                // Blast 128 KiB back and immediately FIN while local client pauses.
+                stream.write_all(&exp_s2c).unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                return;
+            }
+        });
+
+        let mut local = UnixStream::connect(&sock_path).unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        local.write_all(&expected_c2s).unwrap();
+        local.shutdown(Shutdown::Write).unwrap();
+
+        // Pause before reading the server's reply so r2l also hits backpressure
+        // while the server's FIN is already in flight.
+        thread::sleep(Duration::from_millis(120));
+        let mut got_reply = Vec::new();
+        local.read_to_end(&mut got_reply).unwrap();
+        assert_eq!(got_reply.len(), expected_s2c.len(), "s2c burst truncated");
+        assert_eq!(got_reply, expected_s2c, "s2c burst content mismatch");
+
+        server_thread.join().unwrap();
+        stop.stop();
+        bridge_thread.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

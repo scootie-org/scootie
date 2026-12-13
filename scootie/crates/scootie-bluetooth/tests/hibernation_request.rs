@@ -36,7 +36,7 @@ fn hibernation_request_encodes_outer_and_inner_key_0x0803() {
         assert_eq!(entries[0].subtype, T_PM_HIBERNATION_REQUEST);
 
         // The frame id is the type's low byte, as on the wire.
-        let frame = usock::encode_frame((T_PM_HIBERNATION_REQUEST & 0xFF) as u8, &encoded);
+        let frame = usock::encode_frame((T_PM_HIBERNATION_REQUEST & 0xFF) as u8, &encoded).unwrap();
         assert_eq!(frame[2], 0x03);
     }
 }

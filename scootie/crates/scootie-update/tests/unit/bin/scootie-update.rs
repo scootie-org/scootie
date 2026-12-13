@@ -632,15 +632,17 @@ impl MemBootEnv {
 }
 
 impl boot::BootEnv for MemBootEnv {
-    fn get(&mut self, name: &str) -> Result<String, String> {
+    fn get(&mut self, name: &str) -> Result<String, boot::BootError> {
         self.vars
             .get(name)
             .cloned()
-            .ok_or_else(|| format!("missing {name}"))
+            .ok_or_else(|| boot::BootError::BootEnv(format!("missing {name}")))
     }
-    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, name: &str, value: &str) -> Result<(), boot::BootError> {
         if self.fail_writes {
-            return Err("simulated fw_setenv failure".to_string());
+            return Err(boot::BootError::BootEnv(
+                "simulated fw_setenv failure".to_string(),
+            ));
         }
         self.writes.push((name.to_string(), value.to_string()));
         self.vars.insert(name.to_string(), value.to_string());

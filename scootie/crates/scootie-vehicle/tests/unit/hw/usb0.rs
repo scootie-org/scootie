@@ -1,19 +1,17 @@
 use super::*;
+use std::cell::RefCell;
 
 #[derive(Default)]
-struct FakeRunner {
-    calls: Vec<(String, Vec<String>)>,
+struct FakeUsb0Link {
+    calls: RefCell<Vec<bool>>,
     fail: bool,
 }
 
-impl CommandRunner for FakeRunner {
-    fn run(&mut self, program: &str, args: &[&str]) -> Result<(), HwError> {
-        self.calls.push((
-            program.to_string(),
-            args.iter().map(|a| a.to_string()).collect(),
-        ));
+impl Usb0Link for FakeUsb0Link {
+    fn set_up(&self, up: bool) -> io::Result<()> {
+        self.calls.borrow_mut().push(up);
         if self.fail {
-            Err(HwError::LineFailed)
+            Err(io::Error::from_raw_os_error(libc::ENODEV))
         } else {
             Ok(())
         }
@@ -22,47 +20,30 @@ impl CommandRunner for FakeRunner {
 
 #[test]
 fn missing_interface_reports_failure_without_a_child_process() {
-    assert_eq!(set_link_up("scootie-none", true), Err(HwError::LineFailed));
+    assert!(set_link_up("scootie-none", true).is_err());
 }
 
 #[test]
-fn builds_exactly_the_ip_command_for_each_direction() {
-    let mut runner = FakeRunner::default();
-    assert_eq!(set_usb0(&mut runner, true), Ok(()));
-    assert_eq!(set_usb0(&mut runner, false), Ok(()));
-    assert_eq!(
-        runner.calls,
-        [
-            (
-                "ip".to_string(),
-                ["link", "set", "usb0", "up"].map(str::to_string).to_vec()
-            ),
-            (
-                "ip".to_string(),
-                ["link", "set", "usb0", "down"].map(str::to_string).to_vec()
-            ),
-        ]
-    );
+fn oversized_interface_name_is_rejected() {
+    let long_name = "a".repeat(libc::IFNAMSIZ);
+    let err = set_link_up(&long_name, true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
 #[test]
-fn non_zero_exit_is_line_failed() {
-    let mut runner = FakeRunner {
+fn drives_link_in_each_direction() {
+    let link = FakeUsb0Link::default();
+    assert_eq!(set_usb0(&link, true), Ok(()));
+    assert_eq!(set_usb0(&link, false), Ok(()));
+    assert_eq!(*link.calls.borrow(), [true, false]);
+}
+
+#[test]
+fn io_failure_maps_to_line_failed() {
+    let link = FakeUsb0Link {
         fail: true,
-        ..FakeRunner::default()
+        ..FakeUsb0Link::default()
     };
-    assert_eq!(set_usb0(&mut runner, true), Err(HwError::LineFailed));
-    assert_eq!(runner.calls.len(), 1);
-}
-
-#[test]
-fn missing_binary_is_line_failed() {
-    let mut runner = SystemRunner;
-    // A program that does not exist must not panic.
-    assert_eq!(
-        runner.run("scootie-no-such-command-xyz", &["a"]),
-        Err(HwError::LineFailed)
-    );
-    // `/bin/true` succeeds through the same path.
-    assert_eq!(runner.run("true", &[]), Ok(()));
+    assert_eq!(set_usb0(&link, true), Err(HwError::LineFailed));
+    assert_eq!(*link.calls.borrow(), [true]);
 }

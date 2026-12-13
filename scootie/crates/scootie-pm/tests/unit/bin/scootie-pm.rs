@@ -20,13 +20,13 @@ fn sync_wall_seeds_a_real_reading_over_the_zero_default() {
 }
 
 #[test]
-fn an_idle_loop_sleeps_at_least_500_ms() {
-    // Nothing armed: sleep up to the 500 ms idle cap.
-    assert_eq!(sleep_budget(None, 1_000), 500);
-    assert_eq!(sleep_budget(Some(60_000), 1_000), 500);
+fn an_idle_loop_sleeps_up_to_idle_cap() {
+    // Nothing armed: sleep up to the 60 s idle cap (WakePipe wakes earlier on bus events).
+    assert_eq!(sleep_budget(None, 1_000, IDLE_CAP_MS), 60_000);
+    assert_eq!(sleep_budget(Some(120_000), 1_000, IDLE_CAP_MS), 60_000);
     // A hibernation-prep/recheck deadline still fires on time.
-    assert_eq!(sleep_budget(Some(1_200), 1_000), 200);
-    assert_eq!(sleep_budget(Some(900), 1_000), 1);
+    assert_eq!(sleep_budget(Some(1_200), 1_000, IDLE_CAP_MS), 200);
+    assert_eq!(sleep_budget(Some(900), 1_000, IDLE_CAP_MS), 1);
 }
 
 #[test]
@@ -153,4 +153,161 @@ fn live_bus_mirrors_watched_state_and_inhibitors_and_fails_closed_when_stopped()
         "disconnected mirror must not report empty inhibitor set"
     );
     assert!(live.state_get(StateKey::Vehicle).is_err());
+}
+
+#[test]
+fn pump_skips_mirrored_reads_when_generation_is_unchanged_and_fetches_each_key_once() {
+    use crate::bus::live_bus_builder;
+    use crate::device::{PlatformError, PmDevice, PowerCmd};
+    use scootie_bus::broker::{bind, serve, Broker, Hash, Val};
+    use scootie_bus::client::Client;
+    use scootie_bus::settings::Schema;
+    use scootie_bus::state_keys_capnp::StateKey;
+    use scootie_bus::{BusError, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    struct CountingBus<B> {
+        inner: B,
+        gets: BTreeMap<StateKey, usize>,
+    }
+    impl<B: StateBus> StateBus for CountingBus<B> {
+        fn state_get(&mut self, key: StateKey) -> Result<Hash, BusError> {
+            *self.gets.entry(key).or_insert(0) += 1;
+            self.inner.state_get(key)
+        }
+        fn state_push(
+            &mut self,
+            key: StateKey,
+            fields: &[(String, Val)],
+        ) -> Result<Vec<String>, BusError> {
+            self.inner.state_push(key, fields)
+        }
+    }
+    impl<B: QueueBus> QueueBus for CountingBus<B> {
+        fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), BusError> {
+            self.inner.queue_send(queue, payload)
+        }
+        fn queue_receive(
+            &mut self,
+            queue: &str,
+            deadline_ms: u64,
+        ) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_receive(queue, deadline_ms)
+        }
+        fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+            self.inner.queue_try_receive(queue)
+        }
+    }
+    impl<B: SetBus> SetBus for CountingBus<B> {
+        fn set_add(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_add(set, member)
+        }
+        fn set_remove(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_remove(set, member)
+        }
+        fn set_has(&mut self, set: &str, member: &str) -> Result<bool, BusError> {
+            self.inner.set_has(set, member)
+        }
+        fn set_all(&mut self, set: &str) -> Result<Vec<String>, BusError> {
+            self.inner.set_all(set)
+        }
+    }
+    impl<B: RpcBus> RpcBus for CountingBus<B> {
+        fn rpc_call(
+            &mut self,
+            method: &str,
+            payload: &[u8],
+            deadline_ms: u64,
+        ) -> Result<Vec<u8>, BusError> {
+            self.inner.rpc_call(method, payload, deadline_ms)
+        }
+    }
+    impl<B: MirrorMeta> MirrorMeta for CountingBus<B> {
+        fn take_dirty_queues(&mut self) -> Option<BTreeSet<String>> {
+            self.inner.take_dirty_queues()
+        }
+        fn mirror_generation(&self) -> u64 {
+            self.inner.mirror_generation()
+        }
+    }
+
+    #[derive(Default)]
+    struct DummyDev;
+    impl PmDevice for DummyDev {
+        fn power(&mut self, _cmd: PowerCmd) -> Result<Option<String>, PlatformError> {
+            Ok(Some("45".into()))
+        }
+        fn set_governor(&mut self, _governor: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn enable_wakeup(&mut self, _tty: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn write_marker(&mut self, _path: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn take_marker(&mut self, _path: &str) -> Result<bool, PlatformError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("bus.sock");
+    let broker = Broker::new(Schema::load(), dir.path().join("settings.toml"));
+    broker.seed_settings().unwrap();
+    let listener = bind(&socket).unwrap();
+    let broker = Arc::new(broker);
+    std::thread::spawn(move || {
+        let _ = serve(broker, listener);
+    });
+
+    let mut peer = Client::connect(&socket).expect("peer connect");
+    peer.state_push(
+        StateKey::Vehicle,
+        &[("state".into(), Val::Text("parked".into()))],
+    )
+    .unwrap();
+    let live = live_bus_builder().connect(&socket).expect("live connect");
+    let mut bus = CountingBus {
+        inner: live,
+        gets: BTreeMap::new(),
+    };
+    let mut dev = DummyDev;
+    let mut svc = Service::new(ServiceConfig::default());
+    svc.start(&mut bus, &mut dev).unwrap();
+    bus.gets.clear();
+
+    // First pump reads each watched StateKey at most once.
+    svc.pump(&mut bus, &mut dev);
+    for (key, count) in &bus.gets {
+        assert!(
+            *count <= 1,
+            "StateKey::{key:?} fetched {count} times in a single pump()"
+        );
+    }
+    assert!(!bus.gets.is_empty());
+
+    // Subsequent pumps with unchanged mirror_generation() perform 0 state_get calls.
+    bus.gets.clear();
+    svc.pump(&mut bus, &mut dev);
+    svc.pump(&mut bus, &mut dev);
+    assert!(
+        bus.gets.is_empty(),
+        "expected 0 state_get calls when mirror_generation unchanged, got {:?}",
+        bus.gets
+    );
+
+    // A broker update bumps generation and triggers a fresh pump read.
+    let gen0 = bus.inner.generation();
+    peer.state_push(
+        StateKey::Battery0,
+        &[("charge".into(), Val::Text("88".into()))],
+    )
+    .unwrap();
+    assert_ne!(bus.inner.wait_change(gen0, Duration::from_secs(2)), gen0);
+    svc.pump(&mut bus, &mut dev);
+    assert_eq!(bus.gets.get(&StateKey::Battery0).copied(), Some(1));
+
+    bus.inner.stop();
 }

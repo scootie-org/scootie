@@ -66,6 +66,77 @@ fn start_broker(tag: &str) -> (PathBuf, Client) {
     (sock, client)
 }
 
+/// Register a lightweight in-test RPC handler for `navigation.destination.set`
+/// and `navigation.destination.clear` (hosted by `scootie-vehicle` in
+/// production), projecting the JSON `{lat, lon, label}` payload onto
+/// `StateKey::Navigation`.
+fn spawn_nav_rpc_stub(sock: &std::path::Path) {
+    let mut rpc = Client::connect(sock).expect("connect nav rpc stub");
+    rpc.rpc_register("navigation.destination.set")
+        .expect("register navigation.destination.set");
+    rpc.rpc_register("navigation.destination.clear")
+        .expect("register navigation.destination.clear");
+    let mut writer = Client::connect(sock).expect("connect nav state writer");
+    std::thread::spawn(move || loop {
+        match rpc.read() {
+            Ok(Inbound::Invoke(inv)) => {
+                let res = match inv.method.as_str() {
+                    "navigation.destination.set" => {
+                        serde_json::from_slice::<serde_json::Value>(&inv.payload)
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| {
+                                let lat = v
+                                    .get("lat")
+                                    .and_then(|n| n.as_f64())
+                                    .ok_or_else(|| "missing lat".to_string())?;
+                                let lon = v
+                                    .get("lon")
+                                    .and_then(|n| n.as_f64())
+                                    .ok_or_else(|| "missing lon".to_string())?;
+                                let label = v
+                                    .get("label")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let fields = vec![
+                                    (
+                                        "destination".into(),
+                                        Val::Text(format!("{lat:.6},{lon:.6}")),
+                                    ),
+                                    ("latitude".into(), Val::Text(format!("{lat:.6}"))),
+                                    ("longitude".into(), Val::Text(format!("{lon:.6}"))),
+                                    ("address".into(), Val::Text(label)),
+                                ];
+                                writer
+                                    .state_push(StateKey::Navigation, &fields)
+                                    .map_err(|e| e.to_string())
+                            })
+                    }
+                    "navigation.destination.clear" => {
+                        let fields = vec![
+                            ("destination".into(), Val::Text(String::new())),
+                            ("latitude".into(), Val::Text(String::new())),
+                            ("longitude".into(), Val::Text(String::new())),
+                            ("address".into(), Val::Text(String::new())),
+                        ];
+                        writer
+                            .state_push(StateKey::Navigation, &fields)
+                            .map_err(|e| e.to_string())
+                    }
+                    other => Err(format!("unknown method: {other}")),
+                };
+                let _ = match res {
+                    Ok(_) => rpc.rpc_reply(inv.call_id, b"{}", ""),
+                    Err(e) => rpc.rpc_reply(inv.call_id, &[], &e),
+                };
+            }
+            Ok(Inbound::Notification(_) | Inbound::Response(_)) => {}
+            Err(scootie_bus::BusError::Idle) => {}
+            Err(_) => break,
+        }
+    });
+}
+
 /// A real broker with fresh factory-default settings (`scooter.onboarding-completed = false`).
 fn start_broker_raw(tag: &str) -> (PathBuf, Client) {
     let dir = std::env::temp_dir().join(format!("scootie-ui-edges-{}-{tag}", std::process::id()));
@@ -773,7 +844,8 @@ fn shortcut_menu_reads_items_setting_cycles_and_confirms_actions() {
     use scootie_ui::settings::{SHORTCUT_MENU_ITEMS, THEME};
     use scootie_ui::Screen;
 
-    let (_, mut bus) = start_broker("shortcut-confirm");
+    let (sock, mut bus) = start_broker("shortcut-confirm");
+    spawn_nav_rpc_stub(&sock);
     let mut dev = NullDisplay;
     let mut svc = Service::new();
     svc.start(&mut bus, &mut dev, 0).unwrap();
@@ -1092,7 +1164,13 @@ fn address_search_degrades_without_maps_and_starts_navigation_with_geocoder() {
     use scootie_ui::Screen;
     use std::sync::Arc;
 
-    let (mut svc, mut bus, mut dev) = menu_service("addr-nav");
+    let (sock, mut bus) = start_broker("addr-nav");
+    spawn_nav_rpc_stub(&sock);
+    park(&mut bus);
+    let mut svc = Service::new();
+    let mut dev = NullDisplay;
+    svc.start(&mut bus, &mut dev, 0).unwrap();
+    svc.pump(&mut bus, &mut dev).unwrap();
 
     // 1. No maps installed: Menu -> Navigate opens Unavailable card and exits cleanly.
     assert!(svc.open_menu());
@@ -1391,6 +1469,9 @@ fn live_bus_state_mirror_pushes_watched_keys_and_fault_sets_without_polling() {
             deadline_ms: u64,
         ) -> Result<Option<Vec<u8>>, BusError> {
             QueueBus::queue_receive(&mut self.inner, queue, deadline_ms)
+        }
+        fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+            QueueBus::queue_try_receive(&mut self.inner, queue)
         }
     }
 

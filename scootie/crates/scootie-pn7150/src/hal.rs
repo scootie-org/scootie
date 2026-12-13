@@ -9,6 +9,7 @@
 //! controller state is kept in plain fields with no internal locking.
 
 use std::ffi::CString;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::time::{Duration, Instant};
 
@@ -76,7 +77,8 @@ impl Pn7150 {
         if fd < 0 {
             return Err(Error::Hal);
         }
-        Ok(Pn7150::from_descriptor(fd))
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Pn7150::from_owned_fd(owned))
     }
 
     /// Adopt an already-open NCI descriptor and take ownership of it (closed on
@@ -87,9 +89,9 @@ impl Pn7150 {
     /// Note: the descriptor carries no pathname, so a HAL error here cannot
     /// be logged with its device node; upgrade by threading the path into the
     /// error if per-device diagnostics are ever needed.
-    pub fn from_descriptor(fd: c_int) -> Pn7150 {
+    pub fn from_owned_fd(fd: OwnedFd) -> Pn7150 {
         Pn7150 {
-            fd,
+            fd: fd.into_raw_fd(),
             rx: vec![0u8; NCI_BUFFER_SIZE],
             state: State::Uninitialized,
             tags: Vec::with_capacity(MAX_TAGS),
@@ -125,7 +127,19 @@ impl Pn7150 {
             return Err(Error::Transient);
         }
         self.state = State::Initializing;
+        match self.initialize_inner() {
+            Ok(()) => {
+                self.state = State::Idle;
+                Ok(())
+            }
+            Err(e) => {
+                self.state = State::Uninitialized;
+                Err(e)
+            }
+        }
+    }
 
+    fn initialize_inner(&mut self) -> Result<(), Error> {
         self.set_power(true)?;
 
         let mut last_err: Option<Error> = None;
@@ -202,7 +216,6 @@ impl Pn7150 {
             return Err(Error::Hal);
         }
 
-        self.state = State::Idle;
         Ok(())
     }
 
@@ -669,8 +682,8 @@ impl Pn7150 {
                 continue;
             }
 
-            // Header first, with retries for a NACKed read. Zero-length reads
-            // are retried; persistent zeros fall through as "no data".
+            // Header first, with retries for a NACKed read. EOF (n == 0)
+            // returns immediately so a closed peer never spins until deadline.
             let mut header_read = 0isize;
             let mut header_err: Option<Error> = None;
             for retry in 0..=I2C_MAX_RETRIES {
@@ -680,24 +693,26 @@ impl Pn7150 {
                     header_read = n;
                     break;
                 }
-                if n < 0 {
-                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    if errno == libc::EINTR {
-                        continue;
-                    }
-                    if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
-                        sleep_us(I2C_RETRY_TIME_US);
-                        continue;
-                    }
-                    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                        if !expecting_response {
-                            return Ok(Vec::new());
-                        }
-                        continue;
-                    }
+                if n == 0 {
                     header_err = Some(Error::Hal);
                     break;
                 }
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                if errno == libc::ENXIO && retry < I2C_MAX_RETRIES {
+                    sleep_us(I2C_RETRY_TIME_US);
+                    continue;
+                }
+                if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                    if !expecting_response {
+                        return Ok(Vec::new());
+                    }
+                    continue;
+                }
+                header_err = Some(Error::Hal);
+                break;
             }
             if let Some(e) = header_err {
                 return Err(e);
@@ -752,6 +767,10 @@ impl Pn7150 {
                     let n = unsafe { libc::read(self.fd, dst.as_mut_ptr().cast(), dst.len()) };
                     if n == payload_len as isize {
                         payload_read_err = None;
+                        break;
+                    }
+                    if n == 0 {
+                        payload_read_err = Some(Error::Hal);
                         break;
                     }
                     if n < 0 {
@@ -856,6 +875,9 @@ impl Pn7150 {
             }
             let n =
                 unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n == 0 {
+                return;
+            }
             if n < 0 {
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
@@ -929,10 +951,24 @@ fn sleep_us(us: u64) {
 }
 
 /// Poll with a millisecond timeout; `-1` blocks forever.
+///
+/// Reports `BrokenPipe` when a descriptor reports `POLLERR`/`POLLNVAL`, or
+/// `POLLHUP` with no readable data (`POLLIN`), so callers exit immediately
+/// instead of spinning on a hung-up peer.
 fn sys_poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<i32> {
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     if n < 0 {
         Err(std::io::Error::last_os_error())
+    } else if n > 0
+        && fds.iter().any(|p| {
+            (p.revents & (libc::POLLERR | libc::POLLNVAL) != 0)
+                || (p.revents & libc::POLLHUP != 0 && p.revents & libc::POLLIN == 0)
+        })
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "descriptor hangup or error",
+        ))
     } else {
         Ok(n)
     }

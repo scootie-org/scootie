@@ -4301,13 +4301,10 @@ name = "scootie-bus"
 version = "0.1.0"
 dependencies = [
  "capnp",
- "chrono",
  "libc",
  "log",
  "parking_lot",
  "scootie-log",
- "serde",
- "serde_json",
  "toml 0.5.11",
 ]
 
@@ -4317,6 +4314,7 @@ version = "0.1.0"
 dependencies = [
  "scootie-bus",
  "scootie-log",
+ "serde_json",
  "sha2",
 ]
 
@@ -4329,6 +4327,8 @@ dependencies = [
  "scootie-bus",
  "scootie-harness",
  "scootie-log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4342,6 +4342,7 @@ dependencies = [
  "scootie-pm",
  "scootie-update",
  "scootie-vehicle",
+ "serde_json",
 ]
 
 [[package]]
@@ -4362,6 +4363,7 @@ dependencies = [
 name = "scootie-link"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "scootie-bus",
  "scootie-log",
@@ -4398,6 +4400,7 @@ dependencies = [
  "libc",
  "log",
  "scootie-bus",
+ "serde_json",
 ]
 
 [[package]]
@@ -4442,6 +4445,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "log",
+ "rustls",
  "scootie-bus",
  "scootie-harness",
  "scootie-log",
@@ -4450,6 +4454,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -4464,7 +4469,7 @@ dependencies = [
  "serde_json",
  "tungstenite",
  "url",
- "webpki-roots 0.26.11",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -5352,12 +5357,9 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
- "rustls",
- "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
  "utf-8",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]

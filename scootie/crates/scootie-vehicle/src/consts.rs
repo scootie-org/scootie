@@ -204,6 +204,9 @@ pub const HANDLEBAR_LOCK_RETRIES: u32 = 3;
 pub const T_HANDLEBAR_RETRY_DELAY: u64 = 500;
 /// Handlebar unlock retries before the backoff grows.
 pub const HANDLEBAR_UNLOCK_RETRIES: u32 = 3;
+/// Maximum total handlebar unlock attempts before raising
+/// [`FAULT_STEERING_UNLOCK_FAILED`] and cancelling verification.
+pub const HANDLEBAR_UNLOCK_MAX_ATTEMPTS: u32 = 6;
 /// Initial delay between handlebar unlock retries.
 pub const T_HANDLEBAR_UNLOCK_DELAY: u64 = 500;
 
@@ -349,16 +352,7 @@ pub const INHIBIT_DBC_UPDATE: &str = "dbc-update:suspend-only";
 /// [`inhibitor_who`] / [`holds_dbc_install`], never with `==` on a member.
 pub const INHIBIT_DBC_INSTALL: &str = "install:dbc";
 
-/// The `who` of a `power:inhibits` member under the shared grammar
-/// (`who[:block|delay|suspend-only]`; no suffix means `block`). The same rule
-/// `scootie-pm::inhibitor::Inhibitor::parse` applies: an unknown suffix is part
-/// of the name, so a `who` that itself contains `:` survives.
-pub fn inhibitor_who(member: &str) -> &str {
-    match member.rsplit_once(':') {
-        Some((who, "block" | "delay" | "suspend-only")) => who,
-        _ => member,
-    }
-}
+pub use scootie_bus::inhibitor_who;
 
 /// Does this set of members hold the DBC rootfs install closed? Matched by
 /// `who` so a producer may emit the plain block form or the explicit

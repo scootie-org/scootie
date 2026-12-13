@@ -12,6 +12,8 @@
 //! wall clock of its own, so `chronyc settime` receives the same civil time the
 //! fix reported.
 
+use super::GpsError;
+
 /// The start of the current GPS week-number rollover epoch (2019-04-07 UTC).
 pub const MIN_VALID_GPS_MS: i64 = 1_554_595_200_000;
 /// One GPS week-number rollover period: 1024 weeks.
@@ -20,7 +22,7 @@ pub const WEEK_ROLLOVER_MS: i64 = 619_315_200_000;
 /// The system-clock seam. The real implementation feeds `chronyc settime`
 /// ([`ChronySetter`]); tests script acceptance and failure.
 pub trait ClockSetter {
-    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), String>;
+    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), GpsError>;
 }
 
 /// Why the clock was (or was not) set. The service maps `Set` to
@@ -30,7 +32,7 @@ pub enum SetOutcome {
     Set,
     /// The timestamp was before the current rollover epoch; nothing was called.
     Refused,
-    Failed(String),
+    Failed(GpsError),
 }
 
 /// Advance `ms` by whole rollover periods until it is in the current epoch.
@@ -88,19 +90,19 @@ impl Default for ChronySetter {
 }
 
 impl ClockSetter for ChronySetter {
-    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), String> {
+    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), GpsError> {
         let out = std::process::Command::new(self.program)
             .arg("settime")
             .arg(chronyc_time(unix_ms))
             .output()
-            .map_err(|e| format!("chronyc spawn: {e}"))?;
+            .map_err(|e| GpsError::Clock(format!("chronyc spawn: {e}")))?;
         if out.status.success() {
             Ok(())
         } else {
-            Err(format!(
+            Err(GpsError::Clock(format!(
                 "chronyc settime: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            )))
         }
     }
 }

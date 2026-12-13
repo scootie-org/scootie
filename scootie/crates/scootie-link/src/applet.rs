@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use scootie_bus::args::{Arg, ArgError, Parser};
+
 use crate::link::{self, Manage, Monitor, PppdMode};
 use crate::netcfg::Netcfg;
 use crate::plan::{Plan, Role};
@@ -45,19 +47,17 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 }
 
 fn run(argv: Vec<String>) -> i32 {
-    // The flag parser treats a bare `--help` as an option, not as a command, so
-    // answer it before parsing: help must exit 0 and never touch the bus.
-    if matches!(argv.first().map(String::as_str), Some("-h" | "--help")) {
+    let args = Args::parse(&argv);
+    if args.help {
         print!("{USAGE}");
         return 0;
     }
-    let args = Args::parse(&argv);
     let Some(cmd) = args.positional.first().cloned() else {
         eprint!("{USAGE}");
         return 2;
     };
     match cmd.as_str() {
-        "-h" | "--help" | "help" => {
+        "help" => {
             print!("{USAGE}");
             0
         }
@@ -231,41 +231,54 @@ fn version(args: &Args) -> i32 {
     .run()
 }
 
-/// A hand-rolled `--key value` / `--flag` parser using only `std` for the small
-/// fixed option list.
+/// CLI options parsed via [`scootie_bus::args::Parser`] across all subcommands.
 struct Args {
     flags: BTreeMap<String, String>,
     positional: Vec<String>,
+    help: bool,
 }
 
 impl Args {
     fn parse(argv: &[String]) -> Args {
         let mut flags = BTreeMap::new();
         let mut positional = Vec::new();
-        let mut it = argv.iter().peekable();
-        while let Some(a) = it.next() {
-            if let Some(rest) = a.strip_prefix("--") {
-                if let Some((k, v)) = rest.split_once('=') {
-                    flags.insert(k.to_string(), v.to_string());
-                    continue;
-                }
-                // A `--flag` with no value is a boolean only when the next
-                // argument is another option or there is none left; otherwise it
-                // takes the next argument.
-                match it.peek() {
-                    Some(next) if !next.starts_with("--") => {
-                        flags.insert(rest.to_string(), (*next).clone());
-                        it.next();
+        let mut help = false;
+        let mut parser = Parser::new(argv);
+        loop {
+            match parser.next_arg() {
+                Ok(None) => break,
+                Ok(Some(Arg::Flag(flag))) => match flag.as_ref() {
+                    "--once" => {
+                        if parser.take_bool("--once").unwrap_or(true) {
+                            flags.insert("once".to_string(), String::new());
+                        }
                     }
-                    _ => {
-                        flags.insert(rest.to_string(), String::new());
+                    "--role" | "--tools" | "--sysroot" | "--wan-iface" | "--usb0-gate"
+                    | "--socket" | "--interval-ms" | "--pppd" | "--host" | "--src" | "--dst" => {
+                        let name = flag.trim_start_matches('-').to_string();
+                        if let Ok(val) = parser.take_value(flag.as_ref()) {
+                            flags.insert(name, val);
+                        }
                     }
+                    other => {
+                        let _ = parser.unknown_flag(other);
+                    }
+                },
+                Ok(Some(Arg::Positional(pos))) => {
+                    positional.push(pos.to_string());
                 }
-            } else {
-                positional.push(a.clone());
+                Err(ArgError::Help) => {
+                    help = true;
+                    break;
+                }
+                Err(_) => {}
             }
         }
-        Args { flags, positional }
+        Args {
+            flags,
+            positional,
+            help,
+        }
     }
 
     fn opt(&self, k: &str) -> Option<String> {

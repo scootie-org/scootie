@@ -26,7 +26,7 @@ required-features = ["desktop"]
 scootie-bus = { workspace = true }
 scootie-log = { workspace = true }
 # The MapLibre Native C++ backend FFI. Optional: it needs the built
-# maplibre-native-slint tree, so it is pulled in by the `map` feature
+# maplibre-native tree, so it is pulled in by the `map` feature
 # explicitly; the desktop launcher enables it for the live navigation map.
 scootie-map = { path = "../scootie-map", optional = true }
 # `libc` for the SIGTERM handler used when the s6 supervisor stops the UI.
@@ -76,7 +76,7 @@ test-support = []
 # carries **no software renderer at all** — a black screen cannot silently
 # degrade into one, and the device renderer is explicit.
 default = ["software"]
-# The map surface: the maplibre-native-slint C++ backend FFI (`scootie-map`) and
+# The map surface: the MapLibre Native C++ backend FFI (`scootie-map`) and
 # the offline vector style. Off by default because it needs the built backend
 # tree; enable `desktop,map` when a native map build is available.
 map = ["dep:scootie-map"]

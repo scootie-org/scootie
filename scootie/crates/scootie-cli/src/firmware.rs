@@ -18,11 +18,12 @@
 
 use std::path::{Path, PathBuf};
 
-use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
+use serde_json::json;
 
-use crate::table;
+use crate::style::Style;
+use crate::{raw_value, table, CliError, RenderCtx};
 
 pub const HELP: &str = "firmware [status]\n\
 firmware update\n\
@@ -47,65 +48,92 @@ struct Request {
     summary: String,
 }
 
-pub fn run(c: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn run(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     match args {
-        [] => status(c),
-        [one] if one == "status" => status(c),
-        [one] if one == "update" => update(c),
-        [verb, tail @ ..] if verb == "force-install" => force_install(c, tail),
-        _ => Err(USAGE.to_string()),
+        [] => status(c, ctx),
+        [one] if one == "status" => status(c, ctx),
+        [one] if one == "update" => update(c, ctx.style),
+        [verb, tail @ ..] if verb == "force-install" => force_install(c, tail, ctx.style),
+        _ => Err(CliError::Usage(USAGE.to_string())),
     }
 }
 
-fn status(c: &mut Client) -> Result<String, String> {
+fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     let ble = c
         .state_get(StateKey::Ble)
-        .map_err(|e| format!("ble: {e}"))?;
+        .map_err(|e| CliError::Runtime(format!("ble: {e}")))?;
     let system = c
         .state_get(StateKey::System)
-        .map_err(|e| format!("system: {e}"))?;
+        .map_err(|e| CliError::Runtime(format!("system: {e}")))?;
+    let nrf_ver = raw_value(&system, "nrf-fw-version");
+    let update_status = raw_value(&ble, "firmware-update-status");
+
+    if ctx.json {
+        return crate::pretty_json(&json!({
+            "nrf_version": nrf_ver,
+            "update_status": update_status,
+        }));
+    }
+
+    let style = ctx.style;
     Ok(table::section(
+        style,
         "Firmware",
-        "",
+        None,
         &[
-            ("nRF version", value(&system, "nrf-fw-version")),
-            ("update status", value(&ble, "firmware-update-status")),
+            (
+                "nRF version",
+                nrf_ver
+                    .as_deref()
+                    .map(|v| style.bold(v))
+                    .unwrap_or_else(|| style.missing()),
+            ),
+            (
+                "Update status",
+                update_status
+                    .as_deref()
+                    .map(|v| style.status(v))
+                    .unwrap_or_else(|| style.missing()),
+            ),
         ],
     ))
 }
 
-fn update(c: &mut Client) -> Result<String, String> {
-    let request = update_request();
+fn update(c: &mut Client, style: Style) -> Result<String, CliError> {
+    let request = update_request(style);
     c.queue_send(&request.queue, request.command.as_bytes())?;
     Ok(request.summary)
 }
 
-fn force_install(c: &mut Client, args: &[String]) -> Result<String, String> {
-    let request = force_request(only_path(args)?)?;
+fn force_install(c: &mut Client, args: &[String], style: Style) -> Result<String, CliError> {
+    let request = force_request(only_path(args)?, style)?;
     c.queue_send(&request.queue, request.command.as_bytes())?;
     Ok(request.summary)
 }
 
 /// Exactly one `<path>`; anything else is a usage error.
-fn only_path(args: &[String]) -> Result<&str, String> {
+fn only_path(args: &[String]) -> Result<&str, CliError> {
     match args {
         [path] => Ok(path),
-        _ => Err(format!("{USAGE}\nexactly one <path> is expected")),
+        _ => Err(CliError::Usage(format!(
+            "{USAGE}\nexactly one <path> is expected"
+        ))),
     }
 }
 
-fn update_request() -> Request {
+fn update_request(style: Style) -> Request {
     Request {
         queue: QUEUE.to_string(),
         command: "firmware-update".to_string(),
         summary: table::section(
-            "firmware update queued",
-            "",
+            style,
+            "Firmware Update Queued",
+            None,
             &[
-                ("queue", QUEUE.to_string()),
-                ("payload", "firmware-update".to_string()),
+                ("Queue", style.bold(QUEUE)),
+                ("Payload", "firmware-update".to_string()),
                 (
-                    "flash",
+                    "Flash",
                     "newest shipped zip pair, unconditional (no version comparison)".to_string(),
                 ),
             ],
@@ -116,36 +144,42 @@ fn update_request() -> Request {
 /// Validate the named file and build the payload. Everything that can be
 /// checked without the bus is checked here, so a typo is a refusal, not a
 /// failed DFU run.
-fn force_request(arg: &str) -> Result<Request, String> {
+fn force_request(arg: &str, style: Style) -> Result<Request, CliError> {
     if arg.trim().is_empty() {
-        return Err(format!("{USAGE}\n<path> must not be empty"));
+        return Err(CliError::Usage(format!(
+            "{USAGE}\n<path> must not be empty"
+        )));
     }
     let path = Path::new(arg);
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("no such file: {}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CliError::Runtime(format!("no such file: {}: {e}", path.display())))?;
     if !meta.is_file() {
-        return Err(format!("not a regular file: {}", path.display()));
+        return Err(CliError::Runtime(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
     }
     if !arg.ends_with(".zip") {
-        return Err(format!(
+        return Err(CliError::Runtime(format!(
             "unsupported file type: {} (expected .zip)",
             path.display()
-        ));
+        )));
     }
-    std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    std::fs::File::open(path)
+        .map_err(|e| CliError::Runtime(format!("cannot read {}: {e}", path.display())))?;
     let absolute = std::fs::canonicalize(path)
-        .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+        .map_err(|e| CliError::Runtime(format!("cannot resolve {}: {e}", path.display())))?;
 
     let mut rows = vec![
-        ("queue", QUEUE.to_string()),
+        ("Queue", style.bold(QUEUE)),
         (
-            "payload",
+            "Payload",
             format!("firmware-update-file:{}", absolute.display()),
         ),
     ];
     match pair_beside(&absolute) {
         Some((bl, app)) => rows.push((
-            "flash",
+            "Flash",
             format!(
                 "pair: {} and {} (both halves are flashed)",
                 bl.display(),
@@ -153,25 +187,15 @@ fn force_request(arg: &str) -> Result<Request, String> {
             ),
         )),
         None => rows.push((
-            "flash",
+            "Flash",
             "single zip, flashed as-is (no version comparison)".to_string(),
         )),
     }
     Ok(Request {
         queue: QUEUE.to_string(),
         command: format!("firmware-update-file:{}", absolute.display()),
-        summary: table::section("firmware force-install accepted", "", &rows),
+        summary: table::section(style, "Firmware Force-Install Accepted", None, &rows),
     })
-}
-
-fn value(h: &scootie_bus::broker::Hash, name: &str) -> String {
-    match h.get(name) {
-        Some(Val::Text(v)) if !v.is_empty() => v.clone(),
-        Some(Val::Int(v)) => v.to_string(),
-        Some(Val::Float(v)) => v.to_string(),
-        Some(Val::Bool(v)) => v.to_string(),
-        _ => "unknown".into(),
-    }
 }
 
 /// The pair the service would flash for this path: both halves must be on

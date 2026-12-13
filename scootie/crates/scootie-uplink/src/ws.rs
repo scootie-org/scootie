@@ -7,7 +7,7 @@
 //! next call resumes the same WebSocket. The dial itself is bounded by
 //! `CONNECT_TIMEOUT`; the service's reconnect ladder owns retries.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 use url::Url;
 
@@ -28,9 +27,82 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
 
+/// Subject markers for compromised eMudhra / emSign root CAs explicitly
+/// excluded from the trust store (matched ASCII case-insensitively on raw DER
+/// subject bytes).
+const COMPROMISED_ROOT_MARKERS: &[&[u8]] = &[b"emsign", b"emudhra", b"aaa certificate services"];
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_compromised_root(anchor: &rustls::pki_types::TrustAnchor<'_>) -> bool {
+    let subject = anchor.subject.as_ref();
+    COMPROMISED_ROOT_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_case_insensitive(subject, marker))
+}
+
+/// Build the rustls root store from `webpki_roots::TLS_SERVER_ROOTS` with
+/// compromised eMudhra / emSign / AAA Certificate Services anchors stripped.
+pub(crate) fn filtered_root_cert_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(
+        webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|anchor| !is_compromised_root(anchor))
+            .cloned(),
+    );
+    roots
+}
+
+enum WsStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl WsStream {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            WsStream::Plain(s) => s.as_raw_fd(),
+            WsStream::Tls(s) => s.get_ref().as_raw_fd(),
+        }
+    }
+}
+
+impl Read for WsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            WsStream::Plain(s) => s.read(buf),
+            WsStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for WsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            WsStream::Plain(s) => s.write(buf),
+            WsStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            WsStream::Plain(s) => s.flush(),
+            WsStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 /// A client WebSocket to `uplink-server`.
 pub struct WsCloud {
-    socket: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
+    socket: Option<WebSocket<WsStream>>,
     connect_timeout: Duration,
 }
 
@@ -60,11 +132,7 @@ impl WsCloud {
     pub fn raw_fd(&self) -> Option<RawFd> {
         self.socket
             .as_ref()
-            .map(|ws| match ws.get_ref() {
-                MaybeTlsStream::Plain(s) => s.as_raw_fd(),
-                MaybeTlsStream::Rustls(s) => s.get_ref().as_raw_fd(),
-                _ => -1,
-            })
+            .map(|ws| ws.get_ref().raw_fd())
             .filter(|&fd| fd >= 0)
     }
 
@@ -101,16 +169,11 @@ impl WsCloud {
         Ok(stream)
     }
 
-    fn tls_stream(
-        &self,
-        stream: TcpStream,
-        host: &str,
-    ) -> Result<MaybeTlsStream<TcpStream>, LinkError> {
+    fn tls_stream(&self, stream: TcpStream, host: &str) -> Result<WsStream, LinkError> {
         // Multiple crates in the workspace may build rustls with different
         // providers; installing the ring provider here is idempotent.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = filtered_root_cert_store();
         let config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -118,9 +181,9 @@ impl WsCloud {
             .map_err(|e| LinkError::Offline(format!("invalid TLS server name {host:?}: {e}")))?;
         let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
             .map_err(|e| LinkError::Offline(format!("TLS client: {e}")))?;
-        Ok(MaybeTlsStream::Rustls(rustls::StreamOwned::new(
+        Ok(WsStream::Tls(Box::new(rustls::StreamOwned::new(
             conn, stream,
-        )))
+        ))))
     }
 }
 
@@ -144,7 +207,7 @@ impl CloudLink for WsCloud {
         let stream = if url.scheme() == "wss" {
             self.tls_stream(stream, &host)?
         } else {
-            MaybeTlsStream::Plain(stream)
+            WsStream::Plain(stream)
         };
         let request = server_url
             .into_client_request()
@@ -260,5 +323,41 @@ impl CloudLink for WsCloud {
             let _ = socket.close(None);
             let _ = socket.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_root_cert_store_strips_compromised_emudhra_anchors() {
+        let total = webpki_roots::TLS_SERVER_ROOTS.len();
+        let stripped: Vec<_> = webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|a| is_compromised_root(a))
+            .collect();
+        let kept: Vec<_> = webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|a| !is_compromised_root(a))
+            .collect();
+
+        assert!(
+            stripped.len() >= 3,
+            "expected at least 3 compromised eMudhra/emSign/AAA anchors stripped, got {}",
+            stripped.len()
+        );
+        assert!(
+            kept.iter().all(|a| !is_compromised_root(a)),
+            "kept roots must contain zero compromised eMudhra/emSign/AAA anchors"
+        );
+        // Standard roots (e.g. ISRG Root X1 / DigiCert) remain intact.
+        assert!(
+            kept.iter()
+                .any(|a| contains_ascii_case_insensitive(a.subject.as_ref(), b"isrg root")),
+            "standard ISRG root must be preserved"
+        );
+        let store = filtered_root_cert_store();
+        assert_eq!(store.len(), total - stripped.len());
     }
 }

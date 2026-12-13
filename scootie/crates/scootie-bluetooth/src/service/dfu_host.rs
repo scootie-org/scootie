@@ -12,7 +12,9 @@ use scootie_bus::state_keys_capnp::StateKey;
 use crate::cbor::{self, Value};
 use crate::consts::*;
 use crate::dfu::{self, FirmwareVersion};
-use crate::firmware_update::{Clock as FwClock, DfuBus, InhibitRecord, LinkControl};
+use crate::firmware_update::{
+    Clock as FwClock, DfuBus, FirmwareUpdateError, InhibitRecord, LinkControl,
+};
 use crate::link::{LinkManager, NrfLink};
 use crate::usock::{self, Decoder};
 
@@ -49,7 +51,7 @@ impl Service {
         let Ok(installed) = FirmwareVersion::parse(current) else {
             return self.set_fw_status(bus, "idle");
         };
-        let Some(pair) = dfu::find_latest_zip_pair(&self.cfg.firmware_dir) else {
+        let Some(pair) = dfu::find_latest_zip_pair(&self.lifecycle.cfg.firmware_dir) else {
             // No zip pair: "No firmware zip pair found", status idle.
             return self.set_fw_status(bus, "idle");
         };
@@ -76,37 +78,37 @@ impl Service {
         };
 
         let plan = dfu::build_dfu_plan(&pair, 0, bl_target.fw_version, app_target.fw_version);
-        self.plan = Some(plan);
+        self.update.plan = Some(plan);
         // The handler never blocks on the tool; the tick runs the update.
-        self.pending_flash = Some(PendingFlash::Version(current.to_string()));
+        self.update.pending_flash = Some(PendingFlash::Version(current.to_string()));
         Ok(())
     }
 
     /// Run a queued flash with the real tool. Every outcome is a status and
     /// (on failure) a `ble`/3 fault; none is fatal to the loop.
     pub(super) fn run_pending_flash(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
-        let Some(pending) = self.pending_flash.take() else {
+        let Some(pending) = self.update.pending_flash.take() else {
             return;
         };
         let reconnected = {
             let mut clock = ServiceClock {
-                now_ms: &mut self.now_ms,
-                real: self.fw_real_sleeps,
+                now_ms: &mut self.lifecycle.now_ms,
+                real: self.update.fw_real_sleeps,
             };
             let mut control = ServiceLinkControl {
-                manager: &mut self.link,
+                manager: &mut self.nrf.link,
                 wire: link,
                 reconnected: false,
             };
             let mut dfu_bus = ServiceDfuBus {
                 bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
             };
             match pending {
                 PendingFlash::Version(current) => {
-                    let result = self.firmware.check_and_update(
+                    let result = self.update.firmware.check_and_update(
                         &current,
-                        &mut *self.fw_runner,
+                        &mut *self.update.fw_runner,
                         &mut clock,
                         &mut control,
                         &mut dfu_bus,
@@ -117,8 +119,8 @@ impl Service {
                     }
                 }
                 PendingFlash::Force => {
-                    let result = self.firmware.force_update(
-                        &mut *self.fw_runner,
+                    let result = self.update.firmware.force_update(
+                        &mut *self.update.fw_runner,
                         &mut clock,
                         &mut control,
                         &mut dfu_bus,
@@ -138,9 +140,9 @@ impl Service {
                         }
                         return;
                     }
-                    let result = self.firmware.perform_update(
+                    let result = self.update.firmware.perform_update(
                         &path,
-                        &mut *self.fw_runner,
+                        &mut *self.update.fw_runner,
                         &mut clock,
                         &mut control,
                         &mut dfu_bus,
@@ -164,20 +166,20 @@ impl Service {
     pub(super) fn recover_from_dfu(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
         let reconnected = {
             let mut clock = ServiceClock {
-                now_ms: &mut self.now_ms,
-                real: self.fw_real_sleeps,
+                now_ms: &mut self.lifecycle.now_ms,
+                real: self.update.fw_real_sleeps,
             };
             let mut control = ServiceLinkControl {
-                manager: &mut self.link,
+                manager: &mut self.nrf.link,
                 wire: link,
                 reconnected: false,
             };
             let mut dfu_bus = ServiceDfuBus {
                 bus,
-                mirror: self.mirror.as_ref().map(MirrorCache::mirror),
+                mirror: self.bridge.mirror.as_ref().map(MirrorCache::mirror),
             };
-            let result = self.firmware.recover_from_dfu(
-                &mut *self.fw_runner,
+            let result = self.update.firmware.recover_from_dfu(
+                &mut *self.update.fw_runner,
                 &mut clock,
                 &mut control,
                 &mut dfu_bus,
@@ -190,19 +192,19 @@ impl Service {
         };
         if reconnected {
             // The port was closed and reopened: no stale partial frame.
-            self.decoder = Decoder::new();
+            self.nrf.decoder = Decoder::new();
         }
     }
 
     /// Re-initialise and renegotiate after a flash returned the port.
     fn after_flash_reconnect(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
-        self.decoder = Decoder::new();
+        self.nrf.decoder = Decoder::new();
         self.init_sequence(bus, link);
         // Negotiate before pushing state: the nRF switches baud only once its TX
         // ring drains, and the state burst's replies queue in that same ring. A
         // push here made the upshift miss its window and both sides fell back to
         // 115200. The push happens when the negotiation completes instead.
-        self.link.start_negotiation(self.now_ms, link);
+        self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
     }
 
     fn set_fw_status(&mut self, bus: &mut Client, status: &str) -> Result<(), String> {
@@ -252,9 +254,9 @@ impl DfuBus for ServiceDfuBus<'_> {
         }
     }
 
-    fn power_state(&mut self) -> Result<String, String> {
+    fn power_state(&mut self) -> Result<String, FirmwareUpdateError> {
         let hash = mirror_state_get(self.mirror, self.bus, StateKey::PowerManager)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FirmwareUpdateError::Bus(e.to_string()))?;
         Ok(hash.get("state").map(|v| v.to_string()).unwrap_or_default())
     }
 
@@ -291,19 +293,21 @@ impl LinkControl for ServiceLinkControl<'_> {
         self.manager.suspend();
     }
 
-    fn ensure_baud(&mut self, baud: u32) -> Result<(), String> {
+    fn ensure_baud(&mut self, baud: u32) -> Result<(), FirmwareUpdateError> {
         // The bootloader only speaks 115200; retune the wire directly while
         // the manager is suspended. A later reconnect resets manager state.
         self.wire
             .reopen_at_baud(baud)
-            .map_err(|e| format!("retuning the port to {baud}: {e}"))
+            .map_err(|e| FirmwareUpdateError::Link(format!("retuning the port to {baud}: {e}")))
     }
 
-    fn stop_data_stream(&mut self) -> Result<(), String> {
+    fn stop_data_stream(&mut self) -> Result<(), FirmwareUpdateError> {
         let payload = cbor::encode(T_DATA_STREAM, S_DATA_STREAM_ENABLE, &Value::U64(0));
-        let frame =
-            usock::try_encode_frame(T_DATA_STREAM as u8, &payload).map_err(|e| e.to_string())?;
-        self.wire.write(&frame).map_err(|e| e.to_string())
+        let frame = usock::try_encode_frame(T_DATA_STREAM as u8, &payload)
+            .map_err(|e| FirmwareUpdateError::Link(e.to_string()))?;
+        self.wire
+            .write(&frame)
+            .map_err(|e| FirmwareUpdateError::Link(e.to_string()))
     }
 
     fn stop_subscriptions(&mut self) {
@@ -311,19 +315,19 @@ impl LinkControl for ServiceLinkControl<'_> {
         // stops consuming it, so there is nothing to unsubscribe here.
     }
 
-    fn close(&mut self) -> Result<(), String> {
+    fn close(&mut self) -> Result<(), FirmwareUpdateError> {
         self.wire.close();
         Ok(())
     }
 
-    fn reconnect(&mut self) -> Result<(), String> {
+    fn reconnect(&mut self) -> Result<(), FirmwareUpdateError> {
         self.manager.resume();
         // Clear the suspended negotiation and return the manager's bookkeeping
         // to the boot rate; the caller re-initialises and renegotiates.
         self.manager.downshift_for_suspend(self.wire);
         self.wire
             .reopen_at_baud(LINK_BAUD_DEFAULT)
-            .map_err(|e| format!("reopening the port: {e}"))?;
+            .map_err(|e| FirmwareUpdateError::Link(format!("reopening the port: {e}")))?;
         self.reconnected = true;
         Ok(())
     }
@@ -332,8 +336,10 @@ impl LinkControl for ServiceLinkControl<'_> {
         // The run loop resumes pumping; no subscription list to restore.
     }
 
-    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, String> {
-        self.wire.probe_bootloader_version(timeout_ms)
+    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, FirmwareUpdateError> {
+        self.wire
+            .probe_bootloader_version(timeout_ms)
+            .map_err(FirmwareUpdateError::Link)
     }
 }
 

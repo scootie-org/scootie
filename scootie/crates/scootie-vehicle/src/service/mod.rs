@@ -638,6 +638,7 @@ impl Service {
         // The final publish reports what the restore and the handover settled
         // in; the early one above exists only so BLE sees the scooter sooner.
         self.publish_state(bus);
+        crate::nav::startup(bus);
         Ok(seeded)
     }
 

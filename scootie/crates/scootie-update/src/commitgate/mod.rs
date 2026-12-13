@@ -46,8 +46,12 @@ pub fn default_quarantine_path(component: &str) -> PathBuf {
     PathBuf::from(format!("/data/ota/commit-gate-quarantine-{component}.json"))
 }
 
+fn default_boot_attempts() -> u32 {
+    1
+}
+
 /// One gated commit attempt.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Marker {
     /// The pending artifact the window is about.
@@ -55,6 +59,9 @@ pub struct Marker {
     pub pending_version: String,
     /// The kernel boot ID the window is running in. A window can span boots.
     pub boot_id: String,
+    /// Number of trial boots observed for this attempt (starts at 1).
+    #[serde(default = "default_boot_attempts")]
+    pub boot_attempts: u32,
     /// When the attempt began waiting. Never rewritten.
     #[serde(rename = "first_seen")]
     pub first_seen_ms: u64,
@@ -72,6 +79,24 @@ pub struct Marker {
     pub reason: String,
     #[serde(rename = "updated_at")]
     pub updated_at_ms: u64,
+}
+
+impl Default for Marker {
+    fn default() -> Self {
+        Marker {
+            artifact: String::new(),
+            pending_version: String::new(),
+            boot_id: String::new(),
+            boot_attempts: default_boot_attempts(),
+            first_seen_ms: 0,
+            waiting_ms: 0,
+            rollback_attempted: false,
+            probes: std::collections::BTreeMap::new(),
+            verdict: String::new(),
+            reason: String::new(),
+            updated_at_ms: 0,
+        }
+    }
 }
 
 impl Marker {

@@ -114,7 +114,11 @@ fn local_zck_with_a_sibling_swu_dispatches_the_install_command() {
 
     let out = rig.cli(&["ota", "install", path_str(&zck)]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("OTA Install Accepted"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(
         rig.queued("scooter:update:mdb"),
         vec![format!("ota-install:{}", zck.display())]
@@ -209,7 +213,11 @@ fn local_swu_is_accepted() {
 
     let out = rig.cli(&["ota", "install", path_str(&swu)]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("OTA Install Accepted"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(
         rig.queued("scooter:update:mdb"),
         vec![format!("ota-install:{}", swu.display())]
@@ -218,7 +226,11 @@ fn local_swu_is_accepted() {
     std::fs::remove_file(&zck).unwrap();
     let out = rig.cli(&["ota", "install", path_str(&swu)]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("OTA Install Accepted"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 // ---------------------------------------------------------------- rejections
@@ -354,7 +366,11 @@ fn a_matching_digest_and_a_swu_named_identity_are_accepted() {
         path_str(&swu),
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("OTA Install Accepted"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(
         rig.queued("scooter:update:mdb"),
         vec![format!(
@@ -391,7 +407,7 @@ fn ota_check_dispatches_check_now_to_selected_components() {
     let out = rig.cli(&["ota", "check"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        stdout(&out).contains("ota check queued"),
+        stdout(&out).contains("OTA Check Queued"),
         "{}",
         stdout(&out)
     );

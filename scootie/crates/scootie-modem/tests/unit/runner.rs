@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::*;
 use crate::recovery::Clock as RecoveryClock;
 use crate::recovery::UsbFs;
+use scootie_bus::client::Client;
 
 fn argv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()

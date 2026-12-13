@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 scootie-bus = { workspace = true }
 scootie-log = { workspace = true }
+serde_json = { workspace = true }
 # A local `.zck`/`.swu` digest is verified by the CLI before dispatching to
 # the update service.
 sha2 = "0.10"

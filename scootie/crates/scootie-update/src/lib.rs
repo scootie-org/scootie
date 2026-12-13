@@ -219,7 +219,10 @@ impl UpdateTransport for TargetTransport {
         Some(local_reboot_cmd("/sbin/reboot"))
     }
     fn observe_install(&mut self) -> Result<UpdateObservation, DeviceError> {
-        let record = self.install.load().map_err(DeviceError::InstallFailed)?;
+        let record = self
+            .install
+            .load()
+            .map_err(|e| DeviceError::InstallFailed(e.to_string()))?;
         Ok(installstate::observation(record.as_ref()))
     }
     fn read_boot_id(&mut self) -> Result<String, DeviceError> {
@@ -644,7 +647,7 @@ fn install_with(
     let version = version_from_asset_name(swu);
     install
         .arm(&artifact, &version, running_version)
-        .map_err(DeviceError::InstallFailed)?;
+        .map_err(|e| DeviceError::InstallFailed(e.to_string()))?;
     let outcome = crate::swupdate::run(exec, env, Path::new(swu), component, source);
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -711,7 +714,7 @@ fn install_with(
         if let Some(target) = outcome.target {
             let _ = boot::revert_to(env, target.other());
         }
-        return Err(DeviceError::InstallFailed(e));
+        return Err(DeviceError::InstallFailed(e.to_string()));
     }
     Ok(())
 }
@@ -743,7 +746,7 @@ fn commit_with(
 ) -> Result<(), DeviceError> {
     let record = install
         .load()
-        .map_err(DeviceError::InstallFailed)?
+        .map_err(|e| DeviceError::InstallFailed(e.to_string()))?
         .ok_or_else(|| DeviceError::InstallFailed("no install record to commit".into()))?;
     if record.pending_artifact.is_empty() {
         return Err(DeviceError::InstallFailed(
@@ -761,7 +764,9 @@ fn commit_with(
         None => boot::commit(env),
     };
     boot_res.map_err(|e| DeviceError::InstallFailed(format!("commit U-Boot trial slot: {e}")))?;
-    install.commit().map_err(DeviceError::InstallFailed)
+    install
+        .commit()
+        .map_err(|e| DeviceError::InstallFailed(e.to_string()))
 }
 
 /// Pre-reboot rollback: point U-Boot back to the good slot without clearing
@@ -817,7 +822,9 @@ fn finalize_rollback_with(
     };
     boot::revert_to(env, target)
         .map_err(|e| DeviceError::InstallFailed(format!("settle the boot slot: {e}")))?;
-    install.abort().map_err(DeviceError::InstallFailed)
+    install
+        .abort()
+        .map_err(|e| DeviceError::InstallFailed(e.to_string()))
 }
 
 /// Compose the on-target transport for `component` and the effective release
@@ -843,13 +850,6 @@ fn resolve_board_role() -> Component {
     Component::Mdb
 }
 
-/// The applet name from `args[0]`, for usage lines (`cargo run` passes a path).
-fn prog_name(args: &[String]) -> &str {
-    args.first()
-        .and_then(|a| a.rsplit('/').next())
-        .unwrap_or("scootie-update")
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     help: bool,
@@ -873,87 +873,87 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         boot_update: false,
         commit_gate: None,
     };
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = scootie_bus::args::Parser::from_argv(args);
+    loop {
+        match parser.next_arg() {
+            Ok(None) => return Ok(out),
+            Err(scootie_bus::args::ArgError::Help) => {
                 out.help = true;
                 return Ok(out);
             }
-            "--socket" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err("missing value for --socket".to_string());
-                };
-                out.socket = value.clone();
-                i += 1;
+            Err(e) => return Err(e.to_string()),
+            Ok(Some(scootie_bus::args::Arg::Flag(flag))) => match flag.as_ref() {
+                "--socket" => {
+                    out.socket = parser.take_value("--socket").map_err(|e| e.to_string())?;
+                }
+                "--component" => {
+                    let value = parser
+                        .take_value("--component")
+                        .map_err(|e| e.to_string())?;
+                    out.component = Some(match value.as_str() {
+                        "mdb" => Component::Mdb,
+                        "dbc" => Component::Dbc,
+                        other => {
+                            return Err(format!(
+                                "invalid --component value: {other} (expected mdb or dbc)"
+                            ));
+                        }
+                    });
+                }
+                "--channel" => {
+                    let value = parser.take_value("--channel").map_err(|e| e.to_string())?;
+                    out.channel = Some(Channel::parse(&value).ok_or_else(|| {
+                        format!(
+                            "invalid --channel value: {value} (expected stable, testing, or nightly)"
+                        )
+                    })?);
+                }
+                "--releases-url" => {
+                    out.releases_url = Some(
+                        parser
+                            .take_value("--releases-url")
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                "--dry-run" => {
+                    out.dry_run = parser.take_bool("--dry-run").map_err(|e| e.to_string())?;
+                }
+                "--boot-update" => {
+                    out.boot_update = parser
+                        .take_bool("--boot-update")
+                        .map_err(|e| e.to_string())?;
+                }
+                "--commit-gate" => {
+                    out.commit_gate = Some(
+                        parser
+                            .take_bool("--commit-gate")
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                other => return Err(parser.unknown_flag(other).to_string()),
+            },
+            Ok(Some(scootie_bus::args::Arg::Positional(other))) => {
+                out.socket = other.to_string();
             }
-            "--component" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err("missing value for --component".to_string());
-                };
-                out.component = Some(match value.as_str() {
-                    "mdb" => Component::Mdb,
-                    "dbc" => Component::Dbc,
-                    other => {
-                        return Err(format!(
-                            "invalid --component value: {other} (expected mdb or dbc)"
-                        ));
-                    }
-                });
-                i += 1;
-            }
-            "--channel" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err("missing value for --channel".to_string());
-                };
-                out.channel = Some(Channel::parse(value).ok_or_else(|| {
-                    format!(
-                        "invalid --channel value: {value} (expected stable, testing, or nightly)"
-                    )
-                })?);
-                i += 1;
-            }
-            "--releases-url" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err("missing value for --releases-url".to_string());
-                };
-                out.releases_url = Some(value.clone());
-                i += 1;
-            }
-            "--dry-run" => out.dry_run = true,
-            "--boot-update" => out.boot_update = true,
-            "--commit-gate" | "--commit-gate=true" => out.commit_gate = Some(true),
-            "--commit-gate=false" => out.commit_gate = Some(false),
-            other if other.starts_with("--commit-gate=") => {
-                return Err(format!(
-                    "invalid --commit-gate value: {other} (expected true or false)"
-                ));
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag: {other}"));
-            }
-            other => out.socket = other.to_string(),
         }
-        i += 1;
     }
-    Ok(out)
 }
 
 /// The update applet. `args[0]` is `scootie-update` (the multicall binary
 /// normalizes it); logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
+    let prog = scootie_bus::args::prog_name(&args, "scootie-update");
     let parsed = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
-            eprintln!("{}: {e}", prog_name(&args));
+            eprintln!("{prog}: {e}");
             return 2;
         }
     };
     if parsed.help {
         println!(
-            "usage: {} [--socket PATH] [--component mdb|dbc] [--channel CHANNEL] \
-[--releases-url URL] [--dry-run] [--boot-update] [--commit-gate[=BOOL]]",
-            prog_name(&args)
+            "usage: {prog} [--socket PATH] [--component mdb|dbc] [--channel CHANNEL] \
+[--releases-url URL] [--dry-run] [--boot-update] [--commit-gate[=BOOL]]"
         );
         return 0;
     }

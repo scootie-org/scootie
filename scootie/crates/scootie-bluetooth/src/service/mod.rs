@@ -107,26 +107,34 @@ const NRF_INIT_FAULT_CODE: &str = "2";
 
 type BootloaderProbe = Box<dyn FnMut(&mut dyn NrfLink) -> Result<u32, String>>;
 
-pub struct Service {
+/// Service configuration, virtual clock, startup/fatal flags, and current frame origin.
+struct Lifecycle {
     cfg: Config,
     now_ms: u64,
     /// When the nRF turned the rails on; `None` = the service's own start.
     boot_ms: Option<u64>,
     started: bool,
-    checkin_sent_at: Option<u64>,
+    /// A fatal incompatibility was published: every later tick is a no-op, so
+    /// the process cannot restart the init loop while the supervisor can still
+    /// stop it.
+    fatal: bool,
+    /// Who the frame currently being dispatched came from. Set and cleared in
+    /// exactly one place, [`Service::handle_frame`].
+    frame_origin: Origin,
+}
+
+/// USOCK serial framing, baud negotiation, check-in, host-session handshake,
+/// and link/init fault latches.
+struct NrfSession {
     decoder: Decoder,
-    /// Last forwarded `(value, write generation)` per watched field. Keying on
-    /// the generation too means two identical back-to-back writes are both
-    /// forwarded instead of the second being swallowed as a duplicate.
-    seen: BTreeMap<String, (String, u64)>,
-    /// Last nRF reset resync; the firmware re-sends RESET_INFO every 10 s until
-    /// ACKed, so re-initialise at most once per `RESET_RESYNC_DEBOUNCE_MS`.
-    last_resync_ms: Option<u64>,
-    plan: Option<DfuPlan>,
     /// The negotiated USOCK link.
     link: LinkManager,
     /// Last `ble.link-baud`/`link-caps` published, so only changes hit the bus.
     link_status_seen: (u32, u32),
+    checkin_sent_at: Option<u64>,
+    /// Last nRF reset resync; the firmware re-sends RESET_INFO every 10 s until
+    /// ACKed, so re-initialise at most once per `RESET_RESYNC_DEBOUNCE_MS`.
+    last_resync_ms: Option<u64>,
     /// A nonce forced by the harness; production draws a random one.
     host_nonce: Option<i32>,
     /// The nonce written in the init frame, until the ACK arrives or expires.
@@ -140,51 +148,71 @@ pub struct Service {
     nrf_init_fault: bool,
     /// The first frame failure of the last init sequence, for the fault text.
     nrf_init_error: Option<String>,
-    /// Active `cb-battery` alert code, so a replaced alert is cleared.
-    cb_alert: Option<&'static str>,
-    /// Active `cb-battery` protection/battery fault code.
-    cb_fault: Option<&'static str>,
-    /// Retained-clock (nRF RTC), NTP/GPS trusted-time monitor, and hwclock state.
-    rtc: RtcClockState,
-    /// A phone LTC command is on the wire, so the nRF's answer is its reply.
-    ltc_pending: bool,
-    /// Last LTC4020 answer the nRF reported; `system.ltc` returns it.
-    ltc_status: String,
+}
+
+/// Phone-facing muxed BLE tunnel: session, security, telemetry, BULK files,
+/// share grants, and keycard pairing-window tap state.
+struct PhoneTunnel {
     /// The BLE tunnel mux: fragments, windows, credits, LINK frames.
     mux: Mux,
     /// The current phone session (path, role, scopes, MTU).
     session: Session,
-    /// TELEM registry, subscriptions and emission.
-    telemetry: Telemetry,
-    /// BULK file sessions.
-    bulk: Bulk,
-    /// The OTA adapter over the existing receiver.
-    ota_tunnel: Ota,
-    /// Share grants.
-    shares: GrantStore,
-    /// Monotonic effective wall clock `(epoch_s, observed_now_ms)` for share
-    /// grant creation/redemption/expiry checks so wall-clock rollbacks cannot
-    /// extend or resurrect grants.
-    grant_clock: Option<(u64, u64)>,
     /// The connection's `SEC_CHANGED` (sm, lv, bonded); ownership comes from
     /// here, never from `CONNECTED`.
     sec: (u8, u8, u8),
     /// The caps gate ran once; a peer without LINK_CAP_TUNNEL is not retried
     /// every tick.
     caps_gate_done: bool,
+    /// `LINK_CAPS & 0x10` was seen: the tunnel may carry traffic.
+    tunnel_ready: bool,
+    /// TELEM registry, subscriptions and emission.
+    telemetry: Telemetry,
+    /// BULK file sessions.
+    bulk: Bulk,
     /// `ble-files` is currently in `power:inhibits` for a live BULK session.
     bulk_inhibited: bool,
+    /// Share grants.
+    shares: GrantStore,
+    /// Monotonic effective wall clock `(epoch_s, observed_now_ms)` for share
+    /// grant creation/redemption/expiry checks so wall-clock rollbacks cannot
+    /// extend or resurrect grants.
+    grant_clock: Option<(u64, u64)>,
+    /// The `Keycard.tap` value that last armed the bootstrap window, so a
+    /// poller re-sending an unchanged hash does not re-arm it.
+    keycard_armed_tap: Option<String>,
+}
+
+/// Bus-mirroring caches, command-queue drain state, deferred waits, LTC status,
+/// and control-board battery fault latches.
+struct BusBridge {
+    /// Optional push-based in-memory mirror of broker state keys, sets, and
+    /// queue readiness (`Q_BLUETOOTH`).
+    mirror: Option<MirrorCache>,
+    /// Last forwarded `(value, write generation)` per watched field. Keying on
+    /// the generation too means two identical back-to-back writes are both
+    /// forwarded instead of the second being swallowed as a duplicate.
+    seen: BTreeMap<String, (String, u64)>,
+    /// Whether the startup `Q_BLUETOOTH` drain has executed once.
+    q_bluetooth_initial_drained: bool,
     /// A `system.dbc_power` wait is polling the dashboard state.
     dbc_wait: Option<DbcWait>,
     /// One outstanding keycard command, awaiting `Keycard.command-result`.
     keycard_wait: Option<KeycardWait>,
-    /// Optional push-based in-memory mirror of broker state keys, sets, and
-    /// queue readiness (`Q_BLUETOOTH`).
-    mirror: Option<MirrorCache>,
-    /// Whether the startup `Q_BLUETOOTH` drain has executed once.
-    q_bluetooth_initial_drained: bool,
-    /// `LINK_CAPS & 0x10` was seen: the tunnel may carry traffic.
-    tunnel_ready: bool,
+    /// A phone LTC command is on the wire, so the nRF's answer is its reply.
+    ltc_pending: bool,
+    /// Last LTC4020 answer the nRF reported; `system.ltc` returns it.
+    ltc_status: String,
+    /// Active `cb-battery` alert code, so a replaced alert is cleared.
+    cb_alert: Option<&'static str>,
+    /// Active `cb-battery` protection/battery fault code.
+    cb_fault: Option<&'static str>,
+}
+
+/// OTA tunnel receiver, DBC bundle handoff, and serial nRF52 DFU updater state.
+struct UpdateState {
+    plan: Option<DfuPlan>,
+    /// The OTA adapter over the existing receiver.
+    ota_tunnel: Ota,
     /// The DBC bundle handoff: lock claim, heartbeat and transfer worker.
     dbc_handoff: Handoff,
     /// Last `ota` install field relayed, so only changes reach the phone.
@@ -199,28 +227,33 @@ pub struct Service {
     /// A flash was requested; it starts on the next tick so neither the frame
     /// handler nor the command consumer blocks on the tool.
     pending_flash: Option<PendingFlash>,
-    /// A fatal incompatibility was published: every later tick is a no-op, so
-    /// the process cannot restart the init loop while the supervisor can still
-    /// stop it.
-    fatal: bool,
-    /// Who the frame currently being dispatched came from. Set and cleared in
-    /// exactly one place, [`Service::handle_frame`].
-    frame_origin: Origin,
-    /// The `Keycard.tap` value that last armed the bootstrap window, so a
-    /// poller re-sending an unchanged hash does not re-arm it.
-    keycard_armed_tap: Option<String>,
+}
+
+/// Suspend/resume wake-sequence tracking for post-wake stream and link recovery.
+struct WakeRecovery {
     /// Highest `power-manager:wakeup-seq` processed for post-wake recovery.
     last_wakeup_seq: u64,
     /// True once the data stream or fast link was torn down for suspend or
     /// hibernation, so the next `"running"` state re-enables the stream and
     /// renegotiates. False at boot and after recovery completes, preventing
-    /// resyncs (`self.seen.clear()`) from re-entering post-wake recovery in a
-    /// loop when `wakeup-seq` is absent.
+    /// resyncs (`self.bridge.seen.clear()`) from re-entering post-wake recovery
+    /// in a loop when `wakeup-seq` is absent.
     needs_wake_recovery: bool,
     /// The `wakeup-seq` value whose post-wake stream/link recovery already ran,
     /// preventing duplicate recovery when `"running"` is also observed for the
     /// same wake. Cleared on `"suspending"` / `"suspending-imminent"`.
     wake_recovered_seq: Option<u64>,
+}
+
+pub struct Service {
+    lifecycle: Lifecycle,
+    nrf: NrfSession,
+    phone: PhoneTunnel,
+    bridge: BusBridge,
+    update: UpdateState,
+    wake: WakeRecovery,
+    /// Retained-clock (nRF RTC), NTP/GPS trusted-time monitor, and hwclock state.
+    rtc: RtcClockState,
 }
 
 impl Service {
@@ -262,86 +295,105 @@ impl Service {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .max(rtc::read_hwclock_stamp(&rtc.hwclock_stamp).unwrap_or(0));
+        let telemetry = Telemetry::new().unwrap_or_else(|e| {
+            log::error!("compiled-in telemetry registry failed to load: {e}");
+            Telemetry::empty()
+        });
+        let shares = GrantStore::load(grants_file.clone(), initial_wall_s).unwrap_or_else(|e| {
+            log::error!("grants store unavailable: {e}");
+            GrantStore::empty(grants_file, initial_wall_s)
+        });
         Service {
-            cfg,
-            now_ms: 0,
-            boot_ms: None,
-            started: false,
-            checkin_sent_at: None,
-            decoder: Decoder::new(),
-            seen: BTreeMap::new(),
-            last_resync_ms: None,
-            plan: None,
-            link: LinkManager::new(),
-            link_status_seen: (LINK_BAUD_DEFAULT, 0),
-            host_nonce: None,
-            pending_host_nonce: None,
-            host_session_deadline_ms: 0,
-            host_capabilities: 0,
-            serial_fault: false,
-            nrf_init_fault: false,
-            nrf_init_error: None,
-            cb_alert: None,
-            cb_fault: None,
+            lifecycle: Lifecycle {
+                cfg,
+                now_ms: 0,
+                boot_ms: None,
+                started: false,
+                fatal: false,
+                frame_origin: Origin::Local,
+            },
+            nrf: NrfSession {
+                decoder: Decoder::new(),
+                link: LinkManager::new(),
+                link_status_seen: (LINK_BAUD_DEFAULT, 0),
+                checkin_sent_at: None,
+                last_resync_ms: None,
+                host_nonce: None,
+                pending_host_nonce: None,
+                host_session_deadline_ms: 0,
+                host_capabilities: 0,
+                serial_fault: false,
+                nrf_init_fault: false,
+                nrf_init_error: None,
+            },
+            phone: PhoneTunnel {
+                mux: Mux::new(),
+                session: Session::new(PATH_OWNER, crate::shares::scooter_id(), 23),
+                sec: (0, 0, 0),
+                caps_gate_done: false,
+                tunnel_ready: false,
+                telemetry,
+                bulk,
+                bulk_inhibited: false,
+                shares,
+                grant_clock: None,
+                keycard_armed_tap: None,
+            },
+            bridge: BusBridge {
+                mirror: None,
+                seen: BTreeMap::new(),
+                q_bluetooth_initial_drained: false,
+                dbc_wait: None,
+                keycard_wait: None,
+                ltc_pending: false,
+                ltc_status: "unknown".to_string(),
+                cb_alert: None,
+                cb_fault: None,
+            },
+            update: UpdateState {
+                plan: None,
+                ota_tunnel,
+                dbc_handoff: Handoff::new(),
+                ota_seen: BTreeMap::new(),
+                firmware,
+                fw_runner: Box::new(ProcessRunner),
+                fw_real_sleeps: true,
+                bootloader_probe: None,
+                pending_flash: None,
+            },
+            wake: WakeRecovery {
+                last_wakeup_seq: 0,
+                needs_wake_recovery: false,
+                wake_recovered_seq: None,
+            },
             rtc,
-            ltc_pending: false,
-            ltc_status: "unknown".to_string(),
-            mux: Mux::new(),
-            session: Session::new(PATH_OWNER, crate::shares::scooter_id(), 23),
-            telemetry: Telemetry::new().expect("the compiled-in telemetry registry"),
-            bulk,
-            ota_tunnel,
-            shares: GrantStore::load(grants_file, initial_wall_s).unwrap_or_else(|e| {
-                log::error!("grants store unavailable: {e}");
-                GrantStore::load("/nonexistent/grants.json", initial_wall_s)
-                    .expect("an empty grants store is always constructible")
-            }),
-            grant_clock: None,
-            sec: (0, 0, 0),
-            caps_gate_done: false,
-            bulk_inhibited: false,
-            dbc_wait: None,
-            keycard_wait: None,
-            mirror: None,
-            q_bluetooth_initial_drained: false,
-            tunnel_ready: false,
-            dbc_handoff: Handoff::new(),
-            ota_seen: BTreeMap::new(),
-            firmware,
-            fw_runner: Box::new(ProcessRunner),
-            fw_real_sleeps: true,
-            bootloader_probe: None,
-            pending_flash: None,
-            fatal: false,
-            frame_origin: Origin::Local,
-            keycard_armed_tap: None,
-            last_wakeup_seq: 0,
-            needs_wake_recovery: false,
-            wake_recovered_seq: None,
         }
     }
 
     /// Attach a push-based [`StateMirror`] so timer-loop reads (`state_get`,
     /// `state_get_gen`, `set_all`) are served from memory without broker RPCs.
     pub fn attach_mirror(&mut self, mirror: StateMirror) {
-        self.mirror = Some(MirrorCache::new(mirror));
+        self.bridge.mirror = Some(MirrorCache::new(mirror));
     }
 
     /// Stop and drop any attached [`StateMirror`].
     pub fn detach_mirror(&mut self) {
-        self.mirror = None;
+        self.bridge.mirror = None;
     }
 
     /// Current generation of the attached [`StateMirror`], or `0` if none.
     pub fn mirror_generation(&self) -> u64 {
-        self.mirror.as_ref().map_or(0, MirrorCache::generation)
+        self.bridge
+            .mirror
+            .as_ref()
+            .map_or(0, MirrorCache::generation)
     }
 
     /// Block until the attached [`StateMirror`] advances past `since_gen` or
     /// `timeout` elapses (falls back to `std::thread::sleep` if no mirror is
     /// attached).
     pub fn wait_for_mirror_change(&self, since_gen: u64, timeout: Duration) {
-        match &self.mirror {
+        match &self.bridge.mirror {
             Some(cache) => {
                 let _ = cache.wait_change(since_gen, timeout);
             }
@@ -350,11 +402,11 @@ impl Service {
     }
 
     pub(super) fn state_mirror(&self) -> Option<&StateMirror> {
-        self.mirror.as_ref().map(MirrorCache::mirror)
+        self.bridge.mirror.as_ref().map(MirrorCache::mirror)
     }
 
     pub(super) fn read_state(&self, bus: &mut Client, key: StateKey) -> Result<Hash, BusError> {
-        if let Some(hash) = self.mirror.as_ref().and_then(|m| m.state_get(key)) {
+        if let Some(hash) = self.bridge.mirror.as_ref().and_then(|m| m.state_get(key)) {
             return Ok(hash);
         }
         bus.state_get(key)
@@ -365,7 +417,12 @@ impl Service {
         bus: &mut Client,
         key: StateKey,
     ) -> Result<(Hash, BTreeMap<String, u64>), BusError> {
-        if let Some(pair) = self.mirror.as_mut().and_then(|m| m.state_get_gen(key)) {
+        if let Some(pair) = self
+            .bridge
+            .mirror
+            .as_mut()
+            .and_then(|m| m.state_get_gen(key))
+        {
             return Ok(pair);
         }
         bus.state_get_gen(key)
@@ -373,7 +430,7 @@ impl Service {
 
     /// Force the host-session nonce (the harness scripts the nRF's ACK).
     pub fn set_host_session_nonce(&mut self, nonce: i32) {
-        self.host_nonce = Some(nonce);
+        self.nrf.host_nonce = Some(nonce);
     }
 
     /// Force the retained-clock request token (a test scripts the reply).
@@ -387,8 +444,8 @@ impl Service {
     pub fn set_epoch_source(&mut self, source: impl Fn() -> i64 + 'static) {
         self.rtc.epoch_source = Box::new(source);
         let initial_s = (self.rtc.epoch_source)().max(0) as u64;
-        self.shares.reset_volatile_floor(initial_s);
-        self.grant_clock = None;
+        self.phone.shares.reset_volatile_floor(initial_s);
+        self.phone.grant_clock = None;
     }
 
     /// Replace the system-clock write; unprivileged tests record the calls.
@@ -406,42 +463,42 @@ impl Service {
     /// Test seam: drive link-manager edges the run loop cannot reach directly.
     #[doc(hidden)]
     pub fn link_manager_mut(&mut self) -> &mut LinkManager {
-        &mut self.link
+        &mut self.nrf.link
     }
 
     /// Host capabilities negotiated by the init handshake; bit 0 is external
     /// temperature streaming.
     pub fn host_capabilities(&self) -> i32 {
-        self.host_capabilities
+        self.nrf.host_capabilities
     }
 
     /// The first init-frame failure of the last sequence, while `ble`/2 is up.
     pub fn init_fault(&self) -> Option<&str> {
-        self.nrf_init_error.as_deref()
+        self.nrf.nrf_init_error.as_deref()
     }
 
     /// The negotiated link state (`CurrentBaud`/`Caps`).
     pub fn link_manager(&self) -> &LinkManager {
-        &self.link
+        &self.nrf.link
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.now_ms
+        self.lifecycle.now_ms
     }
 
     /// The nRF's rails came up at `ms` — the 2-minute boot-up timer starts here.
     pub fn set_boot_ms(&mut self, ms: u64) {
-        self.boot_ms = Some(ms);
+        self.lifecycle.boot_ms = Some(ms);
     }
 
     /// `start_at + 120 s`: the moment the nRF52 power-cycles the board if it has
     /// not seen a `VERSION` request.
     pub fn checkin_deadline_ms(&self) -> u64 {
-        self.boot_ms.unwrap_or(self.now_ms) + CHECKIN_DEADLINE_MS
+        self.lifecycle.boot_ms.unwrap_or(self.lifecycle.now_ms) + CHECKIN_DEADLINE_MS
     }
 
     pub fn checkin_sent(&self) -> bool {
-        self.checkin_sent_at.is_some()
+        self.nrf.checkin_sent_at.is_some()
     }
 
     /// Earliest armed deadline (link negotiation/keepalive, check-in, retained
@@ -449,17 +506,18 @@ impl Service {
     /// the bus every pass, bounded by the bin's idle cap.
     pub fn next_deadline(&self) -> Option<u64> {
         [
-            self.link.next_deadline(),
+            self.nrf.link.next_deadline(),
             self.rtc.trusted_time_next_ms,
             self.rtc.pending.map(|_| self.rtc.deadline_ms),
-            self.dbc_wait.as_ref().map(|w| w.next_poll_ms),
-            self.mux.next_deadline(),
-            self.telemetry.next_deadline(),
-            (self.started && !self.checkin_sent()).then_some(self.checkin_deadline_ms()),
-            self.ota_tunnel
-                .receiver
-                .range_session()
-                .map(|_| self.now_ms.saturating_add(OTA_RANGE_POLL_INTERVAL_MS)),
+            self.bridge.dbc_wait.as_ref().map(|w| w.next_poll_ms),
+            self.phone.mux.next_deadline(),
+            self.phone.telemetry.next_deadline(),
+            (self.lifecycle.started && !self.checkin_sent()).then_some(self.checkin_deadline_ms()),
+            self.update.ota_tunnel.receiver.range_session().map(|_| {
+                self.lifecycle
+                    .now_ms
+                    .saturating_add(OTA_RANGE_POLL_INTERVAL_MS)
+            }),
         ]
         .into_iter()
         .flatten()
@@ -467,57 +525,57 @@ impl Service {
     }
 
     pub fn dfu_plan(&self) -> Option<&DfuPlan> {
-        self.plan.as_ref()
+        self.update.plan.as_ref()
     }
 
     /// A fatal incompatibility was published; the service is parked.
     pub fn is_fatal(&self) -> bool {
-        self.fatal
+        self.lifecycle.fatal
     }
 
     /// Test/diagnostic access to the share store (revoke a live session).
     pub fn shares_mut(&mut self) -> &mut GrantStore {
-        &mut self.shares
+        &mut self.phone.shares
     }
 
     /// The BULK file sessions.
     pub fn bulk(&self) -> &Bulk {
-        &self.bulk
+        &self.phone.bulk
     }
 
     /// The tunnel mux (window/credit state).
     pub fn mux(&self) -> &Mux {
-        &self.mux
+        &self.phone.mux
     }
 
     /// The current phone session.
     pub fn session(&self) -> &Session {
-        &self.session
+        &self.phone.session
     }
 
     /// Test seam: construct the session shape HELLO cannot produce (e.g. an
     /// owner role on the share path) so a path precondition is provable.
     #[doc(hidden)]
     pub fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
+        &mut self.phone.session
     }
 
     /// `LINK_CAPS & 0x10` was seen; the tunnel may carry traffic.
     pub fn tunnel_ready(&self) -> bool {
-        self.tunnel_ready
+        self.phone.tunnel_ready
     }
 
     /// Replace the DFU process runner; tests script the tool's outcomes.
     #[doc(hidden)]
     pub fn set_firmware_runner(&mut self, runner: Box<dyn Runner>) {
-        self.fw_runner = runner;
+        self.update.fw_runner = runner;
     }
 
     /// Make the updater's waits advance the service clock without sleeping.
     /// The board uses real waits (a reboot really takes 20 s).
     #[doc(hidden)]
     pub fn set_virtual_firmware_sleeps(&mut self) {
-        self.fw_real_sleeps = false;
+        self.update.fw_real_sleeps = false;
     }
 
     /// Replace the bootloader SLIP probe run at startup.
@@ -526,7 +584,7 @@ impl Service {
         &mut self,
         probe: impl FnMut(&mut dyn NrfLink) -> Result<u32, String> + 'static,
     ) {
-        self.bootloader_probe = Some(Box::new(probe));
+        self.update.bootloader_probe = Some(Box::new(probe));
     }
 
     /// Replace the NTP trust probe (`chronyc tracking`); tests disable or
@@ -544,8 +602,8 @@ impl Service {
         bus: &mut Client,
         link: &mut dyn NrfLink,
     ) -> Result<(), StartError> {
-        self.now_ms = now_ms;
-        self.started = true;
+        self.lifecycle.now_ms = now_ms;
+        self.lifecycle.started = true;
 
         // Reach the bus BEFORE opening the UART; if the bus is unreachable,
         // exit FATAL so the UART stays shut and the nRF's boot watchdog can fire.
@@ -561,13 +619,13 @@ impl Service {
         // Seed the monotonic wake counter from the bus so a restart after prior
         // wakes does not spuriously double-trigger post-wake recovery; the first
         // wake on a fresh boot (absent -> "1") still triggers recovery.
-        self.last_wakeup_seq = self
+        self.wake.last_wakeup_seq = self
             .read_state(bus, StateKey::PowerManager)
             .ok()
             .and_then(|hash| wakeup_seq_from_hash(&hash))
             .unwrap_or(0);
-        self.needs_wake_recovery = false;
-        self.wake_recovered_seq = None;
+        self.wake.needs_wake_recovery = false;
+        self.wake.wake_recovered_seq = None;
 
         log::info!("bus ready; opening the USOCK link");
         link.open()
@@ -577,8 +635,8 @@ impl Service {
         // application is not running. Probe before any USOCK frame — a
         // bootloader cannot answer one, and application replies would corrupt
         // the SLIP read. A failed or absent probe is the normal case.
-        let probe_timeout = self.firmware.config().probe_timeout_ms;
-        let probe = match self.bootloader_probe.as_mut() {
+        let probe_timeout = self.update.firmware.config().probe_timeout_ms;
+        let probe = match self.update.bootloader_probe.as_mut() {
             Some(probe) => probe(link),
             None => link.probe_bootloader_version(probe_timeout),
         };
@@ -598,9 +656,9 @@ impl Service {
         // the previous instance's `ota.range-*` fields across a process restart.
         clear_published_range_capability(bus);
         // `startNormally` re-initialises and then starts the baud negotiation.
-        self.link.start_negotiation(self.now_ms, link);
+        self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
         // `StartTrustedTimeMonitor` waits 5 s after bootstrap, then polls.
-        self.rtc.trusted_time_next_ms = Some(self.now_ms + TRUSTED_TIME_INITIAL_DELAY_MS);
+        self.rtc.trusted_time_next_ms = Some(self.lifecycle.now_ms + TRUSTED_TIME_INITIAL_DELAY_MS);
         Ok(())
     }
 
@@ -614,10 +672,10 @@ impl Service {
         // `Stop`: a pending `dbc:*-wait` is cancelled with the service, and
         // every live bulk session releases its inhibitor instead of leaking it.
         self.release_bulk(bus, link);
-        if self.link.stopped() {
+        if self.nrf.link.stopped() {
             return;
         }
-        self.link.stop();
+        self.nrf.link.stop();
         if self
             .w_u16(link, T_DATA_STREAM, S_DATA_STREAM_ENABLE, 0)
             .is_ok()
@@ -625,7 +683,7 @@ impl Service {
             // Keep BAUD_SET behind the stream-disable frame.
             link.pace(INIT_FRAME_SPACING_MS);
         }
-        if self.link.current_baud() != LINK_BAUD_DEFAULT {
+        if self.nrf.link.current_baud() != LINK_BAUD_DEFAULT {
             // The rate is a 32-bit CBOR integer (115200 does not fit a u16).
             let payload = cbor::encode(
                 T_LINK,
@@ -638,7 +696,7 @@ impl Service {
             link.pace(LINK_REOPEN_DELAY_MS);
             // Wire-silent local reopen: `reopen_default` also records the new
             // negotiated rate in the manager.
-            self.link.downshift_for_suspend(link);
+            self.nrf.link.downshift_for_suspend(link);
         }
     }
 
@@ -670,13 +728,13 @@ impl Service {
         // 2. request the BLE firmware version — THE CHECK-IN — and negotiate
         //    optional host capabilities in the same frame. The nRF clears its
         //    2-minute boot-up timer on this frame and only on this frame.
-        let nonce = self.host_nonce.unwrap_or_else(new_host_session_nonce);
-        self.host_capabilities = 0;
-        self.pending_host_nonce = Some(nonce);
-        self.host_session_deadline_ms = self.now_ms + HOST_SESSION_ACK_TIMEOUT_MS;
+        let nonce = self.nrf.host_nonce.unwrap_or_else(new_host_session_nonce);
+        self.nrf.host_capabilities = 0;
+        self.nrf.pending_host_nonce = Some(nonce);
+        self.nrf.host_session_deadline_ms = self.lifecycle.now_ms + HOST_SESSION_ACK_TIMEOUT_MS;
         let host_session = self.w_host_session(link, nonce);
         if host_session.is_ok() {
-            self.checkin_sent_at = Some(self.now_ms);
+            self.nrf.checkin_sent_at = Some(self.lifecycle.now_ms);
         }
         note(&mut first_error, host_session);
         self.init_pace(link);
@@ -730,12 +788,12 @@ impl Service {
     /// (board) or a clock step (harness).
     fn init_pace(&mut self, link: &mut dyn NrfLink) {
         link.pace(INIT_FRAME_SPACING_MS);
-        self.now_ms += INIT_FRAME_SPACING_MS;
+        self.lifecycle.now_ms += INIT_FRAME_SPACING_MS;
     }
 
     /// Drain the link and forward bus state. Called by the run loop.
     pub fn pump(&mut self, bus: &mut Client, link: &mut dyn NrfLink) -> Result<(), String> {
-        if self.fatal {
+        if self.lifecycle.fatal {
             return Ok(());
         }
         let mut frames = Vec::new();
@@ -743,13 +801,13 @@ impl Service {
             if chunk.is_empty() {
                 break;
             }
-            self.decoder.push(&chunk, &mut frames);
+            self.nrf.decoder.push(&chunk, &mut frames);
         }
         for f in frames {
             log::debug!("rx frame id=0x{:02x} len={}", f.id, f.payload.len());
             self.handle_frame(f.id, &f.payload, bus, link)?;
             // The fatal error is published mid-frame; nothing follows it.
-            if self.fatal {
+            if self.lifecycle.fatal {
                 return Ok(());
             }
         }
@@ -761,16 +819,18 @@ impl Service {
         if self.poll_ota_range_requests(bus) {
             self.flush_outbound(link);
         }
-        self.link.tick(self.now_ms, link, self.decoder.stats());
-        if self.link.take_negotiation_complete() {
+        self.nrf
+            .link
+            .tick(self.lifecycle.now_ms, link, self.nrf.decoder.stats());
+        if self.nrf.link.take_negotiation_complete() {
             // Every completed negotiation asks for the retained clock once.
             self.request_rtc(link);
             // The link is settled (fast or still at the boot rate): push every
             // mirrored field once now, instead of during the baud exchange.
-            if self.link.take_needs_resync() {
+            if self.nrf.link.take_needs_resync() {
                 log::info!("link upshift: re-pushing cached state");
             }
-            self.seen.clear();
+            self.bridge.seen.clear();
             let _ = self.forward_watched(bus, link);
         }
         self.sync_link_status(bus);
@@ -782,14 +842,14 @@ impl Service {
     pub fn advance_to(&mut self, now_ms: u64, bus: &mut Client, link: &mut dyn NrfLink) {
         // The service is parked on a fatal incompatibility: no keepalive, no
         // poller, no re-init. `shutdown` remains available to the run loop.
-        if self.fatal {
+        if self.lifecycle.fatal {
             return;
         }
-        self.now_ms = now_ms;
-        self.link.tick(now_ms, link, self.decoder.stats());
+        self.lifecycle.now_ms = now_ms;
+        self.nrf.link.tick(now_ms, link, self.nrf.decoder.stats());
         // A link write failure (including a keepalive PING) is not dropped:
         // the manager hands it over and it lands on the `ble`/1 surface.
-        let link_error = self.link.take_link_error();
+        let link_error = self.nrf.link.take_link_error();
         self.sync_link_status(bus);
         match self.pump(bus, link) {
             Ok(()) => self.report_serial_fault(bus, link_error.as_deref()),
@@ -812,18 +872,18 @@ impl Service {
     fn report_serial_fault(&mut self, bus: &mut Client, error: Option<&str>) {
         match error {
             Some(e) => {
-                if self.serial_fault {
+                if self.nrf.serial_fault {
                     return;
                 }
                 log::error!("serial link failure: {e}");
                 match bus.fault_raise("ble", "1") {
-                    Ok(_) => self.serial_fault = true,
+                    Ok(_) => self.nrf.serial_fault = true,
                     Err(bus_err) => log::error!("raising ble/1 fault failed: {bus_err}"),
                 }
             }
-            None if self.serial_fault => match bus.fault_clear("ble", "1") {
+            None if self.nrf.serial_fault => match bus.fault_clear("ble", "1") {
                 Ok(_) => {
-                    self.serial_fault = false;
+                    self.nrf.serial_fault = false;
                     log::info!("nRF serial link recovered; ble/1 cleared");
                 }
                 Err(bus_err) => log::error!("clearing ble/1 fault failed: {bus_err}"),
@@ -837,21 +897,21 @@ impl Service {
     fn report_init_fault(&mut self, bus: &mut Client, error: Option<&str>) {
         match error {
             Some(e) => {
-                if self.nrf_init_fault {
+                if self.nrf.nrf_init_fault {
                     return;
                 }
                 match bus.fault_raise("ble", NRF_INIT_FAULT_CODE) {
                     Ok(_) => {
-                        self.nrf_init_fault = true;
-                        self.nrf_init_error = Some(e.to_string());
+                        self.nrf.nrf_init_fault = true;
+                        self.nrf.nrf_init_error = Some(e.to_string());
                     }
                     Err(bus_err) => log::error!("raising ble/2 fault failed: {bus_err}"),
                 }
             }
-            None if self.nrf_init_fault => match bus.fault_clear("ble", NRF_INIT_FAULT_CODE) {
+            None if self.nrf.nrf_init_fault => match bus.fault_clear("ble", NRF_INIT_FAULT_CODE) {
                 Ok(_) => {
-                    self.nrf_init_fault = false;
-                    self.nrf_init_error = None;
+                    self.nrf.nrf_init_fault = false;
+                    self.nrf.nrf_init_error = None;
                     log::info!("nRF initialization recovered; ble/2 cleared");
                 }
                 Err(bus_err) => log::error!("clearing ble/2 fault failed: {bus_err}"),
@@ -864,29 +924,29 @@ impl Service {
     /// without the bit is pre-tunnel firmware: flash the bundled baseline once
     /// and never open the tunnel before the bit is seen.
     fn tunnel_caps_gate(&mut self) {
-        let caps = self.link.caps();
+        let caps = self.nrf.link.caps();
         if caps == 0 {
             // No CAPS answer yet; the gate can't run.
             return;
         }
         if caps & LINK_CAP_TUNNEL != 0 {
-            self.tunnel_ready = true;
+            self.phone.tunnel_ready = true;
             return;
         }
-        self.tunnel_ready = false;
-        if self.caps_gate_done || !self.cfg.auto_update {
+        self.phone.tunnel_ready = false;
+        if self.phone.caps_gate_done || !self.lifecycle.cfg.auto_update {
             return;
         }
-        self.caps_gate_done = true;
-        if dfu::find_latest_zip_pair(&self.cfg.firmware_dir).is_none() {
+        self.phone.caps_gate_done = true;
+        if dfu::find_latest_zip_pair(&self.lifecycle.cfg.firmware_dir).is_none() {
             log::warn!(
                 "nRF lacks LINK_CAP_TUNNEL and no baseline bundle is installed; tunnel stays off"
             );
             return;
         }
-        if self.pending_flash.is_none() {
+        if self.update.pending_flash.is_none() {
             log::warn!("nRF lacks LINK_CAP_TUNNEL; flashing the bundled baseline");
-            self.pending_flash = Some(PendingFlash::Force);
+            self.update.pending_flash = Some(PendingFlash::Force);
         }
     }
 
@@ -895,21 +955,21 @@ impl Service {
     /// upshift reopens the port, so cached state is pushed again.
     fn link_effects(&mut self, bus: &mut Client, link: &mut dyn NrfLink) {
         self.tunnel_caps_gate();
-        if self.link.take_needs_reinit() {
+        if self.nrf.link.take_needs_reinit() {
             log::info!("link repair: re-initialising the nRF52");
             // The port was reopened: a session bound to the old association
             // cannot continue, so every bulk inhibitor is released.
             self.release_bulk(bus, link);
             if self.init_sequence(bus, link) {
-                self.seen.clear();
+                self.bridge.seen.clear();
                 let _ = self.forward_watched(bus, link);
             }
-            self.link.start_negotiation(self.now_ms, link);
-        } else if self.link.take_needs_resync() {
+            self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
+        } else if self.nrf.link.take_needs_resync() {
             log::info!("link upshift: re-pushing cached state");
-            self.seen.clear();
+            self.bridge.seen.clear();
             let _ = self.forward_watched(bus, link);
-            if self.tunnel_ready && self.sec == (0, 0, 0) {
+            if self.phone.tunnel_ready && self.phone.sec == (0, 0, 0) {
                 let _ = self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_SYNC, 1);
             }
         }
@@ -917,12 +977,12 @@ impl Service {
 
     /// `publishStatus`: `ble.link-baud` / `ble.link-caps`, only on change.
     fn sync_link_status(&mut self, bus: &mut Client) {
-        let status = (self.link.current_baud(), self.link.caps());
-        if status == self.link_status_seen {
+        let status = (self.nrf.link.current_baud(), self.nrf.link.caps());
+        if status == self.nrf.link_status_seen {
             return;
         }
         log::info!("link status: baud={} caps=0x{:x}", status.0, status.1);
-        self.link_status_seen = status;
+        self.nrf.link_status_seen = status;
         let _ = bus.state_push(
             StateKey::Ble,
             &[
@@ -949,7 +1009,7 @@ impl Service {
                 ("service-error".to_string(), Val::Text(message)),
             ],
         )?;
-        self.fatal = true;
+        self.lifecycle.fatal = true;
         Ok(())
     }
 
@@ -957,7 +1017,7 @@ impl Service {
     /// origin latched in `handle_frame` travels with the verb so the consumer
     /// can authorize it. Non-vehicle queues keep plain `queue_send`.
     fn bus_command(&mut self, bus: &mut Client, queue: &str, verb: &[u8]) -> Result<(), String> {
-        bus.queue_send_tagged(queue, self.frame_origin, verb)
+        bus.queue_send_tagged(queue, self.lifecycle.frame_origin, verb)
             .map_err(|e| e.to_string())
     }
 
@@ -980,16 +1040,17 @@ impl Service {
         bus: &mut Client,
         link: &mut dyn NrfLink,
     ) -> Result<(), String> {
-        if self.fatal {
+        if self.lifecycle.fatal {
             return Ok(());
         }
         let dirty = self
+            .bridge
             .mirror
             .as_ref()
             .and_then(MirrorCache::take_dirty_queues);
-        let should_drain = !self.q_bluetooth_initial_drained
+        let should_drain = !self.bridge.q_bluetooth_initial_drained
             || dirty.as_ref().is_none_or(|q| q.contains(Q_BLUETOOTH));
-        self.q_bluetooth_initial_drained = true;
+        self.bridge.q_bluetooth_initial_drained = true;
         if !should_drain {
             return Ok(());
         }
@@ -1011,12 +1072,12 @@ impl Service {
             // compares the reported nRF version. The version-triggered check
             // has its own path and is untouched by this command.
             log::info!("force firmware update requested");
-            self.pending_flash = Some(PendingFlash::Force);
+            self.update.pending_flash = Some(PendingFlash::Force);
             return Ok(());
         }
         if let Some(path) = command.strip_prefix("firmware-update-file:") {
             log::info!("serial DFU requested for {path}");
-            self.pending_flash = Some(PendingFlash::File(PathBuf::from(path)));
+            self.update.pending_flash = Some(PendingFlash::File(PathBuf::from(path)));
             return Ok(());
         }
         let Some((msg_type, subtype, value)) = bluetooth_command_frame(command) else {

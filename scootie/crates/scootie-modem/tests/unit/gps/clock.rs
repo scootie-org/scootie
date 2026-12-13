@@ -7,10 +7,10 @@ struct FakeClock {
 }
 
 impl ClockSetter for FakeClock {
-    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), String> {
+    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), GpsError> {
         self.calls.push(unix_ms);
         match &self.fail {
-            Some(e) => Err(e.clone()),
+            Some(e) => Err(GpsError::Clock(e.clone())),
             None => Ok(()),
         }
     }
@@ -137,7 +137,7 @@ fn set_clock_reports_setter_failure() {
     let now = parse_rfc3339("2026-04-10T12:00:00Z").unwrap();
     assert_eq!(
         set_clock(&mut clock, now),
-        SetOutcome::Failed("chronyc not running".into())
+        SetOutcome::Failed(GpsError::Clock("chronyc not running".into()))
     );
     assert_eq!(clock.calls, vec![now]);
 }
@@ -152,13 +152,19 @@ fn chrony_setter_reports_success_and_failure() {
     let mut rejected = ChronySetter {
         program: "/bin/false",
     };
-    let err = rejected.set_system_time(MIN_VALID_GPS_MS).unwrap_err();
+    let err = rejected
+        .set_system_time(MIN_VALID_GPS_MS)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("chronyc settime"), "{err}");
 
     let mut missing = ChronySetter {
         program: "/nonexistent/chronyc",
     };
-    let err = missing.set_system_time(MIN_VALID_GPS_MS).unwrap_err();
+    let err = missing
+        .set_system_time(MIN_VALID_GPS_MS)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("spawn"), "{err}");
     assert_eq!(ChronySetter::default().program, "chronyc");
 }

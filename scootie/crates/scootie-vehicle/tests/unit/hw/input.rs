@@ -278,6 +278,56 @@ fn read_errors_back_off_one_hundred_milliseconds() {
 }
 
 #[test]
+fn poll_at_recovers_after_read_error_and_advances_pending_debounces() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct SharedSource {
+        events: VecDeque<[u8; 16]>,
+        fail_next: bool,
+        reads: usize,
+    }
+    struct SharedHandle(Rc<RefCell<SharedSource>>);
+    impl KeySource for SharedHandle {
+        fn read_event(&mut self) -> Result<Option<[u8; 16]>, HwError> {
+            let mut s = self.0.borrow_mut();
+            s.reads += 1;
+            if s.fail_next {
+                s.fail_next = false;
+                return Err(HwError::LineFailed);
+            }
+            Ok(s.events.pop_front())
+        }
+        fn key_state(&mut self) -> Result<[u8; KEY_STATE_LEN], HwError> {
+            Ok([0; KEY_STATE_LEN])
+        }
+    }
+
+    let shared = Rc::new(RefCell::new(SharedSource {
+        events: VecDeque::from([event(EV_KEY, 30, 1)]), // brake_right press (20 ms debounce)
+        fail_next: false,
+        reads: 0,
+    }));
+    let mut r = InputReader::from_source(Box::new(SharedHandle(shared.clone())), 0);
+    // Queue the brake press at t=100 (deadline=120), then trigger a read error at t=100.
+    assert!(r.poll_at(100).is_empty());
+    shared.borrow_mut().fail_next = true;
+    assert!(r.poll_at(100).is_empty());
+    assert!(!r.healthy());
+    let reads_after_err = shared.borrow().reads;
+
+    // During the 100 ms backoff window (t=120), `poll_at` must NOT freeze: it
+    // skips `read_event()` yet still advances and fires the pending debounce.
+    assert_eq!(r.poll_at(120), [("brake_right", true)]);
+    assert_eq!(shared.borrow().reads, reads_after_err);
+
+    // At t=200 (after backoff), `poll_at` must recover and read new events.
+    shared.borrow_mut().events.push_back(event(EV_KEY, 34, 1)); // blinker_left (immediate)
+    assert_eq!(r.poll_at(200), [("blinker_left", true)]);
+    assert!(shared.borrow().reads > reads_after_err);
+}
+
+#[test]
 fn real_file_source_without_evdev_is_line_failed() {
     assert!(InputReader::open("/no/such/input-device").is_err());
     // /dev/null opens but is not an evdev node: reads are empty and the

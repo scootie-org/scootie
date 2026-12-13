@@ -60,11 +60,10 @@ impl std::fmt::Display for PayloadTooLarge {
 
 impl std::error::Error for PayloadTooLarge {}
 
-/// Encode one frame: `WriteWithFrameID`.
-///
-/// Panics on an oversized payload; wire-path callers use [`try_encode_frame`].
-pub fn encode_frame(id: u8, payload: &[u8]) -> Vec<u8> {
-    try_encode_frame(id, payload).expect("payload exceeds MAX_PAYLOAD")
+/// Encode one frame: `WriteWithFrameID`, rejecting payloads exceeding
+/// [`MAX_PAYLOAD`].
+pub fn encode_frame(id: u8, payload: &[u8]) -> Result<Vec<u8>, PayloadTooLarge> {
+    try_encode_frame(id, payload)
 }
 
 /// Encode one frame, rejecting a payload the nRF cannot accept.

@@ -211,7 +211,7 @@ impl HopOn {
     }
 
     /// The settings value arrived or changed: adopt it, and take the lock if
-    /// `vehicle-service` already has hop-on engaged (the combo can land after
+    /// `scootie-vehicle` already has hop-on engaged (the combo can land after
     /// the vehicle state).
     pub fn set_combo(
         &mut self,
@@ -273,7 +273,7 @@ impl HopOn {
         }
 
         if self.mode == HopOnMode::Idle {
-            // A dashboard that came up while `vehicle-service` already holds the
+            // A dashboard that came up while `scootie-vehicle` already holds the
             // lock restores the lock screen.
             out.extend(self.try_restore_locked(now_ms, cur.hop_on_active, cur.parked));
             self.prev = cur;

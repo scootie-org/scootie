@@ -148,7 +148,8 @@ pub fn enable_tunnel(svc: &mut Service, bus: &mut Client, link: &mut WireLink) {
             S_LINK_CAPS,
             &scootie_bluetooth::cbor::Value::U64((LINK_CAP_TUNNEL) as u64),
         ),
-    );
+    )
+    .unwrap();
     link.rx.push_back(frame);
     svc.pump(bus, link).unwrap();
     assert!(svc.tunnel_ready(), "the caps gate must open");

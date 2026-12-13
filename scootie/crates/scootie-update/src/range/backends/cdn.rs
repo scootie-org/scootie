@@ -147,6 +147,7 @@ fn agent(budget: &Budget) -> ureq::Agent {
         Duration::from_secs(30)
     };
     ureq::AgentBuilder::new()
+        .tls_config(crate::http::tls_client_config())
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(read)
         .timeout_write(Duration::from_secs(30))

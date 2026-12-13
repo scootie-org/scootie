@@ -9,17 +9,17 @@ struct FakeLine {
 }
 
 impl PowerLine for FakeLine {
-    fn request_output_low(&mut self) -> Result<(), String> {
+    fn request_output_low(&mut self) -> Result<(), PowerError> {
         if self.fail_request {
-            return Err("no chip".into());
+            return Err(PowerError::Line("no chip".into()));
         }
         self.requested += 1;
         Ok(())
     }
 
-    fn set(&mut self, high: bool) -> Result<(), String> {
+    fn set(&mut self, high: bool) -> Result<(), PowerError> {
         if self.fail_set {
-            return Err("no line".into());
+            return Err(PowerError::Line("no line".into()));
         }
         self.values.push(high);
         Ok(())

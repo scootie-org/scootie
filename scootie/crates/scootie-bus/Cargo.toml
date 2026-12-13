@@ -13,12 +13,6 @@ capnp = { workspace = true }
 parking_lot = { workspace = true }
 # A small, dependency-light TOML reader/writer for /data/settings.toml.
 toml = { workspace = true }
-# `shortcut-items` is a JSON array on the wire and the built-in settings RPC
-# providers speak JSON payloads.
-serde.workspace = true
-serde_json.workspace = true
-# RFC 3339 UTC timestamps for navigation and saved-location metadata.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [lib]
 name = "scootie_bus"

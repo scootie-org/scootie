@@ -56,7 +56,8 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use scootie_bus::{StopHandle, WakePipe};
+use scootie_bus::args::{Arg, ArgError, Parser};
+use scootie_bus::{poll_wait, sleep_budget, StopHandle, WakePipe};
 
 use crate::firmware_update::DFU_BAUD;
 use crate::link::{LinkError, NrfLink};
@@ -67,39 +68,6 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Idle cap: the service polls forwarded bus fields every pass. Link
 /// keepalive/negotiation deadlines pull it lower.
 const IDLE_CAP_MS: u64 = 500;
-
-/// Sleep before the next pass: to the earliest armed deadline, capped.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
-}
-
-/// Block in `poll(2)` until the nRF52 UART has inbound bytes, the bus mirror
-/// [`WakePipe`] fires, shutdown is signaled, or `timeout_ms` elapses.
-fn poll_wait(uart_fd: Option<RawFd>, wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: uart_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds: libc::nfds_t = if uart_fd.is_some() { 3 } else { 2 };
-    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
-    // SAFETY: `fds` holds `nfds` valid pollfd entries.
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
-}
 
 /// The on-target UART backend: `/dev/ttymxc1`, 8N1 raw, no flow control.
 ///
@@ -166,7 +134,7 @@ impl Ttymxc1 {
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -327,7 +295,7 @@ impl NrfLink for Ttymxc1 {
             let mut reader = DeadlineReader { fd, deadline };
             let packet = dfu::slip_read_packet(&mut reader, 64)
                 .map_err(|e| format!("reading the bootloader probe: {e}"))?;
-            let info = dfu::parse_firmware_version_response(&packet)?;
+            let info = dfu::parse_firmware_version_response(&packet).map_err(|e| e.to_string())?;
             Ok(info.version)
         })();
         unsafe { libc::close(fd) };
@@ -361,81 +329,107 @@ fn usage_error(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run(Box<BluetoothArgs>),
+    Version,
+    Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BluetoothArgs {
+    socket: String,
+    device: String,
+    baud: u32,
+    auto_update: bool,
+    firmware_dir: String,
+    staging_dir: String,
+    log_bundles_dir: String,
+    ble_inbox_dir: String,
+    nrfupdate: String,
+    data_dir: String,
+    grants_file: Option<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<CliAction, ArgError> {
+    let mut parsed = BluetoothArgs {
+        socket: scootie_bus::DEFAULT_SOCKET.to_string(),
+        device: "/dev/ttymxc1".to_string(),
+        baud: 115200,
+        auto_update: true,
+        firmware_dir: crate::consts::DEFAULT_FIRMWARE_DIR.to_string(),
+        staging_dir: crate::consts::DEFAULT_STAGING_DIR.to_string(),
+        log_bundles_dir: crate::consts::DEFAULT_LOG_BUNDLES_DIR.to_string(),
+        ble_inbox_dir: crate::consts::DEFAULT_BLE_INBOX_DIR.to_string(),
+        nrfupdate: crate::consts::DEFAULT_NRFUPDATE_SCRIPT.to_string(),
+        data_dir: crate::consts::DEFAULT_DATA_DIR.to_string(),
+        grants_file: None,
+    };
+    let mut parser = Parser::from_argv(args).allow_single_dash(true);
+    loop {
+        match parser.next_arg() {
+            Ok(None) => return Ok(CliAction::Run(Box::new(parsed))),
+            Err(ArgError::Help) => return Ok(CliAction::Help),
+            Err(err) => return Err(err),
+            Ok(Some(Arg::Positional(socket))) => {
+                // The port's positional form names the bus socket.
+                parsed.socket = socket.to_string();
+            }
+            Ok(Some(Arg::Flag(flag))) => match flag.as_ref() {
+                "--socket" => parsed.socket = parser.take_value("--socket")?,
+                "--serial" => parsed.device = parser.take_value("--serial")?,
+                "--baud" => parsed.baud = parser.take_parsed("--baud")?,
+                "--firmware-dir" => parsed.firmware_dir = parser.take_value("--firmware-dir")?,
+                "--ota-staging-dir" => {
+                    parsed.staging_dir = parser.take_value("--ota-staging-dir")?;
+                }
+                "--log-bundles-dir" => {
+                    parsed.log_bundles_dir = parser.take_value("--log-bundles-dir")?;
+                }
+                "--ble-inbox-dir" => parsed.ble_inbox_dir = parser.take_value("--ble-inbox-dir")?,
+                "--nrfupdate" => parsed.nrfupdate = parser.take_value("--nrfupdate")?,
+                "--data-dir" => parsed.data_dir = parser.take_value("--data-dir")?,
+                "--grants-file" => parsed.grants_file = Some(parser.take_value("--grants-file")?),
+                "--auto-update" => parsed.auto_update = parser.take_bool("--auto-update")?,
+                "--no-auto-update" => parsed.auto_update = false,
+                "--version" => return Ok(CliAction::Version),
+                other => return Err(parser.unknown_flag(other)),
+            },
+        }
+    }
+}
+
 /// Run the `bluetooth` applet. `args` is the full argv, `args[0]` being the
 /// applet name; logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
     log::info!("starting bluetooth service");
-    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
-    let mut device = "/dev/ttymxc1".to_string();
-    let mut baud: u32 = 115200;
-    let mut auto_update = true;
-    let mut firmware_dir = crate::consts::DEFAULT_FIRMWARE_DIR.to_string();
-    let mut staging_dir = crate::consts::DEFAULT_STAGING_DIR.to_string();
-    let mut log_bundles_dir = crate::consts::DEFAULT_LOG_BUNDLES_DIR.to_string();
-    let mut ble_inbox_dir = crate::consts::DEFAULT_BLE_INBOX_DIR.to_string();
-    let mut nrfupdate = crate::consts::DEFAULT_NRFUPDATE_SCRIPT.to_string();
-    let mut data_dir = crate::consts::DEFAULT_DATA_DIR.to_string();
-    let mut grants_file: Option<String> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        let arg = &args[i];
-        if !arg.starts_with('-') || arg == "-" {
-            // The port's positional form names the bus socket.
-            socket = arg.clone();
-            i += 1;
-            continue;
+    let BluetoothArgs {
+        socket,
+        device,
+        baud,
+        auto_update,
+        firmware_dir,
+        staging_dir,
+        log_bundles_dir,
+        ble_inbox_dir,
+        nrfupdate,
+        data_dir,
+        grants_file,
+    } = match parse_args(&args) {
+        Ok(CliAction::Run(parsed)) => *parsed,
+        Ok(CliAction::Version) => {
+            println!("scootie-bluetooth {}", env!("CARGO_PKG_VERSION"));
+            return 0;
         }
-        let name = arg.trim_start_matches('-');
-        let (name, inline) = match name.split_once('=') {
-            Some((n, v)) => (n, Some(v.to_string())),
-            None => (name, None),
-        };
-        let take = |i: &mut usize| -> String {
-            if let Some(v) = &inline {
-                return v.clone();
-            }
-            *i += 1;
-            match args.get(*i) {
-                Some(v) => v.clone(),
-                None => usage_error(&format!("flag needs an argument: -{name}")),
-            }
-        };
-        match name {
-            "socket" => socket = take(&mut i),
-            "serial" => device = take(&mut i),
-            "baud" => {
-                baud = take(&mut i)
-                    .parse()
-                    .unwrap_or_else(|_| usage_error("invalid value for -baud"))
-            }
-            "firmware-dir" => firmware_dir = take(&mut i),
-            "ota-staging-dir" => staging_dir = take(&mut i),
-            "log-bundles-dir" => log_bundles_dir = take(&mut i),
-            "ble-inbox-dir" => ble_inbox_dir = take(&mut i),
-            "nrfupdate" => nrfupdate = take(&mut i),
-            "data-dir" => data_dir = take(&mut i),
-            "grants-file" => grants_file = Some(take(&mut i)),
-            "auto-update" => {
-                auto_update = match inline.as_deref() {
-                    None | Some("true") => true,
-                    Some("false") => false,
-                    Some(_) => usage_error("invalid value for -auto-update"),
-                }
-            }
-            "no-auto-update" => auto_update = false,
-            "version" => {
-                println!("scootie-bluetooth {}", env!("CARGO_PKG_VERSION"));
-                return 0;
-            }
-            "help" | "h" => {
-                print!("{USAGE}");
-                return 0;
-            }
-            other => usage_error(&format!("flag provided but not defined: -{other}")),
+        Ok(CliAction::Help) => {
+            print!("{USAGE}");
+            return 0;
         }
-        i += 1;
-    }
+        Err(ArgError::UnknownFlag(flag)) => {
+            usage_error(&format!("flag provided but not defined: {flag}"))
+        }
+        Err(err) => usage_error(&err.to_string()),
+    };
 
     let cfg = Config {
         auto_update,
@@ -524,9 +518,14 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             continue;
         }
-        let sleep = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        poll_wait(
-            link.raw_fd(),
+        let sleep = sleep_budget(
+            service.next_deadline(),
+            start.elapsed().as_millis() as u64,
+            IDLE_CAP_MS,
+        );
+        let uart_fd = link.raw_fd();
+        let _ = poll_wait(
+            uart_fd.as_slice(),
             wake_pipe.raw_fd(),
             mirror_stop.raw_fd(),
             sleep,

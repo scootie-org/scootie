@@ -1,5 +1,5 @@
-//! Core broker state, outbound per-connection queues, subscriptions, and
-//! non-blocking queue/RPC waiter structures.
+//! Core broker state, outbound per-connection queues, indexed subscriptions,
+//! and non-blocking queue/RPC waiter structures.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -77,7 +77,7 @@ impl ReactorWake {
 }
 
 pub(super) struct OutboundInner {
-    pub(super) queue: VecDeque<Vec<u8>>,
+    pub(super) queue: VecDeque<Arc<[u8]>>,
     pub(super) pending_bytes: usize,
     pub(super) overflowed: bool,
     pub(super) closed: bool,
@@ -106,7 +106,7 @@ impl OutboundState {
         }))
     }
 
-    pub(super) fn push(&self, conn: ConnId, bytes: Vec<u8>) {
+    pub(super) fn push(&self, conn: ConnId, bytes: Arc<[u8]>) {
         let mut g = self.inner.lock();
         if g.overflowed || g.closed {
             return;
@@ -175,7 +175,7 @@ impl Outbound {
         loop {
             if let Some(bytes) = g.queue.pop_front() {
                 g.pending_bytes = g.pending_bytes.saturating_sub(bytes.len());
-                return Ok(bytes);
+                return Ok(bytes.to_vec());
             }
             if g.closed {
                 return Err(mpsc::RecvError);
@@ -190,7 +190,7 @@ impl Outbound {
         loop {
             if let Some(bytes) = g.queue.pop_front() {
                 g.pending_bytes = g.pending_bytes.saturating_sub(bytes.len());
-                return Ok(bytes);
+                return Ok(bytes.to_vec());
             }
             if g.closed {
                 return Err(RecvTimeoutError::Disconnected);
@@ -198,7 +198,7 @@ impl Outbound {
             if self.state.cv.wait_until(&mut g, deadline).timed_out() {
                 if let Some(bytes) = g.queue.pop_front() {
                     g.pending_bytes = g.pending_bytes.saturating_sub(bytes.len());
-                    return Ok(bytes);
+                    return Ok(bytes.to_vec());
                 }
                 return if g.closed {
                     Err(RecvTimeoutError::Disconnected)
@@ -242,13 +242,49 @@ pub(super) enum Sub {
     },
 }
 
-pub(super) fn sub_conn(s: &Sub) -> ConnId {
-    match s {
-        Sub::State { conn, .. }
-        | Sub::Topic { conn, .. }
-        | Sub::Set { conn, .. }
-        | Sub::Queue { conn, .. } => *conn,
-    }
+/// Reverse-index key stored per connection for O(k) disconnect cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SubKey {
+    StateAll(StateKey),
+    StateField(StateKey, String),
+    Topic(String),
+    Set(String),
+    Queue(String),
+}
+
+/// Decoded transaction operation shared between dispatch and async durable commits.
+#[derive(Clone)]
+pub(super) enum DecodedOp {
+    StateWrite {
+        key: StateKey,
+        fields: Vec<(String, Val)>,
+        seed: bool,
+    },
+    SetAdd {
+        set: String,
+        member: String,
+    },
+    SetRemove {
+        set: String,
+        member: String,
+    },
+    TopicPublish {
+        topic: String,
+        payload: Vec<u8>,
+        max_len: Option<u32>,
+    },
+    FaultRaise {
+        group: String,
+        code: String,
+    },
+    FaultClear {
+        group: String,
+        code: String,
+    },
+    Expire {
+        key: StateKey,
+        ttl_ms: u64,
+    },
 }
 
 /// One in-flight routed RPC call resolved asynchronously by `RpcReply`,
@@ -268,11 +304,13 @@ pub(super) struct QueueWaiter {
     pub(super) deadline: Option<Instant>,
 }
 
-/// Captured pre-overlay values of the service-mode keys. `None` means the key
-/// was absent before applying the overlay: clearing drops it or falls back to
-/// the schema default.
+/// Captured pre-overlay values of an active named settings overlay. `None`
+/// means the key was absent before applying the overlay: clearing drops it or
+/// falls back to the schema default.
 #[derive(Clone, Default)]
 pub(super) struct OverlayBase {
+    pub(super) name: String,
+    pub(super) status_key: String,
     pub(super) values: BTreeMap<String, Option<String>>,
 }
 
@@ -298,14 +336,19 @@ pub(super) struct Inner {
     pub(super) queue_waiters: HashMap<String, VecDeque<QueueWaiter>>,
     pub(super) topics: HashMap<String, Topic>,
     pub(super) sets: HashMap<String, BTreeSet<String>>,
-    pub(super) subs: Vec<Sub>,
+    pub(super) state_all_subs: HashMap<StateKey, BTreeSet<ConnId>>,
+    pub(super) state_field_subs: HashMap<(StateKey, String), BTreeSet<ConnId>>,
+    pub(super) topic_subs: HashMap<String, BTreeSet<ConnId>>,
+    pub(super) set_subs: HashMap<String, BTreeSet<ConnId>>,
+    pub(super) queue_subs: HashMap<String, BTreeSet<ConnId>>,
+    pub(super) conn_subs: HashMap<ConnId, Vec<SubKey>>,
     pub(super) conns: HashMap<ConnId, Conn>,
     pub(super) handlers: HashMap<String, ConnId>,
     pub(super) pending: HashMap<u64, PendingCall>,
     pub(super) schema: Schema,
     pub(super) settings_ready: bool,
     pub(super) seeded_fields: u32,
-    /// The active service-mode overlay and its pre-apply snapshot.
+    /// The active named overlay and its pre-apply snapshot.
     pub(super) overlay: Option<OverlayBase>,
     /// A settings persist (`/data/settings.toml` temp+rename) has failed and
     /// the `system`/`data-store-unwritable` fault has been raised. The flag
@@ -348,37 +391,142 @@ pub(super) fn apply_push(
     delta
 }
 
-pub(super) fn topic_entry_msg(topic: &str, seq: u64, payload: &[u8]) -> Vec<u8> {
+pub(super) fn apply_decoded_ops(inner: &mut MutexGuard<'_, Inner>, ops: Vec<DecodedOp>) -> bool {
+    let mut settings_live_changed = false;
+    for op in ops {
+        match op {
+            DecodedOp::StateWrite { key, fields, seed } => {
+                inner.expire_now(key);
+                let delta = apply_push(inner, key, fields, seed);
+                if key == StateKey::Settings && delta.iter().any(|w| w.value_changed) {
+                    settings_live_changed = true;
+                }
+                inner.emit_state_delta(key, &delta);
+            }
+            DecodedOp::SetAdd { set, member } => {
+                if inner
+                    .sets
+                    .entry(set.clone())
+                    .or_default()
+                    .insert(member.clone())
+                {
+                    inner.emit_set(&set, &member, true);
+                }
+            }
+            DecodedOp::SetRemove { set, member } => {
+                if inner.sets.entry(set.clone()).or_default().remove(&member) {
+                    inner.emit_set(&set, &member, false);
+                }
+            }
+            DecodedOp::TopicPublish {
+                topic,
+                payload,
+                max_len,
+            } => {
+                let (seq, notify) = inner.append_topic(&topic, &payload, max_len);
+                inner.emit_topic(&notify, seq, &payload);
+            }
+            DecodedOp::FaultRaise { group, code } => {
+                inner.fault(&group, &code, true);
+            }
+            DecodedOp::FaultClear { group, code } => {
+                inner.fault(&group, &code, false);
+            }
+            DecodedOp::Expire { key, ttl_ms } => {
+                inner
+                    .expiry
+                    .insert(key, Instant::now() + Duration::from_millis(ttl_ms));
+            }
+        }
+    }
+    settings_live_changed
+}
+
+pub(super) fn encode_push_response(id: u64, seed: bool, delta: &[StateWrite]) -> Arc<[u8]> {
+    wire::encode(|e| {
+        let mut r = e.init_response();
+        r.set_id(id);
+        r.set_ok(true);
+        if seed {
+            let mut l = r.reborrow().init_seeded(delta.len() as u32);
+            for (i, w) in delta.iter().enumerate() {
+                let mut f = l.reborrow().get(i as u32);
+                f.set_name(w.name.as_str());
+                f.set_generation(w.generation);
+                set_val(f.init_value(), &w.val);
+            }
+        } else {
+            let changed: Vec<&StateWrite> = delta.iter().filter(|w| w.value_changed).collect();
+            let mut l = r.reborrow().init_changed(changed.len() as u32);
+            for (i, w) in changed.iter().enumerate() {
+                l.set(i as u32, w.name.as_str());
+            }
+        }
+    })
+    .into()
+}
+
+pub(super) fn ok_response_msg(id: u64) -> Arc<[u8]> {
+    wire::encode(|e| {
+        let mut r = e.init_response();
+        r.set_id(id);
+        r.set_ok(true);
+    })
+    .into()
+}
+
+pub(super) fn topic_entry_msg(topic: &str, seq: u64, payload: &[u8]) -> Arc<[u8]> {
     wire::encode(|e| {
         let mut t = e.init_notify().init_topic_entry();
         t.set_topic(topic);
         t.set_seq(seq);
         t.set_payload(payload);
     })
+    .into()
 }
 
-pub(super) fn queue_ready_msg(queue: &str) -> Vec<u8> {
+pub(super) fn queue_ready_msg(queue: &str) -> Arc<[u8]> {
     wire::encode(|e| {
         e.init_notify().set_queue_ready(queue);
     })
+    .into()
 }
 
-pub(super) fn payload_response_msg(id: u64, payload: &[u8]) -> Vec<u8> {
+pub(super) fn payload_response_msg(id: u64, payload: &[u8]) -> Arc<[u8]> {
     wire::encode(|e| {
         let mut r = e.init_response();
         r.set_id(id);
         r.set_ok(true);
         r.reborrow().set_payload(payload);
     })
+    .into()
 }
 
-pub(super) fn error_response_msg(id: u64, msg: &str) -> Vec<u8> {
+pub(super) fn error_response_msg(id: u64, msg: &str) -> Arc<[u8]> {
     wire::encode(|e| {
         let mut r = e.init_response();
         r.set_id(id);
         r.set_ok(false);
         r.set_error(msg);
     })
+    .into()
+}
+
+fn encode_state_delta(key: StateKey, items: &[&StateWrite]) -> Arc<[u8]> {
+    let generation = items.iter().map(|w| w.generation).max().unwrap_or(0);
+    wire::encode(|e| {
+        let mut d = e.init_notify().init_state_delta();
+        d.set_key(key);
+        d.set_generation(generation);
+        let mut l = d.init_changed(items.len() as u32);
+        for (i, w) in items.iter().enumerate() {
+            let mut f = l.reborrow().get(i as u32);
+            f.set_name(w.name.as_str());
+            f.set_generation(w.generation);
+            set_val(f.init_value(), &w.val);
+        }
+    })
+    .into()
 }
 
 fn min_instant(acc: Option<Instant>, candidate: Instant) -> Option<Instant> {
@@ -392,11 +540,11 @@ impl Inner {
     /// Queue one outbound message. The queue is bounded by both bytes and
     /// messages; a client that overruns it is flagged for disconnect and
     /// receives nothing further.
-    pub(super) fn send(&self, conn: ConnId, bytes: Vec<u8>) {
+    pub(super) fn send(&self, conn: ConnId, bytes: impl Into<Arc<[u8]>>) {
         let Some(c) = self.conns.get(&conn) else {
             return;
         };
-        c.outbound.push(conn, bytes);
+        c.outbound.push(conn, bytes.into());
     }
 
     pub(super) fn expire_now(&mut self, key: StateKey) {
@@ -441,52 +589,146 @@ impl Inner {
     }
 
     pub(super) fn emit_state_delta(&self, key: StateKey, changed: &[StateWrite]) {
-        for sub in &self.subs {
-            if let Sub::State {
-                conn,
-                key: k,
-                field,
-            } = sub
-            {
-                if *k != key {
-                    continue;
+        // An identical write bumps the generation but is invisible to
+        // subscribers. Early-return if nothing changed.
+        let value_changed: Vec<&StateWrite> = changed.iter().filter(|w| w.value_changed).collect();
+        if value_changed.is_empty() {
+            return;
+        }
+        if let Some(conns) = self.state_all_subs.get(&key) {
+            if !conns.is_empty() {
+                let bytes = encode_state_delta(key, &value_changed);
+                for &conn in conns {
+                    self.send(conn, Arc::clone(&bytes));
                 }
-                // An identical write bumps the generation but is invisible to
-                // subscribers. The reply's `changed` list is filtered by the
-                // caller; this is the notification half.
-                let filtered: Vec<&StateWrite> = if field.is_empty() {
-                    changed.iter().filter(|w| w.value_changed).collect()
-                } else {
-                    changed
-                        .iter()
-                        .filter(|w| w.value_changed && w.name == *field)
-                        .collect()
-                };
-                if filtered.is_empty() {
-                    continue;
-                }
-                let generation = filtered.iter().map(|w| w.generation).max().unwrap_or(0);
-                let bytes = wire::encode(|e| {
-                    let mut d = e.init_notify().init_state_delta();
-                    d.set_key(key);
-                    d.set_generation(generation);
-                    let mut l = d.init_changed(filtered.len() as u32);
-                    for (i, w) in filtered.iter().enumerate() {
-                        let mut f = l.reborrow().get(i as u32);
-                        f.set_name(w.name.as_str());
-                        f.set_generation(w.generation);
-                        set_val(f.init_value(), &w.val);
+            }
+        }
+        if !self.state_field_subs.is_empty() {
+            for w in &value_changed {
+                if let Some(conns) = self.state_field_subs.get(&(key, w.name.clone())) {
+                    if !conns.is_empty() {
+                        let bytes = encode_state_delta(key, &[*w]);
+                        for &conn in conns {
+                            self.send(conn, Arc::clone(&bytes));
+                        }
                     }
-                });
-                self.send(*conn, bytes);
+                }
             }
         }
     }
 
     pub(super) fn add_sub(&mut self, sub: Sub) {
-        if !self.subs.contains(&sub) {
-            self.subs.push(sub);
+        match sub {
+            Sub::State { conn, key, field } => {
+                if field.is_empty() {
+                    if self.state_all_subs.entry(key).or_default().insert(conn) {
+                        self.conn_subs
+                            .entry(conn)
+                            .or_default()
+                            .push(SubKey::StateAll(key));
+                    }
+                } else if self
+                    .state_field_subs
+                    .entry((key, field.clone()))
+                    .or_default()
+                    .insert(conn)
+                {
+                    self.conn_subs
+                        .entry(conn)
+                        .or_default()
+                        .push(SubKey::StateField(key, field));
+                }
+            }
+            Sub::Topic { conn, topic } => {
+                if self
+                    .topic_subs
+                    .entry(topic.clone())
+                    .or_default()
+                    .insert(conn)
+                {
+                    self.conn_subs
+                        .entry(conn)
+                        .or_default()
+                        .push(SubKey::Topic(topic));
+                }
+            }
+            Sub::Set { conn, set } => {
+                if self.set_subs.entry(set.clone()).or_default().insert(conn) {
+                    self.conn_subs
+                        .entry(conn)
+                        .or_default()
+                        .push(SubKey::Set(set));
+                }
+            }
+            Sub::Queue { conn, queue } => {
+                if self
+                    .queue_subs
+                    .entry(queue.clone())
+                    .or_default()
+                    .insert(conn)
+                {
+                    self.conn_subs
+                        .entry(conn)
+                        .or_default()
+                        .push(SubKey::Queue(queue));
+                }
+            }
         }
+    }
+
+    pub(super) fn remove_conn_subs(&mut self, conn: ConnId) {
+        let Some(keys) = self.conn_subs.remove(&conn) else {
+            return;
+        };
+        for key in keys {
+            match key {
+                SubKey::StateAll(k) => {
+                    if let Some(set) = self.state_all_subs.get_mut(&k) {
+                        set.remove(&conn);
+                        if set.is_empty() {
+                            self.state_all_subs.remove(&k);
+                        }
+                    }
+                }
+                SubKey::StateField(k, f) => {
+                    if let Some(set) = self.state_field_subs.get_mut(&(k, f.clone())) {
+                        set.remove(&conn);
+                        if set.is_empty() {
+                            self.state_field_subs.remove(&(k, f));
+                        }
+                    }
+                }
+                SubKey::Topic(t) => {
+                    if let Some(set) = self.topic_subs.get_mut(&t) {
+                        set.remove(&conn);
+                        if set.is_empty() {
+                            self.topic_subs.remove(&t);
+                        }
+                    }
+                }
+                SubKey::Set(s) => {
+                    if let Some(set) = self.set_subs.get_mut(&s) {
+                        set.remove(&conn);
+                        if set.is_empty() {
+                            self.set_subs.remove(&s);
+                        }
+                    }
+                }
+                SubKey::Queue(q) => {
+                    if let Some(set) = self.queue_subs.get_mut(&q) {
+                        set.remove(&conn);
+                        if set.is_empty() {
+                            self.queue_subs.remove(&q);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sub_count(&self) -> usize {
+        self.conn_subs.values().map(Vec::len).sum()
     }
 
     pub(super) fn append_topic(
@@ -517,41 +759,47 @@ impl Inner {
     }
 
     pub(super) fn emit_topic(&self, topic: &str, seq: u64, payload: &[u8]) {
+        let Some(conns) = self.topic_subs.get(topic) else {
+            return;
+        };
+        if conns.is_empty() {
+            return;
+        }
         let bytes = topic_entry_msg(topic, seq, payload);
-        for sub in &self.subs {
-            if let Sub::Topic { conn, topic: t } = sub {
-                if t == topic {
-                    self.send(*conn, bytes.clone());
-                }
-            }
+        for &conn in conns {
+            self.send(conn, Arc::clone(&bytes));
         }
     }
 
     pub(super) fn emit_set(&self, set: &str, member: &str, added: bool) {
-        for sub in &self.subs {
-            if let Sub::Set { conn, set: s } = sub {
-                if s == set {
-                    let bytes = wire::encode(|e| {
-                        let mut c = e.init_notify().init_set_change();
-                        c.set_set(set);
-                        c.set_member(member);
-                        c.set_added(added);
-                    });
-                    self.send(*conn, bytes);
-                }
-            }
+        let Some(conns) = self.set_subs.get(set) else {
+            return;
+        };
+        if conns.is_empty() {
+            return;
+        }
+        let bytes: Arc<[u8]> = wire::encode(|e| {
+            let mut c = e.init_notify().init_set_change();
+            c.set_set(set);
+            c.set_member(member);
+            c.set_added(added);
+        })
+        .into();
+        for &conn in conns {
+            self.send(conn, Arc::clone(&bytes));
         }
     }
 
     pub(super) fn emit_queue_ready(&self, queue: &str) {
-        let mut msg: Option<Vec<u8>> = None;
-        for sub in &self.subs {
-            if let Sub::Queue { conn, queue: q } = sub {
-                if q == queue {
-                    let bytes = msg.get_or_insert_with(|| queue_ready_msg(queue)).clone();
-                    self.send(*conn, bytes);
-                }
-            }
+        let Some(conns) = self.queue_subs.get(queue) else {
+            return;
+        };
+        if conns.is_empty() {
+            return;
+        }
+        let bytes = queue_ready_msg(queue);
+        for &conn in conns {
+            self.send(conn, Arc::clone(&bytes));
         }
     }
 

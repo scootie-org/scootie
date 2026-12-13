@@ -359,10 +359,11 @@ impl RangeCache {
                 stale = true;
                 break;
             }
-            let start =
-                u64::from_le_bytes(header[4..12].try_into().expect("8 bytes for the offset"));
-            let len = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes for the length"))
-                as u64;
+            let start = u64::from_le_bytes([
+                header[4], header[5], header[6], header[7], header[8], header[9], header[10],
+                header[11],
+            ]);
+            let len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as u64;
             let payload_offset = pos + FRAME;
             let Some(end) = payload_offset.checked_add(len) else {
                 stale = true;

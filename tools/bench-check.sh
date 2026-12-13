@@ -86,7 +86,7 @@ fi
 # shellcheck disable=SC2016  # remote commands: expand on the board
 ROWS='
 1	special	boot to multi-user, no failed/restarted service	for d in /run/service/*; do s6-svstat "$d" 2>/dev/null | grep -q "^up " || echo "DOWN $d"; done	
-2	grep	every expected service up and reachable on the bus	scootie-cli status	settings-ready=true
+2	grep	every expected service up and reachable on the bus	scootie-cli broker status	settings-ready=true
 3	grep	live vehicle state via the bus client	scootie-cli get vehicle	state=
 4	nonempty	CAN traffic decoded by the ECU service	ip -details link show can0 >/dev/null 2>&1 && scootie-cli get engine-ecu	
 5	special	nRF52 check-in keeps the board alive past 2 min		

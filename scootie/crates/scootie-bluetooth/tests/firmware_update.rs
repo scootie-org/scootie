@@ -257,12 +257,12 @@ impl LinkControl for FakeLink {
         self.events.push("suspend".into());
     }
 
-    fn ensure_baud(&mut self, baud: u32) -> Result<(), String> {
+    fn ensure_baud(&mut self, baud: u32) -> Result<(), FirmwareUpdateError> {
         self.events.push(format!("baud:{baud}"));
         Ok(())
     }
 
-    fn stop_data_stream(&mut self) -> Result<(), String> {
+    fn stop_data_stream(&mut self) -> Result<(), FirmwareUpdateError> {
         self.events.push("stop-stream".into());
         Ok(())
     }
@@ -271,23 +271,23 @@ impl LinkControl for FakeLink {
         self.events.push("stop-subs".into());
     }
 
-    fn close(&mut self) -> Result<(), String> {
+    fn close(&mut self) -> Result<(), FirmwareUpdateError> {
         self.events.push("close".into());
         Ok(())
     }
 
-    fn reconnect(&mut self) -> Result<(), String> {
+    fn reconnect(&mut self) -> Result<(), FirmwareUpdateError> {
         self.events.push("reconnect".into());
-        self.reconnect.clone()
+        self.reconnect.clone().map_err(FirmwareUpdateError::Link)
     }
 
     fn subscribe(&mut self) {
         self.events.push("subscribe".into());
     }
 
-    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, String> {
+    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, FirmwareUpdateError> {
         self.events.push(format!("probe:{timeout_ms}"));
-        self.probe.clone()
+        self.probe.clone().map_err(FirmwareUpdateError::Link)
     }
 }
 
@@ -324,8 +324,8 @@ impl DfuBus for FakeBus {
         self.inhibits.push(None);
     }
 
-    fn power_state(&mut self) -> Result<String, String> {
-        self.power.clone()
+    fn power_state(&mut self) -> Result<String, FirmwareUpdateError> {
+        self.power.clone().map_err(FirmwareUpdateError::Bus)
     }
 
     fn raise_fault(&mut self, message: &str) {
@@ -613,10 +613,6 @@ fn successful_flash_sets_and_clears_inhibitor_waits_for_reboot_and_resubscribes(
     assert_eq!(record.why, "flashing nRF52 firmware to v2.1.0");
     assert_eq!(record.kind, "block");
     assert_eq!(record.created, 1_700_000_000);
-    assert_eq!(
-        record.to_json(),
-        "{\"id\":\"ble-dfu\",\"who\":\"bluetooth-service\",\"what\":\"nrf52-firmware-update\",\"why\":\"flashing nRF52 firmware to v2.1.0\",\"type\":\"block\",\"duration\":0,\"created\":1700000000}"
-    );
     assert!(bus.inhibits[1].is_none());
 
     assert_eq!(
@@ -994,7 +990,7 @@ impl DfuBus for ReentrantBus {
         self.inner.clear_inhibitor();
     }
 
-    fn power_state(&mut self) -> Result<String, String> {
+    fn power_state(&mut self) -> Result<String, FirmwareUpdateError> {
         self.inner.power_state()
     }
 

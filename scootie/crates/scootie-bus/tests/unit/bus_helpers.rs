@@ -84,9 +84,25 @@ fn field_text_renders_text_int_and_bool() {
     assert_eq!(field_text(&h, "empty").as_deref(), Some(""));
     assert_eq!(field_text(&h, "int").as_deref(), Some("-3"));
     assert_eq!(field_text(&h, "bool").as_deref(), Some("false"));
-    assert_eq!(field_text(&h, "float"), None);
+    assert_eq!(field_text(&h, "float").as_deref(), Some("2.5"));
     assert_eq!(field_text(&h, "absent"), None);
     assert_eq!(field_text(&h, "missing"), None);
+}
+
+#[test]
+fn root_helpers_inhibitor_who_and_canonical_uuid() {
+    use super::{inhibitor_who, is_canonical_uuid};
+
+    assert_eq!(inhibitor_who("install:dbc:block"), "install:dbc");
+    assert_eq!(inhibitor_who("install:dbc:delay"), "install:dbc");
+    assert_eq!(inhibitor_who("install:dbc:suspend-only"), "install:dbc");
+    assert_eq!(inhibitor_who("install:dbc"), "install:dbc");
+    assert_eq!(inhibitor_who("a:b:unknown"), "a:b:unknown");
+
+    assert!(is_canonical_uuid("04a1b2c3-0000-4000-8000-000000000000"));
+    assert!(is_canonical_uuid("04A1B2C3-0000-4000-8000-000000000000"));
+    assert!(!is_canonical_uuid("not-a-uuid"));
+    assert!(!is_canonical_uuid("04a1b2c3-0000-4000-8000-00000000000g"));
 }
 
 fn argv(items: &[&str]) -> Vec<String> {

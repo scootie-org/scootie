@@ -25,7 +25,7 @@ pub struct TopicEvent {
 
 pub struct TopicReader {
     events: Receiver<TopicEvent>,
-    stop: StopHandle,
+    stop: Option<StopHandle>,
     dropped: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
@@ -35,62 +35,83 @@ impl TopicReader {
         Self::start_with_wake(socket, None)
     }
 
-    pub fn start_with_wake(socket: PathBuf, notify: Option<WakeCallback>) -> Self {
+    pub fn try_start_with_wake(
+        socket: PathBuf,
+        notify: Option<WakeCallback>,
+    ) -> std::io::Result<Self> {
         let (tx, events) = mpsc::sync_channel(QUEUE_LIMIT);
-        let stop = StopHandle::new().expect("create TopicReader stop handle");
+        let stop = StopHandle::new()?;
         let dropped = Arc::new(AtomicU64::new(0));
         let stop_thread = stop.clone();
         let dropped_thread = dropped.clone();
-        let worker = std::thread::spawn(move || {
-            let stop_fd = stop_thread.raw_fd();
-            while !stop_thread.is_stopped() {
-                let session = (|| -> Result<(), String> {
-                    let mut bus = Client::connect(&socket).map_err(|e| e.to_string())?;
-                    for topic in TOPICS {
-                        bus.topic_subscribe(topic, 0)?;
-                    }
-                    while !stop_thread.is_stopped() {
-                        match bus.next_notification_interruptible(stop_fd) {
-                            Ok(Some(Notification::TopicEntry { topic, payload, .. })) => {
-                                if payload.len() > PAYLOAD_LIMIT {
-                                    dropped_thread.fetch_add(1, Ordering::Relaxed);
-                                    if let Some(cb) = &notify {
-                                        cb();
-                                    }
-                                    continue;
-                                }
-                                match tx.try_send(TopicEvent { topic, payload }) {
-                                    Ok(()) => {
-                                        if let Some(cb) = &notify {
-                                            cb();
-                                        }
-                                    }
-                                    Err(TrySendError::Full(_)) => {
+        let worker = std::thread::Builder::new()
+            .name("uplink-topics".into())
+            .spawn(move || {
+                let stop_fd = stop_thread.raw_fd();
+                while !stop_thread.is_stopped() {
+                    let session = (|| -> Result<(), String> {
+                        let mut bus = Client::connect(&socket).map_err(|e| e.to_string())?;
+                        for topic in TOPICS {
+                            bus.topic_subscribe(topic, 0)?;
+                        }
+                        while !stop_thread.is_stopped() {
+                            match bus.next_notification_interruptible(stop_fd) {
+                                Ok(Some(Notification::TopicEntry { topic, payload, .. })) => {
+                                    if payload.len() > PAYLOAD_LIMIT {
                                         dropped_thread.fetch_add(1, Ordering::Relaxed);
                                         if let Some(cb) = &notify {
                                             cb();
                                         }
+                                        continue;
                                     }
-                                    Err(TrySendError::Disconnected(_)) => return Ok(()),
+                                    match tx.try_send(TopicEvent { topic, payload }) {
+                                        Ok(()) => {
+                                            if let Some(cb) = &notify {
+                                                cb();
+                                            }
+                                        }
+                                        Err(TrySendError::Full(_)) => {
+                                            dropped_thread.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(cb) = &notify {
+                                                cb();
+                                            }
+                                        }
+                                        Err(TrySendError::Disconnected(_)) => return Ok(()),
+                                    }
                                 }
+                                Ok(Some(_)) => {}
+                                Ok(None) => return Ok(()),
+                                Err(e) => return Err(e.to_string()),
                             }
-                            Ok(Some(_)) => {}
-                            Ok(None) => return Ok(()),
-                            Err(e) => return Err(e.to_string()),
                         }
+                        Ok(())
+                    })();
+                    if session.is_err() && !stop_thread.is_stopped() {
+                        let _ = stop_thread.wait_timeout(RECONNECT_BACKOFF);
                     }
-                    Ok(())
-                })();
-                if session.is_err() && !stop_thread.is_stopped() {
-                    let _ = stop_thread.wait_timeout(RECONNECT_BACKOFF);
                 }
-            }
-        });
-        Self {
+            })?;
+        Ok(Self {
             events,
-            stop,
+            stop: Some(stop),
             dropped,
             worker: Some(worker),
+        })
+    }
+
+    pub fn start_with_wake(socket: PathBuf, notify: Option<WakeCallback>) -> Self {
+        match Self::try_start_with_wake(socket, notify) {
+            Ok(reader) => reader,
+            Err(e) => {
+                log::error!("TopicReader: failed to start background reader: {e}");
+                let (_tx, events) = mpsc::sync_channel(1);
+                Self {
+                    events,
+                    stop: None,
+                    dropped: Arc::new(AtomicU64::new(0)),
+                    worker: None,
+                }
+            }
         }
     }
 
@@ -106,7 +127,9 @@ impl TopicReader {
     /// Signal the background topic reader to exit immediately and wait for it
     /// to join. Safe to call more than once.
     pub fn stop(&mut self) {
-        self.stop.stop();
+        if let Some(stop) = &self.stop {
+            stop.stop();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

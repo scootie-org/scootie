@@ -328,7 +328,9 @@ impl Service {
             .collect();
         for name in names {
             let (long, hold) = {
-                let g = self.gestures.get_mut(&name).expect("gesture entry");
+                let Some(g) = self.gestures.get_mut(&name) else {
+                    continue;
+                };
                 let long = g.long_at == Some(due) && g.pressed;
                 if g.long_at == Some(due) {
                     g.long_at = None;

@@ -176,7 +176,6 @@ pub struct InputReader {
     source: Box<dyn KeySource>,
     now_ms: u64,
     last_reported: BTreeMap<&'static str, bool>,
-    last_reported_set: BTreeMap<&'static str, bool>,
     debounce_ms: BTreeMap<&'static str, u64>,
     pending: BTreeMap<&'static str, Pending>,
     gen: BTreeMap<&'static str, u64>,
@@ -197,7 +196,6 @@ impl InputReader {
             source,
             now_ms: 0,
             last_reported: BTreeMap::new(),
-            last_reported_set: BTreeMap::new(),
             debounce_ms: BTreeMap::new(),
             pending: BTreeMap::new(),
             gen: BTreeMap::new(),
@@ -242,7 +240,6 @@ impl InputReader {
             let pressed = bit_set(&buf, code);
             if delivered {
                 self.last_reported.insert(channel, pressed);
-                self.last_reported_set.insert(channel, true);
             }
         }
     }
@@ -269,14 +266,17 @@ impl InputReader {
     /// into its final value if it lasted longer than the debounce interval.
     pub fn poll_at(&mut self, now_ms: u64) -> Vec<(&'static str, bool)> {
         let mut edges = Vec::new();
-        if self.now_ms < self.retry_at_ms {
+        if now_ms < self.retry_at_ms {
+            edges.extend(self.advance_to(now_ms));
             return edges;
         }
         loop {
             match self.source.read_event() {
                 Ok(Some(event)) => {
-                    let seconds = u32::from_le_bytes(event[..4].try_into().unwrap()) as u64;
-                    let micros = u32::from_le_bytes(event[4..8].try_into().unwrap()) as u64;
+                    let seconds =
+                        u32::from_le_bytes([event[0], event[1], event[2], event[3]]) as u64;
+                    let micros =
+                        u32::from_le_bytes([event[4], event[5], event[6], event[7]]) as u64;
                     let at = seconds * 1000 + micros / 1000;
                     edges.extend(self.advance_to(if at == 0 { now_ms } else { at.min(now_ms) }));
                     self.handle_event(&event, &mut edges);
@@ -284,7 +284,7 @@ impl InputReader {
                 Ok(None) => break,
                 Err(e) => {
                     log::warn!("error reading input: {e:?}");
-                    self.retry_at_ms = self.now_ms + 100;
+                    self.retry_at_ms = now_ms.saturating_add(100);
                     self.healthy = false;
                     break;
                 }
@@ -351,14 +351,11 @@ impl InputReader {
 
     /// Deduplicate an edge against the last delivered value for `channel`.
     fn deliver(&mut self, channel: &'static str, value: bool) -> Option<(&'static str, bool)> {
-        if self.last_reported_set.get(channel) == Some(&true)
-            && self.last_reported.get(channel) == Some(&value)
-        {
+        if self.last_reported.get(channel) == Some(&value) {
             log::debug!("skipping no-op callback for {channel} (value={value})");
             return None;
         }
         self.last_reported.insert(channel, value);
-        self.last_reported_set.insert(channel, true);
         Some((channel, value))
     }
 

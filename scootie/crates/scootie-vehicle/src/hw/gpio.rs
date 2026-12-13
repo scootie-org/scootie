@@ -194,6 +194,10 @@ impl GpioOutputs {
         }
     }
 
+    pub fn has_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
     pub fn healthy(&self) -> bool {
         self.failed.is_empty()
             && ["engine_brake", "engine_power", "dashboard_power"]

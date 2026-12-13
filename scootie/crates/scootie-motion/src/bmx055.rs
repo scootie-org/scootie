@@ -8,6 +8,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -324,6 +325,10 @@ impl Evdev {
         (fd >= 0).then_some(Evdev { fd })
     }
 
+    fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
     fn event_size() -> usize {
         if cfg!(target_pointer_width = "64") {
             24
@@ -389,6 +394,12 @@ impl Default for Bmx055 {
 impl Bmx055 {
     pub fn new() -> Bmx055 {
         Bmx055::with_paths(I2C_BUS, EVDEV_DEVICE, EVDEV_KEYCODE)
+    }
+
+    /// Raw file descriptor of the gpio-keys evdev interrupt line when opened,
+    /// suitable for `poll(2)` so hardware motion IRQs wake the loop immediately.
+    pub fn irq_raw_fd(&self) -> Option<RawFd> {
+        self.evdev.as_ref().map(Evdev::raw_fd)
     }
 
     fn with_paths(bus_path: &str, evdev_path: &str, keycode: u16) -> Bmx055 {

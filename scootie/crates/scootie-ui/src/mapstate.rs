@@ -106,27 +106,13 @@ pub fn maneuver_focus_distance(first: f64, second: f64, look_ahead: f64) -> f64 
 /// The route's first `[lon,lat]` pair — where the vehicle sits when a test route
 /// is loaded. `None` when the GeoJSON carries no usable geometry.
 pub fn route_start(geojson: &str) -> Option<(f64, f64)> {
-    let bytes = geojson.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let a = parse_number(bytes, &mut j);
-        skip_ws(bytes, &mut j);
-        if j < bytes.len() && bytes[j] == b',' {
-            j += 1;
-            if let (Some(lon), Some(lat)) = (a, parse_number(bytes, &mut j)) {
-                if lon.is_finite() && lat.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0 {
-                    return Some((lat, lon));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+    let value: serde_json::Value = serde_json::from_str(geojson).ok()?;
+    let mut first = None;
+    visit_geojson_coords(&value, &mut |lat, lon| {
+        first = Some((lat, lon));
+        false
+    });
+    first
 }
 
 /// The route overview camera: top-down, north-up, framed to the route bounds
@@ -166,61 +152,73 @@ pub fn overview_camera(bbox: (f64, f64, f64, f64)) -> Camera {
 /// Bounding box of a GeoJSON LineString/`FeatureCollection` (the route shape).
 /// Returns `None` when there is no usable geometry.
 pub fn geojson_bbox(geojson: &str) -> Option<(f64, f64, f64, f64)> {
-    // Deliberately minimal: only min/max of the coordinate arrays are needed,
-    // so scan the numbers directly rather than parsing full GeoJSON objects.
-    // `[lon,lat]` pairs only.
-    let bytes = geojson.as_bytes();
-    let mut i = 0usize;
+    let value: serde_json::Value = serde_json::from_str(geojson).ok()?;
     let (mut min_lat, mut min_lon, mut max_lat, mut max_lon) =
         (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut seen = false;
-    // Find each '[' then parse two numbers separated by ',' then ']'.
-    while i < bytes.len() {
-        if bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let a = parse_number(bytes, &mut j);
-        skip_ws(bytes, &mut j);
-        if j >= bytes.len() || bytes[j] != b',' {
-            i += 1;
-            continue;
-        }
-        j += 1;
-        let b = parse_number(bytes, &mut j);
-        if let (Some(lon), Some(lat)) = (a, b) {
-            if lon.is_finite() && lat.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0 {
-                min_lat = min_lat.min(lat);
-                max_lat = max_lat.max(lat);
-                min_lon = min_lon.min(lon);
-                max_lon = max_lon.max(lon);
-                seen = true;
-            }
-        }
-        i += 1;
-    }
+    visit_geojson_coords(&value, &mut |lat, lon| {
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        seen = true;
+        true
+    });
     seen.then_some((min_lat, min_lon, max_lat, max_lon))
 }
 
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && (b[*i] == b' ' || b[*i] == b'\n' || b[*i] == b'\t' || b[*i] == b'\r') {
-        *i += 1;
+fn visit_coord_array(value: &serde_json::Value, f: &mut impl FnMut(f64, f64) -> bool) -> bool {
+    let Some(arr) = value.as_array() else {
+        return true;
+    };
+    if arr.len() >= 2 {
+        if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            if lon.is_finite() && lat.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+                return f(lat, lon);
+            }
+            return true;
+        }
     }
+    for elem in arr {
+        if !visit_coord_array(elem, f) {
+            return false;
+        }
+    }
+    true
 }
 
-fn parse_number(b: &[u8], i: &mut usize) -> Option<f64> {
-    skip_ws(b, i);
-    let start = *i;
-    while *i < b.len()
-        && (b[*i].is_ascii_digit() || matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E'))
-    {
-        *i += 1;
+fn visit_geojson_coords(value: &serde_json::Value, f: &mut impl FnMut(f64, f64) -> bool) -> bool {
+    match value {
+        serde_json::Value::Array(_) => visit_coord_array(value, f),
+        serde_json::Value::Object(map) => {
+            if let Some(coords) = map.get("coordinates") {
+                if !visit_coord_array(coords, f) {
+                    return false;
+                }
+            }
+            if let Some(geom) = map.get("geometry") {
+                if !visit_geojson_coords(geom, f) {
+                    return false;
+                }
+            }
+            if let Some(geoms) = map.get("geometries").and_then(serde_json::Value::as_array) {
+                for g in geoms {
+                    if !visit_geojson_coords(g, f) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(features) = map.get("features").and_then(serde_json::Value::as_array) {
+                for feat in features {
+                    if !visit_geojson_coords(feat, f) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
     }
-    if *i == start {
-        return None;
-    }
-    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
 }
 
 /// Compose the offline style for the screen and write it to a temp file,
@@ -230,14 +228,14 @@ pub fn style_url(
     view2d: bool,
     mbtiles: &str,
     route: Option<&str>,
-) -> (std::path::PathBuf, String) {
+) -> std::io::Result<(std::path::PathBuf, String)> {
     let json = style::compose(dark, view2d, mbtiles, route);
     let tag = format!(
         "{}-{}",
         if dark { "dark" } else { "light" },
         if view2d { "2d" } else { "3d" }
     );
-    style::write_temp_style(&json, &tag).expect("write map style")
+    style::write_temp_style(&json, &tag)
 }
 
 #[cfg(test)]

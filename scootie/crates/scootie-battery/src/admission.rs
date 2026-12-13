@@ -66,15 +66,10 @@ impl Slot {
         }
     }
     fn stable(&self, now: u64) -> bool {
-        if !self.fresh(now)
-            || self.history.len() < 3
-            || self
-                .history
-                .last()
-                .unwrap()
-                .0
-                .saturating_sub(self.history[0].0)
-                < STABLE_MS
+        let (Some(first), Some(last)) = (self.history.first(), self.history.last()) else {
+            return false;
+        };
+        if !self.fresh(now) || self.history.len() < 3 || last.0.saturating_sub(first.0) < STABLE_MS
         {
             return false;
         }
@@ -391,13 +386,13 @@ impl Admission {
                         return Err("voltage difference too large");
                     }
                 } else if !absent && peer.usable() {
-                    let a = s.frame.as_ref().unwrap();
-                    let b = peer.frame.as_ref().unwrap();
-                    if b.voltage > a.voltage
-                        || (b.voltage == a.voltage && b.charge > a.charge)
-                        || (b.voltage == a.voltage && b.charge == a.charge && index > 0)
-                    {
-                        return Err("higher-voltage pack selected");
+                    if let (Some(a), Some(b)) = (s.frame.as_ref(), peer.frame.as_ref()) {
+                        if b.voltage > a.voltage
+                            || (b.voltage == a.voltage && b.charge > a.charge)
+                            || (b.voltage == a.voltage && b.charge == a.charge && index > 0)
+                        {
+                            return Err("higher-voltage pack selected");
+                        }
                     }
                 }
             }

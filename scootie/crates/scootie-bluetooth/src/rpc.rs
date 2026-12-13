@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::{BusError, Client};
-use scootie_bus::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
 use scootie_bus::settings::{Kind, Schema};
 use scootie_bus::state_keys_capnp::StateKey;
+
+const RPC_NAV_DEST_SET: &str = "navigation.destination.set";
+const RPC_NAV_DEST_CLEAR: &str = "navigation.destination.clear";
+const RPC_DEST_SAVE: &str = "settings:destinations.destination.save";
+const RPC_DEST_DELETE: &str = "settings:destinations.destination.delete";
 
 use crate::ble_cbor::Value;
 use crate::bulk::Bulk;
@@ -436,7 +440,7 @@ fn nav_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let body = serde_json::json!({ "lat": lat, "lon": lon, "label": label });
     ctx.bus
         .rpc_call(
-            &nav::method(NAV_CHANNEL, "destination.set"),
+            RPC_NAV_DEST_SET,
             &serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?,
             5_000,
         )
@@ -446,7 +450,7 @@ fn nav_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 
 fn nav_clear(ctx: &mut RpcCtx) -> Result<Value, u16> {
     ctx.bus
-        .rpc_call(&nav::method(NAV_CHANNEL, "destination.clear"), b"{}", 5_000)
+        .rpc_call(RPC_NAV_DEST_CLEAR, b"{}", 5_000)
         .map_err(|_| E_UNAVAILABLE)?;
     Ok(crate::ble_cbor::map([]))
 }
@@ -484,19 +488,21 @@ fn nav_saved_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     Ok(Value::Map(out))
 }
 
-/// Call the broker's atomic built-in `settings:destinations` RPC.
-fn destination_rpc(ctx: &mut RpcCtx, name: &str, body: serde_json::Value) -> Result<Vec<u8>, u16> {
+/// Call the `settings:destinations` RPC on the bus.
+fn destination_rpc(
+    ctx: &mut RpcCtx,
+    method: &str,
+    body: serde_json::Value,
+) -> Result<Vec<u8>, u16> {
     let payload = serde_json::to_vec(&body).map_err(|_| E_INTERNAL)?;
-    ctx.bus
-        .rpc_call(&nav::method(DEST_CHANNEL, name), &payload, 5_000)
-        .map_err(|e| {
-            log::warn!("destination.{name} failed: {e}");
-            match e {
-                BusError::Broker(msg) if msg.contains("full") => E_NO_SPACE,
-                BusError::Broker(_) => E_INVALID,
-                _ => E_UNAVAILABLE,
-            }
-        })
+    ctx.bus.rpc_call(method, &payload, 5_000).map_err(|e| {
+        log::warn!("{method} failed: {e}");
+        match e {
+            BusError::Broker(msg) if msg.contains("full") => E_NO_SPACE,
+            BusError::Broker(_) => E_INVALID,
+            _ => E_UNAVAILABLE,
+        }
+    })
 }
 
 fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
@@ -505,7 +511,7 @@ fn nav_saved_save(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let label = p.text_field("label").unwrap_or("");
     let reply = destination_rpc(
         ctx,
-        "destination.save",
+        RPC_DEST_SAVE,
         serde_json::json!({ "latitude": lat, "longitude": lon, "label": label }),
     )?;
     let parsed: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| E_INTERNAL)?;
@@ -527,7 +533,7 @@ fn nav_saved_delete(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let Some(slot) = slot else {
         return Err(E_NOT_FOUND);
     };
-    destination_rpc(ctx, "destination.delete", serde_json::json!({ "id": slot }))?;
+    destination_rpc(ctx, RPC_DEST_DELETE, serde_json::json!({ "id": slot }))?;
     Ok(crate::ble_cbor::map([]))
 }
 

@@ -66,12 +66,12 @@ impl Service {
                             (F_WAKE_TIMER_SECONDS, &val),
                         ],
                     );
-                    self.log(format!("wake-timer-seconds={val}"));
+                    self.log_info(format!("wake-timer-seconds={val}"));
                 }
             }
             Enter::WaitingInhibitors => {
                 self.transition.modem_wait_timed_out = false;
-                self.log("waiting-inhibitors");
+                self.log_info("waiting-inhibitors");
                 if !self.transition.hibernate_request_id.is_empty() {
                     self.publish(
                         bus,
@@ -90,7 +90,7 @@ impl Service {
                 }
             }
             Enter::IssuingLowPower => {
-                self.log("issuing-low-power");
+                self.log_info("issuing-low-power");
                 self.begin_issue(bus, dev);
             }
         }
@@ -105,7 +105,7 @@ impl Service {
             // The event loop may have been blocked, so the cached vehicle state
             // can be stale: re-read ground truth before announcing anything.
             if self.live_vehicle(bus) != VEHICLE_STANDBY {
-                self.log("Aborting suspend before announce: vehicle no longer in stand-by");
+                self.log_warn("Aborting suspend before announce: vehicle no longer in stand-by");
                 // `notify_state` runs after `enter` returns and would publish the
                 // `suspending` label this state maps to. Announce only after
                 // passing this gate by pre-marking the label as published (the
@@ -166,7 +166,7 @@ impl Service {
             return;
         }
         if self.live_vehicle(bus) != VEHICLE_STANDBY {
-            self.log("Aborting hibernate before announce: vehicle no longer in stand-by");
+            self.log_warn("Aborting hibernate before announce: vehicle no longer in stand-by");
             self.published_state = Some(map_power_state(&self.transition.target));
             self.abort_low_power(bus, "vehicle left stand-by");
             return;
@@ -199,7 +199,7 @@ impl Service {
                 } else if self.now_ms >= self.quiesce.deadline {
                     self.quiesce.awaiting = false;
                     let expected = std::mem::take(&mut self.quiesce.expected);
-                    self.log(format!(
+                    self.log_warn(format!(
                         "hibernate quiesce ACK timeout ({expected}); proceeding with poweroff"
                     ));
                     self.commit_issue(bus, dev);
@@ -228,7 +228,7 @@ impl Service {
             if self.now_ms >= self.quiesce.deadline {
                 self.quiesce.awaiting = false;
                 self.quiesce.expected.clear();
-                self.log("no confirmation that the nRF was told; aborting suspend to avoid the wake loop");
+                self.log_warn("no confirmation that the nRF was told; aborting suspend to avoid the wake loop");
                 self.enable_modem(bus);
                 self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
             }
@@ -243,7 +243,7 @@ impl Service {
             self.start_hibernate_quiesce(bus);
         } else if self.now_ms >= self.wake_timer.deadline {
             self.wake_timer.awaiting = false;
-            self.log("wake-timer ACK timeout; aborting");
+            self.log_warn("wake-timer ACK timeout; aborting");
             self.clear_hibernate_request("failed", "wake timer acknowledgement timed out", bus);
             self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
         }
@@ -304,7 +304,7 @@ impl Service {
             inhibitor::has_blocking(&self.inhibitors, &self.transition.target)
         };
         if blocked {
-            self.log("late blocking inhibitor; back to waiting-inhibitors");
+            self.log_warn("late blocking inhibitor; back to waiting-inhibitors");
             self.enqueue(Event::new(EV_LATE_BLOCKING_INHIBITOR));
             return;
         }
@@ -354,13 +354,13 @@ impl Service {
                 // unlike suspend it may proceed with an inserted active pack.
                 // The vehicle must already be safely in stand-by and blocking
                 // inhibitors must have been positively checked above.
-                self.log("issue:poweroff");
+                self.log_info("issue:poweroff");
                 if let Err(e) = dev.power(PowerCmd::PowerOff) {
                     // Never leave the FSM claiming "powering-off" when the
                     // platform poweroff call failed: publish the failure,
                     // restore the modem and return to running so the next
                     // idle/scheduled trigger can retry.
-                    self.log(format!("poweroff failed: {e}"));
+                    self.log_warn(format!("poweroff failed: {e}"));
                     self.clear_hibernate_request(
                         "failed",
                         "the platform poweroff call failed",
@@ -370,9 +370,9 @@ impl Service {
                 }
             }
             T_REBOOT => {
-                self.log("issue:reboot");
+                self.log_info("issue:reboot");
                 if let Err(e) = dev.power(PowerCmd::Reboot) {
-                    self.log(format!("reboot failed: {e}"));
+                    self.log_warn(format!("reboot failed: {e}"));
                     self.abort_low_power(bus, "the platform reboot call failed");
                 }
             }
@@ -408,11 +408,11 @@ impl Service {
                     self.transition.rtc_wakealarm_armed = true;
                     log::info!("rtc wakealarm armed for epoch={epoch_secs}");
                 }
-                Err(e) => self.log(format!("rtc wakealarm failed: {e}")),
+                Err(e) => self.log_warn(format!("rtc wakealarm failed: {e}")),
             }
         } else if self.transition.rtc_wakealarm_armed {
             if let Err(e) = dev.set_rtc_wakealarm(None) {
-                self.log(format!("rtc wakealarm clear failed: {e}"));
+                self.log_warn(format!("rtc wakealarm clear failed: {e}"));
             } else {
                 self.transition.rtc_wakealarm_armed = false;
             }
@@ -420,7 +420,7 @@ impl Service {
     }
 
     pub(super) fn abort_low_power(&mut self, bus: &mut dyn Bus, why: &str) {
-        self.log(format!("abort low power: {why}"));
+        self.log_warn(format!("abort low power: {why}"));
         self.enable_modem(bus);
         self.enqueue(Event::new(EV_LOW_POWER_ABORTED));
     }

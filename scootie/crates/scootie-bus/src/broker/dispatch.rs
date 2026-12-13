@@ -6,55 +6,23 @@ use std::time::{Duration, Instant};
 use capnp::message::Reader;
 use capnp::serialize::OwnedSegments;
 
-use super::settings_store::{intercept_settings_overlay, requires_durable_setting, stage_settings};
+use super::settings_store::intercept_settings_overlay;
 use super::state::{
-    apply_push, error_response_msg, payload_response_msg, queue_ready_msg, topic_entry_msg, ConnId,
-    Inner, QueueWaiter, StateWrite, Sub, MAX_PAYLOAD_BYTES, QUEUE_MAX_ITEMS,
+    apply_decoded_ops, apply_push, encode_push_response, error_response_msg, ok_response_msg,
+    payload_response_msg, queue_ready_msg, topic_entry_msg, ConnId, DecodedOp, Inner, QueueWaiter,
+    Sub, MAX_PAYLOAD_BYTES, QUEUE_MAX_ITEMS,
 };
-use super::value::{bytes_of, fill_hash, read_fields, set_val, text, Val};
+use super::value::{bytes_of, fill_hash, read_fields, text, Val};
 use super::Broker;
 use crate::bus_capnp as cap;
 use crate::state_keys_capnp::StateKey;
 use crate::wire;
 
-enum DecodedOp {
-    StateWrite {
-        key: StateKey,
-        fields: Vec<(String, Val)>,
-        seed: bool,
-    },
-    SetAdd {
-        set: String,
-        member: String,
-    },
-    SetRemove {
-        set: String,
-        member: String,
-    },
-    TopicPublish {
-        topic: String,
-        payload: Vec<u8>,
-        max_len: Option<u32>,
-    },
-    FaultRaise {
-        group: String,
-        code: String,
-    },
-    FaultClear {
-        group: String,
-        code: String,
-    },
-    Expire {
-        key: StateKey,
-        ttl_ms: u64,
-    },
-}
-
 impl Broker {
     /// Handle one inbound message on `conn`. All operations complete without
-    /// blocking: bounded/unbounded `QueueReceive` and routed `RpcCall` register
-    /// async waiters resolved by `QueueSend`, `RpcReply`, disconnect, or the
-    /// reactor timer sweep.
+    /// blocking: bounded/unbounded `QueueReceive`, routed `RpcCall`, and
+    /// disk-backed settings persistence resolve asynchronously via the reactor
+    /// timer sweep, `ReactorWake`, or the dedicated `settings-writer` thread.
     pub fn dispatch(&self, conn: ConnId, msg: &Reader<OwnedSegments>) {
         let root = match msg.get_root::<cap::envelope::Reader>() {
             Ok(r) => r,
@@ -357,7 +325,6 @@ impl Broker {
             Ok(f) => f,
             Err(e) => return self.reply_err(conn, id, &e),
         };
-        let _writer = (key == StateKey::Settings).then(|| self.settings_writer.lock());
         let mut inner = self.inner.lock();
         // Validate settings writes at the boundary: reject unknown/malformed fields.
         if key == StateKey::Settings {
@@ -365,78 +332,43 @@ impl Broker {
                 return self.reply_err_locked(&inner, conn, id, "settings not ready");
             }
             for (k, v) in &fields {
-                if let Err(e) = inner.schema.validate(k, &v.to_string()) {
-                    return self.reply_err_locked(&inner, conn, id, &e);
+                let res = if *v == Val::Absent {
+                    inner.schema.validate_delete(k)
+                } else {
+                    inner.schema.validate(k, &v.to_string())
+                };
+                if let Err(e) = res {
+                    return self.reply_err_locked(&inner, conn, id, &e.to_string());
                 }
             }
+            let durable = fields.iter().any(|(name, _)| inner.schema.is_durable(name));
+            if durable && self.settings_file.is_some() {
+                // Keep state/overlay untouched until the writer thread completes fsync().
+                self.enqueue_durable_push(conn, id, fields, seed);
+                return;
+            }
         }
-        // Stage overlay interception cleanly so a failed durable persist rolls
-        // back without touching `inner.overlay`.
+
         let mut candidate_overlay = inner.overlay.clone();
         let overlay_base_changed = if key == StateKey::Settings {
-            intercept_settings_overlay(&mut candidate_overlay, &mut fields, seed)
+            intercept_settings_overlay(&inner.schema, &mut candidate_overlay, &mut fields, seed)
         } else {
             false
         };
 
-        // Credentials/checkpoints must be durable before becoming visible or
-        // acknowledged. Ordinary preferences retain their degraded-mode policy.
-        let durable = key == StateKey::Settings
-            && fields
-                .iter()
-                .any(|(name, _)| requires_durable_setting(name));
-        if durable {
-            let mut candidate = inner.state.get(&key).cloned().unwrap_or_default();
-            stage_settings(&mut candidate, &fields, seed);
-            if let Err(e) = self.persist_candidate_settings_with_overlay(
-                &mut inner,
-                candidate,
-                candidate_overlay.as_ref(),
-            ) {
-                return self.reply_err_locked(&inner, conn, id, &e);
-            }
-        }
-
-        // `State.push` and `State.seedIfAbsent` share one implementation; the
-        // only difference is the absent-or-empty guard (the `seed` flag).
-        // Every accepted write advances the field generation, so two identical
-        // back-to-back writes remain distinguishable by reading the hash; but
-        // only a value change notifies a subscriber and appears in the reply's
-        // `changed` list.
         inner.overlay = candidate_overlay;
         inner.expire_now(key);
         let delta = apply_push(&mut inner, key, fields, seed);
-        let bytes = wire::encode(|e| {
-            let mut r = e.init_response();
-            r.set_id(id);
-            r.set_ok(true);
-            if seed {
-                let mut l = r.reborrow().init_seeded(delta.len() as u32);
-                for (i, w) in delta.iter().enumerate() {
-                    let mut f = l.reborrow().get(i as u32);
-                    f.set_name(w.name.as_str());
-                    f.set_generation(w.generation);
-                    set_val(f.init_value(), &w.val);
-                }
-            } else {
-                let changed: Vec<&StateWrite> = delta.iter().filter(|w| w.value_changed).collect();
-                let mut l = r.reborrow().init_changed(changed.len() as u32);
-                for (i, w) in changed.iter().enumerate() {
-                    l.set(i as u32, w.name.as_str());
-                }
-            }
-        });
+        let bytes = encode_push_response(id, seed, &delta);
         inner.emit_state_delta(key, &delta);
         if key == StateKey::Settings
-            && !durable
+            && self.settings_file.is_some()
             && (overlay_base_changed || delta.iter().any(|w| w.value_changed))
         {
-            // Accepted first: the in-memory state is authoritative even when the
-            // store write fails. The helper surfaces the failure as the
-            // `system`/`data-store-unwritable` fault, once per transition.
-            let _ = self.persist_settings_with_fault(&mut inner);
+            self.enqueue_non_durable_persist(&inner, conn, bytes);
+        } else {
+            inner.send(conn, bytes);
         }
-        inner.send(conn, bytes);
     }
 
     // ------------------------------------------------------------------- queue
@@ -517,12 +449,7 @@ impl Broker {
             conn,
             topic: topic.clone(),
         });
-        let ack = wire::encode(|e| {
-            let mut r = e.init_response();
-            r.set_id(id);
-            r.set_ok(true);
-        });
-        inner.send(conn, ack);
+        inner.send(conn, ok_response_msg(id));
         for (seq, payload) in replay {
             inner.send(conn, topic_entry_msg(&topic, seq, &payload));
         }
@@ -592,24 +519,10 @@ impl Broker {
             Ok(o) => o,
             Err(_) => return self.reply_err(conn, id, "bad transaction"),
         };
-        let writes_settings = ops.iter().any(|op| match op.which() {
-            Ok(cap::op::Which::Push(p)) | Ok(cap::op::Which::SeedIfAbsent(p)) => p
-                .ok()
-                .is_some_and(|p| p.get_key().ok() == Some(StateKey::Settings)),
-            _ => false,
-        });
-        let _writer = writes_settings.then(|| self.settings_writer.lock());
         let mut inner = self.inner.lock();
         // Decode and validate every op once before mutating any state: an
         // invalid key, bad payload, or rejected settings write aborts the whole
-        // batch cleanly (including any staged service-mode overlay base updates).
-        let mut candidate = inner
-            .state
-            .get(&StateKey::Settings)
-            .cloned()
-            .unwrap_or_default();
-        let mut candidate_overlay = inner.overlay.clone();
-        let mut overlay_base_changed = false;
+        // batch cleanly (including any staged overlay base updates).
         let mut durable = false;
         let mut decoded = Vec::with_capacity(ops.len() as usize);
         for op in ops.iter() {
@@ -647,7 +560,7 @@ impl Broker {
                         Ok(k) => k,
                         Err(_) => return self.reply_err_locked(&inner, conn, id, "bad key"),
                     };
-                    let mut fields = match read_fields(p.get_fields()) {
+                    let fields = match read_fields(p.get_fields()) {
                         Ok(f) => f,
                         Err(e) => return self.reply_err_locked(&inner, conn, id, &e),
                     };
@@ -656,16 +569,16 @@ impl Broker {
                             return self.reply_err_locked(&inner, conn, id, "settings not ready");
                         }
                         for (k, v) in &fields {
-                            if let Err(e) = inner.schema.validate(k, &v.to_string()) {
-                                return self.reply_err_locked(&inner, conn, id, &e);
+                            let res = if *v == Val::Absent {
+                                inner.schema.validate_delete(k)
+                            } else {
+                                inner.schema.validate(k, &v.to_string())
+                            };
+                            if let Err(e) = res {
+                                return self.reply_err_locked(&inner, conn, id, &e.to_string());
                             }
                         }
-                        durable |= fields
-                            .iter()
-                            .any(|(name, _)| requires_durable_setting(name));
-                        overlay_base_changed |=
-                            intercept_settings_overlay(&mut candidate_overlay, &mut fields, seed);
-                        stage_settings(&mut candidate, &fields, seed);
+                        durable |= fields.iter().any(|(name, _)| inner.schema.is_durable(name));
                     }
                     decoded.push(DecodedOp::StateWrite { key, fields, seed });
                 }
@@ -718,81 +631,45 @@ impl Broker {
                 }
             }
         }
-        if durable {
-            if let Err(e) = self.persist_candidate_settings_with_overlay(
-                &mut inner,
-                candidate,
-                candidate_overlay.as_ref(),
-            ) {
-                return self.reply_err_locked(&inner, conn, id, &e);
+
+        if durable && self.settings_file.is_some() {
+            // Defer the entire transaction atomically to the writer thread so
+            // failed disk persistence never mutates any state or overlay.
+            self.enqueue_durable_transaction(conn, id, decoded);
+            return;
+        }
+
+        let mut candidate_overlay = inner.overlay.clone();
+        let mut overlay_base_changed = false;
+        for op in &mut decoded {
+            if let DecodedOp::StateWrite {
+                key: StateKey::Settings,
+                fields,
+                seed,
+            } = op
+            {
+                overlay_base_changed |= intercept_settings_overlay(
+                    &inner.schema,
+                    &mut candidate_overlay,
+                    fields,
+                    *seed,
+                );
             }
         }
         inner.overlay = candidate_overlay;
-        let mut settings_live_changed = false;
-        for op in decoded {
-            match op {
-                DecodedOp::StateWrite { key, fields, seed } => {
-                    inner.expire_now(key);
-                    let delta = apply_push(&mut inner, key, fields, seed);
-                    if key == StateKey::Settings && delta.iter().any(|w| w.value_changed) {
-                        settings_live_changed = true;
-                    }
-                    inner.emit_state_delta(key, &delta);
-                }
-                DecodedOp::SetAdd { set, member } => {
-                    if inner
-                        .sets
-                        .entry(set.clone())
-                        .or_default()
-                        .insert(member.clone())
-                    {
-                        inner.emit_set(&set, &member, true);
-                    }
-                }
-                DecodedOp::SetRemove { set, member } => {
-                    if inner.sets.entry(set.clone()).or_default().remove(&member) {
-                        inner.emit_set(&set, &member, false);
-                    }
-                }
-                DecodedOp::TopicPublish {
-                    topic,
-                    payload,
-                    max_len,
-                } => {
-                    let (seq, notify) = inner.append_topic(&topic, &payload, max_len);
-                    inner.emit_topic(&notify, seq, &payload);
-                }
-                DecodedOp::FaultRaise { group, code } => {
-                    inner.fault(&group, &code, true);
-                }
-                DecodedOp::FaultClear { group, code } => {
-                    inner.fault(&group, &code, false);
-                }
-                DecodedOp::Expire { key, ttl_ms } => {
-                    inner
-                        .expiry
-                        .insert(key, Instant::now() + Duration::from_millis(ttl_ms));
-                }
-            }
-        }
-        self.reply_ok_locked(&inner, conn, id);
-        if !durable && (settings_live_changed || overlay_base_changed) {
-            if let Err(e) = self.persist_settings_with_fault(&mut inner) {
-                // Already raised + logged once by the transition helper.
-                let _ = e;
-            }
+        let settings_live_changed = apply_decoded_ops(&mut inner, decoded);
+        let reply = ok_response_msg(id);
+        if self.settings_file.is_some() && (settings_live_changed || overlay_base_changed) {
+            self.enqueue_non_durable_persist(&inner, conn, reply);
+        } else {
+            inner.send(conn, reply);
         }
     }
 
     // ----------------------------------------------------------------- replies
 
     pub(super) fn reply_ok_locked(&self, inner: &Inner, conn: ConnId, id: u64) {
-        let bytes = wire::encode(|e| {
-            let mut r = e.init_response();
-            r.set_id(id);
-            r.set_ok(true);
-        });
-        inner.send(conn, bytes);
+        inner.send(conn, ok_response_msg(id));
     }
 
     pub(super) fn reply_err(&self, conn: ConnId, id: u64, msg: &str) {
@@ -801,12 +678,6 @@ impl Broker {
     }
 
     pub(super) fn reply_err_locked(&self, inner: &Inner, conn: ConnId, id: u64, msg: &str) {
-        let bytes = wire::encode(|e| {
-            let mut r = e.init_response();
-            r.set_id(id);
-            r.set_ok(false);
-            r.set_error(msg);
-        });
-        inner.send(conn, bytes);
+        inner.send(conn, error_response_msg(id, msg));
     }
 }

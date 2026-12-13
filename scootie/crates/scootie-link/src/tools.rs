@@ -57,7 +57,13 @@ impl Tools {
     pub fn call_input(&self, name: &str, args: &[String], input: &str) -> bool {
         let result = (|| -> std::io::Result<bool> {
             let mut child = self.command(name, args).stdin(Stdio::piped()).spawn()?;
-            let write = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(false);
+            };
+            let write = stdin.write_all(input.as_bytes());
+            drop(stdin);
             let status = child.wait()?;
             Ok(write.is_ok() && status.success())
         })();

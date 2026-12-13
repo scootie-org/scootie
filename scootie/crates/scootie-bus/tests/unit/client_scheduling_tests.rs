@@ -207,3 +207,87 @@ fn try_next_invoke_is_non_blocking_and_buffers_interleaved_notifications() {
     );
     assert_eq!(client.try_next_invoke(), Ok(None));
 }
+
+#[test]
+fn queue_receive_zero_deadline_waits_past_io_timeout_without_spurious_disconnect() {
+    let (mut client, mut peer) = client();
+    client.set_io_timeout(Duration::from_millis(30));
+
+    let responder = std::thread::spawn(move || {
+        let req = wire::read(&mut peer).unwrap().unwrap();
+        let root = req.get_root::<cap::envelope::Reader>().unwrap();
+        let req_id = match root.which().unwrap() {
+            cap::envelope::Which::Request(Ok(r)) => {
+                let id = r.get_id();
+                match r.which().unwrap() {
+                    cap::request::Which::QueueReceive(Ok(q)) => {
+                        assert_eq!(q.get_deadline_millis(), 0);
+                        assert!(!q.get_try_once());
+                    }
+                    _ => panic!("expected QueueReceive"),
+                }
+                id
+            }
+            _ => panic!("expected Request"),
+        };
+        // Sleep longer than client's 30 ms io_timeout to prove deadline_ms == 0
+        // does not apply an artificial client timeout.
+        std::thread::sleep(Duration::from_millis(90));
+        let reply = wire::encode(|e| {
+            let mut r = e.init_response();
+            r.set_id(req_id);
+            r.set_ok(true);
+            r.set_payload(b"delivered-late");
+        });
+        peer.write_all(&reply).unwrap();
+    });
+
+    let got = client.queue_receive("q:wait", 0).unwrap();
+    assert_eq!(got, Some(b"delivered-late".to_vec()));
+    assert!(client.connected);
+    responder.join().unwrap();
+}
+
+#[test]
+fn poisoned_receive_bytes_and_unexpected_variants_mark_client_failed() {
+    let stop = crate::sys::StopHandle::new().unwrap();
+
+    // 1. Corrupt segment count (> 512) in receive_bytes poisons the stream:
+    //    all three read helpers must call self.failed() (clearing buffer & connected).
+    for mode in 0..3u8 {
+        let (mut c, _peer) = client();
+        c.receive_bytes = vec![0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let err = match mode {
+            0 => c
+                .next_notification_interruptible(stop.raw_fd())
+                .unwrap_err(),
+            1 => c.try_next_notification().unwrap_err(),
+            _ => c.try_next_invoke().unwrap_err(),
+        };
+        assert!(matches!(err, BusError::Protocol(_)), "mode {mode}: {err:?}");
+        assert!(c.raw_fd().is_none(), "mode {mode}: client stayed connected");
+        assert!(
+            c.receive_bytes.is_empty(),
+            "mode {mode}: receive_bytes not cleared"
+        );
+    }
+
+    // 2. Unexpected Response variant while awaiting Notification must also mark failed.
+    for mode in 0..2u8 {
+        let (mut c, mut peer) = client();
+        let resp = wire::encode(|e| {
+            let mut r = e.init_response();
+            r.set_id(9);
+            r.set_ok(true);
+        });
+        peer.write_all(&resp).unwrap();
+        let err = if mode == 0 {
+            c.next_notification_interruptible(stop.raw_fd())
+                .unwrap_err()
+        } else {
+            c.try_next_notification().unwrap_err()
+        };
+        assert!(matches!(err, BusError::Protocol(_)), "mode {mode}: {err:?}");
+        assert!(c.raw_fd().is_none(), "mode {mode}: client stayed connected");
+    }
+}

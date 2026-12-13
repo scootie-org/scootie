@@ -230,8 +230,7 @@ check_s6_rc() {
     if cmp -s "$facts/src-longruns.txt" "$facts/servicedirs.txt"; then
         pass "s6-rc: compiled servicedirs match the longrun fragments ($(wc -l < "$facts/servicedirs.txt" | tr -d ' '))"
     else
-        fail "s6-rc: compiled servicedirs differ
-s6-rc: the default bundle references itself from the longrun fragments: $(comm -3 "$facts/src-longruns.txt" "$facts/servicedirs.txt" | tr '\n' ' ')"
+        fail "s6-rc: compiled servicedirs differ from the longrun fragments: $(comm -3 "$facts/src-longruns.txt" "$facts/servicedirs.txt" | tr '\n' ' ')"
     fi
 
     # The default bundle exists and never lists itself. Bundles are stored in
@@ -303,8 +302,7 @@ expected_helpers() {
 }
 
 absent_bins() {
-    say "NetworkManager ModemManager scootie-trip scootie-backlight
-         scootie-boottrace"
+    say "NetworkManager scootie-trip scootie-backlight scootie-boottrace"
 }
 
 check_binaries() {
@@ -317,25 +315,39 @@ check_binaries() {
     else
         pass "binaries: every expected $board helper binary is present"
     fi
-    # DBC's drm-holder is a supervision fragment, not a binary: check the
-    # fragment itself instead of /usr/bin.
     if [ "$board" = dbc ]; then
+        sq_exec /usr/bin/drm-holder &&
+            pass "binaries: DBC /usr/bin/drm-holder is installed and executable" ||
+            fail "binaries: DBC /usr/bin/drm-holder is missing or not executable"
         sq_has /etc/s6-rc/source/scootie-drm-holder/run &&
-            pass "binaries: DBC scootie-drm-holder fragment is installed (no binary by design)" ||
+            pass "binaries: DBC scootie-drm-holder fragment is installed" ||
             fail "binaries: DBC scootie-drm-holder fragment is missing"
+    else
+        sq_has /usr/sbin/udhcpd &&
+            pass "binaries: MDB /usr/sbin/udhcpd is installed" ||
+            fail "binaries: MDB /usr/sbin/udhcpd is missing"
+        sq_has /etc/s6-rc/source/scootie-udhcpd/run &&
+            pass "binaries: MDB scootie-udhcpd fragment is installed" ||
+            fail "binaries: MDB scootie-udhcpd fragment is missing"
     fi
 
     # The absent set is checked by path so a package's data dir (e.g.
-    # /usr/lib/systemd) is caught as well as a binary.
+    # /usr/lib/systemd) is caught as well as a binary. MDB legitimately ships
+    # ModemManager for cellular control; DBC must never ship it.
     hits=
     for b in $(absent_bins); do
         sq_has "/usr/bin/$b" && hits="$hits /usr/bin/$b"
     done
     for d in /usr/lib/systemd /lib/systemd /etc/systemd \
-             /usr/lib/NetworkManager /etc/NetworkManager \
-             /usr/lib/ModemManager /usr/libexec/ModemManager; do
+             /usr/lib/NetworkManager /etc/NetworkManager; do
         sq_has "$d" && hits="$hits $d"
     done
+    if [ "$board" = dbc ]; then
+        for d in /usr/bin/ModemManager /usr/sbin/ModemManager \
+                 /usr/lib/ModemManager /usr/libexec/ModemManager; do
+            sq_has "$d" && hits="$hits $d"
+        done
+    fi
     if [ -n "$hits" ]; then
         fail "binaries: absent-by-design paths are present:$hits"
     else
@@ -488,7 +500,7 @@ check_applets() {
         needed=$(readelf -d "$facts/bin/scootie" 2>/dev/null |
                  sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
         hits=
-        for lib in libslint_cpp libmaplibre libegl libgles; do
+        for lib in libEGL libGLESv2 libdrm libfontconfig libuv libwebp; do
             printf '%s\n' "$needed" | grep -qi "^$lib" && hits="$hits $lib"
         done
         if [ -n "$hits" ]; then
@@ -569,7 +581,7 @@ check_boot_contract() {
     # ecdsa/serial); the MDB is the board with the nRF.
     present=
     for d in nordicsemi google/protobuf intelhex ecdsa serial; do
-        sq_has "/usr/lib/python3.14/site-packages/$d/__init__.py" &&
+        awk -v d="$d" '$0 ~ (" squashfs-root/usr/lib/python3\\.[0-9]+/site-packages/" d "/__init__\\.py( -> .*)?$") { f=1; exit } END { exit !f }' "$facts/sq.ll" &&
             present="$present $d"
     done
     if [ "$board" = mdb ]; then
@@ -587,6 +599,72 @@ check_boot_contract() {
         else
             fail "boot: nRF DFU python stack present on dbc:$present"
         fi
+    fi
+}
+
+# --------------------------------------------------------------------------
+# 3b. CA trust store: compromised roots must be absent.
+# --------------------------------------------------------------------------
+check_ca_certs() {
+    ca_paths=$(awk '{ for (i = 1; i <= NF; i++)
+                        if ($i ~ /^squashfs-root\/(usr\/share\/ca-certificates|etc\/ssl\/certs)\//) {
+                            p = $i; sub("^squashfs-root", "", p)
+                            if (tolower(p) ~ /(emsign|emudhra|comodo_aaa_services|aaa_certificate_services)/)
+                                print p
+                            break
+                        } }' "$facts/sq.ll" | sort -u | tr '\n' ' ')
+    if [ -n "$ca_paths" ]; then
+        fail "ca-certs: compromised CA files/links present: $ca_paths"
+    else
+        pass "ca-certs: /usr/share/ca-certificates and /etc/ssl/certs have no emSign/eMudhra/Comodo AAA entries"
+    fi
+
+    if sq_has /etc/ca-certificates.conf; then
+        conf_hits=$(sq_cat etc/ca-certificates.conf |
+                    grep -iE '(emSign|eMudhra|Comodo_AAA_Services|AAA_Certificate_Services)' |
+                    tr '\n' ' ')
+        if [ -n "$conf_hits" ]; then
+            fail "ca-certs: /etc/ca-certificates.conf lists compromised roots: $conf_hits"
+        else
+            pass "ca-certs: /etc/ca-certificates.conf lists no compromised roots"
+        fi
+    fi
+
+    if ! sq_has /etc/ssl/certs/ca-certificates.crt; then
+        fail "ca-certs: /etc/ssl/certs/ca-certificates.crt is missing"
+        return
+    fi
+    if ! sq_dump etc/ssl/certs/ca-certificates.crt "$facts/ca-certificates.crt" ||
+       [ ! -s "$facts/ca-certificates.crt" ]; then
+        fail "ca-certs: /etc/ssl/certs/ca-certificates.crt is empty or unreadable"
+        return
+    fi
+
+    ca_bundle_hits=
+    if grep -q -- '-----BEGIN CERTIFICATE-----' "$facts/ca-certificates.crt"; then
+        if command -v openssl >/dev/null 2>&1; then
+            openssl crl2pkcs7 -nocrl -certfile "$facts/ca-certificates.crt" 2>/dev/null |
+                openssl pkcs7 -print_certs -noout 2>/dev/null > "$facts/ca-subjects.txt"
+            if [ -s "$facts/ca-subjects.txt" ]; then
+                ca_bundle_hits=$(grep -iE '(emSign|eMudhra|AAA Certificate Services)' "$facts/ca-subjects.txt" |
+                                 sort -u | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')
+            else
+                fail "ca-certs: failed to parse PEM certificates in /etc/ssl/certs/ca-certificates.crt"
+                return
+            fi
+        else
+            skip "ca-certs: openssl absent; cannot inspect PEM subjects in /etc/ssl/certs/ca-certificates.crt"
+            return
+        fi
+    else
+        ca_bundle_hits=$(grep -iE '(emSign|eMudhra|AAA Certificate Services)' "$facts/ca-certificates.crt" |
+                         sort -u | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')
+    fi
+
+    if [ -n "$ca_bundle_hits" ]; then
+        fail "ca-certs: /etc/ssl/certs/ca-certificates.crt contains compromised root(s): $ca_bundle_hits"
+    else
+        pass "ca-certs: /etc/ssl/certs/ca-certificates.crt contains no emSign/eMudhra/AAA Certificate Services roots"
     fi
 }
 
@@ -713,6 +791,7 @@ run_checks() {
     check_binaries
     check_applets
     check_boot_contract
+    check_ca_certs
     check_sdimg
     check_ota
 }
@@ -723,10 +802,10 @@ run_checks() {
 fixture_good() {
     FACTS_SYNTHETIC=1
     names="default scootie-bus scootie-bus-ready scootie-version"
-    [ "$board" = mdb ] && names="default gpsd scootie-bus scootie-bus-ready scootie-version"
+    [ "$board" = mdb ] && names="default gpsd scootie-bus scootie-bus-ready scootie-udhcpd scootie-version"
     [ "$board" = dbc ] && names="default scootie-bus scootie-bus-ready scootie-version scootie-drm-holder"
     mkdir -p "$facts/tree/etc/s6-rc/compiled" "$facts/tree/usr/lib" \
-             "$facts/tree/usr/share/nrf-fw"
+             "$facts/tree/usr/share/nrf-fw" "$facts/tree/etc/ssl/certs"
     for n in $names; do mkdir -p "$facts/tree/etc/s6-rc/source/$n"; done
     : > "$facts/sq.ll"
     for n in $names; do
@@ -798,11 +877,27 @@ fixture_good() {
     printf '#!/bin/sh\n/usr/bin/scootie-link down\n' > "$facts/tree/etc/ppp/ip-down.d/50-scootie"
     echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/etc/ppp/ip-down.d/50-scootie" >> "$facts/sq.ll"
     if [ "$board" = mdb ]; then
+        echo "lrwxrwxrwx root/root 23 2020-01-01 00:00 squashfs-root/usr/sbin/udhcpd -> /usr/bin/busybox.nosuid" >> "$facts/sq.ll"
+        echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/sbin/ModemManager" >> "$facts/sq.ll"
+        echo "drwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/lib/ModemManager" >> "$facts/sq.ll"
         for d in nordicsemi google/protobuf intelhex ecdsa serial; do
             echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/usr/lib/python3.14/site-packages/$d/__init__.py" >> "$facts/sq.ll"
         done
         echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/usr/share/nrf-fw/nrfupdate.py" >> "$facts/sq.ll"
+    else
+        echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/bin/drm-holder" >> "$facts/sq.ll"
     fi
+    echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt" >> "$facts/sq.ll"
+    printf 'mozilla/ISRG_Root_X1.crt\n' > "$facts/tree/etc/ca-certificates.conf"
+    echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/etc/ca-certificates.conf" >> "$facts/sq.ll"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout /dev/null -subj "/CN=Test Root CA" -days 1 \
+            > "$facts/tree/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
+    else
+        printf 'CN=Test Root CA\n' > "$facts/tree/etc/ssl/certs/ca-certificates.crt"
+    fi
+    echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/etc/ssl/certs/ca-certificates.crt" >> "$facts/sq.ll"
     printf '     16  100644 (1)      0      0   2867200 2020-01-01 00:00 ramdisk.cpio\n' > "$facts/boot.ls"
     printf 'Inode: 17   Type: regular    Mode:  0644\nSize: 30068736\n' > "$facts/os.stat"
     printf '/dev/x1 : start=       49152, size=       65536, type=c, bootable\n/dev/x2 : start=      114688, size=      524288, type=83\n/dev/x3 : start=      638976, size=      524288, type=83\n/dev/x4 : start=     1163264, size=     1572864, type=83\n' > "$facts/sfdisk.txt"
@@ -821,6 +916,7 @@ fixture_bad() {
     printf 'oneshot\n' > "$facts/tree/etc/s6-rc/source/scootie-bus/type"           # servicedir mismatch
     echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/bin/NetworkManager" >> "$facts/sq.ll"
     [ "$board" = mdb ] && sed -i '/squashfs-root\/usr\/bin\/scootie-run-limits$/d' "$facts/sq.ll"   # helper missing
+    [ "$board" = mdb ] && sed -i '/squashfs-root\/usr\/sbin\/udhcpd/d' "$facts/sq.ll"               # udhcpd missing
     sed -i '/squashfs-root\/usr\/bin\/scootie-broker -> scootie$/d' "$facts/sq.ll"   # missing symlink
     # A regular file where the link belongs, and a link no preset selects.
     sed -i 's|^lrwxrwxrwx\(.*\)squashfs-root/usr/bin/scootie-ecu -> scootie$|-rwxr-xr-x\1squashfs-root/usr/bin/scootie-ecu|' "$facts/sq.ll"
@@ -840,6 +936,15 @@ fixture_bad() {
     sed -i '/nordicsemi\/__init__.py/d' "$facts/sq.ll"
     : > "$facts/os.stat"
     printf 'default\n' >> "$facts/tree/etc/s6-rc/source/default/contents"
+    echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/usr/share/ca-certificates/mozilla/emSign_Root_CA_-_C1.crt" >> "$facts/sq.ll"
+    printf 'mozilla/emSign_Root_CA_-_C1.crt\n' >> "$facts/tree/etc/ca-certificates.conf"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout /dev/null -subj "/O=eMudhra Inc/CN=emSign Root CA - C1" -days 1 \
+            >> "$facts/tree/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
+    else
+        printf 'O=eMudhra Inc, CN=emSign Root CA - C1\n' >> "$facts/tree/etc/ssl/certs/ca-certificates.crt"
+    fi
     sed -i 's/size=       65536/size=       32768/' "$facts/sfdisk.txt"
 }
 
@@ -868,30 +973,34 @@ self_test() {
         say "FAIL self-test: the broken fixture reported no failures"
         bad=1
     fi
-    say "   broken fixture: $bad_failed failures (expected >= 21)"
+    say "   broken fixture: $bad_failed failures (expected >= 25)"
 
     cat > "$work/want.txt" <<'WANT'
-s6-rc: fragments missing from the compiled DB
-s6-rc: compiled DB has service-shaped names with no fragment
-s6-rc: build-host path leak
-s6-rc: compiled servicedirs differ
-s6-rc: the default bundle references itself
-binaries: missing expected
-binaries: absent-by-design paths are present
-applets: regular files under /usr/bin/scootie*
-applets: /usr/bin/scootie-* entries that are not symlinks to scootie
-applets: the symlink set differs from the mdb preset
-applets: mdb carries a scootie-ui symlink
-applets: referenced applets without a symlink
-applets: the dispatch table lacks literal scootie-<name>
-boot: /etc/resolv.conf is not a symlink
-boot: scootie-bus-ready/up is not execline
-boot: /boot/ramdisk.cpio is missing
-boot: /usr/lib/os-release has no VERSION_ID
-boot: /etc/fw_env.config is missing
-boot: nRF DFU python stack incomplete
-sdimg: p1 is not the 32 MiB FAT partition
-sdimg: the slot has no /os.squashfs
+FAIL s6-rc: fragments missing from the compiled DB
+FAIL s6-rc: compiled DB has service-shaped names with no fragment
+FAIL s6-rc: build-host path leak
+FAIL s6-rc: compiled servicedirs differ from the longrun fragments
+FAIL s6-rc: the default bundle references itself
+FAIL binaries: missing expected
+FAIL binaries: MDB /usr/sbin/udhcpd is missing
+FAIL binaries: absent-by-design paths are present
+FAIL applets: regular files under /usr/bin/scootie*
+FAIL applets: /usr/bin/scootie-* entries that are not symlinks to scootie
+FAIL applets: the symlink set differs from the mdb preset
+FAIL applets: mdb carries a scootie-ui symlink
+FAIL applets: referenced applets without a symlink
+FAIL applets: the dispatch table lacks literal scootie-<name>
+FAIL boot: /etc/resolv.conf is not a symlink
+FAIL boot: scootie-bus-ready/up is not execline
+FAIL boot: /boot/ramdisk.cpio is missing
+FAIL boot: /usr/lib/os-release has no VERSION_ID
+FAIL boot: /etc/fw_env.config is missing
+FAIL boot: nRF DFU python stack incomplete
+FAIL ca-certs: compromised CA files/links present
+FAIL ca-certs: /etc/ca-certificates.conf lists compromised roots
+FAIL ca-certs: /etc/ssl/certs/ca-certificates.crt contains compromised root(s)
+FAIL sdimg: p1 is not the 32 MiB FAT partition
+FAIL sdimg: the slot has no /os.squashfs
 WANT
     while IFS= read -r w; do
         if ! grep -qF "$w" "$work/bad.out"; then
@@ -920,11 +1029,25 @@ WANT
     facts="$work/dbc-bad"; mkdir -p "$facts"
     fixture_good
     echo "lrwxrwxrwx root/root 7 2020-01-01 00:00 squashfs-root/usr/bin/scootie-modem -> scootie" >> "$facts/sq.ll"
+    echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/usr/sbin/ModemManager" >> "$facts/sq.ll"
+    sed -i '/squashfs-root\/usr\/bin\/drm-holder$/d' "$facts/sq.ll"
     run_checks > "$work/dbc-bad.out" 2>&1
     if grep -qF "dbc carries MDB-only applet symlinks" "$work/dbc-bad.out"; then
         say "PASS self-test: a dbc image with a modem symlink fails the board split"
     else
         say "FAIL self-test: a dbc image with a modem symlink was not rejected"
+        bad=1
+    fi
+    if grep -qF "FAIL binaries: absent-by-design paths are present: /usr/sbin/ModemManager" "$work/dbc-bad.out"; then
+        say "PASS self-test: a dbc image with ModemManager fails the absent-by-design check"
+    else
+        say "FAIL self-test: a dbc image with ModemManager was not rejected"
+        bad=1
+    fi
+    if grep -qF "FAIL binaries: DBC /usr/bin/drm-holder is missing or not executable" "$work/dbc-bad.out"; then
+        say "PASS self-test: a dbc image missing /usr/bin/drm-holder is rejected"
+    else
+        say "FAIL self-test: a dbc image missing /usr/bin/drm-holder was not rejected"
         bad=1
     fi
 

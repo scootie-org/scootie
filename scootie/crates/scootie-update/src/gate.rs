@@ -37,6 +37,11 @@ use crate::service::Service;
 /// and how quickly a failing one is caught.
 pub const TICK_MS: u64 = 15_000;
 
+/// Maximum number of trial boots allowed for one commit-gate attempt before
+/// forcing a rollback. Matches U-Boot's `bootlimit` safety envelope so a
+/// crash-looping trial image cannot stall rollback forever.
+pub const MAX_TRIAL_BOOTS: u32 = 3;
+
 /// `holdTrialBoot`'s runner, injected so the call is observable without running
 /// `fw_setenv`. Failure is never fatal: the gate's deadline still bounds the
 /// attempt.
@@ -96,11 +101,14 @@ pub const VERDICT_DISABLED: &str = "disabled-runtime";
 
 /// One open window. `next_tick_ms` is the service clock instant the next
 /// evaluation is due; holding the marker in memory keeps a busy tick from
-/// re-reading persistent storage.
+/// re-reading persistent storage. `bootcount_held` records whether this boot
+/// has already survived at least one stability tick (`>= TICK_MS`) and reset
+/// U-Boot's `bootcount`.
 #[derive(Clone, Debug)]
 pub struct Window {
     pub marker: Marker,
     pub next_tick_ms: u64,
+    pub bootcount_held: bool,
 }
 
 impl Service {
@@ -227,18 +235,35 @@ impl Service {
                 );
                 return;
             }
-            // A reboot while the window is open is a power cycle or a crash, not
-            // a verdict: adopt this boot and keep waiting.
+            // A reboot while the window is open is a power cycle or a crash.
+            // Count the boot attempt and charge a crash-penalty tick so a
+            // rapid crash loop cannot extend the deadline or neutralize
+            // U-Boot's bootlimit counter.
             marker.boot_id = boot_id;
+            marker.boot_attempts = marker.boot_attempts.saturating_add(1);
+            marker.waiting_ms = marker.waiting_ms.saturating_add(TICK_MS);
             marker.updated_at_ms = self.now();
             if let Err(e) = self.gate_store.save(&marker) {
                 let _ = self
                     .recovery_failed(bus, &format!("record the rebooted commit gate window: {e}"));
                 return;
             }
-            // A reboot inside the window resets the trial count too; otherwise
-            // the bootloader could revert a window that is still evaluating.
-            self.hold_trial_boot();
+            if marker.boot_attempts > MAX_TRIAL_BOOTS {
+                let reason = format!(
+                    "trial boot exceeded max attempts ({}/{})",
+                    marker.boot_attempts, MAX_TRIAL_BOOTS
+                );
+                self.gate_rollback(bus, dev, marker, &reason);
+                return;
+            }
+            if marker.waiting_ms >= self.cfg.commit_gate_deadline_ms {
+                let reason = format!(
+                    "no health verdict within {}s after reboot",
+                    self.cfg.commit_gate_deadline_ms / 1000
+                );
+                self.gate_rollback(bus, dev, marker, &reason);
+                return;
+            }
         }
 
         if !same_version(&state.running_version, &observation.pending_version) {
@@ -264,6 +289,7 @@ impl Service {
         self.gate = Some(Window {
             marker,
             next_tick_ms: self.now().saturating_add(TICK_MS),
+            bootcount_held: false,
         });
         self.gate_step(bus, dev);
     }
@@ -322,6 +348,7 @@ impl Service {
             artifact: observation.pending_artifact.clone(),
             pending_version: observation.pending_version.clone(),
             boot_id,
+            boot_attempts: 1,
             first_seen_ms: self.now(),
             waiting_ms: 0,
             rollback_attempted: false,
@@ -343,7 +370,6 @@ impl Service {
             );
             return;
         }
-        self.hold_trial_boot();
         if self.cfg.component == Component::Mdb {
             self.hold(bus, "commit-gate");
         }
@@ -351,6 +377,7 @@ impl Service {
         self.gate = Some(Window {
             marker,
             next_tick_ms: self.now().saturating_add(TICK_MS),
+            bootcount_held: false,
         });
         self.gate_step(bus, dev);
     }
@@ -378,6 +405,12 @@ impl Service {
         window.next_tick_ms = self.now().saturating_add(TICK_MS);
         window.marker.waiting_ms = window.marker.waiting_ms.saturating_add(TICK_MS);
         window.marker.updated_at_ms = self.now();
+        // Only reset U-Boot's trial bootcount after this boot has survived at
+        // least one stability tick (>= TICK_MS) and remains within MAX_TRIAL_BOOTS.
+        if !window.bootcount_held && window.marker.boot_attempts <= MAX_TRIAL_BOOTS {
+            window.bootcount_held = true;
+            self.hold_trial_boot();
+        }
         // Every tick is persisted: the deadline must survive a restart exactly,
         // not to the nearest minute.
         let _ = self.gate_store.save(&window.marker);
@@ -388,12 +421,12 @@ impl Service {
     /// `commitGateStep`: evaluate the probes once and act on the outcome. The
     /// window is consumed by a verdict and put back while it is still waiting.
     fn gate_step(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
-        let window = self
-            .gate
-            .take()
-            .expect("gate_step is only called with an open window");
+        let Some(window) = self.gate.take() else {
+            return;
+        };
         let mut marker = window.marker;
         let next_tick_ms = window.next_tick_ms;
+        let bootcount_held = window.bootcount_held;
 
         if !self.gate_enabled() {
             // The kill switch was flipped while the window was open. Gating is
@@ -438,6 +471,7 @@ impl Service {
             self.gate = Some(Window {
                 marker,
                 next_tick_ms,
+                bootcount_held,
             });
             return;
         }

@@ -7,12 +7,75 @@
 //! checkpoint in its persistent settings store; this service owns no state file.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use scootie_bus::broker::Val;
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::BusError;
 use serde::{Deserialize, Serialize};
+
+/// Typed error for trip counter persistence, validation, and bus operations.
+#[derive(Debug)]
+pub enum TripError {
+    Bus(BusError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    CheckpointNotText,
+    UnsupportedCheckpointVersion(u32),
+    StillLoading,
+    InvalidPolicy(String),
+    InvalidBatterySlot(usize),
+    Store(String),
+}
+
+impl fmt::Display for TripError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bus(err) => err.fmt(f),
+            Self::Io(err) => err.fmt(f),
+            Self::Json(err) => write!(f, "trip checkpoint json: {err}"),
+            Self::CheckpointNotText => f.write_str("trip checkpoint is not text"),
+            Self::UnsupportedCheckpointVersion(v) => {
+                write!(f, "unsupported trip checkpoint version {v}")
+            }
+            Self::StillLoading => f.write_str("trip checkpoint still loading"),
+            Self::InvalidPolicy(value) => write!(f, "invalid counter reset policy {value:?}"),
+            Self::InvalidBatterySlot(slot) => write!(f, "invalid battery slot {slot}"),
+            Self::Store(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for TripError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bus(err) => Some(err),
+            Self::Io(err) => Some(err),
+            Self::Json(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<BusError> for TripError {
+    fn from(err: BusError) -> Self {
+        Self::Bus(err)
+    }
+}
+
+impl From<std::io::Error> for TripError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for TripError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
 
 pub const POLICY_RIDE: &str = "ride";
 pub const POLICY_DAY: &str = "day";
@@ -126,8 +189,8 @@ pub struct CommandResult {
 /// The persistence the counter talks to. Production wraps `BusStore` in
 /// the coalescing worker; tests can exercise synchronous or failing stores.
 pub trait Store {
-    fn load(&mut self) -> Result<Option<CounterState>, String>;
-    fn save(&mut self, state: &CounterState) -> Result<(), String>;
+    fn load(&mut self) -> Result<Option<CounterState>, TripError>;
+    fn save(&mut self, state: &CounterState) -> Result<(), TripError>;
     fn command_durable(&self, _id: &str) -> bool {
         true
     }
@@ -160,15 +223,15 @@ impl BusStore {
         }
     }
 
-    fn client(&mut self) -> Result<&mut Client, String> {
-        if self.client.is_none() {
-            let mut client = Client::connect(&self.socket).map_err(|e| e.to_string())?;
-            // Durable checkpoint writes may include fsync; they have their own
-            // worker and must not inherit the hardware loop's short deadline.
-            client.set_io_timeout(std::time::Duration::from_secs(2));
-            self.client = Some(client);
+    fn client(&mut self) -> Result<&mut Client, TripError> {
+        if let Some(ref mut client) = self.client {
+            return Ok(client);
         }
-        Ok(self.client.as_mut().unwrap())
+        let mut client = Client::connect(&self.socket)?;
+        // Durable checkpoint writes may include fsync; they have their own
+        // worker and must not inherit the hardware loop's short deadline.
+        client.set_io_timeout(std::time::Duration::from_secs(2));
+        Ok(self.client.insert(client))
     }
 }
 
@@ -178,40 +241,35 @@ impl BusStore {
 pub struct MemoryStore;
 
 impl Store for MemoryStore {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         Ok(None)
     }
-    fn save(&mut self, _state: &CounterState) -> Result<(), String> {
+    fn save(&mut self, _state: &CounterState) -> Result<(), TripError> {
         Ok(())
     }
 }
 
 impl Store for BusStore {
-    fn load(&mut self) -> Result<Option<CounterState>, String> {
+    fn load(&mut self) -> Result<Option<CounterState>, TripError> {
         let settings = self.client()?.state_get(StateKey::Settings)?;
         let text = match settings.get(CHECKPOINT_KEY) {
             None => return Ok(None),
             Some(Val::Text(text)) if text.is_empty() => return Ok(None),
             Some(Val::Text(text)) => text,
-            Some(_) => return Err("trip checkpoint is not text".into()),
+            Some(_) => return Err(TripError::CheckpointNotText),
         };
-        let checkpoint: Checkpoint =
-            serde_json::from_str(text).map_err(|e| format!("decode trip checkpoint: {e}"))?;
+        let checkpoint: Checkpoint = serde_json::from_str(text)?;
         if checkpoint.version != CHECKPOINT_VERSION {
-            return Err(format!(
-                "unsupported trip checkpoint version {}",
-                checkpoint.version
-            ));
+            return Err(TripError::UnsupportedCheckpointVersion(checkpoint.version));
         }
         Ok(Some(checkpoint.counter))
     }
 
-    fn save(&mut self, state: &CounterState) -> Result<(), String> {
+    fn save(&mut self, state: &CounterState) -> Result<(), TripError> {
         let text = serde_json::to_string(&Checkpoint {
             version: CHECKPOINT_VERSION,
             counter: state.clone(),
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         // The broker acknowledges this internal setting only after committing
         // its persistent store. Reset success must never precede that ACK.
         self.client()?.state_push(
@@ -237,7 +295,7 @@ impl Counter {
         self.store.flush(timeout)
     }
     /// Load the durable state. `hydrate` creates it when the store had none.
-    pub fn new(store: Box<dyn Store>) -> Result<Counter, String> {
+    pub fn new(store: Box<dyn Store>) -> Result<Counter, TripError> {
         let mut store = store;
         let (state, hydrated) = match store.load()? {
             Some(state) => (state, true),
@@ -282,7 +340,7 @@ impl Counter {
     }
 
     /// Initialize the counter state on first use when no checkpoint exists.
-    pub fn hydrate(&mut self, odometer: i64, valid: bool) -> Result<(), String> {
+    pub fn hydrate(&mut self, odometer: i64, valid: bool) -> Result<(), TripError> {
         if self.hydrated {
             return Ok(());
         }
@@ -295,9 +353,9 @@ impl Counter {
         self.snapshot_locked(self.now)
     }
 
-    pub fn policy(&mut self, value: &str) -> Result<(), String> {
+    pub fn policy(&mut self, value: &str) -> Result<(), TripError> {
         let next =
-            parse_policy(value).ok_or_else(|| format!("invalid counter reset policy {value:?}"))?;
+            parse_policy(value).ok_or_else(|| TripError::InvalidPolicy(value.to_string()))?;
         self.ensure();
         if self.state.reset_policy != next {
             self.state.reset_policy = next.to_string();
@@ -309,7 +367,7 @@ impl Counter {
         self.save()
     }
 
-    pub fn configure_dual_battery(&mut self, enabled: bool) -> Result<(), String> {
+    pub fn configure_dual_battery(&mut self, enabled: bool) -> Result<(), TripError> {
         self.ensure();
         self.state.dual_battery = enabled;
         self.state.updated_at = self.now;
@@ -317,11 +375,16 @@ impl Counter {
     }
 
     /// Record an identity without treating it as a replacement.
-    pub fn seed_battery(&mut self, slot: usize, present: bool, serial: &str) -> Result<(), String> {
+    pub fn seed_battery(
+        &mut self,
+        slot: usize,
+        present: bool,
+        serial: &str,
+    ) -> Result<(), TripError> {
         self.battery_with(slot, present, serial, true)
     }
 
-    pub fn battery(&mut self, slot: usize, present: bool, serial: &str) -> Result<(), String> {
+    pub fn battery(&mut self, slot: usize, present: bool, serial: &str) -> Result<(), TripError> {
         self.battery_with(slot, present, serial, false)
     }
 
@@ -331,9 +394,9 @@ impl Counter {
         present: bool,
         serial: &str,
         seed: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), TripError> {
         if slot > 1 {
-            return Err("invalid battery slot".to_string());
+            return Err(TripError::InvalidBatterySlot(slot));
         }
         self.ensure();
         if slot == 1 && !self.state.dual_battery {
@@ -355,7 +418,7 @@ impl Counter {
         self.save()
     }
 
-    pub fn odometer(&mut self, odometer: i64) -> Result<(), String> {
+    pub fn odometer(&mut self, odometer: i64) -> Result<(), TripError> {
         if odometer < 0 {
             return Ok(());
         }
@@ -382,7 +445,7 @@ impl Counter {
 
     /// Discard the unobserved interval since the last durable checkpoint while
     /// applying the startup vehicle snapshot.
-    pub fn recover_vehicle_state(&mut self, state: &str) -> Result<(), String> {
+    pub fn recover_vehicle_state(&mut self, state: &str) -> Result<(), TripError> {
         self.ensure();
         if self.state.active {
             self.state.ready_started_at = 0;
@@ -405,7 +468,7 @@ impl Counter {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn vehicle_state(&mut self, state: &str) -> Result<(), String> {
+    pub fn vehicle_state(&mut self, state: &str) -> Result<(), TripError> {
         self.vehicle_state_with_odometer(state, 0, false)
     }
 
@@ -416,7 +479,7 @@ impl Counter {
         state: &str,
         odometer: i64,
         valid: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), TripError> {
         self.ensure();
         if state == "ready-to-drive" {
             if !self.state.active {
@@ -450,7 +513,7 @@ impl Counter {
     }
 
     /// Make elapsed Ready-to-Drive time durable without ending it.
-    pub fn checkpoint(&mut self) -> Result<(), String> {
+    pub fn checkpoint(&mut self) -> Result<(), TripError> {
         self.ensure();
         if self.state.active {
             self.accrue_duration(self.now);
@@ -463,7 +526,7 @@ impl Counter {
     }
 
     /// Apply a manual reset, recording the id so a retry cannot reset twice.
-    pub fn manual_reset(&mut self, id: &str) -> Result<(Snapshot, CommandResult), String> {
+    pub fn manual_reset(&mut self, id: &str) -> Result<(Snapshot, CommandResult), TripError> {
         self.ensure();
         let id = id.trim();
         let now = self.now;
@@ -636,7 +699,7 @@ impl Counter {
         assert!(self.hydrated, "counter used before hydrate");
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), TripError> {
         self.store.save(&self.state)
     }
 }

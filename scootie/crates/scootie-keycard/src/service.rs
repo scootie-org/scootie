@@ -273,7 +273,7 @@ impl Service {
             self.invalidate_credentials();
             return;
         };
-        if text_of(&system, "settings-store-health") != "healthy" {
+        if scootie_bus::field_text(&system, "settings-store-health").as_deref() != Some("healthy") {
             self.invalidate_credentials();
             return;
         }
@@ -300,8 +300,8 @@ impl Service {
                 self.seen_phones = None;
             }
         }
-        let m = text_of(&hash, KEY_MASTERS);
-        let a = text_of(&hash, KEY_AUTHORIZED);
+        let m = scootie_bus::field_text(&hash, KEY_MASTERS).unwrap_or_default();
+        let a = scootie_bus::field_text(&hash, KEY_AUTHORIZED).unwrap_or_default();
         if self.seen.as_ref() != Some(&(m.clone(), a.clone())) {
             self.store = Store::from_raw(&m, &a);
             self.seen = Some((m, a));
@@ -368,10 +368,11 @@ impl Service {
 
     /// Fire-and-forget event publication: a subscriber that misses an event
     /// must not change what the vehicle does about the card in front of it.
-    fn publish_event(&self, bus: &mut dyn Bus, payload: &str) {
-        // Payload suffixes contain UIDs/fingerprints. Log only a fixed vocabulary.
-        let (level, event) = event_log_summary(payload);
-        log::log!(level, "keycard event: {event}");
+    fn publish_event(&self, bus: &mut dyn Bus, event: KeycardEvent<'_>) {
+        // Wire payloads carry UIDs/fingerprints; logs emit only the static
+        // vocabulary carried by `KeycardEvent`.
+        log::log!(event.log_level(), "keycard event: {}", event.log_summary());
+        let payload = event.wire_payload();
         if let Err(err) = bus.topic_publish(EVENTS_TOPIC, payload.as_bytes(), EVENT_MAX_LEN) {
             log::warn!("scootie-keycard: failed to publish keycard event: {err}");
         }
@@ -561,7 +562,7 @@ impl Service {
                     return;
                 }
                 if selected && self.enrollment_mode() {
-                    self.publish_event(bus, "phone-rejected");
+                    self.publish_event(bus, KeycardEvent::PhoneRejected);
                 }
                 self.flash(Rgb::Red, led);
             }
@@ -609,7 +610,7 @@ impl Service {
         if self.phones.health().is_err() {
             log::warn!("scootie-keycard: phone credentials unavailable");
             if self.enrollment_mode() {
-                self.publish_event(bus, "phone-error");
+                self.publish_event(bus, KeycardEvent::PhoneError);
             }
             self.flash(Rgb::Red, led);
             return;
@@ -617,7 +618,7 @@ impl Service {
         let fp = phone_fingerprint(der);
         match self.mode {
             Mode::MasterTeachIn => {
-                self.publish_event(bus, "phone-rejected");
+                self.publish_event(bus, KeycardEvent::PhoneRejected);
                 self.flash(Rgb::Red, led);
             }
             Mode::Learn => {
@@ -626,13 +627,13 @@ impl Service {
                     .iter()
                     .any(|p| phone_fingerprint(p) == fp);
                 if self.phones.has(der) || pending {
-                    self.publish_event(bus, &format!("phone-duplicate:{fp}"));
+                    self.publish_event(bus, KeycardEvent::PhoneDuplicate(&fp));
                     self.flash(Rgb::Red, led);
                     return;
                 }
                 self.learned_phones.push(der.to_vec());
                 led.set_rgb(Rgb::Amber);
-                self.publish_event(bus, &format!("phone-learned:{fp}"));
+                self.publish_event(bus, KeycardEvent::PhoneLearned(&fp));
             }
             Mode::Idle => {
                 if !self.phones.has(der) {
@@ -696,7 +697,7 @@ impl Service {
         if self.store.can_unlock(uid) {
             self.set_last_used(bus, uid);
         }
-        self.publish_event(bus, &format!("access-granted:{uid}"));
+        self.publish_event(bus, KeycardEvent::AccessGranted(uid));
         self.auth_clear_at = Some(self.now + AUTH_TTL_MS);
         self.flash(Rgb::Green, led);
     }
@@ -723,7 +724,7 @@ impl Service {
         self.random_uid_pending = Some(upper.clone());
         log::warn!("scootie-keycard: random UID discarded; present the same ID again to enroll it");
         self.flash(Rgb::Red, led);
-        self.publish_event(bus, &format!("card-random-id:{upper}"));
+        self.publish_event(bus, KeycardEvent::CardRandomId(&upper));
         false
     }
 
@@ -734,7 +735,7 @@ impl Service {
         self.random_uid_pending = None;
         led.start_blink(BLINK_MS);
         self.publish_learn_state(bus, "master-teach-in");
-        self.publish_event(bus, "mode-entered:master");
+        self.publish_event(bus, KeycardEvent::ModeEnteredMaster);
     }
 
     /// Exit master teach-in mode back to idle.
@@ -743,7 +744,7 @@ impl Service {
         self.random_uid_pending = None;
         led.stop_blink();
         self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        self.publish_event(bus, "mode-exited:master");
+        self.publish_event(bus, KeycardEvent::ModeExitedMaster);
     }
 
     /// Enrol a master card in teach-in mode: a UID known in either role is
@@ -751,7 +752,7 @@ impl Service {
     /// list is never touched.
     fn teach_in_master(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
         if self.store.is_known(uid) {
-            self.publish_event(bus, &format!("rejected:already-authorized:{uid}"));
+            self.publish_event(bus, KeycardEvent::RejectedAlreadyAuthorized(uid));
             self.flash(Rgb::Red, led);
             return;
         }
@@ -762,18 +763,18 @@ impl Service {
             Ok(true) => {}
             Ok(false) => {
                 // Race: known since the check above. Still a duplicate.
-                self.publish_event(bus, &format!("rejected:already-authorized:{uid}"));
+                self.publish_event(bus, KeycardEvent::RejectedAlreadyAuthorized(uid));
                 self.flash(Rgb::Red, led);
                 return;
             }
             Err(_) => {
-                self.publish_event(bus, &format!("error:save-failed:{uid}"));
+                self.publish_event(bus, KeycardEvent::ErrorSaveFailed(uid));
                 self.flash(Rgb::Red, led);
                 return;
             }
         }
         if self.persist(bus).is_err() {
-            self.publish_event(bus, &format!("error:save-failed:{uid}"));
+            self.publish_event(bus, KeycardEvent::ErrorSaveFailed(uid));
             self.flash(Rgb::Red, led);
             return;
         }
@@ -785,12 +786,15 @@ impl Service {
         self.flash(Rgb::Amber, led);
         // `master-learned` is what the installer matches on; `master-added` is
         // the same fact in the vocabulary every other path uses.
-        self.publish_event(bus, &format!("master-learned:{uid}"));
+        self.publish_event(bus, KeycardEvent::MasterLearned(uid));
         self.publish_event(
             bus,
-            &format!("master-added:{uid}:{}", Trigger::TeachIn.as_str()),
+            KeycardEvent::MasterAdded {
+                uid,
+                trigger: Trigger::TeachIn,
+            },
         );
-        self.publish_event(bus, "mode-exited:master");
+        self.publish_event(bus, KeycardEvent::ModeExitedMaster);
     }
 
     fn enter_learn(&mut self, bus: &mut dyn Bus, led: &mut dyn LedDevice, trigger: Trigger) {
@@ -801,7 +805,7 @@ impl Service {
         led.pattern(LED_3, LED_MODE_LINEAR_ON);
         led.pattern(LED_7, LED_MODE_LINEAR_ON);
         self.publish_learn_state(bus, "learn");
-        self.publish_event(bus, &format!("mode-entered:learn:{}", trigger.as_str()));
+        self.publish_event(bus, KeycardEvent::ModeEnteredLearn(trigger));
     }
 
     /// Commit the learn session: phones first, then queued cards are appended
@@ -820,7 +824,8 @@ impl Service {
             match self.update_phones(bus, |phones| phones.add(&der)) {
                 Ok(()) => {
                     self.publish_snapshot(bus);
-                    self.publish_event(bus, &format!("phone-added:{}", phone_fingerprint(&der)));
+                    let fp = phone_fingerprint(&der);
+                    self.publish_event(bus, KeycardEvent::PhoneAdded(&fp));
                 }
                 Err(err) => {
                     // Report the failure and keep committing remaining items.
@@ -863,13 +868,13 @@ impl Service {
         self.random_uid_pending = None;
         self.mode = Mode::Idle;
         self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        self.publish_event(bus, &format!("mode-exited:learn:{}", trigger.as_str()));
+        self.publish_event(bus, KeycardEvent::ModeExitedLearn(trigger));
     }
 
     fn learn_uid(&mut self, uid: &str, bus: &mut dyn Bus, led: &mut dyn LedDevice) {
         if self.store.is_known(uid) || self.learned.iter().any(|u| u == uid) {
             self.flash(Rgb::Red, led);
-            self.publish_event(bus, &format!("card-duplicate:{uid}"));
+            self.publish_event(bus, KeycardEvent::CardDuplicate(uid));
             return;
         }
         let Ok(u) = crate::uid::normalize_uid(uid) else {
@@ -881,7 +886,7 @@ impl Service {
         }
         self.learned.push(u.clone());
         self.flash_then(Rgb::Green, Rgb::Amber, led);
-        self.publish_event(bus, &format!("card-learned:{u}"));
+        self.publish_event(bus, KeycardEvent::CardLearned(&u));
     }
 
     // ---------------------------------------------------------------- commands
@@ -998,7 +1003,7 @@ impl Service {
                 }
                 let normalized = normalize_uid(uid).unwrap_or_default();
                 self.publish_snapshot(bus);
-                self.publish_event(bus, &format!("card-added:{normalized}:command"));
+                self.publish_event(bus, KeycardEvent::CardAdded(&normalized));
                 self.publish_ok(bus);
             }
             Ok(false) => {
@@ -1025,7 +1030,7 @@ impl Service {
                 }
                 let normalized = normalize_uid(uid).unwrap_or_default();
                 self.publish_snapshot(bus);
-                self.publish_event(bus, &format!("card-removed:{normalized}:command"));
+                self.publish_event(bus, KeycardEvent::CardRemoved(&normalized));
                 self.publish_ok(bus);
             }
             Ok(false) => self.publish_error("not-found", "error:not found", bus),
@@ -1042,7 +1047,13 @@ impl Service {
                 }
                 let normalized = normalize_uid(uid).unwrap_or_default();
                 self.publish_snapshot(bus);
-                self.publish_event(bus, &format!("master-added:{normalized}:command"));
+                self.publish_event(
+                    bus,
+                    KeycardEvent::MasterAdded {
+                        uid: &normalized,
+                        trigger: Trigger::Command,
+                    },
+                );
                 self.publish_ok(bus);
             }
             Ok(false) => self.publish_error(
@@ -1070,7 +1081,7 @@ impl Service {
         }
         let normalized = normalize_uid(uid).unwrap_or_default();
         self.publish_snapshot(bus);
-        self.publish_event(bus, &format!("master-removed:{normalized}:command"));
+        self.publish_event(bus, KeycardEvent::MasterRemoved(&normalized));
         self.publish_ok(bus);
     }
 
@@ -1081,7 +1092,7 @@ impl Service {
             return;
         }
         self.publish_snapshot(bus);
-        self.publish_event(bus, "masters-cleared");
+        self.publish_event(bus, KeycardEvent::MastersCleared);
         self.publish_ok(bus);
     }
 
@@ -1095,9 +1106,15 @@ impl Service {
                 let normalized = normalize_uid(uid).unwrap_or_default();
                 self.publish_snapshot(bus);
                 if normalized == MASTER_DISABLED {
-                    self.publish_event(bus, "masters-cleared");
+                    self.publish_event(bus, KeycardEvent::MastersCleared);
                 } else {
-                    self.publish_event(bus, &format!("master-added:{normalized}:command"));
+                    self.publish_event(
+                        bus,
+                        KeycardEvent::MasterAdded {
+                            uid: &normalized,
+                            trigger: Trigger::Command,
+                        },
+                    );
                 }
                 self.publish_ok(bus);
             }
@@ -1125,7 +1142,7 @@ impl Service {
             match self.update_phones(bus, |phones| phones.remove(id)) {
                 Ok(true) => {
                     self.publish_snapshot(bus);
-                    self.publish_event(bus, &format!("phone-removed:{upper}"));
+                    self.publish_event(bus, KeycardEvent::PhoneRemoved(&upper));
                     self.publish_ok(bus);
                 }
                 Ok(false) => self.publish_error("not-found", "error:not found", bus),
@@ -1150,10 +1167,7 @@ impl Service {
             led.pattern(LED_7, LED_MODE_LINEAR_OFF);
             led.set_rgb(Rgb::Off);
             self.mode = Mode::Idle;
-            self.publish_event(
-                bus,
-                &format!("mode-exited:learn:{}", Trigger::Command.as_str()),
-            );
+            self.publish_event(bus, KeycardEvent::ModeExitedLearn(Trigger::Command));
         }
         if self.update_phones(bus, PhoneStore::clear).is_err() {
             self.flash(Rgb::Red, led);
@@ -1168,7 +1182,7 @@ impl Service {
         }
         self.publish_snapshot(bus);
         self.publish_learn_state(bus, LEARN_STATE_IDLE);
-        self.publish_event(bus, "reset");
+        self.publish_event(bus, KeycardEvent::Reset);
         self.publish_ok(bus);
     }
 
@@ -1281,46 +1295,150 @@ fn parse_remove_arg(arg: &str) -> (&str, bool) {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/service.rs"]
-mod tests;
+/// Typed keycard event emitted on `keycard:events`.
+///
+/// Centralises wire formatting, explicit [`log::Level`], and compile-time
+/// secret redaction: [`Self::log_summary`] returns a `&'static str` and
+/// [`std::fmt::Debug`] elides credential values, so UIDs and phone fingerprints
+/// can never leak into logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeycardEvent<'a> {
+    AccessGranted(&'a str),
+    ModeEnteredMaster,
+    ModeExitedMaster,
+    ModeEnteredLearn(Trigger),
+    ModeExitedLearn(Trigger),
+    MasterLearned(&'a str),
+    MasterAdded { uid: &'a str, trigger: Trigger },
+    MasterRemoved(&'a str),
+    MastersCleared,
+    CardLearned(&'a str),
+    CardRandomId(&'a str),
+    CardAdded(&'a str),
+    CardRemoved(&'a str),
+    CardDuplicate(&'a str),
+    PhoneDuplicate(&'a str),
+    PhoneLearned(&'a str),
+    PhoneAdded(&'a str),
+    PhoneRemoved(&'a str),
+    PhoneRejected,
+    RejectedAlreadyAuthorized(&'a str),
+    Reset,
+    ErrorSaveFailed(&'a str),
+    PhoneError,
+}
 
-fn text_of(hash: &scootie_bus::broker::Hash, field: &str) -> String {
-    match hash.get(field) {
-        Some(Val::Text(t)) => t.clone(),
-        Some(Val::Int(i)) => i.to_string(),
-        Some(Val::Bool(b)) => b.to_string(),
-        Some(Val::Float(f)) => f.to_string(),
-        _ => String::new(),
+impl std::fmt::Debug for KeycardEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccessGranted(_) => f.write_str("AccessGranted(<redacted>)"),
+            Self::ModeEnteredMaster => f.write_str("ModeEnteredMaster"),
+            Self::ModeExitedMaster => f.write_str("ModeExitedMaster"),
+            Self::ModeEnteredLearn(t) => f.debug_tuple("ModeEnteredLearn").field(t).finish(),
+            Self::ModeExitedLearn(t) => f.debug_tuple("ModeExitedLearn").field(t).finish(),
+            Self::MasterLearned(_) => f.write_str("MasterLearned(<redacted>)"),
+            Self::MasterAdded { trigger, .. } => f
+                .debug_struct("MasterAdded")
+                .field("uid", &"<redacted>")
+                .field("trigger", trigger)
+                .finish(),
+            Self::MasterRemoved(_) => f.write_str("MasterRemoved(<redacted>)"),
+            Self::MastersCleared => f.write_str("MastersCleared"),
+            Self::CardLearned(_) => f.write_str("CardLearned(<redacted>)"),
+            Self::CardRandomId(_) => f.write_str("CardRandomId(<redacted>)"),
+            Self::CardAdded(_) => f.write_str("CardAdded(<redacted>)"),
+            Self::CardRemoved(_) => f.write_str("CardRemoved(<redacted>)"),
+            Self::CardDuplicate(_) => f.write_str("CardDuplicate(<redacted>)"),
+            Self::PhoneDuplicate(_) => f.write_str("PhoneDuplicate(<redacted>)"),
+            Self::PhoneLearned(_) => f.write_str("PhoneLearned(<redacted>)"),
+            Self::PhoneAdded(_) => f.write_str("PhoneAdded(<redacted>)"),
+            Self::PhoneRemoved(_) => f.write_str("PhoneRemoved(<redacted>)"),
+            Self::PhoneRejected => f.write_str("PhoneRejected"),
+            Self::RejectedAlreadyAuthorized(_) => {
+                f.write_str("RejectedAlreadyAuthorized(<redacted>)")
+            }
+            Self::Reset => f.write_str("Reset"),
+            Self::ErrorSaveFailed(_) => f.write_str("ErrorSaveFailed(<redacted>)"),
+            Self::PhoneError => f.write_str("PhoneError"),
+        }
     }
 }
 
-fn event_log_summary(payload: &str) -> (log::Level, &'static str) {
-    use log::Level;
-    let event = payload.split(':').next().unwrap_or("");
-    let label = match event {
-        "access-granted" => "authentication accepted",
-        "mode-entered" => "enrollment entered",
-        "mode-exited" => "enrollment exited",
-        "master-added" | "master-learned" => "master enrolled",
-        "master-removed" => "master removed",
-        "masters-cleared" => "master list cleared",
-        "card-learned" => "card queued for enrollment",
-        "card-random-id" => "random UID card discarded",
-        "card-added" => "card enrolled",
-        "card-removed" => "card revoked",
-        "card-duplicate" => "duplicate card rejected",
-        "phone-duplicate" => "duplicate phone rejected",
-        "phone-learned" => "phone queued for enrollment",
-        "phone-added" => "phone enrolled",
-        "phone-removed" => "phone revoked",
-        "phone-rejected" | "rejected" => "enrollment rejected",
-        "reset" => "credentials reset",
-        "error" | "phone-error" => return (Level::Error, "credential operation failed"),
-        _ => return (Level::Debug, "unclassified keycard event"),
-    };
-    (Level::Info, label)
+impl KeycardEvent<'_> {
+    /// Wire representation published on `keycard:events`.
+    pub fn wire_payload(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::AccessGranted(uid) => Cow::Owned(format!("access-granted:{uid}")),
+            Self::ModeEnteredMaster => Cow::Borrowed("mode-entered:master"),
+            Self::ModeExitedMaster => Cow::Borrowed("mode-exited:master"),
+            Self::ModeEnteredLearn(trigger) => {
+                Cow::Owned(format!("mode-entered:learn:{}", trigger.as_str()))
+            }
+            Self::ModeExitedLearn(trigger) => {
+                Cow::Owned(format!("mode-exited:learn:{}", trigger.as_str()))
+            }
+            Self::MasterLearned(uid) => Cow::Owned(format!("master-learned:{uid}")),
+            Self::MasterAdded { uid, trigger } => {
+                Cow::Owned(format!("master-added:{uid}:{}", trigger.as_str()))
+            }
+            Self::MasterRemoved(uid) => Cow::Owned(format!("master-removed:{uid}:command")),
+            Self::MastersCleared => Cow::Borrowed("masters-cleared"),
+            Self::CardLearned(uid) => Cow::Owned(format!("card-learned:{uid}")),
+            Self::CardRandomId(uid) => Cow::Owned(format!("card-random-id:{uid}")),
+            Self::CardAdded(uid) => Cow::Owned(format!("card-added:{uid}:command")),
+            Self::CardRemoved(uid) => Cow::Owned(format!("card-removed:{uid}:command")),
+            Self::CardDuplicate(uid) => Cow::Owned(format!("card-duplicate:{uid}")),
+            Self::PhoneDuplicate(fp) => Cow::Owned(format!("phone-duplicate:{fp}")),
+            Self::PhoneLearned(fp) => Cow::Owned(format!("phone-learned:{fp}")),
+            Self::PhoneAdded(fp) => Cow::Owned(format!("phone-added:{fp}")),
+            Self::PhoneRemoved(fp) => Cow::Owned(format!("phone-removed:{fp}")),
+            Self::PhoneRejected => Cow::Borrowed("phone-rejected"),
+            Self::RejectedAlreadyAuthorized(uid) => {
+                Cow::Owned(format!("rejected:already-authorized:{uid}"))
+            }
+            Self::Reset => Cow::Borrowed("reset"),
+            Self::ErrorSaveFailed(uid) => Cow::Owned(format!("error:save-failed:{uid}")),
+            Self::PhoneError => Cow::Borrowed("phone-error"),
+        }
+    }
+
+    /// Explicit log level for this event.
+    pub const fn log_level(&self) -> log::Level {
+        match self {
+            Self::ErrorSaveFailed(_) | Self::PhoneError => log::Level::Error,
+            _ => log::Level::Info,
+        }
+    }
+
+    /// Static, credential-free log summary.
+    pub const fn log_summary(&self) -> &'static str {
+        match self {
+            Self::AccessGranted(_) => "authentication accepted",
+            Self::ModeEnteredMaster | Self::ModeEnteredLearn(_) => "enrollment entered",
+            Self::ModeExitedMaster | Self::ModeExitedLearn(_) => "enrollment exited",
+            Self::MasterLearned(_) | Self::MasterAdded { .. } => "master enrolled",
+            Self::MasterRemoved(_) => "master removed",
+            Self::MastersCleared => "master list cleared",
+            Self::CardLearned(_) => "card queued for enrollment",
+            Self::CardRandomId(_) => "random UID card discarded",
+            Self::CardAdded(_) => "card enrolled",
+            Self::CardRemoved(_) => "card revoked",
+            Self::CardDuplicate(_) => "duplicate card rejected",
+            Self::PhoneDuplicate(_) => "duplicate phone rejected",
+            Self::PhoneLearned(_) => "phone queued for enrollment",
+            Self::PhoneAdded(_) => "phone enrolled",
+            Self::PhoneRemoved(_) => "phone revoked",
+            Self::PhoneRejected | Self::RejectedAlreadyAuthorized(_) => "enrollment rejected",
+            Self::Reset => "credentials reset",
+            Self::ErrorSaveFailed(_) | Self::PhoneError => "credential operation failed",
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/service.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/service_logging_tests.rs"]

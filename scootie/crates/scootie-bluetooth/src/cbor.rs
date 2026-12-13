@@ -119,7 +119,9 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Entry>, CborError> {
     if outer.len() != 1 {
         return Ok(Vec::new());
     }
-    let (outer_key, outer_val) = outer.into_iter().next().unwrap();
+    let Some((outer_key, outer_val)) = outer.into_iter().next() else {
+        return Ok(Vec::new());
+    };
     let ble_cbor::Value::U64(key) = outer_key else {
         return Err(CborError(
             "top-level key must be an unsigned integer".into(),

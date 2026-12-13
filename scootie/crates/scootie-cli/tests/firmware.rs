@@ -104,7 +104,11 @@ fn force_install_queues_the_absolute_zip_path() {
 
     let out = rig.cli(&["firmware", "force-install", path_str(&zip)]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Firmware Force-Install Accepted"),
+        "{}",
+        stdout(&out)
+    );
     assert!(
         stdout(&out).contains("no version comparison"),
         "{}",
@@ -181,6 +185,12 @@ fn status_prints_the_published_update_state() {
     let text = stdout(&out);
     assert!(text.contains("failed:file"), "{text}");
     assert!(text.contains("v2.1.0"), "{text}");
+
+    let json_out = rig.cli(&["firmware", "status", "--json"]);
+    assert!(json_out.status.success(), "{}", stderr(&json_out));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert_eq!(parsed["nrf_version"], "v2.1.0");
+    assert_eq!(parsed["update_status"], "failed:file");
 }
 
 // ------------------------------------------------------------------ refused

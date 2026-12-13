@@ -55,11 +55,12 @@ pub fn field_bool(h: &Hash, k: &str) -> Option<bool> {
     }
 }
 
-/// `k` as text: text as-is, an int or bool via its `Display`.
+/// `k` as text: text as-is, an int, float, or bool via its `Display`.
 pub fn field_text(h: &Hash, k: &str) -> Option<String> {
     match h.get(k) {
         Some(Val::Text(t)) => Some(t.clone()),
         Some(Val::Int(i)) => Some(i.to_string()),
+        Some(Val::Float(x)) => Some(x.to_string()),
         Some(Val::Bool(b)) => Some(b.to_string()),
         _ => None,
     }
@@ -71,24 +72,6 @@ pub(super) fn is_absent_or_empty(existing: Option<&Val>) -> bool {
         Some(Val::Text(s)) => s.is_empty(),
         Some(_) => false,
     }
-}
-
-/// The state ops that turn one settings hash into another; absent keys are
-/// deleted. The destination provider works on a copy so a failed call cannot
-/// leave a half-applied record.
-pub(super) fn diff_hash(old: &Hash, new: &Hash) -> Vec<(String, Val)> {
-    let mut ops = Vec::new();
-    for (k, v) in new {
-        if old.get(k) != Some(v) {
-            ops.push((k.clone(), v.clone()));
-        }
-    }
-    for k in old.keys() {
-        if !new.contains_key(k) {
-            ops.push((k.clone(), Val::Absent));
-        }
-    }
-    ops
 }
 
 pub(super) fn text(t: capnp::Result<capnp::text::Reader<'_>>) -> String {

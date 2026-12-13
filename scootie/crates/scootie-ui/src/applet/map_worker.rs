@@ -1,7 +1,9 @@
 //! Dedicated MapLibre Native worker thread and prewarm/live camera scheduler.
 
+use std::ffi::{c_void, CStr};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +16,247 @@ use super::worker::WorkerEvent;
 use super::{resolve_mbtiles_path, Dashboard, Map};
 
 const MAP_PREWARM_DELAY: Duration = Duration::from_millis(1500);
+/// 15 Hz camera interpolation cadence for Vivante GC880 headroom.
+const CAMERA_INTERP_INTERVAL: Duration = Duration::from_millis(66);
+
+// GLES2 / OpenGL constants for persistent texture upload.
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_LINEAR: i32 = 0x2601;
+const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+
+type GlGenTextures = unsafe extern "C" fn(n: i32, textures: *mut u32);
+type GlDeleteTextures = unsafe extern "C" fn(n: i32, textures: *const u32);
+type GlBindTexture = unsafe extern "C" fn(target: u32, texture: u32);
+type GlTexParameteri = unsafe extern "C" fn(target: u32, pname: u32, param: i32);
+type GlTexImage2D = unsafe extern "C" fn(
+    target: u32,
+    level: i32,
+    internalformat: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+);
+type GlTexSubImage2D = unsafe extern "C" fn(
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    yoffset: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+);
+type GlPixelStorei = unsafe extern "C" fn(pname: u32, param: i32);
+
+struct GlFns {
+    gen_textures: GlGenTextures,
+    delete_textures: GlDeleteTextures,
+    bind_texture: GlBindTexture,
+    tex_parameteri: GlTexParameteri,
+    tex_image_2d: GlTexImage2D,
+    tex_sub_image_2d: GlTexSubImage2D,
+    pixel_storei: GlPixelStorei,
+}
+
+impl GlFns {
+    fn load(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Option<Self> {
+        let resolve = |name: &CStr| -> Option<*const c_void> {
+            let p = get_proc_address(name);
+            (!p.is_null()).then_some(p)
+        };
+        unsafe {
+            Some(Self {
+                gen_textures: std::mem::transmute::<*const c_void, GlGenTextures>(resolve(
+                    c"glGenTextures",
+                )?),
+                delete_textures: std::mem::transmute::<*const c_void, GlDeleteTextures>(resolve(
+                    c"glDeleteTextures",
+                )?),
+                bind_texture: std::mem::transmute::<*const c_void, GlBindTexture>(resolve(
+                    c"glBindTexture",
+                )?),
+                tex_parameteri: std::mem::transmute::<*const c_void, GlTexParameteri>(resolve(
+                    c"glTexParameteri",
+                )?),
+                tex_image_2d: std::mem::transmute::<*const c_void, GlTexImage2D>(resolve(
+                    c"glTexImage2D",
+                )?),
+                tex_sub_image_2d: std::mem::transmute::<*const c_void, GlTexSubImage2D>(resolve(
+                    c"glTexSubImage2D",
+                )?),
+                pixel_storei: std::mem::transmute::<*const c_void, GlPixelStorei>(resolve(
+                    c"glPixelStorei",
+                )?),
+            })
+        }
+    }
+}
+
+struct PendingGlFrame {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+struct GlTextureState {
+    tex_id: AtomicU32,
+    generation: AtomicU32,
+    pending: Mutex<Option<PendingGlFrame>>,
+    recycle: Mutex<Option<Vec<u8>>>,
+}
+
+impl GlTextureState {
+    fn new() -> Self {
+        Self {
+            tex_id: AtomicU32::new(0),
+            generation: AtomicU32::new(0),
+            pending: Mutex::new(None),
+            recycle: Mutex::new(None),
+        }
+    }
+}
+
+enum MapFramePayload {
+    GlTexture {
+        tex_id: NonZeroU32,
+        generation: u32,
+        width: u32,
+        height: u32,
+    },
+    Software(slint::SharedPixelBuffer<slint::Rgba8Pixel>),
+}
+
+struct ReadyMapFrame {
+    camera: scootie_map::Camera,
+    course: f64,
+    payload: MapFramePayload,
+}
+
+struct UiMapSink {
+    bound_gl: Option<(NonZeroU32, u32)>,
+    prev_sw: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
+    sw_recycle: Arc<Mutex<Vec<slint::SharedPixelBuffer<slint::Rgba8Pixel>>>>,
+}
+
+fn register_gl_texture_uploader(ui: &Dashboard, width: u32, height: u32) -> Arc<GlTextureState> {
+    let state = Arc::new(GlTextureState::new());
+    let notifier_state = Arc::clone(&state);
+    let mut gl_fns: Option<GlFns> = None;
+    let mut tex_id: u32 = 0;
+
+    let _ = ui
+        .window()
+        .set_rendering_notifier(move |rendering_state, graphics_api| match rendering_state {
+            slint::RenderingState::RenderingSetup => {
+                if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = graphics_api {
+                    if let Some(gl) = GlFns::load(*get_proc_address) {
+                        let mut id = 0u32;
+                        unsafe {
+                            (gl.gen_textures)(1, &mut id);
+                            if id != 0 {
+                                (gl.bind_texture)(GL_TEXTURE_2D, id);
+                                (gl.tex_parameteri)(
+                                    GL_TEXTURE_2D,
+                                    GL_TEXTURE_MIN_FILTER,
+                                    GL_LINEAR,
+                                );
+                                (gl.tex_parameteri)(
+                                    GL_TEXTURE_2D,
+                                    GL_TEXTURE_MAG_FILTER,
+                                    GL_LINEAR,
+                                );
+                                (gl.tex_parameteri)(
+                                    GL_TEXTURE_2D,
+                                    GL_TEXTURE_WRAP_S,
+                                    GL_CLAMP_TO_EDGE,
+                                );
+                                (gl.tex_parameteri)(
+                                    GL_TEXTURE_2D,
+                                    GL_TEXTURE_WRAP_T,
+                                    GL_CLAMP_TO_EDGE,
+                                );
+                                (gl.tex_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    0,
+                                    GL_RGBA as i32,
+                                    width as i32,
+                                    height as i32,
+                                    0,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    std::ptr::null(),
+                                );
+                                (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                            }
+                        }
+                        if id != 0 {
+                            tex_id = id;
+                            gl_fns = Some(gl);
+                            notifier_state.generation.fetch_add(1, Ordering::AcqRel);
+                            notifier_state.tex_id.store(id, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            slint::RenderingState::BeforeRendering => {
+                if tex_id != 0 {
+                    if let Some(gl) = gl_fns.as_ref() {
+                        if let Some(frame) = notifier_state.pending.lock().take() {
+                            let expected = (width as usize) * (height as usize) * 4;
+                            if frame.width == width
+                                && frame.height == height
+                                && frame.rgba.len() == expected
+                            {
+                                unsafe {
+                                    (gl.bind_texture)(GL_TEXTURE_2D, tex_id);
+                                    (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
+                                    (gl.tex_sub_image_2d)(
+                                        GL_TEXTURE_2D,
+                                        0,
+                                        0,
+                                        0,
+                                        frame.width as i32,
+                                        frame.height as i32,
+                                        GL_RGBA,
+                                        GL_UNSIGNED_BYTE,
+                                        frame.rgba.as_ptr().cast(),
+                                    );
+                                    (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                                }
+                            }
+                            *notifier_state.recycle.lock() = Some(frame.rgba);
+                        }
+                    }
+                }
+            }
+            slint::RenderingState::RenderingTeardown => {
+                notifier_state.tex_id.store(0, Ordering::Release);
+                if tex_id != 0 {
+                    if let Some(gl) = gl_fns.as_ref() {
+                        unsafe {
+                            (gl.delete_textures)(1, &tex_id);
+                        }
+                    }
+                    tex_id = 0;
+                }
+                gl_fns = None;
+            }
+            slint::RenderingState::AfterRendering | _ => {}
+        });
+
+    state
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MapRequest {
@@ -148,10 +391,13 @@ pub(super) fn map_request(snap: &UiSnapshot) -> MapRequest {
 
 /// One worker owns the native GL context and loaded tiles for its lifetime.
 pub(super) fn start_map_worker(
-    ui: slint::Weak<Dashboard>,
+    ui: &Dashboard,
     map_ready: Arc<AtomicBool>,
     worker_tx: mpsc::Sender<WorkerEvent>,
 ) -> MapWorker {
+    let (w, h) = crate::mapstate::VIEWPORT_PX;
+    let gl_state = register_gl_texture_uploader(ui, w, h);
+    let ui = ui.as_weak();
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let latest = Arc::new(Mutex::new(None::<MapJob>));
     let worker_latest = latest.clone();
@@ -159,7 +405,7 @@ pub(super) fn start_map_worker(
         if rx.recv().is_err() {
             return;
         }
-        let (w, h) = crate::mapstate::VIEWPORT_PX;
+        let expected_bytes = (w as usize) * (h as usize) * 4;
         let mut renderer = None;
         let mbtiles = resolve_mbtiles_path();
         let mut style_key = None;
@@ -167,14 +413,16 @@ pub(super) fn start_map_worker(
         let mut style_url = String::new();
         let mut generation = 0u64;
         let mut shown = None;
-        let frame_slot = Arc::new(Mutex::new(
-            None::<(
-                scootie_map::Camera,
-                f64,
-                slint::SharedPixelBuffer<slint::Rgba8Pixel>,
-            )>,
-        ));
+        let frame_slot = Arc::new(Mutex::new(None::<ReadyMapFrame>));
         let frame_pending = Arc::new(AtomicBool::new(false));
+        let sw_recycle = Arc::new(Mutex::new(
+            Vec::<slint::SharedPixelBuffer<slint::Rgba8Pixel>>::with_capacity(2),
+        ));
+        let ui_sink = Arc::new(Mutex::new(UiMapSink {
+            bound_gl: None,
+            prev_sw: None,
+            sw_recycle: Arc::clone(&sw_recycle),
+        }));
         let mut pending = true;
         let mut first_frame_at = None;
         let mut last_error = String::new();
@@ -304,6 +552,9 @@ pub(super) fn start_map_worker(
                     }
                 }
             }
+            let Some(native_renderer) = renderer.as_mut() else {
+                continue;
+            };
             let from = if changed_style || snap_camera {
                 request.camera
             } else {
@@ -315,14 +566,67 @@ pub(super) fn start_map_worker(
                 let fraction = (started.elapsed().as_secs_f64() / 0.2).min(1.0);
                 let camera = crate::mapstate::interpolate_camera(from, request.camera, fraction);
                 let final_frame = fraction >= 1.0 || from == request.camera;
-                let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
-                match renderer.as_mut().unwrap().render_into(
-                    &style_url,
-                    camera,
-                    u32::from(final_frame),
-                    buffer.make_mut_bytes(),
-                ) {
-                    Ok(()) => {
+                let settle_ms = u32::from(final_frame);
+
+                let gl_gen = gl_state.generation.load(Ordering::Acquire);
+                let render_res = if let Some(tex_id) =
+                    NonZeroU32::new(gl_state.tex_id.load(Ordering::Acquire))
+                {
+                    let mut rgba = gl_state
+                        .recycle
+                        .lock()
+                        .take()
+                        .unwrap_or_else(|| vec![0u8; expected_bytes]);
+                    if rgba.len() != expected_bytes {
+                        rgba.resize(expected_bytes, 0);
+                    }
+                    match native_renderer
+                        .render_into_bottom_left(&style_url, camera, settle_ms, &mut rgba)
+                    {
+                        Ok(()) => {
+                            let displaced = gl_state.pending.lock().replace(PendingGlFrame {
+                                width: w,
+                                height: h,
+                                rgba,
+                            });
+                            if let Some(old) = displaced {
+                                *gl_state.recycle.lock() = Some(old.rgba);
+                            }
+                            Ok(MapFramePayload::GlTexture {
+                                tex_id,
+                                generation: gl_gen,
+                                width: w,
+                                height: h,
+                            })
+                        }
+                        Err(e) => {
+                            *gl_state.recycle.lock() = Some(rgba);
+                            Err(e)
+                        }
+                    }
+                } else {
+                    let mut buffer = sw_recycle.lock().pop().unwrap_or_else(|| {
+                        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h)
+                    });
+                    match native_renderer.render_into(
+                        &style_url,
+                        camera,
+                        settle_ms,
+                        buffer.make_mut_bytes(),
+                    ) {
+                        Ok(()) => Ok(MapFramePayload::Software(buffer)),
+                        Err(e) => {
+                            let mut pool = sw_recycle.lock();
+                            if pool.len() < 2 {
+                                pool.push(buffer);
+                            }
+                            Err(e)
+                        }
+                    }
+                };
+
+                match render_res {
+                    Ok(payload) => {
                         if let Some(started) = first_frame_at.take() {
                             eprintln!(
                                 "scootie-ui: first map frame in {} ms{}",
@@ -335,15 +639,31 @@ pub(super) fn start_map_worker(
                         if !map_ready.swap(true, Ordering::AcqRel) {
                             let _ = worker_tx.send(WorkerEvent::MapReady);
                         }
-                        *frame_slot.lock() = Some((camera, request.course, buffer));
+                        let displaced = frame_slot.lock().replace(ReadyMapFrame {
+                            camera,
+                            course: request.course,
+                            payload,
+                        });
+                        if let Some(ReadyMapFrame {
+                            payload: MapFramePayload::Software(old_buf),
+                            ..
+                        }) = displaced
+                        {
+                            let mut pool = sw_recycle.lock();
+                            if pool.len() < 2 {
+                                pool.push(old_buf);
+                            }
+                        }
                         if !frame_pending.swap(true, Ordering::AcqRel) {
                             let slot = frame_slot.clone();
                             let flag = frame_pending.clone();
+                            let sink = Arc::clone(&ui_sink);
+                            let gl_ref = Arc::clone(&gl_state);
                             if ui
                                 .upgrade_in_event_loop(move |ui| {
                                     flag.store(false, Ordering::Release);
-                                    if let Some((camera, course, buffer)) = slot.lock().take() {
-                                        apply_map_frame(&ui, camera, course, buffer);
+                                    if let Some(frame) = slot.lock().take() {
+                                        apply_map_frame(&ui, frame, &gl_ref, &mut sink.lock());
                                     }
                                 })
                                 .is_err()
@@ -379,7 +699,7 @@ pub(super) fn start_map_worker(
                 if final_frame {
                     break;
                 }
-                let wait = Duration::from_millis(50).saturating_sub(frame_started.elapsed());
+                let wait = CAMERA_INTERP_INTERVAL.saturating_sub(frame_started.elapsed());
                 match rx.recv_timeout(wait) {
                     Ok(()) => {
                         pending = true;
@@ -434,17 +754,55 @@ impl MapWorker {
 
 fn apply_map_frame(
     ui: &Dashboard,
-    camera: scootie_map::Camera,
-    course: f64,
-    buffer: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    frame: ReadyMapFrame,
+    gl_state: &GlTextureState,
+    sink: &mut UiMapSink,
 ) {
     let map = ui.global::<Map>();
-    map.set_map_image(slint::Image::from_rgba8_premultiplied(buffer));
+    match frame.payload {
+        MapFramePayload::GlTexture {
+            tex_id,
+            generation,
+            width,
+            height,
+        } => {
+            if gl_state.tex_id.load(Ordering::Acquire) == tex_id.get()
+                && gl_state.generation.load(Ordering::Acquire) == generation
+            {
+                if sink.bound_gl != Some((tex_id, generation)) {
+                    let image = unsafe {
+                        slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                            tex_id,
+                            [width, height].into(),
+                        )
+                        .origin(slint::BorrowedOpenGLTextureOrigin::BottomLeft)
+                        .build()
+                    };
+                    map.set_map_image(image);
+                    sink.bound_gl = Some((tex_id, generation));
+                    sink.prev_sw = None;
+                }
+                ui.window().request_redraw();
+            }
+        }
+        MapFramePayload::Software(buffer) => {
+            sink.bound_gl = None;
+            map.set_map_image(slint::Image::from_rgba8_premultiplied(buffer.clone()));
+            if let Some(old) = sink.prev_sw.replace(buffer) {
+                let mut pool = sink.sw_recycle.lock();
+                if pool.len() < 2 {
+                    pool.push(old);
+                }
+            }
+        }
+    }
     map.set_map_ready(true);
-    map.set_view_2d(camera.pitch == 0.0);
-    map.set_vehicle_offset_y(camera.offset_y as f32);
-    map.set_vehicle_pitch(camera.pitch as f32);
-    map.set_chevron_path(crate::mapstate::chevron_path((course - camera.bearing) as f32).into());
+    map.set_view_2d(frame.camera.pitch == 0.0);
+    map.set_vehicle_offset_y(frame.camera.offset_y as f32);
+    map.set_vehicle_pitch(frame.camera.pitch as f32);
+    map.set_chevron_path(
+        crate::mapstate::chevron_path((frame.course - frame.camera.bearing) as f32).into(),
+    );
 }
 
 #[cfg(test)]

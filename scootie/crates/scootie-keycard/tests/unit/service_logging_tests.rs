@@ -1,20 +1,42 @@
-use super::event_log_summary;
+use super::{KeycardEvent, Trigger};
+
 #[test]
-fn event_logs_never_include_credentials_or_unrecognized_payloads() {
-    for payload in [
-        "access-granted:SECRET-UID",
-        "phone-added:SECRET-TOKEN",
-        "SECRET-PAYLOAD",
-        "error:save-failed:SECRET-UID",
-    ] {
-        assert!(!event_log_summary(payload).1.contains("SECRET"));
+fn event_logs_and_debug_never_include_credentials() {
+    let events = [
+        KeycardEvent::AccessGranted("SECRET-UID"),
+        KeycardEvent::PhoneAdded("SECRET-TOKEN"),
+        KeycardEvent::PhoneLearned("SECRET-FP"),
+        KeycardEvent::PhoneDuplicate("SECRET-FP"),
+        KeycardEvent::PhoneRemoved("SECRET-FP"),
+        KeycardEvent::CardAdded("SECRET-UID"),
+        KeycardEvent::CardRemoved("SECRET-UID"),
+        KeycardEvent::CardLearned("SECRET-UID"),
+        KeycardEvent::CardDuplicate("SECRET-UID"),
+        KeycardEvent::CardRandomId("SECRET-UID"),
+        KeycardEvent::MasterLearned("SECRET-UID"),
+        KeycardEvent::MasterAdded {
+            uid: "SECRET-UID",
+            trigger: Trigger::Command,
+        },
+        KeycardEvent::MasterRemoved("SECRET-UID"),
+        KeycardEvent::RejectedAlreadyAuthorized("SECRET-UID"),
+        KeycardEvent::ErrorSaveFailed("SECRET-UID"),
+    ];
+    for event in events {
+        assert!(!event.log_summary().contains("SECRET"));
+        assert!(!format!("{event:?}").contains("SECRET"));
     }
     assert_eq!(
-        event_log_summary("access-granted:SECRET").1,
+        KeycardEvent::AccessGranted("SECRET").log_summary(),
         "authentication accepted"
     );
     assert_eq!(
-        event_log_summary("error:save-failed:SECRET").0,
+        KeycardEvent::AccessGranted("SECRET").wire_payload(),
+        "access-granted:SECRET"
+    );
+    assert_eq!(
+        KeycardEvent::ErrorSaveFailed("SECRET").log_level(),
         log::Level::Error
     );
+    assert_eq!(KeycardEvent::PhoneError.log_level(), log::Level::Error);
 }

@@ -23,9 +23,11 @@
 //! worker thread. The lock, the heartbeat and every bus write stay in the
 //! service loop; the worker only reports progress and its result.
 
+use std::fmt;
 use std::fs::File;
-use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::io;
+use std::net::{AddrParseError, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -49,13 +51,72 @@ pub const DBC_HEARTBEAT_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const LOCK_QUEUE: &str = "scooter:update";
 const DBC_QUEUE: &str = "scooter:update:dbc";
 
+/// Typed error for DBC bundle handoff operations.
+#[derive(Debug)]
+pub enum DbcHandoffError {
+    AlreadyRunning,
+    Bus(String),
+    SpawnWorker(io::Error),
+    InvalidBundlePath(PathBuf),
+    InvalidRemotePath(String),
+    InvalidAddress {
+        addr: String,
+        source: AddrParseError,
+    },
+    Unreachable {
+        budget_secs: u64,
+    },
+    Io {
+        context: String,
+        source: io::Error,
+    },
+    Command {
+        step: &'static str,
+        detail: String,
+    },
+    Transfer(String),
+}
+
+impl fmt::Display for DbcHandoffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning => f.write_str("a DBC handoff is already running"),
+            Self::Bus(msg) => f.write_str(msg),
+            Self::SpawnWorker(err) => write!(f, "starting the DBC handoff worker: {err}"),
+            Self::InvalidBundlePath(path) => {
+                write!(f, "bundle path has no file name: {}", path.display())
+            }
+            Self::InvalidRemotePath(remote) => write!(f, "invalid remote path: {remote:?}"),
+            Self::InvalidAddress { addr, source } => {
+                write!(f, "invalid DBC address {addr:?}: {source}")
+            }
+            Self::Unreachable { budget_secs } => {
+                write!(f, "DBC not reachable within {budget_secs}s")
+            }
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Command { step, detail } => write!(f, "{step}: {detail}"),
+            Self::Transfer(detail) => write!(f, "transfer to DBC failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for DbcHandoffError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SpawnWorker(err) | Self::Io { source: err, .. } => Some(err),
+            Self::InvalidAddress { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
 /// The blocking effects of a handoff, injectable so the state machine and the
 /// request shapes are host-testable without a DBC.
 pub trait Transport: Send {
     /// One TCP connect attempt to the DBC's SSH port.
     fn probe(&mut self) -> bool;
     /// Copy `local` to `remote` on the DBC over Dropbear SSH.
-    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), String>;
+    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), DbcHandoffError>;
 }
 
 /// Progress the worker reports to the service loop.
@@ -69,7 +130,7 @@ pub enum Phase {
 #[derive(Debug)]
 pub enum Event {
     Phase(Phase),
-    Done(Result<String, String>),
+    Done(Result<String, DbcHandoffError>),
 }
 
 /// The handoff state in the service loop: at most one worker, its heartbeat
@@ -118,7 +179,12 @@ impl Handoff {
     /// A claim failure is reported like any other handoff failure and returns
     /// `Ok`: the phone has already been told the install was queued, and the
     /// `ota` fields carry the failure to it.
-    pub fn start(&mut self, bus: &mut Client, now_ms: u64, path: &Path) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        bus: &mut Client,
+        now_ms: u64,
+        path: &Path,
+    ) -> Result<(), DbcHandoffError> {
         let transport = (self.make)();
         self.start_with(bus, now_ms, path, transport)
     }
@@ -130,9 +196,9 @@ impl Handoff {
         now_ms: u64,
         path: &Path,
         transport: Box<dyn Transport + Send>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DbcHandoffError> {
         if self.worker.is_some() {
-            return Err("a DBC handoff is already running".to_owned());
+            return Err(DbcHandoffError::AlreadyRunning);
         }
         if let Err(e) = claim(bus) {
             report_failure(bus, &format!("claiming DBC update lock: {e}"));
@@ -147,7 +213,7 @@ impl Handoff {
                 let result = deliver(transport, &path, &tx);
                 let _ = tx.send(Event::Done(result));
             })
-            .map_err(|e| format!("starting the DBC handoff worker: {e}"))?;
+            .map_err(DbcHandoffError::SpawnWorker)?;
         self.worker = Some(Worker {
             rx,
             _handle: handle,
@@ -193,7 +259,7 @@ impl Handoff {
     }
 
     /// Queue the install on success, or release the lock and report on failure.
-    fn finish(&mut self, bus: &mut Client, result: Result<String, String>) {
+    fn finish(&mut self, bus: &mut Client, result: Result<String, DbcHandoffError>) {
         match result {
             Ok(remote) => {
                 let request = format!("update-from-file:{remote}");
@@ -205,16 +271,16 @@ impl Handoff {
             }
             Err(e) => {
                 log::error!("OTA: DBC handoff failed: {e}");
-                report_failure(bus, &e);
+                report_failure(bus, &e.to_string());
             }
         }
     }
 }
 
 /// `start-dbc` claims the lock and doubles as its heartbeat.
-fn claim(bus: &mut Client) -> Result<(), String> {
+fn claim(bus: &mut Client) -> Result<(), DbcHandoffError> {
     bus.queue_send(LOCK_QUEUE, b"start-dbc")
-        .map_err(|e| e.to_string())
+        .map_err(|e| DbcHandoffError::Bus(e.to_string()))
 }
 
 /// Release the lock and surface the failure through the `ota` hash the install
@@ -240,7 +306,7 @@ fn deliver(
     mut transport: Box<dyn Transport + Send>,
     path: &Path,
     tx: &Sender<Event>,
-) -> Result<String, String> {
+) -> Result<String, DbcHandoffError> {
     let _ = tx.send(Event::Phase(Phase::WaitingForDbc));
     let start = Instant::now();
     await_reachable(
@@ -253,13 +319,13 @@ fn deliver(
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("bundle path has no file name: {}", path.display()))?;
+        .ok_or_else(|| DbcHandoffError::InvalidBundlePath(path.to_path_buf()))?;
     let remote = format!("{DBC_OTA_DIR}/{name}");
 
     let _ = tx.send(Event::Phase(Phase::Transferring));
     transport
         .transfer(path, &remote)
-        .map_err(|e| format!("transfer to DBC failed: {e}"))?;
+        .map_err(|e| DbcHandoffError::Transfer(e.to_string()))?;
     Ok(remote)
 }
 
@@ -270,7 +336,7 @@ pub fn await_reachable(
     budget: Duration,
     mut now: impl FnMut() -> Duration,
     mut sleep: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> Result<(), DbcHandoffError> {
     let deadline = now() + budget;
     while now() < deadline {
         if transport.probe() {
@@ -278,7 +344,9 @@ pub fn await_reachable(
         }
         sleep(Duration::from_secs(1));
     }
-    Err(format!("DBC not reachable within {}s", budget.as_secs()))
+    Err(DbcHandoffError::Unreachable {
+        budget_secs: budget.as_secs(),
+    })
 }
 
 // ------------------------------------------------------------ real transport
@@ -288,17 +356,25 @@ pub struct SystemTransport;
 
 impl Transport for SystemTransport {
     fn probe(&mut self) -> bool {
-        TcpStream::connect_timeout(&socket(DBC_ADDR, DBC_SSH_PORT), Duration::from_secs(2)).is_ok()
+        match socket(DBC_ADDR, DBC_SSH_PORT) {
+            Ok(addr) => TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok(),
+            Err(e) => {
+                log::error!("OTA: DBC probe address error: {e}");
+                false
+            }
+        }
     }
 
-    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), String> {
+    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), DbcHandoffError> {
         ssh_transfer(&mut SystemRunner, local, remote)
     }
 }
 
-fn socket(host: &str, port: u16) -> SocketAddr {
+fn socket(host: &str, port: u16) -> Result<SocketAddr, DbcHandoffError> {
     // The DBC is always reached by its fixed IPv4 address.
-    format!("{host}:{port}").parse().expect("DBC address")
+    let addr = format!("{host}:{port}");
+    addr.parse()
+        .map_err(|source| DbcHandoffError::InvalidAddress { addr, source })
 }
 
 /// Runs the transfer's external commands; injectable so argv and stdin wiring
@@ -309,7 +385,7 @@ pub trait CommandRunner {
         program: &str,
         args: &[String],
         stdin_file: Option<&Path>,
-    ) -> Result<(), String>;
+    ) -> Result<(), DbcHandoffError>;
 }
 
 pub struct SystemRunner;
@@ -320,7 +396,7 @@ impl CommandRunner for SystemRunner {
         program: &str,
         args: &[String],
         stdin_file: Option<&Path>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DbcHandoffError> {
         let mut cmd = Command::new(program);
         cmd.args(args);
         // Supply an explicit empty password to Dropbear's dbclient so it never
@@ -331,20 +407,28 @@ impl CommandRunner for SystemRunner {
         }
         match stdin_file {
             Some(path) => {
-                let file =
-                    File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+                let file = File::open(path).map_err(|source| DbcHandoffError::Io {
+                    context: format!("opening {}", path.display()),
+                    source,
+                })?;
                 cmd.stdin(Stdio::from(file));
             }
             None => {
                 cmd.stdin(Stdio::null());
             }
         }
-        let output = cmd.output().map_err(|e| format!("{program}: {e}"))?;
+        let output = cmd.output().map_err(|source| DbcHandoffError::Io {
+            context: program.to_owned(),
+            source,
+        })?;
         if output.status.success() {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("{program}: {} ({})", output.status, stderr.trim()))
+        Err(DbcHandoffError::Command {
+            step: "command",
+            detail: format!("{program}: {} ({})", output.status, stderr.trim()),
+        })
     }
 }
 
@@ -357,17 +441,20 @@ pub fn ssh_transfer(
     runner: &mut dyn CommandRunner,
     local: &Path,
     remote: &str,
-) -> Result<(), String> {
+) -> Result<(), DbcHandoffError> {
     if remote.is_empty()
         || remote.contains('\'')
         || remote.contains('\n')
         || remote.contains('\r')
         || remote.contains('\0')
     {
-        return Err(format!("invalid remote path: {remote:?}"));
+        return Err(DbcHandoffError::InvalidRemotePath(remote.to_owned()));
     }
     let size = std::fs::metadata(local)
-        .map_err(|e| format!("stat {}: {e}", local.display()))?
+        .map_err(|source| DbcHandoffError::Io {
+            context: format!("stat {}", local.display()),
+            source,
+        })?
         .len();
     let dir = remote.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(".");
     let part = format!("{remote}.part");
@@ -390,7 +477,10 @@ pub fn ssh_transfer(
             ],
             None,
         );
-        return Err(format!("ssh stream: {e}"));
+        return Err(DbcHandoffError::Command {
+            step: "ssh stream",
+            detail: e.to_string(),
+        });
     }
 
     let verify_args = vec![
@@ -410,7 +500,10 @@ pub fn ssh_transfer(
             ],
             None,
         );
-        return Err(format!("ssh verify: {e}"));
+        return Err(DbcHandoffError::Command {
+            step: "ssh verify",
+            detail: e.to_string(),
+        });
     }
     Ok(())
 }

@@ -285,10 +285,11 @@ impl Receiver {
     }
 
     fn handle_bulk_data(&mut self, offset: u32, chunk: &[u8], now_ms: u64, host: &mut dyn Host) {
-        let expected = self.sess.as_ref().map(|s| s.expected).unwrap_or(0);
-        if offset != expected {
+        let Some(sess) = self.sess.as_mut() else {
+            return;
+        };
+        if offset != sess.expected {
             // Gap or duplicate: go back to where the file actually ends.
-            let sess = self.sess.as_mut().expect("session checked above");
             let cooled = sess
                 .last_rewind_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= REWIND_MIN_GAP_MS);
@@ -303,10 +304,8 @@ impl Receiver {
             return;
         }
 
-        let remaining = {
-            let sess = self.sess.as_ref().expect("session checked above");
-            sess.start.total_size - sess.expected
-        };
+        let expected = sess.expected;
+        let remaining = sess.start.total_size.saturating_sub(expected);
         if chunk.len() as u32 > remaining {
             log::warn!(
                 "OTA: chunk overruns declared total (len={}, remaining={remaining})",
@@ -316,15 +315,12 @@ impl Receiver {
             return;
         }
 
-        let written = {
-            let sess = self.sess.as_ref().expect("session checked above");
-            self.staging.append(
-                sess.component().name(),
-                sess.bundle_id(),
-                u64::from(expected),
-                chunk,
-            )
-        };
+        let written = self.staging.append(
+            sess.component().name(),
+            sess.bundle_id(),
+            u64::from(expected),
+            chunk,
+        );
         if let Err(e) = written {
             log::error!("OTA: staging write failed: {e}");
             host.send_status(&status_error(ERR_WRITE_FAILED, "staging write failed"));
@@ -333,7 +329,9 @@ impl Receiver {
         }
 
         self.touch_idle(now_ms);
-        let sess = self.sess.as_mut().expect("session checked above");
+        let Some(sess) = self.sess.as_mut() else {
+            return;
+        };
         sess.expected += chunk.len() as u32;
         sess.chunks_since_ack += 1;
 

@@ -1,13 +1,22 @@
-//! Navigation and saved locations over a real broker socket.
+//! Navigation and saved locations routed through `scootie-vehicle` over a real
+//! broker socket.
 
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use scootie_bus::broker::{self, Broker};
 use scootie_bus::client::{BusError, Client};
-use scootie_bus::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
+use scootie_bus::settings::Schema;
 use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::StopHandle;
+use scootie_vehicle::nav::{self, DEST_CHANNEL, NAV_CHANNEL};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -18,47 +27,94 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-struct BrokerProc {
-    child: Child,
+struct Stack {
     socket: PathBuf,
-    _settings: PathBuf,
+    vehicle: Child,
+    broker_stop: StopHandle,
+    broker_thread: Option<JoinHandle<()>>,
 }
 
-impl Drop for BrokerProc {
+impl Drop for Stack {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = unsafe { libc::kill(self.vehicle.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if self.vehicle.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.vehicle.kill();
+                let _ = self.vehicle.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.broker_stop.stop();
+        if let Some(handle) = self.broker_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
-fn start_broker(dir: &Path) -> BrokerProc {
+fn start_stack(dir: &Path) -> Stack {
     let socket = dir.join("bus.sock");
     let settings = dir.join("settings.toml");
     if !settings.exists() {
         std::fs::write(&settings, "").unwrap();
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_scootie-broker"))
+    let broker = Arc::new(Broker::new(Schema::load(), settings));
+    broker.seed_settings().unwrap();
+    let listener = broker::bind(&socket).unwrap();
+    let broker_stop = StopHandle::new().unwrap();
+    let stop_srv = broker_stop.clone();
+    let broker_thread = std::thread::spawn(move || {
+        let _ = broker::serve_listeners(broker, Some(listener), None, stop_srv);
+    });
+
+    // Spawn `scootie-vehicle --socket <sock> --notify-ready` so startup
+    // (UUID healing, empty Navigation projection, and RPC registration) has
+    // completed before any test RPC fires.
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let mut readiness = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    let write_fd = writer.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scootie-vehicle"));
+    command
         .arg("--socket")
         .arg(&socket)
-        .arg("--settings-file")
-        .arg(&settings)
+        .arg("--notify-ready")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawning scootie-broker");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "broker never bound {}",
-            socket.display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(write_fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
-    BrokerProc {
-        child,
+    let mut vehicle = command.spawn().expect("spawning scootie-vehicle");
+    drop(writer);
+
+    let mut pollfd = libc::pollfd {
+        fd: readiness.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut pollfd, 1, 10_000) } <= 0 {
+        let _ = vehicle.kill();
+        panic!("scootie-vehicle never notified readiness");
+    }
+    let mut byte = [0u8; 1];
+    readiness.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"\n");
+
+    Stack {
         socket,
-        _settings: settings,
+        vehicle,
+        broker_stop,
+        broker_thread: Some(broker_thread),
     }
 }
 
@@ -86,7 +142,9 @@ fn rpc(
     req: &str,
 ) -> Result<serde_json::Value, String> {
     let method = nav::method(channel, name);
-    let payload = client.rpc_call(&method, req.as_bytes(), 5_000)?;
+    let payload = client
+        .rpc_call(&method, req.as_bytes(), 5_000)
+        .map_err(|e| e.to_string())?;
     serde_json::from_slice(&payload).map_err(|e| e.to_string())
 }
 
@@ -107,8 +165,8 @@ fn field(client: &mut Client, key: StateKey, name: &str) -> String {
 #[test]
 fn single_destination_is_atomic_and_boot_local() {
     let dir = unique_dir("navigation");
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
     assert_eq!(field(&mut c, StateKey::Navigation, "destination"), "");
     call(
         &mut c,
@@ -156,8 +214,8 @@ fn single_destination_is_atomic_and_boot_local() {
         r#"{"lat":52,"lon":13}"#,
     );
     drop(c);
-    drop(broker);
-    let restarted = start_broker(&dir);
+    drop(stack);
+    let restarted = start_stack(&dir);
     let mut c = connect(&restarted.socket);
     assert_eq!(field(&mut c, StateKey::Navigation, "destination"), "");
 }
@@ -165,8 +223,8 @@ fn single_destination_is_atomic_and_boot_local() {
 #[test]
 fn every_destination_method_round_trips_over_the_socket() {
     let dir = unique_dir("destinations");
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
 
     let first = call(
         &mut c,
@@ -253,10 +311,10 @@ fn every_destination_method_round_trips_over_the_socket() {
 
     // Saved locations persist to the settings TOML, including dynamic slots.
     drop(c);
-    drop(broker);
+    drop(stack);
     let toml = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
     assert!(toml.contains("saved-locations"), "{toml}");
-    let restarted = start_broker(&dir);
+    let restarted = start_stack(&dir);
     let mut c = connect(&restarted.socket);
     assert_eq!(
         field(
@@ -287,9 +345,6 @@ fn every_destination_method_round_trips_over_the_socket() {
 
 #[test]
 fn startup_heals_saved_location_uuids_without_pruning_shortcuts() {
-    // `settings-service/internal/service.TestLoadSettingsFromTOMLHealsSavedLocationUUIDs`:
-    // startup heals UUIDs only. `destination.pruneShortcutItem` runs from
-    // `destination.delete` alone, for the deleted record's UUID.
     let dir = unique_dir("heal");
     let valid = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
     let malformed = "not-a-uuid";
@@ -324,8 +379,8 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
     )
     .unwrap();
 
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
 
     let healed_missing = field(
         &mut c,
@@ -396,8 +451,8 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
 
     // The assignment reaches TOML, and a second boot heals nothing new.
     drop(c);
-    drop(broker);
-    let restarted = start_broker(&dir);
+    drop(stack);
+    let restarted = start_stack(&dir);
     let mut c = connect(&restarted.socket);
     assert_eq!(
         field(
@@ -416,8 +471,8 @@ items = '["view","destination:{valid}:home","destination:{stale}:work","theme"]'
 #[test]
 fn save_rejects_when_all_thirty_slots_are_full() {
     let dir = unique_dir("full");
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
     for i in 0..30 {
         let saved = call(
             &mut c,
@@ -442,8 +497,8 @@ fn save_rejects_when_all_thirty_slots_are_full() {
 #[test]
 fn malformed_requests_carry_the_prefixed_decode_text() {
     let dir = unique_dir("decode");
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
     for (channel, name) in [
         (NAV_CHANNEL, "destination.set"),
         (NAV_CHANNEL, "destination.clear"),
@@ -463,8 +518,8 @@ fn malformed_requests_carry_the_prefixed_decode_text() {
 #[test]
 fn unknown_channel_methods_still_reach_the_routed_path() {
     let dir = unique_dir("unknown");
-    let broker = start_broker(&dir);
-    let mut c = connect(&broker.socket);
+    let stack = start_stack(&dir);
+    let mut c = connect(&stack.socket);
     // No connection registered this name: the broker's normal routing error.
     let err = c.rpc_call("plan.get", b"{}", 1_000).unwrap_err();
     assert_eq!(err, BusError::Broker("no handler for plan.get".into()));

@@ -642,12 +642,7 @@ impl Service {
     /// leaves the module copy as the retry buffer.
     fn deliver_pending(&mut self, bus: &mut dyn Bus, dev: &mut dyn ModemDevice, p: &Pending) {
         let m = &p.message;
-        let payload = format!(
-            "{{\"from\":\"{}\",\"text\":\"{}\",\"timestamp\":\"{}\"}}",
-            esc(&m.number),
-            esc(&m.text),
-            esc(&m.timestamp)
-        );
+        let payload = received_sms_json(&m.number, &m.text, &m.timestamp);
         let committed = bus
             .topic_publish(T_SMS_RECEIVED, payload.as_bytes(), SMS_STREAM_MAX_LEN)
             .is_ok();
@@ -1575,20 +1570,14 @@ fn timestamp() -> String {
     crate::gps::clock::rfc3339((secs as i64) * 1000).replace(".000Z", "Z")
 }
 
-/// Escape a string for the hand-rolled JSON payloads the SMS streams carry.
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
+/// Serialize an inbound SMS payload for `sms:received` using `serde_json`.
+fn received_sms_json(from: &str, text: &str, timestamp: &str) -> String {
+    serde_json::json!({
+        "from": from,
+        "text": text,
+        "timestamp": timestamp,
+    })
+    .to_string()
 }
 
 /// Double up to `max`, never below `base`, regardless of whether the probe

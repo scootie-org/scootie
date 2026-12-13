@@ -1,6 +1,7 @@
 //! FSM transition guards, live state/battery checks, online-suspend gating,
 //! and last-ditch battery protection triggers.
 
+use scootie_bus::field_text;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::*;
@@ -42,7 +43,7 @@ impl Service {
                         // Guard side effect: publish the rejection while
                         // leaving the request id and target untouched because
                         // the transition action never runs.
-                        self.log(format!("Hibernation request rejected: {reason}"));
+                        self.log_warn(format!("Hibernation request rejected: {reason}"));
                         self.publish(
                             bus,
                             StateKey::PowerManager,
@@ -202,23 +203,29 @@ impl Service {
     }
 
     pub(super) fn refresh_last_ditch(&mut self, bus: &mut dyn Bus) {
-        if let Some(v) = get_field(bus, StateKey::Battery0, F_PRESENT) {
-            self.battery_guard.b0_present = parse_bool(&v);
+        if let Ok(h) = bus.state_get(StateKey::Battery0) {
+            if let Some(v) = field_text(&h, F_PRESENT) {
+                self.battery_guard.b0_present = parse_bool(&v);
+            }
+            if let Some(v) = field_text(&h, F_CHARGE) {
+                self.battery_guard.b0_charge = parse_charge(&v);
+            }
         }
-        if let Some(v) = get_field(bus, StateKey::Battery1, F_PRESENT) {
-            self.battery_guard.b1_present = parse_bool(&v);
+        if let Ok(h) = bus.state_get(StateKey::Battery1) {
+            if let Some(v) = field_text(&h, F_PRESENT) {
+                self.battery_guard.b1_present = parse_bool(&v);
+            }
+            if let Some(v) = field_text(&h, F_CHARGE) {
+                self.battery_guard.b1_charge = parse_charge(&v);
+            }
         }
-        if let Some(v) = get_field(bus, StateKey::Battery0, F_CHARGE) {
-            self.battery_guard.b0_charge = parse_charge(&v);
-        }
-        if let Some(v) = get_field(bus, StateKey::Battery1, F_CHARGE) {
-            self.battery_guard.b1_charge = parse_charge(&v);
-        }
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_PRESENT) {
-            self.battery_guard.cb_present = parse_bool(&v);
-        }
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_CHARGE) {
-            self.battery_guard.cb_charge = parse_charge(&v);
+        if let Ok(h) = bus.state_get(StateKey::CbBattery) {
+            if let Some(v) = field_text(&h, F_PRESENT) {
+                self.battery_guard.cb_present = parse_bool(&v);
+            }
+            if let Some(v) = field_text(&h, F_CHARGE) {
+                self.battery_guard.cb_charge = parse_charge(&v);
+            }
         }
         if let Some(v) = get_field(bus, StateKey::AuxBattery, F_VOLTAGE) {
             self.set_aux(parse_nonneg(&v));

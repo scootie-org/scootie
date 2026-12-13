@@ -326,35 +326,29 @@ impl Service {
             "high" => Some(10240),
             _ => None,
         };
-        let lux = if manual.is_some() {
-            None
-        } else {
-            match self.read_lux(bus) {
-                Ok(lux) => Some(lux),
-                Err(e) => {
-                    crate::ui_log!("failed to read illuminance: {e}");
-                    return;
-                }
-            }
-        };
-
-        let result = match manual {
+        let (lux, result) = match manual {
             Some(level) => {
                 self.last_lux = None;
                 let r = self.manager.apply_manual(level);
                 if r.is_ok() {
                     self.manual_settled = Some(level);
                 }
-                r
+                (None, r)
             }
             None => {
+                let lux = match self.read_lux(bus) {
+                    Ok(lux) => lux,
+                    Err(e) => {
+                        crate::ui_log!("failed to read illuminance: {e}");
+                        return;
+                    }
+                };
                 self.manual_settled = None;
-                let value = lux.expect("auto mode read lux").value;
-                let r = self.manager.adjust_backlight(value);
+                let r = self.manager.adjust_backlight(lux.value);
                 if r.is_ok() {
-                    self.last_lux = Some(value);
+                    self.last_lux = Some(lux.value);
                 }
-                r
+                (Some(lux), r)
             }
         };
         if let Err(e) = result {

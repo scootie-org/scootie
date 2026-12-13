@@ -1,7 +1,8 @@
-//! The DBC's LP5562 blinker LED driver.
+//! The LP5562 ring/blinker LED driver on `/dev/i2c-2` address `0x30`.
 //!
-//! The chip shares `/dev/i2c-2` address `0x30` with `scootie-keycard`, so the
-//! fd is claimed with `I2C_SLAVE_FORCE` (the kernel driver does not own it).
+//! `scootie-vehicle` is the sole owner of the LP5562 (serving both blinker
+//! mirroring and keycard ring cues routed over `Q_LED_RING`), so the fd claims
+//! the address cleanly with `I2C_SLAVE`.
 //! Each write is one 10-byte frame starting at register 0: `[reg, ctrl, cfg,
 //! ch0, ch1, ch2, t0, t1, t2, mode]`. The off frame parks all channels; the on
 //! frame scales the colour's wiring-specific triple by the requested
@@ -15,8 +16,9 @@ use crate::device::HwError;
 
 pub const DBC_LED_I2C_DEVICE: &str = "/dev/i2c-2";
 pub const DBC_LED_I2C_ADDR: i32 = 0x30;
-/// `I2C_SLAVE_FORCE` — bypasses the kernel driver's claim on the address.
-const I2C_SLAVE_FORCE: u64 = 0x0706;
+/// `I2C_SLAVE` — claims address `0x30` on `/dev/i2c-2` (`scootie-vehicle` is
+/// the sole owner of the LP5562).
+const I2C_SLAVE: u64 = 0x0703;
 
 /// Fully off; the chip's idle configuration.
 pub const OFF_FRAME: [u8; 10] = [0x00, 0x40, 0x3f, 0x00, 0x00, 0x00, 0x32, 0x32, 0x32, 0x01];
@@ -81,13 +83,13 @@ impl DbcLed {
         let rc = unsafe {
             libc::ioctl(
                 file.as_raw_fd(),
-                I2C_SLAVE_FORCE as libc::c_ulong,
+                I2C_SLAVE as libc::c_ulong,
                 DBC_LED_I2C_ADDR,
             )
         };
         if rc < 0 {
             log::warn!(
-                "I2C_SLAVE_FORCE 0x{DBC_LED_I2C_ADDR:02x} on {path} failed: {}",
+                "I2C_SLAVE 0x{DBC_LED_I2C_ADDR:02x} on {path} failed: {}",
                 std::io::Error::last_os_error()
             );
             return Err(HwError::LineFailed);

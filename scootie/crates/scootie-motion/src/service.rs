@@ -670,38 +670,54 @@ impl Service {
     }
 }
 
-fn f(x: f64) -> String {
-    format!("{x:.3}")
+fn round3(x: f64) -> f64 {
+    if x.is_finite() {
+        let r = (x * 1000.0).round() / 1000.0;
+        if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
+    } else {
+        0.0
+    }
 }
 
 /// `MotionEvent` (`motion.md` "Interrupt Path").
 fn interrupt_json(kind: &str, ts: u64, engine: Option<&str>) -> String {
     match engine {
-        Some(e) => format!("{{\"type\":\"{kind}\",\"timestamp\":{ts},\"engine\":\"{e}\"}}"),
-        None => format!("{{\"type\":\"{kind}\",\"timestamp\":{ts}}}"),
+        Some(e) => serde_json::json!({
+            "type": kind,
+            "timestamp": ts,
+            "engine": e,
+        }),
+        None => serde_json::json!({
+            "type": kind,
+            "timestamp": ts,
+        }),
     }
+    .to_string()
 }
 
 /// `SensorReading` (`motion.md` "Pub/Sub Channels").
 fn sensor_json(ts: u64, accel: [f64; 3], gyro: [f64; 3], mag: Option<[f64; 3]>) -> String {
     let axis = |v: [f64; 3], unit: &str| {
-        format!(
-            "{{\"x\":{},\"y\":{},\"z\":{},\"magnitude\":{},\"unit\":\"{unit}\"}}",
-            f(v[0]),
-            f(v[1]),
-            f(v[2]),
-            f(magnitude(v))
-        )
+        serde_json::json!({
+            "x": round3(v[0]),
+            "y": round3(v[1]),
+            "z": round3(v[2]),
+            "magnitude": round3(magnitude(v)),
+            "unit": unit,
+        })
     };
-    let mag = match mag {
-        Some(m) => format!(",\"mag\":{}", axis(m, "uT")),
-        None => String::new(),
-    };
-    format!(
-        "{{\"timestamp\":{ts},\"accel\":{},\"gyro\":{}{mag}}}",
-        axis(accel, "g"),
-        axis(gyro, "deg/s")
-    )
+    let mut obj = serde_json::Map::new();
+    obj.insert("timestamp".into(), serde_json::json!(ts));
+    obj.insert("accel".into(), axis(accel, "g"));
+    obj.insert("gyro".into(), axis(gyro, "deg/s"));
+    if let Some(m) = mag {
+        obj.insert("mag".into(), axis(m, "uT"));
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 /// `HeadingReading` (`motion.md` "Pub/Sub Channels").
@@ -719,18 +735,18 @@ fn heading_json(
     excess_g: f64,
     yaw_rate_dps: f64,
 ) -> String {
-    format!(
-        "{{\"timestamp\":{ts},\"heading_deg\":{},\"heading_raw_deg\":{},\"heading_fast_deg\":{},\
-         \"heading_slow_deg\":{},\"accuracy_deg\":{},\"tilt_compensated\":{tilt_compensated},\
-         \"tilt_deg\":{},\"mag_strength_ut\":{},\"excess_g\":{},\"yaw_rate_dps\":{}}}",
-        f(med),
-        f(raw),
-        f(fast),
-        f(slow),
-        f(accuracy),
-        f(tilt),
-        f(mag_strength_ut),
-        f(excess_g),
-        f(yaw_rate_dps)
-    )
+    serde_json::json!({
+        "timestamp": ts,
+        "heading_deg": round3(med),
+        "heading_raw_deg": round3(raw),
+        "heading_fast_deg": round3(fast),
+        "heading_slow_deg": round3(slow),
+        "accuracy_deg": round3(accuracy),
+        "tilt_compensated": tilt_compensated,
+        "tilt_deg": round3(tilt),
+        "mag_strength_ut": round3(mag_strength_ut),
+        "excess_g": round3(excess_g),
+        "yaw_rate_dps": round3(yaw_rate_dps),
+    })
+    .to_string()
 }

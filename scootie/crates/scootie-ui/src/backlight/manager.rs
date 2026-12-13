@@ -99,13 +99,12 @@ impl Manager {
     /// Linear interpolation between the surrounding curve points, clamped at
     /// both ends.
     pub fn interpolate(&self, lux: f64) -> i32 {
-        let Some(first) = self.curve.first() else {
+        let (Some(first), Some(last)) = (self.curve.first(), self.curve.last()) else {
             return 0;
         };
         if lux <= first.lux {
             return first.brightness;
         }
-        let last = self.curve.last().expect("non-empty");
         if lux >= last.lux {
             return last.brightness;
         }

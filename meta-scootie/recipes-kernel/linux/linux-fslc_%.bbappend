@@ -3,6 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
 SRC_URI += "file://squashfs.cfg"
 SRC_URI += "file://config-cgroups.cfg"
+SRC_URI += "file://config-panic.cfg"
 
 # LZ4 kernel decompression (lz4-native supplies host lz4 for kbuild).
 SRC_URI += "file://config-compression.cfg"
@@ -22,10 +23,8 @@ SRC_URI:append:scootie-dbc = " \
     file://config-opt3001.cfg \
     file://config-tas5720.cfg \
     file://config-cmdline.cfg \
-    file://config-iotop.cfg \
     file://config-ppp.cfg \
     file://config-sdma.cfg \
-    file://config-panic.cfg \
     file://logo/logo_linux_clut224.ppm \
 "
 

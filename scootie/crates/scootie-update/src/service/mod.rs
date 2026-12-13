@@ -380,7 +380,7 @@ impl Service {
             let cmd = String::from_utf8_lossy(&payload).into_owned();
             self.handle_command(bus, dev, &cmd);
         }
-        // The DBC's clean-halt request (`dbc:command`). vehicle-service
+        // The DBC's clean-halt request (`dbc:command`). scootie-vehicle
         // publishes it before cutting the dashboard rail; this service is the
         // DBC-side consumer. The DBC's OS root is a read-only squashfs, so the
         // durable action is flushing stores and refusing new work.
@@ -443,7 +443,7 @@ impl Service {
     ///
     /// Every inhibitor member this process took is released here. The member is
     /// the only record of the hold (there is no connection to die), so a
-    /// graceful stop must remove it; a crash leaves it for vehicle-service's
+    /// graceful stop must remove it; a crash leaves it for scootie-vehicle's
     /// watchdog (`install:dbc`) so the rail is never cut mid-write.
     pub fn stop(&mut self, bus: &mut dyn Bus, _dev: &mut dyn UpdateTransport) {
         log::info!(

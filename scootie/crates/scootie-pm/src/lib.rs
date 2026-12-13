@@ -44,8 +44,8 @@ pub(crate) static TEST_SCRIPT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 use crate::bus::live_bus_builder;
 use crate::clock::{boot_elapsed_ms, system_wall_ms};
 use crate::platform::Platform;
-use scootie_bus::{StopHandle, WakePipe};
-use std::os::fd::RawFd;
+use scootie_bus::args::{parse_socket_only, prog_name, ParseOutcome};
+use scootie_bus::{poll_wait, sleep_budget, StopHandle, WakePipe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -53,36 +53,9 @@ use std::time::Duration;
 /// Set from the handler; the run loop performs the shutdown.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Idle cap: maximum wait when no FSM/timer deadline is nearer; state and
-/// inhibitor updates wake earlier via [`scootie_bus::StateMirror::wait_change`].
-const IDLE_CAP_MS: u64 = 500;
-
-/// Sleep before the next pass: to the earliest armed deadline, capped.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
-}
-
-/// Block in `poll(2)` until the mirror [`WakePipe`] fires, shutdown is
-/// signaled via [`StopHandle`], or `timeout_ms` elapses.
-fn poll_wait(wake_fd: RawFd, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
-    // SAFETY: `fds` holds 2 valid pollfd entries.
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-}
+/// Idle cap: maximum wait when no FSM/timer deadline is nearer; state,
+/// inhibitor, and queue updates wake immediately via [`WakePipe`].
+const IDLE_CAP_MS: u64 = 60_000;
 
 /// Suspend-inclusive monotonic clock (`CLOCK_BOOTTIME`) for driving `Service`
 /// so time spent in RAM suspend advances `pm.hibernation-timer` and deadlines.
@@ -107,22 +80,6 @@ impl BoottimeClock {
     }
 }
 
-/// `--socket <path>` (the run script's argument), else `$SCOOTIE_BUS_SOCKET`, else
-/// the image default.
-fn socket_path(argv: Vec<String>) -> std::path::PathBuf {
-    let mut args = argv.into_iter().skip(1);
-    while let Some(a) = args.next() {
-        if a == "--socket" {
-            if let Some(p) = args.next() {
-                return std::path::PathBuf::from(p);
-            }
-        }
-    }
-    std::env::var("SCOOTIE_BUS_SOCKET")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/run/scootie/bus.sock"))
-}
-
 /// Seed or resync the service wall clock from `CLOCK_REALTIME`.
 ///
 /// `Service::new` starts at wall 0 and `advance_to` only adds the monotonic
@@ -142,22 +99,22 @@ fn sync_wall(svc: &mut Service) {
     }
 }
 
-/// The applet name from `args[0]`, for usage lines (`cargo run` passes a path).
-fn prog_name(args: &[String]) -> &str {
-    args.first()
-        .and_then(|a| a.rsplit('/').next())
-        .unwrap_or("scootie-pm")
-}
-
 /// The power-manager applet. `args[0]` is `scootie-pm` (the multicall binary
 /// normalizes it); logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!("usage: {} [--socket PATH]", prog_name(&args));
-        return 0;
-    }
+    let usage = format!("usage: {} [--socket PATH]", prog_name(&args, "scootie-pm"));
+    let socket = match parse_socket_only(&args, "scootie-pm", Some("SCOOTIE_BUS_SOCKET"), &usage) {
+        ParseOutcome::Parsed(path) => PathBuf::from(path),
+        ParseOutcome::Help => {
+            println!("{usage}");
+            return 0;
+        }
+        ParseOutcome::Error(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
     log::info!("starting power manager");
-    let socket = socket_path(args);
     // Declared before `bus` so the mirror stops before the wake pipe drops.
     let wake_pipe = match WakePipe::new() {
         Ok(p) => p,
@@ -227,8 +184,8 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         if SHUTDOWN.load(Ordering::SeqCst) {
             continue;
         }
-        let sleep = sleep_budget(svc.next_deadline(), boot_clock.elapsed_ms());
-        poll_wait(wake_pipe.raw_fd(), stop.raw_fd(), sleep);
+        let sleep = sleep_budget(svc.next_deadline(), boot_clock.elapsed_ms(), IDLE_CAP_MS);
+        poll_wait(&[], wake_pipe.raw_fd(), stop.raw_fd(), sleep);
     }
 }
 

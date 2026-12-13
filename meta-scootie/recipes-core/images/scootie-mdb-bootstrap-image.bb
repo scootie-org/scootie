@@ -19,7 +19,7 @@ IMAGE_INSTALL = "packagegroup-scootie-base"
 IMAGE_INSTALL:append = " libubootenv-bin bmap-writer zstd android-tools-fastboot"
 IMAGE_INSTALL:append = " scootie-applets-bootstrap"
 # Required on MDB so the nRF52 120s boot watchdog does not power-cycle mid-install.
-IMAGE_INSTALL:append = " scootie-bluetooth"
+IMAGE_INSTALL:append = " scootie-bluetooth scootie-udhcpd"
 IMAGE_INSTALL:append = " scootie-installer"
 
 require scootie-slot-payload.inc

@@ -59,7 +59,9 @@ impl Service {
             Action::OnLowPowerAborted => self.on_low_power_aborted(bus),
             Action::OnProceedPastModemWait => {
                 self.transition.modem_wait_timed_out = true;
-                self.log("modem inhibitor wait timed out; proceeding without waiting for modem");
+                self.log_warn(
+                    "modem inhibitor wait timed out; proceeding without waiting for modem",
+                );
             }
         }
     }

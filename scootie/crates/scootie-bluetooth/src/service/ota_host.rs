@@ -137,7 +137,10 @@ impl ota::Host for TunnelHost<'_> {
             }
             // The DBC is a separate board: claim its update lock and transfer
             // the bundle from the handoff's worker thread.
-            ota::Component::Dbc => self.dbc.start(self.bus, self.now_ms, path),
+            ota::Component::Dbc => self
+                .dbc
+                .start(self.bus, self.now_ms, path)
+                .map_err(|e| e.to_string()),
             // The nRF zip was streamed to staging: hand it to the serial
             // updater on the next tick, outside this callback.
             ota::Component::Nrf => self

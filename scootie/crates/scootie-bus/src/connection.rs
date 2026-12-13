@@ -66,6 +66,30 @@ pub(crate) fn wait_readable(stream: &UnixStream, timeout: Duration) -> Result<()
     }
 }
 
+/// Wait indefinitely until `stream` becomes readable (or EOF/HUP), retrying
+/// cleanly on `EINTR`.
+pub(crate) fn wait_readable_indefinite(stream: &UnixStream) -> Result<(), BusError> {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(BusError::from_io(err));
+        }
+    }
+}
+
 /// Wait indefinitely until `stream` becomes readable (or EOF/HUP) or `stop_fd`
 /// becomes readable.
 ///
@@ -167,7 +191,10 @@ pub(crate) fn frame_size(bytes: &[u8]) -> Result<Option<usize>, BusError> {
     if bytes.len() < 8 {
         return Ok(None);
     }
-    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64 + 1;
+    let Some((head, _)) = bytes.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let count = u32::from_le_bytes(*head) as u64 + 1;
     if count >= 512 {
         return Err(BusError::Protocol("invalid broker segment count".into()));
     }

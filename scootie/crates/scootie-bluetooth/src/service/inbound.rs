@@ -33,22 +33,22 @@ impl Service {
         bus: &mut Client,
         link: &mut dyn NrfLink,
     ) -> Result<(), String> {
-        if self.fatal {
+        if self.lifecycle.fatal {
             return Ok(());
         }
-        self.frame_origin = if id == T_BLE_TUNNEL_IN
+        self.lifecycle.frame_origin = if id == T_BLE_TUNNEL_IN
             && payload.first().is_some_and(|p| *p <= PATH_SHARE)
-            && self.session.hello_received
+            && self.phone.session.hello_received
         {
             Origin::Remote {
-                role: self.session.role.code(),
-                scopes: self.session.scopes,
+                role: self.phone.session.role.code(),
+                scopes: self.phone.session.scopes,
             }
         } else {
             Origin::Local
         };
         let result = self.dispatch_frame(id, payload, bus, link);
-        self.frame_origin = Origin::Local;
+        self.lifecycle.frame_origin = Origin::Local;
         result
     }
 
@@ -117,9 +117,11 @@ impl Service {
                 }
                 // Link-management responses (CAPS/BAUD_SET/PING/STATS) drive the
                 // negotiated baud state; nothing reaches the bus from here.
-                T_LINK => self
-                    .link
-                    .on_link_message(self.now_ms, e.subtype, &e.value, link),
+                T_LINK => {
+                    self.nrf
+                        .link
+                        .on_link_message(self.lifecycle.now_ms, e.subtype, &e.value, link)
+                }
                 // Vehicle state: the external temperature stream (subtype 4).
                 T_VEHICLE_STATE => {
                     self.h_vehicle(e.subtype.wrapping_sub(e.msg_type), &e.value, bus)?
@@ -166,19 +168,19 @@ impl Service {
         self.w_u16(link, T_BLE_DEBUG, S_DEBUG_RESET_ACK, 0)?;
         // `resyncAfterNRFReset`: several RESET_INFOs can arrive before the ACK
         // lands; re-initialise and re-push at most once per debounce window.
-        if let Some(last) = self.last_resync_ms {
-            if self.now_ms.saturating_sub(last) < RESET_RESYNC_DEBOUNCE_MS {
+        if let Some(last) = self.nrf.last_resync_ms {
+            if self.lifecycle.now_ms.saturating_sub(last) < RESET_RESYNC_DEBOUNCE_MS {
                 return Ok(());
             }
         }
-        self.last_resync_ms = Some(self.now_ms);
+        self.nrf.last_resync_ms = Some(self.lifecycle.now_ms);
         // The firmware rebooted and lost its cache: `InitializeNRF52` runs again
         // (which re-sends the check-in, re-enables the data stream and restarts
         // advertising), then every mirrored field is pushed.
         self.init_sequence(bus, link);
         // The rebooted firmware is back at the boot baud: negotiate again.
-        self.link.start_negotiation(self.now_ms, link);
-        self.seen.clear();
+        self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
+        self.bridge.seen.clear();
         self.forward_watched(bus, link)
     }
 
@@ -218,10 +220,10 @@ impl Service {
             // An incompatible application cannot run the normal protocol,
             // but the bootloader still accepts DFU: try a staged upgrade
             // before the version is declared fatal.
-            if self.cfg.auto_update {
+            if self.lifecycle.cfg.auto_update {
                 log::info!("Attempting upgrade of incompatible firmware {version}");
                 self.check_and_update(&version, bus)?;
-                if self.pending_flash.is_some() {
+                if self.update.pending_flash.is_some() {
                     log::info!("Incompatible firmware {version} was scheduled for upgrade");
                     return Ok(());
                 }
@@ -236,7 +238,7 @@ impl Service {
             return self.set_error_and_park(bus, message);
         }
         log::info!("Firmware version {version} is compatible");
-        if self.cfg.auto_update {
+        if self.lifecycle.cfg.auto_update {
             self.check_and_update(&version, bus)?;
         }
         Ok(())
@@ -257,11 +259,11 @@ impl Service {
         else {
             return;
         };
-        let Some(pending) = self.pending_host_nonce else {
+        let Some(pending) = self.nrf.pending_host_nonce else {
             return;
         };
-        if self.now_ms > self.host_session_deadline_ms {
-            self.pending_host_nonce = None;
+        if self.lifecycle.now_ms > self.nrf.host_session_deadline_ms {
+            self.nrf.pending_host_nonce = None;
             return;
         }
         if version != HOST_SESSION_PROTOCOL_VERSION as i64 || nonce != pending as i64 {
@@ -270,8 +272,8 @@ impl Service {
         if capabilities < 0 || capabilities & !(HOST_CAP_EXTERNAL_TEMPERATURE as i64) != 0 {
             return;
         }
-        self.host_capabilities = capabilities as i32;
-        self.pending_host_nonce = None;
+        self.nrf.host_capabilities = capabilities as i32;
+        self.nrf.pending_host_nonce = None;
         log::info!("nRF host capabilities negotiated: 0x{capabilities:x}");
     }
 
@@ -419,13 +421,13 @@ impl Service {
         let mask = ALERTS.iter().fold(0, |m, (bit, _, _)| m | bit);
         match ALERTS.iter().find(|(bit, _, _)| bits & bit != 0) {
             Some((_, code, _message)) => {
-                if self.cb_alert != Some(*code) {
-                    if let Some(old) = self.cb_alert.take() {
+                if self.bridge.cb_alert != Some(*code) {
+                    if let Some(old) = self.bridge.cb_alert.take() {
                         let _ = bus.fault_clear(CB_BATTERY_FAULT_GROUP, old);
                     }
                 }
                 match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code) {
-                    Ok(_) => self.cb_alert = Some(*code),
+                    Ok(_) => self.bridge.cb_alert = Some(*code),
                     Err(e) => log::warn!("cb-battery alert {code} not raised: {e}"),
                 }
             }
@@ -472,13 +474,13 @@ impl Service {
     }
 
     fn raise_cb_fault(&mut self, code: &'static str, _message: &str, bus: &mut Client) {
-        if self.cb_fault != Some(code) {
-            if let Some(old) = self.cb_fault.take() {
+        if self.bridge.cb_fault != Some(code) {
+            if let Some(old) = self.bridge.cb_fault.take() {
                 let _ = bus.fault_clear(CB_BATTERY_FAULT_GROUP, old);
             }
         }
         match bus.fault_raise(CB_BATTERY_FAULT_GROUP, code) {
-            Ok(_) => self.cb_fault = Some(code),
+            Ok(_) => self.bridge.cb_fault = Some(code),
             Err(e) => log::warn!("cb-battery fault {code} not raised: {e}"),
         }
     }
@@ -486,9 +488,9 @@ impl Service {
     /// `protection` selects the protection/battery slot; otherwise the alert.
     fn clear_cb_fault(&mut self, protection: bool, bus: &mut Client) {
         let slot = if protection {
-            &mut self.cb_fault
+            &mut self.bridge.cb_fault
         } else {
-            &mut self.cb_alert
+            &mut self.bridge.cb_alert
         };
         if let Some(code) = slot.take() {
             let _ = bus.fault_clear(CB_BATTERY_FAULT_GROUP, code);
@@ -523,9 +525,9 @@ impl Service {
                     // The phone dropped: no file-transfer session can continue
                     // over the next association, so drop it and its inhibitor.
                     if status == "disconnected" {
-                        self.bulk.disconnect();
+                        self.phone.bulk.disconnect();
                         let _ = bus.set_remove("power:inhibits", "ble-files");
-                        self.bulk_inhibited = false;
+                        self.phone.bulk_inhibited = false;
                     }
                     bus.state_push(StateKey::Ble, &[("status".to_string(), Val::Text(status))])?;
                 }
@@ -550,9 +552,9 @@ impl Service {
                     // Drop the port to the boot baud first: the reopen is
                     // wire-silent, so nothing can wake the iMX before
                     // pm-service commits the suspend.
-                    self.link.downshift_for_suspend(link);
-                    self.needs_wake_recovery = true;
-                    self.wake_recovered_seq = None;
+                    self.nrf.link.downshift_for_suspend(link);
+                    self.wake.needs_wake_recovery = true;
+                    self.wake.wake_recovered_seq = None;
                     bus.state_push(
                         StateKey::PowerManager,
                         &[(
@@ -623,7 +625,10 @@ impl Service {
             return Ok(());
         };
         log::info!("nRF motion wake event kind={kind}");
-        let payload = format!("{{\"timestamp\":{},\"type\":\"{kind}\"}}", self.now_ms);
+        let payload = format!(
+            "{{\"timestamp\":{},\"type\":\"{kind}\"}}",
+            self.lifecycle.now_ms
+        );
         bus.topic_publish(T_MOTION_INTERRUPT, payload.as_bytes(), 0)?;
         Ok(())
     }
@@ -636,11 +641,11 @@ impl Service {
         };
         match relative {
             k if k == S_LTC_SET || k == S_LTC_FORCE_SET => {
-                if !self.ltc_pending {
+                if !self.bridge.ltc_pending {
                     return Ok(());
                 }
-                self.ltc_pending = false;
-                self.ltc_status = match result {
+                self.bridge.ltc_pending = false;
+                self.bridge.ltc_status = match result {
                     0 => "ok".to_string(),
                     -1 => "error:unsafe".to_string(),
                     -2 => "error:invalid".to_string(),
@@ -649,11 +654,11 @@ impl Service {
                 Ok(())
             }
             k if k == S_LTC_STATUS => {
-                if !self.ltc_pending {
+                if !self.bridge.ltc_pending {
                     return Ok(());
                 }
-                self.ltc_pending = false;
-                self.ltc_status = if result != 0 { "on" } else { "off" }.to_string();
+                self.bridge.ltc_pending = false;
+                self.bridge.ltc_status = if result != 0 { "on" } else { "off" }.to_string();
                 Ok(())
             }
             _ => {

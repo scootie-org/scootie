@@ -197,15 +197,18 @@ impl BleSource {
     /// Copy the bytes a pending frame holds for `[offset, offset+want)`.
     fn take(&self, offset: u64, want: usize) -> Option<Vec<u8>> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (start, data) = pending.range(..=offset).next_back()?;
-        let start = *start;
+        let start = {
+            let (start, data) = pending.range(..=offset).next_back()?;
+            let skip = (offset - *start) as usize;
+            if skip >= data.len() {
+                return None;
+            }
+            *start
+        };
+        let rest = pending.remove(&start)?;
         let skip = (offset - start) as usize;
-        if skip >= data.len() {
-            return None;
-        }
-        let take = want.min(data.len() - skip);
-        let out = data[skip..skip + take].to_vec();
-        let rest = pending.remove(&start).expect("range entry");
+        let take = want.min(rest.len() - skip);
+        let out = rest[skip..skip + take].to_vec();
         let consumed = skip + take;
         if rest.len() > consumed {
             // Re-key the remaining tail at its true offset.

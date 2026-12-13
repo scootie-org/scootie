@@ -466,11 +466,13 @@ fn usb_unbind_write_failure_is_reported() {
 
 #[test]
 fn system_clock_is_monotonic_and_sleeps_zero() {
-    let mut c = SystemClock;
+    let mut c = SystemClock::new();
     let a = c.now_ms();
-    assert!(a > 0);
     c.sleep_ms(0);
-    assert!(c.now_ms() >= a);
+    let b = c.now_ms();
+    assert!(b >= a);
+    c.sleep_ms(5);
+    assert!(c.now_ms() >= b);
 }
 
 #[test]

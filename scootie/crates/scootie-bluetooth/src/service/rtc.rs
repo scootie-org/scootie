@@ -94,7 +94,7 @@ impl Service {
         let generation = self.rtc.generation;
         let token = self.rtc.token.unwrap_or_else(new_rtc_token);
         self.rtc.pending = Some(token);
-        self.rtc.deadline_ms = self.now_ms + RTC_RESPONSE_WINDOW_MS;
+        self.rtc.deadline_ms = self.lifecycle.now_ms + RTC_RESPONSE_WINDOW_MS;
         let payload = cbor::encode_entries(
             T_RTC,
             &[(S_RTC_GET, Value::Null), (S_RTC_TOKEN, Value::U64(token))],
@@ -113,7 +113,7 @@ impl Service {
 
     /// The response window elapsed: drop the pending request.
     pub fn expire_rtc_request(&mut self) {
-        if self.rtc.pending.is_some() && self.now_ms >= self.rtc.deadline_ms {
+        if self.rtc.pending.is_some() && self.lifecycle.now_ms >= self.rtc.deadline_ms {
             self.rtc.pending = None;
             log::info!("retained clock unavailable: no response");
         }
@@ -152,7 +152,7 @@ impl Service {
                 }
                 self.rtc.last_ntp_trusted = ntp_trusted;
                 if ntp_trusted {
-                    self.rtc.last_ntp_seed_ms = Some(self.now_ms);
+                    self.rtc.last_ntp_seed_ms = Some(self.lifecycle.now_ms);
                 } else {
                     self.rtc.last_ntp_seed_ms = None;
                 }
@@ -161,16 +161,15 @@ impl Service {
         }
         if ntp_trusted {
             let reseed_due = !self.rtc.last_ntp_trusted
-                || self
-                    .rtc
-                    .last_ntp_seed_ms
-                    .is_none_or(|last| self.now_ms.saturating_sub(last) >= TRUSTED_TIME_RESEED_MS);
+                || self.rtc.last_ntp_seed_ms.is_none_or(|last| {
+                    self.lifecycle.now_ms.saturating_sub(last) >= TRUSTED_TIME_RESEED_MS
+                });
             if reseed_due {
                 let seeded =
                     self.seed_trusted_clock((self.rtc.epoch_source)(), "NTP-confirmed clock", link);
                 self.rtc.last_ntp_trusted = seeded;
                 if seeded {
-                    self.rtc.last_ntp_seed_ms = Some(self.now_ms);
+                    self.rtc.last_ntp_seed_ms = Some(self.lifecycle.now_ms);
                 }
                 return;
             }
@@ -216,10 +215,10 @@ impl Service {
         // clock and grant store so a bounded backward correction never extends
         // or resurrects an expired share grant.
         let pre_s = self.effective_grant_now_s();
-        self.shares.observe_time(pre_s);
+        self.phone.shares.observe_time(pre_s);
         self.set_clock(epoch)?;
         let post_s = self.effective_grant_now_s();
-        self.shares.observe_time(post_s);
+        self.phone.shares.observe_time(post_s);
         let seeded = self.seed_trusted_clock(epoch, "explicit Bluetooth time", link);
         Ok((epoch, seeded))
     }
@@ -268,12 +267,12 @@ impl Service {
         let Some(mut next) = self.rtc.trusted_time_next_ms else {
             return;
         };
-        if self.now_ms < next {
+        if self.lifecycle.now_ms < next {
             return;
         }
-        while self.now_ms >= next {
+        while self.lifecycle.now_ms >= next {
             let now_s = self.effective_grant_now_s();
-            self.shares.observe_time(now_s);
+            self.phone.shares.observe_time(now_s);
             let gps_sync = self.gps_clock_sync(bus);
             let ntp_ok = (self.rtc.ntp_probe)();
             self.sync_trusted_time(gps_sync.as_deref(), ntp_ok, link);
@@ -309,7 +308,7 @@ impl Service {
             log::debug!("ignored stale or duplicate retained-clock reply");
             return;
         }
-        if self.now_ms > self.rtc.deadline_ms {
+        if self.lifecycle.now_ms > self.rtc.deadline_ms {
             self.rtc.pending = None;
             return;
         }

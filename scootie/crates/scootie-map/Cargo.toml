@@ -3,7 +3,7 @@ name = "scootie-map"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "scootie-map — the maplibre-native-slint C++ FFI shim for the scootie-ui map screen"
+description = "scootie-map — MapLibre Native (mbgl-core) C++ FFI shim for the scootie-ui map screen"
 
 [lib]
 name = "scootie_map"

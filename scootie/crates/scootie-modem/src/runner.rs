@@ -23,7 +23,10 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use scootie_bus::client::Client;
+use scootie_bus::{
+    args::{Arg, Parser},
+    DisconnectPolicy, MirroredClient, StateMirror, StopHandle, WakePipe,
+};
 
 use crate::bus::{connect_mirrored, Bus, Q_MODEM};
 
@@ -62,24 +65,28 @@ pub struct Options {
 pub fn parse_args(argv: &[String]) -> Options {
     let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
     let mut usage_path = ServiceConfig::default().usage_path;
-    let mut i = 1;
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "--socket" if i + 1 < argv.len() => {
-                socket = argv[i + 1].clone();
-                i += 1;
-            }
-            "--usage-path" if i + 1 < argv.len() => {
-                usage_path = PathBuf::from(&argv[i + 1]);
-                i += 1;
-            }
-            other => {
-                if !other.starts_with('-') {
-                    socket = other.to_string();
+    let mut parser = Parser::from_argv(argv);
+    while let Ok(Some(arg)) = parser.next_arg() {
+        match arg {
+            Arg::Flag(flag) => match flag.as_ref() {
+                "--socket" => {
+                    if let Ok(v) = parser.take_value("--socket") {
+                        socket = v;
+                    }
                 }
+                "--usage-path" => {
+                    if let Ok(v) = parser.take_value("--usage-path") {
+                        usage_path = PathBuf::from(v);
+                    }
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                }
+            },
+            Arg::Positional(pos) => {
+                socket = pos.to_string();
             }
         }
-        i += 1;
     }
     Options { socket, usage_path }
 }
@@ -218,14 +225,36 @@ pub fn run_with_commands(
     }
 }
 
-/// Spawn a dedicated thread that blocks on `scooter:modem` so `disable` (and
+fn connect_cmd_watcher(
+    socket: &str,
+    wake_pipe: &WakePipe,
+    stop: &StopHandle,
+) -> Result<MirroredClient, scootie_bus::BusError> {
+    let spec = StateMirror::builder().queue(Q_MODEM).build();
+    MirroredClient::builder(spec)
+        .disconnect_policy(DisconnectPolicy::FallbackToClient)
+        .wake(wake_pipe.wake_callback())
+        .stop(stop.clone())
+        .connect(Path::new(socket))
+}
+
+/// Spawn a dedicated thread that subscribes to `scooter:modem` via
+/// `QueueSubscribe` + [`WakePipe`] (zero idle broker RPCs) so `disable` (and
 /// `SIGTERM`) can immediately cancel in-flight D-Bus, GPS, recovery, or probe
 /// work on the main thread.
 fn spawn_command_watcher(
     socket: String,
     cancel: Arc<AtomicBool>,
+    stop: StopHandle,
 ) -> Option<(mpsc::Receiver<String>, JoinHandle<()>)> {
-    let mut watch_bus = match Client::connect(Path::new(&socket)) {
+    let wake_pipe = match WakePipe::new() {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("modem command watcher could not create wake pipe: {e}; falling back to main-loop polling");
+            return None;
+        }
+    };
+    let watch_bus = match connect_cmd_watcher(&socket, &wake_pipe, &stop) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("modem command watcher could not connect to {socket}: {e}; falling back to main-loop polling");
@@ -236,31 +265,57 @@ fn spawn_command_watcher(
     let handle = match thread::Builder::new()
         .name("modem-cmd-watch".into())
         .spawn(move || {
-            while !STOP.load(Ordering::SeqCst) {
-                match watch_bus.queue_receive(Q_MODEM, 100) {
-                    Ok(Some(payload)) => {
-                        let cmd = String::from_utf8_lossy(&payload).trim().to_string();
-                        if cmd == "disable" {
-                            cancel.store(true, Ordering::SeqCst);
-                        } else if cmd == "enable" {
-                            cancel.store(false, Ordering::SeqCst);
-                        }
-                        if tx.send(cmd).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        if STOP.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(250));
-                        if let Ok(reconn) = Client::connect(Path::new(&socket)) {
-                            watch_bus = reconn;
+            // Declared before `watch_bus` so the mirror stops before `wake_pipe` drops.
+            let wake_pipe = wake_pipe;
+            let mut watch_bus = watch_bus;
+            let mut first = true;
+            while !STOP.load(Ordering::SeqCst) && !stop.is_stopped() {
+                wake_pipe.drain();
+                let ready = first || watch_bus.take_dirty_queues().contains(Q_MODEM);
+                first = false;
+                if ready {
+                    loop {
+                        match watch_bus.queue_try_receive(Q_MODEM) {
+                            Ok(Some(payload)) => {
+                                let cmd = String::from_utf8_lossy(&payload).trim().to_string();
+                                if cmd == "disable" {
+                                    cancel.store(true, Ordering::SeqCst);
+                                } else if cmd == "enable" {
+                                    cancel.store(false, Ordering::SeqCst);
+                                }
+                                if tx.send(cmd).is_err() {
+                                    watch_bus.stop();
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                if STOP.load(Ordering::SeqCst) || stop.is_stopped() {
+                                    break;
+                                }
+                                if stop.wait_timeout(Duration::from_millis(250)) {
+                                    break;
+                                }
+                                if let Ok(reconn) = connect_cmd_watcher(&socket, &wake_pipe, &stop)
+                                {
+                                    watch_bus.stop();
+                                    watch_bus = reconn;
+                                    first = true;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
+                if STOP.load(Ordering::SeqCst) || stop.is_stopped() {
+                    break;
+                }
+                let mask = scootie_bus::poll_wait(&[], wake_pipe.raw_fd(), stop.raw_fd(), 60_000);
+                if (mask & scootie_bus::sys::POLL_STOP) != 0 {
+                    break;
+                }
             }
+            watch_bus.stop();
             // Propagate SIGTERM to any in-flight tick on the main thread.
             if STOP.load(Ordering::SeqCst) {
                 cancel.store(true, Ordering::SeqCst);
@@ -376,14 +431,18 @@ impl ModemDevice for BoardModem {
     }
 }
 
-/// Wall-clock sleep that returns early when `cancel` or `STOP` is asserted.
+/// Monotonic sleep that returns early when `cancel` or `STOP` is asserted.
 pub struct CancellableClock {
+    clock: SystemClock,
     cancel: Option<Arc<AtomicBool>>,
 }
 
 impl CancellableClock {
     pub fn new(cancel: Option<Arc<AtomicBool>>) -> Self {
-        Self { cancel }
+        Self {
+            clock: SystemClock::new(),
+            cancel,
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -397,7 +456,7 @@ impl CancellableClock {
 
 impl RecoveryClock for CancellableClock {
     fn now_ms(&self) -> u64 {
-        SystemClock.now_ms()
+        self.clock.now_ms()
     }
 
     fn sleep_ms(&mut self, ms: u64) {
@@ -425,7 +484,7 @@ pub struct BoardRecovery<C: RecoveryClock, F: UsbFs> {
 
 impl BoardRecovery<SystemClock, Sysfs> {
     pub fn new(modem: &BoardModem) -> BoardRecovery<SystemClock, Sysfs> {
-        BoardRecovery::with(modem, SystemClock, Sysfs)
+        BoardRecovery::with(modem, SystemClock::new(), Sysfs)
     }
 }
 
@@ -533,7 +592,14 @@ impl<C: RecoveryClock, F: UsbFs> RecoveryDevice for BoardRecovery<C, F> {
 pub fn main(argv: &[String]) -> i32 {
     let opts = parse_args(argv);
     // Process logging is initialized by the binary before argument parsing.
-    install_stop_handlers();
+    let stop = match StopHandle::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("failed to create stop handle: {e}");
+            return 1;
+        }
+    };
+    let (_sig_ok, _shutdown_guard) = scootie_bus::sys::install_shutdown_stop(&STOP, &stop);
 
     // The module is cold on every boot; ModemManager needs it enumerated.
     // Pulse the GPIO power line first; without it there is no /dev/cdc-wdm0,
@@ -610,7 +676,7 @@ pub fn main(argv: &[String]) -> i32 {
     }
     log::info!("connected to {}; running", opts.socket);
 
-    let watcher = spawn_command_watcher(opts.socket.clone(), Arc::clone(&op_cancel));
+    let watcher = spawn_command_watcher(opts.socket.clone(), Arc::clone(&op_cancel), stop.clone());
     if watcher.is_some() {
         service.set_external_modem_commands(true);
     }
@@ -634,6 +700,7 @@ pub fn main(argv: &[String]) -> i32 {
                 &op_cancel,
                 &cmd_rx,
             );
+            stop.stop();
             let _ = handle.join();
         }
         None => {

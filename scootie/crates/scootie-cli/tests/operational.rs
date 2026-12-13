@@ -4,6 +4,7 @@ use scootie_bus::{
     settings::Schema,
     state_keys_capnp::StateKey,
 };
+use serde_json::Value;
 use std::{
     path::PathBuf,
     process::Command,
@@ -40,7 +41,24 @@ impl Rig {
     }
     fn cli(&self, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_scootie-cli"))
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE")
             .arg("--socket")
+            .arg(self.dir.join("bus.sock"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn cli_env(&self, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_scootie-cli"));
+        cmd.env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.arg("--socket")
             .arg(self.dir.join("bus.sock"))
             .args(args)
             .output()
@@ -55,11 +73,38 @@ impl Rig {
         );
         String::from_utf8(output.stdout).unwrap()
     }
+    fn json(&self, args: &[&str]) -> Value {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let raw = self.text(&full);
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}): {raw}"))
+    }
 }
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if let Some(next) = chars.next() {
+                if next == '[' {
+                    for seq in chars.by_ref() {
+                        if ('@'..='~').contains(&seq) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn button_events(client: &mut Client, count: usize) -> Vec<String> {
@@ -75,24 +120,30 @@ fn button_events(client: &mut Client, count: usize) -> Vec<String> {
 }
 
 /// No line may end in whitespace, and every indented block must start its
-/// values in one column (two spaces after that block's longest key).
+/// values in one visual column (counting Unicode chars, ignoring ANSI).
 fn assert_table_layout(output: &str) {
-    for line in output.lines() {
+    let plain = strip_ansi(output);
+    for line in plain.lines() {
         assert_eq!(line, line.trim_end(), "trailing whitespace in {line:?}");
     }
     let mut column: Option<usize> = None;
-    for line in output.lines() {
+    for line in plain.lines() {
         if line.trim().is_empty() || !line.starts_with(' ') {
             column = None;
             continue;
         }
-        let indent = line.len() - line.trim_start().len();
-        let rest = &line[indent..];
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        let rest: String = line.chars().skip(indent).collect();
         let gap = rest.find("  ").expect("a block line needs a two-space gap");
+        let before_gap_chars = rest[..gap].chars().count();
         let after_gap = &rest[gap..];
-        let value_column = indent + gap + after_gap.len() - after_gap.trim_start().len();
+        let gap_spaces = after_gap.chars().take_while(|c| *c == ' ').count();
+        let value_column = indent + before_gap_chars + gap_spaces;
         if let Some(expected) = column {
-            assert_eq!(expected, value_column, "unaligned value in {line:?}");
+            assert_eq!(
+                expected, value_column,
+                "unaligned value in {line:?} (got {value_column}, expected {expected})\n{plain}"
+            );
         } else {
             column = Some(value_column);
         }
@@ -101,7 +152,8 @@ fn assert_table_layout(output: &str) {
 
 /// The value printed for `key` in an aligned block (the first match).
 fn field(output: &str, key: &str) -> String {
-    output
+    let plain = strip_ansi(output);
+    plain
         .lines()
         .find_map(|line| {
             let after = line.trim_start().strip_prefix(key)?;
@@ -109,7 +161,7 @@ fn field(output: &str, key: &str) -> String {
                 .starts_with("  ")
                 .then(|| after.trim_start().to_string())
         })
-        .unwrap_or_else(|| panic!("no {key:?} row in {output}"))
+        .unwrap_or_else(|| panic!("no {key:?} row in:\n{plain}"))
 }
 
 #[test]
@@ -158,7 +210,7 @@ fn button_both_levers_stay_pressed_until_explicit_release() {
 }
 
 #[test]
-fn invalid_button_commands_do_not_change_input_state() {
+fn invalid_button_commands_do_not_change_input_state_and_exit_2() {
     let mut rig = Rig::new();
     for args in [
         vec!["button"],
@@ -167,7 +219,8 @@ fn invalid_button_commands_do_not_change_input_state() {
         vec!["button", "invalid", "brakeleft"],
         vec!["button", "tap", "brakeleft", "extra"],
     ] {
-        assert!(!rig.cli(&args).status.success(), "accepted {args:?}");
+        let out = rig.cli(&args);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
     }
     assert!(rig.client.state_get(StateKey::Vehicle).unwrap().is_empty());
 }
@@ -185,6 +238,10 @@ fn battery_status_reads_both_slots_and_auxiliary_units_without_inventing_missing
                 ("current".into(), Val::Int(-1_200)),
                 ("state".into(), Val::Text("active".into())),
                 ("fw-version".into(), Val::Text("pack-7".into())),
+                ("temperature:0".into(), Val::Int(23)),
+                ("temperature:1".into(), Val::Int(24)),
+                ("temperature:2".into(), Val::Int(25)),
+                ("temperature:3".into(), Val::Int(24)),
             ],
         )
         .unwrap();
@@ -206,25 +263,34 @@ fn battery_status_reads_both_slots_and_auxiliary_units_without_inventing_missing
     let output = rig.text(&["batteries"]);
     assert_table_layout(&output);
     for expected in [
-        "Battery 0",
-        "72 %",
+        "── Battery 0",
+        "[███████░░░] 72%",
         "51.23 V",
         "-1.20 A",
+        "24 °C [23, 24, 25, 24]",
         "bms-fault",
-        "Battery 1\n  present",
-        "Battery aux\n  status  unknown",
+        "── Battery 1",
+        "── Aux Battery",
+        "no published data",
+        "── CB Battery",
         "3.75 V",
+        "1.50 Ah / 2.00 Ah",
     ] {
         assert!(output.contains(expected), "missing {expected:?}: {output}");
     }
-    assert!(output.contains("1.50 Ah / 2.00 Ah"));
-    assert_eq!(field(&output, "faults"), "bms-fault");
+    assert_eq!(field(&output, "Faults"), "● bms-fault");
     assert!(!output.contains("Wh"));
+    assert!(!output.contains("72 %"));
     let one = rig.text(&["battery", "status", "0"]);
     assert!(one.contains("pack-7"));
     assert!(!one.contains("Battery 1"));
     assert_eq!(one, rig.text(&["diag", "battery", "0"]));
-    assert!(!rig.cli(&["battery", "9"]).status.success());
+    assert_eq!(rig.cli(&["battery", "9"]).status.code(), Some(2));
+
+    let j = rig.json(&["battery", "0"]);
+    assert_eq!(j["0"]["charge_percent"], 72.0);
+    assert_eq!(j["0"]["firmware"], "pack-7");
+    assert_eq!(j["0"]["faults"], serde_json::json!(["bms-fault"]));
 }
 
 #[test]
@@ -268,29 +334,27 @@ fn version_uses_published_board_versions_and_component_firmware() {
         .unwrap();
     let output = rig.text(&["version", "status"]);
     assert_table_layout(&output);
-    for expected in [
-        "MDB  mdb-release",
-        "DBC  dbc-id",
-        "kernel_check  ok",
-        "nRF  nrf-3",
-        "ECU  unknown",
-        "Battery 0  unknown",
-    ] {
-        assert!(output.contains(expected), "{output}");
-    }
-    for expected in [
-        "OTA mdb  status=idle",
-        "OTA dbc  status=failed",
-        "update-version",
-        "next-dbc",
-        "download",
-        "network unavailable",
-    ] {
-        assert!(output.contains(expected), "{output}");
-    }
-    assert_eq!(field(&output, "error-message"), "network unavailable");
+    assert_eq!(field(&output, "MDB"), "mdb-release");
+    assert_eq!(field(&output, "Kernel check"), "● ok");
+    assert_eq!(field(&output, "DBC"), "dbc-id");
+    assert_eq!(field(&output, "nRF"), "nrf-3");
+    assert_eq!(field(&output, "ECU"), "—");
+    assert_eq!(field(&output, "Battery 0"), "—");
+    assert_eq!(field(&output, "OTA (MDB)"), "● idle");
+    assert_eq!(field(&output, "OTA (DBC)"), "● failed");
+    assert_eq!(field(&output, "Update version"), "next-dbc");
+    assert_eq!(field(&output, "Error"), "download");
+    assert_eq!(field(&output, "Error detail"), "network unavailable");
+    assert!(!output.contains("status=idle"));
     assert!(!output.contains("OTA: system="));
     assert_eq!(output, rig.text(&["diag", "version"]));
+
+    let j = rig.json(&["version"]);
+    assert_eq!(j["mdb"]["version"], "mdb-release");
+    assert_eq!(j["dbc"]["version"], "dbc-id");
+    assert_eq!(j["nrf"], "nrf-3");
+    assert_eq!(j["ota"]["dbc"]["status"], "failed");
+    assert_eq!(j["ota"]["dbc"]["error_message"], "network unavailable");
 }
 
 #[test]
@@ -330,11 +394,16 @@ fn vehicle_commands_only_queue_guarded_intent_and_never_claim_completion() {
             Some(&Val::Text("ready-to-drive".into()))
         );
     }
-    assert!(!rig.cli(&["lock", "force"]).status.success());
+    assert_eq!(rig.cli(&["lock", "force"]).status.code(), Some(2));
     assert_eq!(rig.client.queue_receive("scooter:state", 1).unwrap(), None);
     let status = rig.text(&["vehicle", "status"]);
     assert_table_layout(&status);
-    assert_eq!(field(&status, "state"), "ready-to-drive");
+    assert_eq!(field(&status, "State"), "● ready-to-drive");
+    assert_eq!(field(&status, "Handlebar lock"), "—");
+    assert_eq!(field(&status, "Seatbox"), "—");
+
+    let j = rig.json(&["vehicle"]);
+    assert_eq!(j["state"], "ready-to-drive");
 }
 
 #[test]
@@ -343,7 +412,7 @@ fn missing_broker_never_reports_a_successful_lock() {
         .args(["--socket", "/no-such-scootie-cli-test.sock", "lock"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 }
 
@@ -375,20 +444,26 @@ fn modem_summary_omits_identity_and_credentials() {
         .unwrap();
     let output = rig.text(&["modem", "status"]);
     assert_table_layout(&output);
-    assert_eq!(field(&output, "registration"), "home");
-    assert_eq!(field(&output, "internet status"), "connected");
-    assert_eq!(field(&output, "SIM status"), "present");
+    assert_eq!(field(&output, "Registration"), "● home");
+    assert_eq!(field(&output, "Internet status"), "● connected");
+    assert_eq!(field(&output, "SIM status"), "● present");
     assert_eq!(field(&output, "APN (modem profile)"), "provider.auto.apn");
-    assert_eq!(field(&output, "link quality"), "73%");
-    assert_eq!(field(&output, "access-tech"), "lte");
+    assert_eq!(field(&output, "Link quality"), "73%");
+    assert_eq!(field(&output, "Access tech"), "lte");
     assert!(!output.contains("secret"));
+
+    let j = rig.json(&["modem"]);
+    assert_eq!(j["registration"], "home");
+    assert_eq!(j["link_quality_percent"], 73);
+    assert!(!j.to_string().contains("secret"));
+
     rig.client
         .state_push(
             StateKey::Internet,
             &[("signal-quality".into(), Val::Text("255".into()))],
         )
         .unwrap();
-    assert_eq!(field(&rig.text(&["modem"]), "link quality"), "unknown");
+    assert_eq!(field(&rig.text(&["modem"]), "Link quality"), "—");
 }
 
 #[test]
@@ -408,9 +483,9 @@ fn absent_pack_still_shows_shutdown_proof_and_active_faults() {
         .unwrap();
     let output = rig.text(&["battery", "1"]);
     assert_table_layout(&output);
-    assert_eq!(field(&output, "present"), "false");
-    assert_eq!(field(&output, "power-confirmed-off"), "false");
-    assert_eq!(field(&output, "faults"), "power-off-unconfirmed");
+    assert_eq!(field(&output, "Present"), "false");
+    assert_eq!(field(&output, "Power confirmed off"), "false");
+    assert_eq!(field(&output, "Faults"), "● power-off-unconfirmed");
     rig.client
         .state_push(
             StateKey::Battery1,
@@ -418,8 +493,8 @@ fn absent_pack_still_shows_shutdown_proof_and_active_faults() {
         )
         .unwrap();
     assert_eq!(
-        field(&rig.text(&["battery", "1"]), "power-confirmed-off"),
-        "unknown"
+        field(&rig.text(&["battery", "1"]), "Power confirmed off"),
+        "—"
     );
 }
 
@@ -437,8 +512,8 @@ fn empty_modem_states_mean_none_only_with_valid_present_context() {
         )
         .unwrap();
     let missing = rig.text(&["modem"]);
-    assert_eq!(field(&missing, "SIM lock"), "unknown");
-    assert_eq!(field(&missing, "error-state"), "unknown");
+    assert_eq!(field(&missing, "SIM lock"), "—");
+    assert_eq!(field(&missing, "Error state"), "—");
     rig.client
         .state_push(
             StateKey::Modem,
@@ -450,7 +525,7 @@ fn empty_modem_states_mean_none_only_with_valid_present_context() {
         .unwrap();
     let known = rig.text(&["modem"]);
     assert_eq!(field(&known, "SIM lock"), "none");
-    assert_eq!(field(&known, "error-state"), "none");
+    assert_eq!(field(&known, "Error state"), "none");
     rig.client
         .state_push(
             StateKey::Modem,
@@ -458,8 +533,8 @@ fn empty_modem_states_mean_none_only_with_valid_present_context() {
         )
         .unwrap();
     let unavailable = rig.text(&["modem"]);
-    assert_eq!(field(&unavailable, "SIM lock"), "unknown");
-    assert_eq!(field(&unavailable, "error-state"), "unknown");
+    assert_eq!(field(&unavailable, "SIM lock"), "—");
+    assert_eq!(field(&unavailable, "Error state"), "—");
     rig.client
         .state_push(
             StateKey::Modem,
@@ -470,8 +545,8 @@ fn empty_modem_states_mean_none_only_with_valid_present_context() {
         )
         .unwrap();
     let locked = rig.text(&["modem"]);
-    assert_eq!(field(&locked, "SIM lock"), "pin");
-    assert_eq!(field(&locked, "error-state"), "sim-locked");
+    assert_eq!(field(&locked, "SIM lock"), "● pin");
+    assert_eq!(field(&locked, "Error state"), "● sim-locked");
 }
 
 #[test]
@@ -498,8 +573,8 @@ fn modem_status_distinguishes_bearer_internet_and_unknown_profile() {
         .unwrap();
     let output = rig.text(&["modem", "status"]);
     assert_table_layout(&output);
-    assert_eq!(field(&output, "connection status"), "connected");
-    assert_eq!(field(&output, "internet status"), "disconnected");
+    assert_eq!(field(&output, "Connection status"), "● connected");
+    assert_eq!(field(&output, "Internet status"), "● disconnected");
     assert_eq!(field(&output, "APN (modem profile)"), "operator default");
     assert!(!output.contains("connectivity"));
     rig.client
@@ -515,8 +590,8 @@ fn modem_status_distinguishes_bearer_internet_and_unknown_profile() {
         )
         .unwrap();
     let output = rig.text(&["modem", "status"]);
-    assert_eq!(field(&output, "connection status"), "disconnected");
-    assert_eq!(field(&output, "APN (modem profile)"), "unknown");
+    assert_eq!(field(&output, "Connection status"), "● disconnected");
+    assert_eq!(field(&output, "APN (modem profile)"), "—");
 }
 
 #[test]
@@ -525,11 +600,17 @@ fn help_and_registry_work_offline_with_success_status() {
         vec![],
         vec!["--help"],
         vec!["help", "modem"],
+        vec!["help", "status"],
+        vec!["help", "lock"],
+        vec!["help", "unlock"],
+        vec!["help", "open"],
+        vec!["help", "keys"],
         vec!["settings", "--help"],
         vec!["modem", "apn", "--help"],
         vec!["diag", "--help"],
         vec!["gps", "-h"],
         vec!["keys"],
+        vec!["keys", "--json"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_scootie-cli"))
             .args(["--socket", "/no-such-scootie-help.sock"])
@@ -544,6 +625,25 @@ fn help_and_registry_work_offline_with_success_status() {
         assert!(!output.stdout.is_empty());
         assert!(output.stderr.is_empty());
     }
+
+    let keys_out = Command::new(env!("CARGO_BIN_EXE_scootie-cli"))
+        .args(["keys"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(keys_out.stdout).unwrap();
+    assert!(text.starts_with("KEY"), "{text}");
+    assert!(text.contains("OWNER"), "{text}");
+    assert!(
+        !text.contains('\t'),
+        "keys must use aligned columns, not tabs"
+    );
+
+    let keys_json = Command::new(env!("CARGO_BIN_EXE_scootie-cli"))
+        .args(["keys", "--json"])
+        .output()
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&keys_json.stdout).unwrap();
+    assert!(parsed.as_array().is_some_and(|a| !a.is_empty()));
 }
 
 #[test]
@@ -552,15 +652,28 @@ fn settings_and_apn_use_validated_storage_and_distinguish_saved_from_applied() {
     assert!(rig
         .text(&["settings", "set", "cellular.apn", "internet.test"])
         .contains("saved cellular.apn"));
+    // Single-key get stays bare and script-friendly.
     assert_eq!(
         rig.text(&["settings", "get", "cellular.apn"]),
         "internet.test\n"
     );
-    assert_eq!(
-        rig.text(&["settings", "list"]),
-        rig.text(&["settings", "get"])
-    );
-    assert_eq!(rig.text(&["settings"]), rig.text(&["settings", "list"]));
+    let list = rig.text(&["settings", "list"]);
+    assert_table_layout(&list);
+    assert!(list.contains("── cellular"), "{list}");
+    assert!(list.contains("── alarm"), "{list}");
+    assert_eq!(list, rig.text(&["settings", "get"]));
+    assert_eq!(rig.text(&["settings"]), list);
+
+    let multi = rig.text(&["settings", "get", "cellular.apn", "alarm.enabled"]);
+    assert_table_layout(&multi);
+    assert!(multi.contains("cellular.apn"), "{multi}");
+    assert!(multi.contains("internet.test"), "{multi}");
+
+    let j = rig.json(&["settings"]);
+    assert_eq!(j["cellular.apn"], "internet.test");
+    let j_one = rig.json(&["settings", "get", "cellular.apn"]);
+    assert_eq!(j_one["cellular.apn"], "internet.test");
+
     assert!(!rig
         .cli(&["settings", "get", "nonexistent.key"])
         .status
@@ -569,10 +682,12 @@ fn settings_and_apn_use_validated_storage_and_distinguish_saved_from_applied() {
         .cli(&["settings", "set", "nonexistent.key", "value"])
         .status
         .success());
-    assert!(!rig
-        .cli(&["settings", "set", "cellular.apn", "bad", "extra"])
-        .status
-        .success());
+    assert_eq!(
+        rig.cli(&["settings", "set", "cellular.apn", "bad", "extra"])
+            .status
+            .code(),
+        Some(2)
+    );
     assert!(rig
         .text(&["modem", "apn", "set", "next.test"])
         .contains("application is asynchronous"));
@@ -580,10 +695,10 @@ fn settings_and_apn_use_validated_storage_and_distinguish_saved_from_applied() {
         rig.text(&["settings", "get", "cellular.apn"]),
         "next.test\n"
     );
-    assert_eq!(
-        rig.text(&["modem", "apn"]),
-        "configured APN     next.test\nmodem profile APN  unknown\n"
-    );
+    let apn = rig.text(&["modem", "apn"]);
+    assert_table_layout(&apn);
+    assert_eq!(field(&apn, "Configured APN"), "next.test");
+    assert_eq!(field(&apn, "Modem profile APN"), "—");
     rig.client
         .state_push(
             StateKey::Modem,
@@ -591,11 +706,12 @@ fn settings_and_apn_use_validated_storage_and_distinguish_saved_from_applied() {
         )
         .unwrap();
     assert_eq!(
-        field(&rig.text(&["modem", "apn", "get"]), "modem profile APN"),
+        field(&rig.text(&["modem", "apn", "get"]), "Modem profile APN"),
         "old.test"
     );
     rig.text(&["modem", "apn", "set", ""]);
-    assert_eq!(rig.text(&["settings", "get", "cellular.apn"]), "\n");
+    // Empty setting value produces no spurious blank line.
+    assert_eq!(rig.text(&["settings", "get", "cellular.apn"]), "");
 }
 
 #[test]
@@ -616,7 +732,10 @@ fn modem_and_seatbox_controls_queue_only_the_existing_guarded_contracts() {
         assert!(rig.client.state_get(StateKey::Vehicle).unwrap().is_empty());
         assert!(rig.client.state_get(StateKey::Modem).unwrap().is_empty());
     }
-    assert!(!rig.cli(&["modem", "disable", "force"]).status.success());
+    assert_eq!(
+        rig.cli(&["modem", "disable", "force"]).status.code(),
+        Some(2)
+    );
     assert_eq!(rig.client.queue_receive("scooter:modem", 1).unwrap(), None);
 }
 
@@ -625,16 +744,28 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     let mut rig = Rig::new();
     let missing = rig.text(&["status"]);
     assert_table_layout(&missing);
-    assert_eq!(
-        field(&missing, "Vehicle"),
-        "unknown | kickstand: unknown | seatbox: unknown | steering: unknown"
-    );
-    assert_eq!(field(&missing, "Motor"), "speed unknown | odometer unknown");
-    assert_eq!(field(&missing, "Battery 0"), "unknown (no published data)");
+    assert!(missing.contains("── Vehicle"), "{missing}");
+    assert!(missing.contains("── Batteries"), "{missing}");
+    assert!(missing.contains("── Connectivity"), "{missing}");
+    assert!(missing.contains("── Faults"), "{missing}");
+    assert_eq!(field(&missing, "State"), "—");
+    assert_eq!(field(&missing, "Speed"), "—");
+    assert_eq!(field(&missing, "Battery 0"), "—");
+    assert_eq!(field(&missing, "Active"), "● none");
+    assert!(!missing.contains("groups:"));
     assert!(!missing.contains("settings-ready="));
-    assert!(rig
-        .text(&["broker", "status"])
-        .contains("settings-ready=true"));
+
+    // Piped broker status keeps `settings-ready=true` for bench-check.sh.
+    let broker_plain = rig.text(&["broker", "status"]);
+    assert!(
+        broker_plain.contains("settings-ready=true"),
+        "{broker_plain}"
+    );
+    assert!(!broker_plain.contains("\x1b["));
+
+    let broker_json = rig.json(&["broker", "status"]);
+    assert_eq!(broker_json["settings_ready"], true);
+
     rig.client
         .state_push(
             StateKey::Vehicle,
@@ -666,30 +797,34 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     rig.client.fault_raise("vehicle", "20").unwrap();
     let output = rig.text(&["status"]);
     assert_table_layout(&output);
-    for expected in [
-        "speed 12.00 km/h",
-        "odometer 12.50 km",
-        "active | charge 72.00 %",
-        "not present",
-        "vehicle: 20",
-    ] {
-        assert!(output.contains(expected), "{output}");
-    }
-    assert_eq!(
-        field(&output, "Vehicle"),
-        "parked | kickstand: unknown | seatbox: unknown | steering: unknown"
-    );
-    assert_eq!(field(&output, "Faults"), "vehicle: 20");
-    assert_eq!(rig.text(&["faults", "vehicle"]), "vehicle  20\n");
+    assert_eq!(field(&output, "State"), "● parked");
+    assert_eq!(field(&output, "Speed"), "12.00 km/h");
+    assert_eq!(field(&output, "Odometer"), "12.50 km");
+    assert!(field(&output, "Battery 0").contains("[███████░░░] 72%"));
+    assert!(field(&output, "Battery 0").contains("● active"));
+    assert_eq!(field(&output, "Battery 1"), "not present");
+    assert_eq!(field(&output, "vehicle"), "● 20");
+
+    let status_json = rig.json(&["status"]);
+    assert_eq!(status_json["vehicle"]["state"], "parked");
+    assert_eq!(status_json["vehicle"]["odometer_km"], 12.5);
+    assert_eq!(status_json["batteries"]["0"]["charge_percent"], 72.0);
+    assert_eq!(status_json["faults"][0]["group"], "vehicle");
+    assert_eq!(status_json["faults"][0]["code"], "20");
+
+    let faults = rig.text(&["faults", "vehicle"]);
+    assert_table_layout(&faults);
+    assert_eq!(field(&faults, "vehicle"), "● 20");
     assert_eq!(
         rig.text(&["fault", "list", "vehicle"]),
         rig.text(&["diag", "faults", "vehicle"])
     );
-    assert!(!rig
-        .cli(&["fault", "typo", "vehicle", "20"])
-        .status
-        .success());
-    assert_eq!(rig.text(&["faults", "vehicle"]), "vehicle  20\n");
+    assert_eq!(
+        rig.cli(&["fault", "typo", "vehicle", "20"]).status.code(),
+        Some(2)
+    );
+    let faults_json = rig.json(&["faults", "vehicle"]);
+    assert_eq!(faults_json["faults"][0]["code"], "20");
 }
 
 #[test]
@@ -712,22 +847,127 @@ fn gps_status_uses_published_units_and_hides_position_without_a_fix() {
         .unwrap();
     let output = rig.text(&["gps"]);
     assert_table_layout(&output);
-    for expected in ["5 used / 9 visible", "52.5", "10.80 km/h", "34.50 m"] {
-        assert!(output.contains(expected), "{output}");
-    }
-    assert_eq!(field(&output, "satellites"), "5 used / 9 visible");
-    assert_eq!(field(&output, "latitude"), "52.5");
+    assert_eq!(field(&output, "State"), "● fix-established");
+    assert_eq!(field(&output, "Fix"), "● 3d");
+    assert_eq!(field(&output, "Satellites"), "5 used / 9 visible");
+    assert_eq!(field(&output, "Latitude"), "52.5");
+    assert_eq!(field(&output, "Longitude"), "13.4");
+    assert_eq!(field(&output, "Altitude"), "34.50 m");
+    assert_eq!(field(&output, "Speed"), "10.80 km/h");
     assert_eq!(output, rig.text(&["diag", "gps"]));
+
+    let j = rig.json(&["gps"]);
+    assert_eq!(j["fix"], "3d");
+    assert_eq!(j["latitude"], "52.5");
+    assert_eq!(j["satellites_used"], 5);
+
     rig.client
         .state_push(StateKey::Gps, &[("fix".into(), Val::Text("none".into()))])
         .unwrap();
-    assert!(!rig.text(&["gps", "status"]).contains("latitude"));
+    assert!(!rig.text(&["gps", "status"]).contains("Latitude"));
+}
+
+#[test]
+fn get_piped_hard_contract_emits_raw_key_eq_value_without_ansi_or_indent() {
+    let mut rig = Rig::new();
+    // Empty state emits zero bytes (no extra blank line).
+    assert_eq!(rig.text(&["get", "engine-ecu"]), "");
+
+    rig.client
+        .state_push(
+            StateKey::System,
+            &[
+                ("usb0-gate".into(), Val::Text("allow".into())),
+                ("nrf-fw-version".into(), Val::Text("v2.1".into())),
+            ],
+        )
+        .unwrap();
+    let raw = rig.text(&["get", "system"]);
+    assert!(
+        !raw.contains("\x1b["),
+        "piped get must have zero ANSI codes"
+    );
+    assert!(
+        raw.lines().any(|l| l == "usb0-gate=allow"),
+        "expected exact ^usb0-gate=allow line in:\n{raw}"
+    );
+    assert!(raw.lines().all(|l| !l.starts_with(' ')));
+
+    // Forced color still keeps key=value with zero leading indent.
+    let colored = rig.text(&["--color=always", "get", "system"]);
+    assert!(colored.contains("\x1b["));
+    assert_eq!(strip_ansi(&colored), raw);
+
+    // JSON works on `get` too.
+    let j = rig.json(&["get", "system"]);
+    assert_eq!(j["usb0-gate"], "allow");
+}
+
+#[test]
+fn color_flags_and_no_color_env_preserve_identical_alignment() {
+    let mut rig = Rig::new();
+    rig.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("state".into(), Val::Text("parked".into()))],
+        )
+        .unwrap();
+    rig.client
+        .state_push(
+            StateKey::Battery0,
+            &[
+                ("present".into(), Val::Bool(true)),
+                ("charge".into(), Val::Int(72)),
+                ("state".into(), Val::Text("active".into())),
+            ],
+        )
+        .unwrap();
+
+    let plain = rig.text(&["--no-color", "status"]);
+    let colored = rig.text(&["--color=always", "status"]);
+    assert!(!plain.contains("\x1b["));
+    assert!(colored.contains("\x1b["));
+    assert_eq!(strip_ansi(&colored), plain);
+    assert_table_layout(&colored);
+
+    // CLICOLOR_FORCE=1 enables color; NO_COLOR=1 disables it even with CLICOLOR_FORCE=1.
+    let forced = rig.cli_env(&["status"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(String::from_utf8(forced.stdout).unwrap().contains("\x1b["));
+
+    let disabled = rig.cli_env(&["status"], &[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")]);
+    assert!(!String::from_utf8(disabled.stdout)
+        .unwrap()
+        .contains("\x1b["));
+
+    // Styled broker status when color is enabled.
+    let broker_colored = rig.text(&["--color=always", "broker", "status"]);
+    assert!(broker_colored.contains("\x1b["));
+    assert!(strip_ansi(&broker_colored).contains("── Broker"));
+    assert_table_layout(&broker_colored);
+}
+
+#[test]
+fn queue_validates_arity_and_wait_ms_with_exit_code_2() {
+    let rig = Rig::new();
+    for bad in [
+        vec!["queue"],
+        vec!["queue", "send", "q"],
+        vec!["queue", "send", "q", "payload", "extra"],
+        vec!["queue", "recv"],
+        vec!["queue", "recv", "q", "not-a-number"],
+        vec!["queue", "recv", "q", "-5"],
+        vec!["queue", "recv", "q", "10", "extra"],
+    ] {
+        let out = rig.cli(&bad);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+    }
+    assert_eq!(rig.text(&["queue", "send", "q", "hello"]), "queued\n");
+    assert_eq!(rig.text(&["queue", "recv", "q", "10"]), "hello\n");
+    assert_eq!(rig.text(&["queue", "recv", "q"]), "empty\n");
 }
 
 // ------------------------------------------------------------- golden tables
 
-/// The longest key in the block (`power-confirmed-off`) sets the column; every
-/// other row pads to it, and no line carries trailing whitespace.
 #[test]
 fn battery_block_golden_output_aligns_on_the_longest_key() {
     let mut rig = Rig::new();
@@ -751,28 +991,26 @@ fn battery_block_golden_output_aligns_on_the_longest_key() {
     assert_eq!(
         output,
         concat!(
-            "Battery 0\n",
-            "  present              true\n",
-            "  state                active\n",
-            "  charge               72 %\n",
-            "  voltage              51.23 V\n",
-            "  current              -1.20 A\n",
-            "  health               unknown %\n",
-            "  cycles               unknown\n",
-            "  capacity             1.50 Ah / 2.00 Ah\n",
-            "  temperature          unknown [unknown, unknown, unknown, unknown] C\n",
-            "  serial               unknown\n",
-            "  firmware             pack-7\n",
-            "  power-confirmed-off  unknown\n",
-            "  faults               none reported\n",
+            "── Battery 0  ● active ─────────────────────────────\n",
+            "  Present              true\n",
+            "  State                ● active\n",
+            "  Charge               [███████░░░] 72%\n",
+            "  Voltage              51.23 V\n",
+            "  Current              -1.20 A\n",
+            "  Health               —\n",
+            "  Cycles               —\n",
+            "  Capacity             1.50 Ah / 2.00 Ah\n",
+            "  Temperature          —\n",
+            "  Serial               —\n",
+            "  Firmware             pack-7\n",
+            "  Power confirmed off  —\n",
+            "  Faults               ● none\n",
         )
     );
 }
 
-/// A `.zck`-paired version report: one section per component, each aligned
-/// against its own keys.
 #[test]
-fn version_report_golden_output_groups_components_into_aligned_sections() {
+fn version_report_golden_output_uses_single_global_alignment() {
     let mut rig = Rig::new();
     rig.client
         .state_push(
@@ -815,23 +1053,25 @@ fn version_report_golden_output_groups_components_into_aligned_sections() {
     assert_eq!(
         output,
         concat!(
-            "MDB  mdb-release\n",
-            "  kernel_check  ok\n",
-            "DBC  dbc-id\n",
-            "nRF  nrf-3\n",
-            "ECU  unknown\n",
-            "Battery 0  unknown\n",
-            "Battery 1  unknown\n",
-            "OTA mdb  status=idle\n",
-            "OTA dbc  status=failed\n",
-            "  update-version  next-dbc\n",
-            "  error           download\n",
-            "  error-message   network unavailable\n",
+            "── Versions ────────────────────────────────────────\n",
+            "  MDB               mdb-release\n",
+            "    Kernel check    ● ok\n",
+            "  DBC               dbc-id\n",
+            "  nRF               nrf-3\n",
+            "  ECU               —\n",
+            "  Battery 0         —\n",
+            "  Battery 1         —\n",
+            "\n",
+            "── OTA ─────────────────────────────────────────────\n",
+            "  OTA (MDB)         ● idle\n",
+            "  OTA (DBC)         ● failed\n",
+            "    Update version  next-dbc\n",
+            "    Error           download\n",
+            "    Error detail    network unavailable\n",
         )
     );
 }
 
-/// Position rows appear only with a fix, and every unit gets one space.
 #[test]
 fn gps_report_golden_output_aligns_units_and_hides_position_without_a_fix() {
     let mut rig = Rig::new();
@@ -855,25 +1095,29 @@ fn gps_report_golden_output_aligns_units_and_hides_position_without_a_fix() {
     assert_eq!(
         output,
         concat!(
-            "state       fix-established\n",
-            "fix         3d\n",
-            "active      unknown\n",
-            "satellites  5 used / 9 visible\n",
-            "latitude    52.5\n",
-            "longitude   13.4\n",
-            "altitude    34.50 m\n",
-            "speed       10.80 km/h\n",
+            "── GPS ─────────────────────────────────────────────\n",
+            "  State       ● fix-established\n",
+            "  Fix         ● 3d\n",
+            "  Active      —\n",
+            "  Satellites  5 used / 9 visible\n",
+            "  Latitude    52.5\n",
+            "  Longitude   13.4\n",
+            "  Altitude    34.50 m\n",
+            "  Speed       10.80 km/h\n",
         )
     );
 }
 
-/// A block with one entry has the same two-space gap, not padding.
 #[test]
-fn single_entry_block_golden_output_stays_a_plain_pair() {
+fn single_entry_block_golden_output_stays_clean() {
     let rig = Rig::new();
+    let output = rig.text(&["battery", "aux"]);
     assert_eq!(
-        rig.text(&["battery", "aux"]),
-        "Battery aux\n  status  unknown (no published data)\n"
+        output,
+        concat!(
+            "── Aux Battery  no data ────────────────────────────\n",
+            "  Status  no published data\n",
+        )
     );
-    assert_table_layout(&rig.text(&["battery", "aux"]));
+    assert_table_layout(&output);
 }

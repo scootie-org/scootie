@@ -83,6 +83,34 @@ fn previous_before_finds_last_occurrence() {
 fn bad_expression_is_rejected() {
     assert!(Cron::parse("0 22 * *").is_err());
     assert!(Cron::parse("99 22 * * *").is_err());
+    // Impossible (dom, month) pairs when dow is wildcard are rejected at parse time.
+    assert!(Cron::parse("0 0 31 2 *").is_err());
+    assert!(Cron::parse("0 0 30 2 *").is_err());
+    assert!(Cron::parse("0 0 31 4 *").is_err());
+    assert!(Cron::parse("0 0 31 4,6,9,11 *").is_err());
+    // When dow is restricted, dom/dow are ORed so Mondays in February still match.
+    assert!(Cron::parse("0 0 31 2 1").is_ok());
+    // Mixed valid/invalid months still have a valid pair (Jan 31).
+    assert!(Cron::parse("0 0 31 1,2 *").is_ok());
+}
+
+#[test]
+fn leap_day_finds_next_feb_29_quickly() {
+    let c = Cron::parse("0 0 29 2 *").unwrap();
+    let started = std::time::Instant::now();
+    // 2026-01-01 -> next leap day is 2028-02-29T00:00:00Z.
+    let next = c.next_after(JAN1).unwrap();
+    assert_eq!(civil_ymd(next), (2028, 2, 29, 0, 0, 2));
+    // Across a century non-leap year (2100 is not a leap year):
+    // 2097-01-01 -> 2104-02-29T00:00:00Z (8-year cycle).
+    let y2097 = utc_ms(2097, 1, 1, 0, 0).unwrap();
+    let next_century = c.next_after(y2097).unwrap();
+    assert_eq!(civil_ymd(next_century), (2104, 2, 29, 0, 0, 5));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "field-jumping leap-day search took {:?}",
+        started.elapsed()
+    );
 }
 
 /// The libc path and the arithmetic fallback must agree bit for bit: the

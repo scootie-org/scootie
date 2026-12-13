@@ -18,14 +18,16 @@ impl FakeEnv {
 }
 
 impl BootEnv for FakeEnv {
-    fn get(&mut self, _name: &str) -> Result<String, String> {
+    fn get(&mut self, _name: &str) -> Result<String, boot::BootError> {
         if self.unreadable {
-            return Err("fw_printenv: no environment".into());
+            return Err(boot::BootError::BootEnv(
+                "fw_printenv: no environment".into(),
+            ));
         }
         Ok(self.part.clone())
     }
 
-    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, name: &str, value: &str) -> Result<(), boot::BootError> {
         self.writes.push((name.to_string(), value.to_string()));
         if name == boot::BOOT_PART_ENV {
             self.part = value.to_string();

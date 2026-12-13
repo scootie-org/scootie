@@ -53,9 +53,9 @@ fn fake_inputs(events: Vec<[u8; 16]>, pressed: &[u16]) -> (InputReader, FakeStat
     (reader, state)
 }
 
-struct FakeRunner;
-impl CommandRunner for FakeRunner {
-    fn run(&mut self, _program: &str, _args: &[&str]) -> Result<(), HwError> {
+struct FakeUsb0Link;
+impl Usb0Link for FakeUsb0Link {
+    fn set_up(&self, _up: bool) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -64,7 +64,7 @@ fn board(inputs: Option<InputReader>) -> BoardHardware {
     BoardHardware {
         outputs: GpioOutputs::unavailable(),
         pwm: None,
-        runner: Box::new(FakeRunner),
+        usb0: Box::new(FakeUsb0Link),
         inputs,
         dbc: None,
         pending: Vec::new(),
@@ -76,7 +76,7 @@ fn board_with_pwm(inputs: Option<InputReader>) -> BoardHardware {
     BoardHardware {
         outputs: GpioOutputs::unavailable(),
         pwm: Some(pwm::test_instance()),
-        runner: Box::new(FakeRunner),
+        usb0: Box::new(FakeUsb0Link),
         inputs,
         dbc: None,
         pending: Vec::new(),
@@ -213,4 +213,29 @@ fn input_reader_less_backend_reports_line_failed() {
     assert_eq!(hw.read_input("kickstand"), Err(HwError::LineFailed));
     hw.resync_inputs();
     assert!(hw.poll_inputs(0).is_empty());
+}
+
+#[test]
+fn next_deadline_is_none_when_healthy_and_armed_only_when_recovery_needed() {
+    let (reader, _) = fake_inputs(Vec::new(), &[]);
+    let mut healthy = board_with_pwm(Some(reader));
+    assert_eq!(
+        healthy.next_deadline(),
+        None,
+        "healthy hardware must not schedule 1 Hz recovery wakeups"
+    );
+    // Calling recover when healthy must not arm retry_at_ms.
+    healthy.recover(500, true);
+    assert_eq!(healthy.next_deadline(), None);
+
+    // Missing PWM schedules recovery.
+    let (reader2, _) = fake_inputs(Vec::new(), &[]);
+    let mut missing_pwm = board(Some(reader2));
+    assert_eq!(missing_pwm.next_deadline(), Some(0));
+    missing_pwm.recover(500, false);
+    assert_eq!(missing_pwm.next_deadline(), Some(1_500));
+
+    // Missing inputs also schedules recovery.
+    let missing_inputs = board_with_pwm(None);
+    assert_eq!(missing_inputs.next_deadline(), Some(0));
 }

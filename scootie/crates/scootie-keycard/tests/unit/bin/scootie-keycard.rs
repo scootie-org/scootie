@@ -38,6 +38,9 @@ impl QueueBus for QueueRecorder {
     ) -> Result<Option<Vec<u8>>, BusError> {
         Ok(None)
     }
+    fn queue_try_receive(&mut self, _queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+        Ok(None)
+    }
 }
 impl SetBus for QueueRecorder {
     fn set_add(&mut self, _set: &str, _member: &str) -> Result<bool, BusError> {
@@ -144,14 +147,14 @@ fn bus_led_routes_patterns_to_led_fade_queue() {
 fn idle_loop_sleeps_up_to_60s_without_tag_and_probes_at_100ms_while_present() {
     // No tag present and no deadline: sleep up to the 60 s idle cap (IRQ/wake
     // pipe/stop handle interrupt `poll(2)` immediately).
-    assert_eq!(sleep_budget(None, 1_000, false), 60_000);
-    assert_eq!(sleep_budget(Some(120_000), 1_000, false), 60_000);
+    assert_eq!(sleep_budget(None, 1_000, idle_cap(false)), 60_000);
+    assert_eq!(sleep_budget(Some(120_000), 1_000, idle_cap(false)), 60_000);
     // Tag actively present: 100 ms presence probe cap for departure detection.
-    assert_eq!(sleep_budget(None, 1_000, true), 100);
+    assert_eq!(sleep_budget(None, 1_000, idle_cap(true)), 100);
     // LED/auth/reopen deadlines still fire on time.
-    assert_eq!(sleep_budget(Some(1_030), 1_000, true), 30);
-    assert_eq!(sleep_budget(Some(6_000), 1_000, false), 5_000);
-    assert_eq!(sleep_budget(Some(900), 1_000, false), 1);
+    assert_eq!(sleep_budget(Some(1_030), 1_000, idle_cap(true)), 30);
+    assert_eq!(sleep_budget(Some(6_000), 1_000, idle_cap(false)), 5_000);
+    assert_eq!(sleep_budget(Some(900), 1_000, idle_cap(false)), 1);
 }
 
 #[test]
@@ -161,7 +164,7 @@ fn poll_wait_wakes_immediately_on_stop_handle_and_wake_pipe() {
 
     let started = Instant::now();
     stop.stop();
-    poll_wait(None, wake.raw_fd(), stop.raw_fd(), 5_000);
+    poll_wait(&[], wake.raw_fd(), stop.raw_fd(), 5_000);
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "poll_wait must wake immediately on StopHandle"
@@ -171,7 +174,7 @@ fn poll_wait_wakes_immediately_on_stop_handle_and_wake_pipe() {
     let cb = wake.wake_callback();
     let started = Instant::now();
     cb();
-    poll_wait(None, wake.raw_fd(), stop2.raw_fd(), 5_000);
+    poll_wait(&[], wake.raw_fd(), stop2.raw_fd(), 5_000);
     wake.drain();
     assert!(
         started.elapsed() < Duration::from_secs(1),

@@ -171,6 +171,8 @@ pub struct Client {
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+/// Upper bound on finite wire wait deadlines (`queue_receive` / `rpc_call`).
+const MAX_WAIT_DEADLINE_MS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
 // Command origin tag — the exact bytes live here and nowhere else.
@@ -553,9 +555,12 @@ impl Client {
         }
         match self.read()? {
             Inbound::Notification(n) => Ok(n),
-            Inbound::Response(_) | Inbound::Invoke(_) => Err(BusError::Protocol(
-                "unexpected message while awaiting a notification".into(),
-            )),
+            Inbound::Response(_) | Inbound::Invoke(_) => {
+                self.failed();
+                Err(BusError::Protocol(
+                    "unexpected message while awaiting a notification".into(),
+                ))
+            }
         }
     }
 
@@ -566,6 +571,10 @@ impl Client {
     /// and `reader.buffer()` first; when idle, blocks indefinitely in `poll(2)`
     /// on `[stream, stop_fd]`, returning `Ok(None)` immediately when `stop_fd`
     /// is signaled, or `Ok(Some(n))` once a notification frame is read.
+    ///
+    /// Does not silently reconnect on disconnect (a new socket would have no
+    /// subscriptions); callers observe `Err(BusError::Disconnected(_))` and
+    /// reconnect + re-subscribe explicitly.
     pub fn next_notification_interruptible(
         &mut self,
         stop_fd: RawFd,
@@ -576,19 +585,31 @@ impl Client {
         if !self.connected {
             return Err(BusError::Disconnected("broker disconnected".into()));
         }
-        let has_complete = super::connection::frame_size(&self.receive_bytes)?
-            .is_some_and(|size| self.receive_bytes.len() >= size);
-        if !has_complete
-            && self.reader.buffer().is_empty()
-            && !super::connection::wait_readable_or_stop(&self.stream, stop_fd)?
-        {
-            return Ok(None);
+        let has_complete = match super::connection::frame_size(&self.receive_bytes) {
+            Ok(opt) => opt.is_some_and(|size| self.receive_bytes.len() >= size),
+            Err(err) => {
+                self.failed();
+                return Err(err);
+            }
+        };
+        if !has_complete && self.reader.buffer().is_empty() {
+            match super::connection::wait_readable_or_stop(&self.stream, stop_fd) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(err) => {
+                    self.failed();
+                    return Err(err);
+                }
+            }
         }
         match self.read_frame(self.deadline(self.timeout)) {
             Ok(Inbound::Notification(n)) => Ok(Some(n)),
-            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => Err(BusError::Protocol(
-                "unexpected message while awaiting a notification".into(),
-            )),
+            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => {
+                self.failed();
+                Err(BusError::Protocol(
+                    "unexpected message while awaiting a notification".into(),
+                ))
+            }
             Err(err) => {
                 self.failed();
                 Err(err)
@@ -609,20 +630,33 @@ impl Client {
         if !self.connected {
             return Err(BusError::Disconnected("broker disconnected".into()));
         }
-        let has_complete = super::connection::frame_size(&self.receive_bytes)?
-            .is_some_and(|size| self.receive_bytes.len() >= size);
+        let has_complete = match super::connection::frame_size(&self.receive_bytes) {
+            Ok(opt) => opt.is_some_and(|size| self.receive_bytes.len() >= size),
+            Err(err) => {
+                self.failed();
+                return Err(err);
+            }
+        };
         if !has_complete && self.reader.buffer().is_empty() {
-            let readable =
-                super::connection::is_readable(&self.stream).map_err(BusError::from_io)?;
+            let readable = match super::connection::is_readable(&self.stream) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.failed();
+                    return Err(BusError::from_io(err));
+                }
+            };
             if !readable {
                 return Ok(None);
             }
         }
         match self.read_frame(self.deadline(self.timeout)) {
             Ok(Inbound::Notification(n)) => Ok(Some(n)),
-            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => Err(BusError::Protocol(
-                "unexpected message while awaiting a notification".into(),
-            )),
+            Ok(Inbound::Response(_) | Inbound::Invoke(_)) => {
+                self.failed();
+                Err(BusError::Protocol(
+                    "unexpected message while awaiting a notification".into(),
+                ))
+            }
             Err(err) => {
                 self.failed();
                 Err(err)
@@ -678,11 +712,21 @@ impl Client {
             if !self.connected {
                 return Err(BusError::Disconnected("broker disconnected".into()));
             }
-            let has_complete = super::connection::frame_size(&self.receive_bytes)?
-                .is_some_and(|size| self.receive_bytes.len() >= size);
+            let has_complete = match super::connection::frame_size(&self.receive_bytes) {
+                Ok(opt) => opt.is_some_and(|size| self.receive_bytes.len() >= size),
+                Err(err) => {
+                    self.failed();
+                    return Err(err);
+                }
+            };
             if !has_complete && self.reader.buffer().is_empty() {
-                let readable =
-                    super::connection::is_readable(&self.stream).map_err(BusError::from_io)?;
+                let readable = match super::connection::is_readable(&self.stream) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.failed();
+                        return Err(BusError::from_io(err));
+                    }
+                };
                 if !readable {
                     return Ok(None);
                 }
@@ -714,16 +758,17 @@ impl Client {
     where
         F: FnOnce(&mut cap::request::Builder<'_>),
     {
-        self.call_for(f, self.timeout)
+        self.call_for(f, Some(self.timeout))
     }
 
-    fn call_for<F>(&mut self, f: F, timeout: Duration) -> Result<Response, BusError>
+    fn call_for<F>(&mut self, f: F, timeout: Option<Duration>) -> Result<Response, BusError>
     where
         F: FnOnce(&mut cap::request::Builder<'_>),
     {
-        let deadline = self.deadline(timeout);
-        self.ensure_connected(deadline)?;
-        let result = self.exchange(f, deadline);
+        let io_deadline = self.deadline(timeout.unwrap_or(self.timeout));
+        self.ensure_connected(io_deadline)?;
+        let read_deadline = timeout.map(|t| self.deadline(t));
+        let result = self.exchange_with_wait(f, io_deadline, read_deadline);
         if result.is_err() {
             self.failed();
         }
@@ -756,7 +801,19 @@ impl Client {
     where
         F: FnOnce(&mut cap::request::Builder<'_>),
     {
-        remaining(deadline)?;
+        self.exchange_with_wait(f, deadline, Some(deadline))
+    }
+
+    fn exchange_with_wait<F>(
+        &mut self,
+        f: F,
+        write_deadline: Instant,
+        read_deadline: Option<Instant>,
+    ) -> Result<Response, BusError>
+    where
+        F: FnOnce(&mut cap::request::Builder<'_>),
+    {
+        remaining(write_deadline)?;
         let id = self.next_id;
         self.next_id += 1;
         let bytes = wire::encode(|e| {
@@ -766,7 +823,7 @@ impl Client {
         });
         let mut sent = 0usize;
         while sent < bytes.len() {
-            let left = remaining(deadline)?;
+            let left = remaining(write_deadline)?;
             self.stream
                 .set_write_timeout(Some(left))
                 .map_err(BusError::from_io)?;
@@ -781,13 +838,24 @@ impl Client {
                             | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    remaining(deadline)?;
+                    remaining(write_deadline)?;
                 }
                 Err(e) => return Err(BusError::from_io(e)),
             }
         }
         loop {
-            match self.read_frame(deadline)? {
+            let frame = match read_deadline {
+                Some(d) => self.read_frame(d)?,
+                None => {
+                    let has_complete = super::connection::frame_size(&self.receive_bytes)?
+                        .is_some_and(|size| self.receive_bytes.len() >= size);
+                    if !has_complete && self.reader.buffer().is_empty() {
+                        super::connection::wait_readable_indefinite(&self.stream)?;
+                    }
+                    self.read_frame(self.deadline(self.timeout))?
+                }
+            };
+            match frame {
                 Inbound::Response(r) if r.id == id => return Ok(r),
                 Inbound::Response(_) => {
                     return Err(BusError::Protocol("broker response id mismatch".into()));
@@ -923,12 +991,17 @@ impl Client {
         queue: &str,
         deadline_ms: u64,
     ) -> Result<Option<Vec<u8>>, BusError> {
-        let budget = Duration::from_millis(deadline_ms.min(60_000)) + self.timeout;
+        let (wire_deadline_ms, budget) = if deadline_ms == 0 {
+            (0, None)
+        } else {
+            let clamped = deadline_ms.min(MAX_WAIT_DEADLINE_MS);
+            (clamped, Some(Duration::from_millis(clamped) + self.timeout))
+        };
         let resp = self.call_for(
             |r| {
                 let mut q = r.reborrow().init_queue_receive();
                 q.set_queue(queue);
-                q.set_deadline_millis(deadline_ms);
+                q.set_deadline_millis(wire_deadline_ms);
                 q.set_try_once(false);
             },
             budget,
@@ -1112,13 +1185,18 @@ impl Client {
         payload: &[u8],
         deadline_ms: u64,
     ) -> Result<Vec<u8>, BusError> {
-        let budget = Duration::from_millis(deadline_ms.min(60_000)) + self.timeout;
+        let (wire_deadline_ms, budget) = if deadline_ms == 0 {
+            (0, None)
+        } else {
+            let clamped = deadline_ms.min(MAX_WAIT_DEADLINE_MS);
+            (clamped, Some(Duration::from_millis(clamped) + self.timeout))
+        };
         let resp = self.call_for(
             |r| {
                 let mut c = r.reborrow().init_rpc_call();
                 c.set_method(method);
                 c.set_payload(payload);
-                c.set_deadline_millis(deadline_ms);
+                c.set_deadline_millis(wire_deadline_ms);
             },
             budget,
         )?;

@@ -22,12 +22,66 @@
 //! own marker lives in [`crate::commitgate`]; this one only couples the boot
 //! region to it, it never decides the gate's verdict.
 
+use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Typed error returned by U-Boot asset verification, partition/region checks,
+/// attempt persistence, and `BootEnv` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootError {
+    AssetIo {
+        context: String,
+        detail: String,
+    },
+    Manifest(String),
+    ChecksumMismatch,
+    InvalidImage(String),
+    UnsupportedTarget(String),
+    Layout(String),
+    StoreIo {
+        op: &'static str,
+        path: String,
+        detail: String,
+    },
+    StoreCodec {
+        context: String,
+        detail: String,
+    },
+    IncompleteAttempt(String),
+    BootEnv(String),
+}
+
+impl fmt::Display for BootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BootError::AssetIo { context, detail } => write!(f, "{context}: {detail}"),
+            BootError::Manifest(msg)
+            | BootError::UnsupportedTarget(msg)
+            | BootError::Layout(msg)
+            | BootError::IncompleteAttempt(msg)
+            | BootError::BootEnv(msg) => f.write_str(msg),
+            BootError::ChecksumMismatch => {
+                f.write_str("U-Boot checksum differs from packaged manifest")
+            }
+            BootError::InvalidImage(reason) => write!(f, "invalid i.MX image: {reason}"),
+            BootError::StoreIo { op, path, detail } => write!(f, "{op} {path}: {detail}"),
+            BootError::StoreCodec { context, detail } => write!(f, "{context}: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for BootError {}
+
+impl From<BootError> for String {
+    fn from(err: BootError) -> Self {
+        err.to_string()
+    }
+}
 
 /// The packaged boot-asset bundle directory.
 pub const LOCAL_ASSETS_PATH: &str = "/usr/share/boot-assets";
@@ -107,15 +161,22 @@ pub struct VerifiedAsset {
 /// Verify the packaged bundle in `dir`: the exact manifest entry, then the
 /// payload checksum, then the i.MX IVT-v2 structure. Nothing is opened for
 /// writing until this returns.
-pub fn load_asset(dir: &Path) -> Result<VerifiedAsset, String> {
-    let manifest = read_bounded(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)
-        .map_err(|e| format!("read boot manifest: {e}"))?;
+pub fn load_asset(dir: &Path) -> Result<VerifiedAsset, BootError> {
+    let manifest = read_bounded(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES).map_err(|e| {
+        BootError::AssetIo {
+            context: "read boot manifest".to_string(),
+            detail: e.to_string(),
+        }
+    })?;
     let expected = manifest_hash(&manifest)?;
-    let data = read_bounded(&dir.join(UBOOT_ASSET), MAX_IMX_BYTES)
-        .map_err(|e| format!("read U-Boot asset: {e}"))?;
+    let data =
+        read_bounded(&dir.join(UBOOT_ASSET), MAX_IMX_BYTES).map_err(|e| BootError::AssetIo {
+            context: "read U-Boot asset".to_string(),
+            detail: e.to_string(),
+        })?;
     let identity = sha256_hex(&data);
     if hex(&expected) != identity {
-        return Err("U-Boot checksum differs from packaged manifest".to_string());
+        return Err(BootError::ChecksumMismatch);
     }
     let extent = ivt_extent(&data)?;
     Ok(VerifiedAsset {
@@ -128,12 +189,12 @@ pub fn load_asset(dir: &Path) -> Result<VerifiedAsset, String> {
 /// Parse the `sha256sum` manifest and return the hash of the exact
 /// [`UBOOT_ASSET`] entry. A duplicate or missing entry is an error: the
 /// manifest is the trust boundary, not a hint.
-pub fn manifest_hash(manifest: &[u8]) -> Result<[u8; 32], String> {
+pub fn manifest_hash(manifest: &[u8]) -> Result<[u8; 32], BootError> {
     if manifest.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("boot manifest too large".to_string());
+        return Err(BootError::Manifest("boot manifest too large".to_string()));
     }
-    let text =
-        std::str::from_utf8(manifest).map_err(|_| "boot manifest is not UTF-8".to_string())?;
+    let text = std::str::from_utf8(manifest)
+        .map_err(|_| BootError::Manifest("boot manifest is not UTF-8".to_string()))?;
     let mut expected: Option<[u8; 32]> = None;
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -149,17 +210,23 @@ pub fn manifest_hash(manifest: &[u8]) -> Result<[u8; 32], String> {
             || line.contains('\u{0}')
             || line.contains('\r')
         {
-            return Err("malformed boot manifest entry".to_string());
+            return Err(BootError::Manifest(
+                "malformed boot manifest entry".to_string(),
+            ));
         }
         let hash = decode_hex(&bytes[..64])?;
         if &line[66..] == UBOOT_ASSET {
             if expected.is_some() {
-                return Err("duplicate U-Boot manifest entry".to_string());
+                return Err(BootError::Manifest(
+                    "duplicate U-Boot manifest entry".to_string(),
+                ));
             }
             expected = Some(hash);
         }
     }
-    expected.ok_or_else(|| format!("boot manifest missing exact {UBOOT_ASSET} entry"))
+    expected.ok_or_else(|| {
+        BootError::Manifest(format!("boot manifest missing exact {UBOOT_ASSET} entry"))
+    })
 }
 
 /// The byte offset to write at, or a refusal. The extent is checked against
@@ -169,41 +236,44 @@ pub fn write_offset(
     extent: u64,
     kind: TargetKind,
     first_partition_start: Option<u64>,
-) -> Result<u64, String> {
+) -> Result<u64, BootError> {
     if matches!(kind, TargetKind::Unknown) {
-        return Err(
+        return Err(BootError::UnsupportedTarget(
             "unsupported boot region: expected /dev/mmcblkNboot0 or /dev/mmcblkN".to_string(),
-        );
+        ));
     }
     let offset = UBOOT_OFFSET;
     if extent > u64::MAX - offset {
-        return Err("U-Boot extent overflows the write offset".to_string());
+        return Err(BootError::Layout(
+            "U-Boot extent overflows the write offset".to_string(),
+        ));
     }
     if kind == TargetKind::UserArea {
-        let start = first_partition_start
-            .ok_or_else(|| "no partition layout available for the eMMC user area".to_string())?;
+        let start = first_partition_start.ok_or_else(|| {
+            BootError::Layout("no partition layout available for the eMMC user area".to_string())
+        })?;
         if offset > start || extent > start - offset {
-            return Err(format!(
+            return Err(BootError::Layout(format!(
                 "U-Boot would reach into the first partition at byte {start}"
-            ));
+            )));
         }
     }
     Ok(offset)
 }
 
 /// The region must also hold offset+extent.
-pub fn check_region_size(offset: u64, extent: u64, region_size: u64) -> Result<(), String> {
+pub fn check_region_size(offset: u64, extent: u64, region_size: u64) -> Result<(), BootError> {
     if offset > region_size || extent > region_size - offset {
-        return Err(format!(
+        return Err(BootError::Layout(format!(
             "U-Boot extent exceeds boot region size {region_size}"
-        ));
+        )));
     }
     Ok(())
 }
 
 /// Parse a `/proc/mounts`-shaped document and return the whole block device
 /// holding `mount_point` (`/dev/mmcblk3p4` → `/dev/mmcblk3`).
-pub fn device_from_mounts(mounts: &str, mount_point: &str) -> Result<String, String> {
+pub fn device_from_mounts(mounts: &str, mount_point: &str) -> Result<String, BootError> {
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
         let (Some(device), Some(mount)) = (fields.next(), fields.next()) else {
@@ -218,26 +288,30 @@ pub fn device_from_mounts(mounts: &str, mount_point: &str) -> Result<String, Str
         };
         return Ok(base.to_string());
     }
-    Err(format!("no device found mounted at {mount_point}"))
+    Err(BootError::Layout(format!(
+        "no device found mounted at {mount_point}"
+    )))
 }
 
 /// The earliest partition start (bytes) on a whole block device, read from
 /// sysfs. The user area's U-Boot must fit ahead of it.
-pub fn first_partition_start(device: &str) -> Result<u64, String> {
+pub fn first_partition_start(device: &str) -> Result<u64, BootError> {
     first_partition_start_in(Path::new("/sys/class/block"), device)
 }
 
 /// [`first_partition_start`] with an injectable sysfs root (tests).
-pub fn first_partition_start_in(sysfs_block: &Path, device: &str) -> Result<u64, String> {
+pub fn first_partition_start_in(sysfs_block: &Path, device: &str) -> Result<u64, BootError> {
     let name = device
         .strip_prefix("/dev/")
-        .ok_or_else(|| format!("not a device path: {device}"))?;
+        .ok_or_else(|| BootError::Layout(format!("not a device path: {device}")))?;
     let base = sysfs_block.join(name);
-    let entries = fs::read_dir(&base).map_err(|e| format!("read {}: {e}", base.display()))?;
+    let entries = fs::read_dir(&base)
+        .map_err(|e| BootError::Layout(format!("read {}: {e}", base.display())))?;
     let prefix = format!("{name}p");
     let mut earliest: Option<u64> = None;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("read {}: {e}", base.display()))?;
+        let entry =
+            entry.map_err(|e| BootError::Layout(format!("read {}: {e}", base.display())))?;
         let part = entry.file_name();
         let part = part.to_string_lossy();
         let Some(index) = part.strip_prefix(&prefix) else {
@@ -247,28 +321,28 @@ pub fn first_partition_start_in(sysfs_block: &Path, device: &str) -> Result<u64,
             continue;
         }
         let raw = fs::read_to_string(entry.path().join("start"))
-            .map_err(|e| format!("read {part} start: {e}"))?;
+            .map_err(|e| BootError::Layout(format!("read {part} start: {e}")))?;
         let sectors: u64 = raw
             .trim()
             .parse()
-            .map_err(|_| format!("invalid start sector {raw:?} for {part}"))?;
-        let bytes = sectors
-            .checked_mul(512)
-            .ok_or_else(|| format!("start sector {sectors} overflows for {part}"))?;
+            .map_err(|_| BootError::Layout(format!("invalid start sector {raw:?} for {part}")))?;
+        let bytes = sectors.checked_mul(512).ok_or_else(|| {
+            BootError::Layout(format!("start sector {sectors} overflows for {part}"))
+        })?;
         earliest = Some(match earliest {
             Some(current) => current.min(bytes),
             None => bytes,
         });
     }
-    earliest.ok_or_else(|| format!("no partitions found on {device}"))
+    earliest.ok_or_else(|| BootError::Layout(format!("no partitions found on {device}")))
 }
 
 /// The non-plugin i.MX IVT-v2 layout, returning the declared image extent in
 /// bytes from the target write offset. Structural only: it does not prove the
 /// code is correct for a board, and the manifest checksum covers corruption.
-pub fn ivt_extent(data: &[u8]) -> Result<u64, String> {
-    fn bad(reason: &str) -> Result<u64, String> {
-        Err(format!("invalid i.MX image: {reason}"))
+pub fn ivt_extent(data: &[u8]) -> Result<u64, BootError> {
+    fn bad(reason: &str) -> Result<u64, BootError> {
+        Err(BootError::InvalidImage(reason.to_string()))
     }
     if data.len() < 44
         || data[0] != 0xd1
@@ -394,35 +468,45 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex(bytes: &[u8]) -> Result<[u8; 32], String> {
+fn decode_hex(bytes: &[u8]) -> Result<[u8; 32], BootError> {
     let mut out = [0u8; 32];
     for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let text = std::str::from_utf8(pair)
-            .map_err(|_| "malformed boot manifest checksum".to_string())?;
+            .map_err(|_| BootError::Manifest("malformed boot manifest checksum".to_string()))?;
         out[i] = u8::from_str_radix(text, 16)
-            .map_err(|_| "malformed boot manifest checksum".to_string())?;
+            .map_err(|_| BootError::Manifest("malformed boot manifest checksum".to_string()))?;
     }
     Ok(out)
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, BootError> {
+    let file = fs::File::open(path).map_err(|e| BootError::AssetIo {
+        context: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|e| BootError::AssetIo {
+        context: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
     if !meta.is_file() || meta.len() > limit {
-        return Err(format!(
-            "{} must be a regular file of at most {limit} bytes",
-            path.display()
-        ));
+        return Err(BootError::AssetIo {
+            context: path.display().to_string(),
+            detail: format!("must be a regular file of at most {limit} bytes"),
+        });
     }
     // `stat` alone does not bound a file that grows while it is read.
     let mut data = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut data)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| BootError::AssetIo {
+            context: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
     if data.len() as u64 > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()));
+        return Err(BootError::AssetIo {
+            context: path.display().to_string(),
+            detail: format!("exceeds {limit} bytes"),
+        });
     }
     Ok(data)
 }
@@ -474,38 +558,61 @@ impl Store {
         Store { path: path.into() }
     }
 
-    pub fn load(&self) -> Result<Option<Attempt>, String> {
+    pub fn load(&self) -> Result<Option<Attempt>, BootError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("read {}: {e}", self.path.display())),
+            Err(e) => {
+                return Err(BootError::StoreIo {
+                    op: "read",
+                    path: self.path.display().to_string(),
+                    detail: e.to_string(),
+                });
+            }
         };
-        let attempt: Attempt = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("decode {}: {e}", self.path.display()))?;
+        let attempt: Attempt =
+            serde_json::from_slice(&bytes).map_err(|e| BootError::StoreCodec {
+                context: format!("decode {}", self.path.display()),
+                detail: e.to_string(),
+            })?;
         if attempt.boot_id.trim().is_empty() {
-            return Err(format!("{} is incomplete", self.path.display()));
+            return Err(BootError::IncompleteAttempt(format!(
+                "{} is incomplete",
+                self.path.display()
+            )));
         }
         Ok(Some(attempt))
     }
 
     /// Write atomically (temp file, `fsync`, `rename`, directory `fsync`), so a
     /// power loss cannot expose a half-written attempt.
-    pub fn save(&self, attempt: &Attempt) -> Result<(), String> {
+    pub fn save(&self, attempt: &Attempt) -> Result<(), BootError> {
         if attempt.boot_id.trim().is_empty() {
-            return Err("refusing to save an attempt without a boot ID".to_string());
+            return Err(BootError::IncompleteAttempt(
+                "refusing to save an attempt without a boot ID".to_string(),
+            ));
         }
-        let bytes =
-            serde_json::to_vec_pretty(attempt).map_err(|e| format!("encode boot attempt: {e}"))?;
-        crate::atomic_file::write(&self.path, &bytes)
-            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        let bytes = serde_json::to_vec_pretty(attempt).map_err(|e| BootError::StoreCodec {
+            context: "encode boot attempt".to_string(),
+            detail: e.to_string(),
+        })?;
+        crate::atomic_file::write(&self.path, &bytes).map_err(|e| BootError::StoreIo {
+            op: "write",
+            path: self.path.display().to_string(),
+            detail: e.to_string(),
+        })?;
         Ok(())
     }
 
-    pub fn clear(&self) -> Result<(), String> {
+    pub fn clear(&self) -> Result<(), BootError> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("remove {}: {e}", self.path.display())),
+            Err(e) => Err(BootError::StoreIo {
+                op: "remove",
+                path: self.path.display().to_string(),
+                detail: e.to_string(),
+            }),
         }
     }
 }
@@ -573,13 +680,13 @@ impl Collection {
 /// The U-Boot environment, behind a seam so the flip is testable without an
 /// eMMC (the board read/write is `fw_printenv`/`fw_setenv`).
 pub trait BootEnv {
-    fn get(&mut self, name: &str) -> Result<String, String>;
-    fn set(&mut self, name: &str, value: &str) -> Result<(), String>;
+    fn get(&mut self, name: &str) -> Result<String, BootError>;
+    fn set(&mut self, name: &str, value: &str) -> Result<(), BootError>;
 
     /// Write several U-Boot environment variables in order. Implementations
     /// backed by `fw_setenv` override this to batch all updates into a single
     /// atomic environment write.
-    fn set_many(&mut self, pairs: &[(&str, &str)]) -> Result<(), String> {
+    fn set_many(&mut self, pairs: &[(&str, &str)]) -> Result<(), BootError> {
         for &(name, value) in pairs {
             self.set(name, value)?;
         }
@@ -590,17 +697,17 @@ pub trait BootEnv {
 /// [`BootEnv`] over the real `fw_printenv`/`fw_setenv`.
 pub struct FwEnv;
 
-fn fw_env(tool: &str, args: &[&str]) -> Result<String, String> {
+fn fw_env(tool: &str, args: &[&str]) -> Result<String, BootError> {
     let out = std::process::Command::new(tool)
         .args(args)
         .output()
-        .map_err(|e| format!("{tool} {}: {e}", args.join(" ")))?;
+        .map_err(|e| BootError::BootEnv(format!("{tool} {}: {e}", args.join(" "))))?;
     if !out.status.success() {
-        return Err(format!(
+        return Err(BootError::BootEnv(format!(
             "{tool} {}: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -608,7 +715,7 @@ fn fw_env(tool: &str, args: &[&str]) -> Result<String, String> {
 /// Format `(name, value)` pairs for `libubootenv`'s `fw_setenv -s -`
 /// (`libuboot_load_file`), which splits strictly on `=` and silently ignores
 /// lines without `=`.
-pub fn format_fw_setenv_script(pairs: &[(&str, &str)]) -> Result<String, String> {
+pub fn format_fw_setenv_script(pairs: &[(&str, &str)]) -> Result<String, BootError> {
     let mut script = String::new();
     for &(name, value) in pairs {
         if name.is_empty()
@@ -617,10 +724,14 @@ pub fn format_fw_setenv_script(pairs: &[(&str, &str)]) -> Result<String, String>
             || name.contains('\r')
             || name.contains('\0')
         {
-            return Err(format!("invalid U-Boot env variable name {name:?}"));
+            return Err(BootError::BootEnv(format!(
+                "invalid U-Boot env variable name {name:?}"
+            )));
         }
         if value.contains('\n') || value.contains('\r') || value.contains('\0') {
-            return Err(format!("invalid U-Boot env value for {name}: {value:?}"));
+            return Err(BootError::BootEnv(format!(
+                "invalid U-Boot env value for {name}: {value:?}"
+            )));
         }
         script.push_str(name);
         script.push('=');
@@ -634,7 +745,7 @@ fn fw_setenv_script_with(
     setenv_tool: &str,
     printenv_tool: &str,
     pairs: &[(&str, &str)],
-) -> Result<(), String> {
+) -> Result<(), BootError> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -645,49 +756,50 @@ fn fw_setenv_script_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{setenv_tool} -s -: {e}"))?;
+        .map_err(|e| BootError::BootEnv(format!("{setenv_tool} -s -: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(script.as_bytes())
-            .map_err(|e| format!("{setenv_tool} -s - stdin: {e}"))?;
+            .map_err(|e| BootError::BootEnv(format!("{setenv_tool} -s - stdin: {e}")))?;
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("{setenv_tool} -s - wait: {e}"))?;
+        .map_err(|e| BootError::BootEnv(format!("{setenv_tool} -s - wait: {e}")))?;
     if !out.status.success() {
-        return Err(format!(
+        return Err(BootError::BootEnv(format!(
             "{setenv_tool} -s -: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     }
     // Verify every written variable persisted: a silent parser skip or
     // read-only environment must never be mistaken for a committed flip.
     for &(name, expected) in pairs {
-        let actual = fw_env(printenv_tool, &["-n", name])
-            .map_err(|e| format!("verify {name} after {setenv_tool} -s -: {e}"))?;
+        let actual = fw_env(printenv_tool, &["-n", name]).map_err(|e| {
+            BootError::BootEnv(format!("verify {name} after {setenv_tool} -s -: {e}"))
+        })?;
         if actual != expected {
-            return Err(format!(
+            return Err(BootError::BootEnv(format!(
                 "verify {name} after {setenv_tool} -s -: expected {expected:?}, got {actual:?}"
-            ));
+            )));
         }
     }
     Ok(())
 }
 
-fn fw_setenv_script(pairs: &[(&str, &str)]) -> Result<(), String> {
+fn fw_setenv_script(pairs: &[(&str, &str)]) -> Result<(), BootError> {
     fw_setenv_script_with("fw_setenv", "fw_printenv", pairs)
 }
 
 impl BootEnv for FwEnv {
-    fn get(&mut self, name: &str) -> Result<String, String> {
+    fn get(&mut self, name: &str) -> Result<String, BootError> {
         fw_env("fw_printenv", &["-n", name])
     }
 
-    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, name: &str, value: &str) -> Result<(), BootError> {
         fw_env("fw_setenv", &[name, value]).map(|_| ())
     }
 
-    fn set_many(&mut self, pairs: &[(&str, &str)]) -> Result<(), String> {
+    fn set_many(&mut self, pairs: &[(&str, &str)]) -> Result<(), BootError> {
         fw_setenv_script(pairs)
     }
 }
@@ -734,13 +846,13 @@ pub fn booted_collection_from_cmdline() -> Option<Collection> {
 
 /// The collection the environment currently boots. Anything but the two A/B
 /// slots is refused: the update must never guess which slot is running.
-pub fn active_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
+pub fn active_collection(env: &mut dyn BootEnv) -> Result<Collection, BootError> {
     let raw = env.get(BOOT_PART_ENV)?;
-    let part: u32 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("{BOOT_PART_ENV}={raw:?} is not an A/B slot number"))?;
-    Collection::from_part(part).ok_or_else(|| format!("{BOOT_PART_ENV}={part} is not an A/B slot"))
+    let part: u32 = raw.trim().parse().map_err(|_| {
+        BootError::BootEnv(format!("{BOOT_PART_ENV}={raw:?} is not an A/B slot number"))
+    })?;
+    Collection::from_part(part)
+        .ok_or_else(|| BootError::BootEnv(format!("{BOOT_PART_ENV}={part} is not an A/B slot")))
 }
 
 /// The currently running A/B collection: prefers `/proc/cmdline` `root=` so
@@ -748,7 +860,7 @@ pub fn active_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
 /// treating the newly written inactive slot as the running one. Falls back to
 /// `mender_boot_part` only when `/proc/cmdline` names no scooter eMMC slot
 /// (e.g. host unit tests).
-pub fn booted_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
+pub fn booted_collection(env: &mut dyn BootEnv) -> Result<Collection, BootError> {
     if let Some(collection) = booted_collection_from_cmdline() {
         return Ok(collection);
     }
@@ -756,7 +868,7 @@ pub fn booted_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
 }
 
 /// The collection an install must write: never the currently booted slot.
-pub fn inactive_collection(env: &mut dyn BootEnv) -> Result<Collection, String> {
+pub fn inactive_collection(env: &mut dyn BootEnv) -> Result<Collection, BootError> {
     booted_collection(env).map(Collection::other)
 }
 
@@ -764,7 +876,7 @@ pub fn inactive_collection(env: &mut dyn BootEnv) -> Result<Collection, String> 
 /// `mender_boot_part_hex` (for U-Boot kernel/DTB/ramdisk loads) and
 /// `mender_boot_part` (for `root=`), resetting `bootcount=0`, and arming
 /// `upgrade_available=1` for U-Boot auto-rollback (`mender_altbootcmd`).
-pub fn activate(env: &mut dyn BootEnv, collection: Collection) -> Result<(), String> {
+pub fn activate(env: &mut dyn BootEnv, collection: Collection) -> Result<(), BootError> {
     let part = collection.part().to_string();
     let part_hex = collection.part_hex();
     env.set_many(&[
@@ -777,21 +889,21 @@ pub fn activate(env: &mut dyn BootEnv, collection: Collection) -> Result<(), Str
 
 /// Mark the currently booted slot permanently committed in U-Boot by clearing
 /// `upgrade_available=0` and `bootcount=0`.
-pub fn commit(env: &mut dyn BootEnv) -> Result<(), String> {
+pub fn commit(env: &mut dyn BootEnv) -> Result<(), BootError> {
     env.set_many(&[(UPGRADE_AVAILABLE_ENV, "0"), (BOOTCOUNT_ENV, "0")])
 }
 
 /// Mark `collection` (the booted slot) permanently committed in U-Boot,
 /// pinning `mender_boot_part` and `mender_boot_part_hex` alongside clearing
 /// `upgrade_available=0` and `bootcount=0`.
-pub fn commit_slot(env: &mut dyn BootEnv, collection: Collection) -> Result<(), String> {
+pub fn commit_slot(env: &mut dyn BootEnv, collection: Collection) -> Result<(), BootError> {
     revert_to(env, collection)
 }
 
 /// Whether U-Boot is currently armed to switch from `booted` to its other slot
 /// on the next reboot (`upgrade_available=1` and `mender_boot_part` points to
 /// `booted.other()`).
-pub fn is_upgrade_armed(env: &mut dyn BootEnv, booted: Collection) -> Result<bool, String> {
+pub fn is_upgrade_armed(env: &mut dyn BootEnv, booted: Collection) -> Result<bool, BootError> {
     let active = active_collection(env)?;
     let armed = env
         .get(UPGRADE_AVAILABLE_ENV)
@@ -803,7 +915,7 @@ pub fn is_upgrade_armed(env: &mut dyn BootEnv, booted: Collection) -> Result<boo
 /// Explicitly select `collection` as the settled boot slot and disarm trial
 /// recovery (`upgrade_available=0`, `bootcount=0`). Never blindly toggles the
 /// current environment variable.
-pub fn revert_to(env: &mut dyn BootEnv, collection: Collection) -> Result<(), String> {
+pub fn revert_to(env: &mut dyn BootEnv, collection: Collection) -> Result<(), BootError> {
     let part = collection.part().to_string();
     let part_hex = collection.part_hex();
     env.set_many(&[

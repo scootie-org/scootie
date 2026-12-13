@@ -207,6 +207,10 @@ impl QueueBus for FakeBus {
     fn queue_receive(&mut self, _q: &str, _d: u64) -> Result<Option<Vec<u8>>, BusError> {
         Ok(self.queued.pop_front())
     }
+
+    fn queue_try_receive(&mut self, _q: &str) -> Result<Option<Vec<u8>>, BusError> {
+        Ok(self.queued.pop_front())
+    }
 }
 
 impl FaultBus for FakeBus {

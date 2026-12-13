@@ -364,6 +364,7 @@ impl Service {
         }
 
         self.drain_commands_dirty(bus, dev, dirty_queues.as_ref());
+        crate::nav::drain_rpcs(bus);
     }
 
     /// A keycard tap: three taps within the window while a brake is held is the

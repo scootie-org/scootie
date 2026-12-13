@@ -404,3 +404,28 @@ fn every_writable_default_passes_schema_validation() {
         "expected >= 55 writable defaults, checked {checked}"
     );
 }
+
+#[test]
+fn durable_credential_and_overlay_metadata_load_from_schema() {
+    let s = Schema::load();
+    for key in [
+        "keycard.masters",
+        "keycard.authorized",
+        "keycard.phone-keys",
+    ] {
+        assert!(s.is_credential(key), "{key} must be marked credential");
+        assert!(s.is_durable(key), "{key} must be marked durable");
+    }
+    assert!(s.is_durable("internal.trip-counter"));
+    assert!(!s.is_credential("internal.trip-counter"));
+    assert!(!s.is_durable("scooter.auto-standby-seconds"));
+    assert!(!s.is_credential("scooter.auto-standby-seconds"));
+
+    let overlay = s.overlay("service").expect("service overlay in schema");
+    assert_eq!(overlay.name, "service");
+    assert_eq!(overlay.status_key, "dashboard.service-mode-active");
+    assert_eq!(overlay.fields.len(), 6);
+    assert_eq!(overlay.value("scooter.auto-standby-seconds"), Some("0"));
+    assert_eq!(overlay.value("alarm.enabled"), Some("false"));
+    assert_eq!(overlay.value("scooter.handlebar-unlocked"), Some("true"));
+}

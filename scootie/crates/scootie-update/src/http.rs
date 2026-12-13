@@ -15,11 +15,52 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::device::{DeviceError, Release, ReleaseIndex};
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// True when a WebPKI root CA subject belongs to a compromised/excluded CA
+/// hierarchy (eMudhra / emSign / AAA Certificate Services).
+fn is_excluded_root(subject: &[u8]) -> bool {
+    const EXCLUDED_SUBJECT_TOKENS: [&[u8]; 3] =
+        [b"emsign", b"emudhra", b"aaa certificate services"];
+    EXCLUDED_SUBJECT_TOKENS
+        .iter()
+        .any(|token| contains_ascii_case_insensitive(subject, token))
+}
+
+fn filtered_root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(
+        webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|anchor| !is_excluded_root(&anchor.subject))
+            .cloned(),
+    );
+    roots
+}
+
+/// Build the shared rustls client configuration used by all outbound OTA HTTP
+/// agents, explicitly stripping compromised eMudhra / emSign / AAA Certificate
+/// Services trust anchors from `webpki-roots`.
+pub(crate) fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(filtered_root_store())
+        .with_no_client_auth();
+    Arc::new(config)
+}
 
 /// The release origin plus the variant whose assets are selected.
 pub struct HttpTransport {
@@ -48,6 +89,7 @@ struct DownloadState {
 impl HttpTransport {
     pub fn new(base_url: impl Into<String>, variant: impl Into<String>) -> HttpTransport {
         let agent = ureq::AgentBuilder::new()
+            .tls_config(tls_client_config())
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))

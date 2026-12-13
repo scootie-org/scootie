@@ -21,6 +21,7 @@ scootie-link = { path = "../scootie-link" }
 scootie-pm = { path = "../scootie-pm" }
 scootie-update = { path = "../scootie-update" }
 scootie-vehicle = { features = ["test-support"], path = "../scootie-vehicle" }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

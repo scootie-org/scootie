@@ -720,3 +720,38 @@ fn http_index_parses_release_publish_schema_with_relative_urls() {
     let dbc_index = dbc_transport.release_index().expect("dbc index");
     assert!(dbc_index.latest_for("testing").is_none());
 }
+
+#[test]
+fn tls_root_store_strips_compromised_emudhra_cas_and_keeps_standard_roots() {
+    let total = webpki_roots::TLS_SERVER_ROOTS.len();
+    let kept: Vec<_> = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .filter(|anchor| !is_excluded_root(&anchor.subject))
+        .collect();
+    let removed = total - kept.len();
+    assert!(
+        removed >= 3,
+        "expected >= 3 compromised eMudhra/emSign/AAA roots stripped, got {removed}"
+    );
+    for anchor in &kept {
+        for forbidden in [
+            b"emsign".as_slice(),
+            b"emudhra".as_slice(),
+            b"aaa certificate services".as_slice(),
+        ] {
+            assert!(
+                !contains_ascii_case_insensitive(&anchor.subject, forbidden),
+                "excluded root token {:?} remained in filtered trust store",
+                String::from_utf8_lossy(forbidden)
+            );
+        }
+    }
+    assert!(
+        kept.iter()
+            .any(|anchor| contains_ascii_case_insensitive(&anchor.subject, b"isrg root")),
+        "standard roots (e.g. ISRG Root) must remain trusted"
+    );
+    let store = filtered_root_store();
+    assert_eq!(store.len(), kept.len());
+    let _cfg = tls_client_config();
+}

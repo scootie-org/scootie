@@ -1,55 +1,413 @@
-//! Settings seeding, durable TOML persistence, and service-mode overlay logic.
+//! Settings seeding, asynchronous durable TOML persistence, and schema-driven
+//! named settings overlay logic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
 
-use parking_lot::MutexGuard;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::state::{apply_push, Inner, OverlayBase, StateWrite, DATA_STORE_CODE, DATA_STORE_GROUP};
+use super::state::{
+    apply_decoded_ops, apply_push, encode_push_response, error_response_msg, ok_response_msg,
+    ConnId, DecodedOp, Inner, OverlayBase, StateWrite, DATA_STORE_CODE, DATA_STORE_GROUP,
+};
 use super::value::{is_absent_or_empty, Hash, Val};
 use super::Broker;
-use crate::settings::{self, Schema};
+use crate::settings::{self, Schema, SettingsError};
 use crate::state_keys_capnp::StateKey;
+
+/// Typed error returned by broker settings-store operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    Settings(SettingsError),
+    Io {
+        op: &'static str,
+        path: String,
+        detail: String,
+    },
+    UnknownOverlayCommand(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Settings(e) => e.fmt(f),
+            Self::Io { op, path, detail } => write!(f, "{op} {path}: {detail}"),
+            Self::UnknownOverlayCommand(cmd) => {
+                write!(f, "unknown service overlay command {cmd:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<SettingsError> for StoreError {
+    fn from(err: SettingsError) -> Self {
+        Self::Settings(err)
+    }
+}
+
+impl From<StoreError> for String {
+    fn from(err: StoreError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Asynchronous persistence job executed serially by the broker's dedicated
+/// `settings-writer` thread so the `epoll` reactor never blocks on disk I/O.
+pub(super) enum WriterJob {
+    DurablePush {
+        conn: ConnId,
+        req_id: u64,
+        fields: Vec<(String, Val)>,
+        seed: bool,
+    },
+    DurableTransaction {
+        conn: ConnId,
+        req_id: u64,
+        ops: Vec<DecodedOp>,
+    },
+    OverlaySidecar {
+        active: bool,
+        persist_toml: bool,
+        waiter: Option<(ConnId, Arc<[u8]>)>,
+    },
+}
+
+struct WriterQueueState {
+    jobs: VecDeque<WriterJob>,
+    non_durable_dirty: bool,
+    non_durable_waiters: Vec<(ConnId, Arc<[u8]>)>,
+    shutdown: bool,
+}
+
+pub(super) struct WriterQueue {
+    state: Mutex<WriterQueueState>,
+    cv: Condvar,
+}
+
+impl WriterQueue {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WriterQueueState {
+                jobs: VecDeque::new(),
+                non_durable_dirty: false,
+                non_durable_waiters: Vec::new(),
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(super) fn push_job(&self, job: WriterJob) {
+        let mut g = self.state.lock();
+        g.jobs.push_back(job);
+        self.cv.notify_one();
+    }
+
+    pub(super) fn push_non_durable(&self, waiter: (ConnId, Arc<[u8]>)) {
+        let mut g = self.state.lock();
+        g.non_durable_dirty = true;
+        g.non_durable_waiters.push(waiter);
+        self.cv.notify_one();
+    }
+
+    pub(super) fn shutdown(&self) {
+        let mut g = self.state.lock();
+        g.shutdown = true;
+        self.cv.notify_all();
+    }
+}
+
+pub(super) fn spawn_settings_writer(
+    inner: Arc<Mutex<Inner>>,
+    settings_writer: Arc<Mutex<()>>,
+    settings_file: PathBuf,
+    queue: Arc<WriterQueue>,
+) -> Option<thread::JoinHandle<()>> {
+    match thread::Builder::new()
+        .name("settings-writer".into())
+        .spawn(move || writer_thread_loop(inner, settings_writer, settings_file, queue))
+    {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            log::error!("scootie-broker: failed to spawn settings-writer thread: {e}");
+            None
+        }
+    }
+}
+
+fn writer_thread_loop(
+    inner: Arc<Mutex<Inner>>,
+    settings_writer: Arc<Mutex<()>>,
+    settings_file: PathBuf,
+    queue: Arc<WriterQueue>,
+) {
+    let overlay_path = overlay_state_path_for(&settings_file);
+    loop {
+        enum NextWork {
+            Job(WriterJob),
+            NonDurable(Vec<(ConnId, Arc<[u8]>)>),
+            Exit,
+        }
+
+        let work = {
+            let mut g = queue.state.lock();
+            loop {
+                if let Some(job) = g.jobs.pop_front() {
+                    break NextWork::Job(job);
+                }
+                if g.non_durable_dirty || !g.non_durable_waiters.is_empty() {
+                    g.non_durable_dirty = false;
+                    let waiters = std::mem::take(&mut g.non_durable_waiters);
+                    break NextWork::NonDurable(waiters);
+                }
+                if g.shutdown {
+                    break NextWork::Exit;
+                }
+                queue.cv.wait(&mut g);
+            }
+        };
+
+        match work {
+            NextWork::Exit => return,
+            NextWork::Job(job) => {
+                let _io_guard = settings_writer.lock();
+                match job {
+                    WriterJob::DurablePush {
+                        conn,
+                        req_id,
+                        mut fields,
+                        seed,
+                    } => {
+                        let (candidate, candidate_overlay, schema, ready) = {
+                            let guard = inner.lock();
+                            if !guard.settings_ready {
+                                guard.send(conn, error_response_msg(req_id, "settings not ready"));
+                                continue;
+                            }
+                            let mut candidate_overlay = guard.overlay.clone();
+                            let _ = intercept_settings_overlay(
+                                &guard.schema,
+                                &mut candidate_overlay,
+                                &mut fields,
+                                seed,
+                            );
+                            let mut candidate = guard
+                                .state
+                                .get(&StateKey::Settings)
+                                .cloned()
+                                .unwrap_or_default();
+                            stage_settings(&mut candidate, &fields, seed);
+                            apply_overlay_base_to_snapshot(
+                                &mut candidate,
+                                candidate_overlay.as_ref(),
+                            );
+                            (candidate, candidate_overlay, guard.schema.clone(), true)
+                        };
+                        if !ready {
+                            continue;
+                        }
+                        let res = persist_settings(candidate, &schema, &settings_file);
+                        let mut guard = inner.lock();
+                        update_data_store_fault(&mut guard, &res);
+                        match res {
+                            Err(e) => {
+                                guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                            }
+                            Ok(()) => {
+                                guard.overlay = candidate_overlay;
+                                guard.expire_now(StateKey::Settings);
+                                let delta =
+                                    apply_push(&mut guard, StateKey::Settings, fields, seed);
+                                let reply = encode_push_response(req_id, seed, &delta);
+                                guard.emit_state_delta(StateKey::Settings, &delta);
+                                guard.send(conn, reply);
+                            }
+                        }
+                    }
+                    WriterJob::DurableTransaction {
+                        conn,
+                        req_id,
+                        mut ops,
+                    } => {
+                        let (candidate, candidate_overlay, schema) = {
+                            let guard = inner.lock();
+                            let mut candidate = guard
+                                .state
+                                .get(&StateKey::Settings)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut candidate_overlay = guard.overlay.clone();
+                            for op in &mut ops {
+                                if let DecodedOp::StateWrite {
+                                    key: StateKey::Settings,
+                                    fields,
+                                    seed,
+                                } = op
+                                {
+                                    let _ = intercept_settings_overlay(
+                                        &guard.schema,
+                                        &mut candidate_overlay,
+                                        fields,
+                                        *seed,
+                                    );
+                                    stage_settings(&mut candidate, fields, *seed);
+                                }
+                            }
+                            apply_overlay_base_to_snapshot(
+                                &mut candidate,
+                                candidate_overlay.as_ref(),
+                            );
+                            (candidate, candidate_overlay, guard.schema.clone())
+                        };
+                        let res = persist_settings(candidate, &schema, &settings_file);
+                        let mut guard = inner.lock();
+                        update_data_store_fault(&mut guard, &res);
+                        match res {
+                            Err(e) => {
+                                guard.send(conn, error_response_msg(req_id, &e.to_string()));
+                            }
+                            Ok(()) => {
+                                guard.overlay = candidate_overlay;
+                                let _ = apply_decoded_ops(&mut guard, ops);
+                                guard.send(conn, ok_response_msg(req_id));
+                            }
+                        }
+                    }
+                    WriterJob::OverlaySidecar {
+                        active,
+                        persist_toml,
+                        waiter,
+                    } => {
+                        if persist_toml {
+                            let (snapshot, schema) = snapshot_for_persist(&inner);
+                            let res = persist_settings(snapshot, &schema, &settings_file);
+                            let mut guard = inner.lock();
+                            update_data_store_fault(&mut guard, &res);
+                        }
+                        if let Err(e) = save_overlay_active(&overlay_path, active) {
+                            log::warn!("scootie-broker: persist service overlay flag: {e}");
+                        }
+                        if let Some((conn, reply)) = waiter {
+                            let guard = inner.lock();
+                            guard.send(conn, reply);
+                        }
+                    }
+                }
+            }
+            NextWork::NonDurable(waiters) => {
+                let _io_guard = settings_writer.lock();
+                let (snapshot, schema) = snapshot_for_persist(&inner);
+                let res = persist_settings(snapshot, &schema, &settings_file);
+                let mut guard = inner.lock();
+                update_data_store_fault(&mut guard, &res);
+                for (conn, reply) in waiters {
+                    guard.send(conn, reply);
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_for_persist(inner: &Mutex<Inner>) -> (Hash, Schema) {
+    let guard = inner.lock();
+    let mut snapshot = guard
+        .state
+        .get(&StateKey::Settings)
+        .cloned()
+        .unwrap_or_default();
+    apply_overlay_base_to_snapshot(&mut snapshot, guard.overlay.as_ref());
+    (snapshot, guard.schema.clone())
+}
+
+fn apply_overlay_base_to_snapshot(candidate: &mut Hash, overlay: Option<&OverlayBase>) {
+    // Active overlays are temporary; periodic checkpoints and preferences must
+    // not turn forced overlay values into permanent user settings.
+    if let Some(overlay) = overlay {
+        for (name, base) in &overlay.values {
+            match base {
+                Some(value) => {
+                    candidate.insert(name.clone(), Val::Text(value.clone()));
+                }
+                None => {
+                    candidate.remove(name);
+                }
+            }
+        }
+    }
+}
+
+fn update_data_store_fault(inner: &mut Inner, result: &Result<(), StoreError>) {
+    match result {
+        Err(e) => {
+            if !inner.data_store_fault {
+                inner.data_store_fault = true;
+                inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, true);
+                log::warn!(
+                    "scootie-broker: data store unwritable ({DATA_STORE_GROUP}/{DATA_STORE_CODE}): \
+                     {e}"
+                );
+            }
+        }
+        Ok(()) => {
+            if inner.data_store_fault {
+                inner.data_store_fault = false;
+                inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, false);
+                log::info!(
+                    "scootie-broker: data store writable again \
+                     ({DATA_STORE_GROUP}/{DATA_STORE_CODE} cleared)"
+                );
+            }
+        }
+    }
+}
 
 impl Broker {
     /// Seed the global settings set from the settings file and schema defaults,
     /// then flip the state-ready flag. An absent file, empty file, or empty
     /// section seeds defaults only (factory reset). Any value that fails schema
     /// validation falls back to its default.
-    pub fn seed_settings(&self) -> Result<u32, String> {
+    pub fn seed_settings(&self) -> Result<u32, StoreError> {
         let _writer = self.settings_writer.lock();
         let mut inner = self.inner.lock();
-        // A store that cannot be read at boot must not brick the board:
-        // the scooter still needs a bus and (possibly factory) settings. The
-        // unreadable store is a real problem, so it raises the fault here; an
-        // absent file/directory is simply "no overrides" (already `Ok`).
-        let over = match settings::load_overrides(&self.settings_file, &inner.schema) {
-            Ok(over) => over,
-            Err(_e) => {
-                inner.data_store_fault = true;
-                inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, true);
-                log::warn!(
-                    "scootie-broker: settings store unreadable \
-                     ({DATA_STORE_GROUP}/{DATA_STORE_CODE}); seeding schema defaults in memory"
-                );
-                BTreeMap::new()
-            }
+        let over = match &self.settings_file {
+            Some(path) => match settings::load_overrides(path, &inner.schema) {
+                Ok(over) => over,
+                Err(_e) => {
+                    inner.data_store_fault = true;
+                    inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, true);
+                    log::warn!(
+                        "scootie-broker: settings store unreadable \
+                         ({DATA_STORE_GROUP}/{DATA_STORE_CODE}); seeding schema defaults in memory"
+                    );
+                    BTreeMap::new()
+                }
+            },
+            None => BTreeMap::new(),
         };
+
         // Recovery of preferences never authorizes ownership enrollment. The
         // marker survives a missing/truncated settings file; quarantine stays
         // unhealthy until explicitly repaired, even if later writes save defaults.
-        let provisioned = self.settings_file.with_extension("toml.provisioned");
         let stored_credentials = over
             .iter()
-            .any(|(k, v)| is_credential_setting(k) && !v.trim().is_empty());
-        let recovery = inner.data_store_fault
-            || self.settings_file.with_extension("toml.bad").exists()
-            // A degraded boot may already have saved defaults to a nonempty
-            // file. Previously provisioned ownership is still missing then.
-            || (provisioned.exists() && !stored_credentials)
-            || !self.settings_file.parent().is_some_and(|p| p.is_dir())
-            || (self.settings_file.starts_with("/data") && !data_mounted_writable());
+            .any(|(k, v)| inner.schema.is_credential(k) && !v.trim().is_empty());
+        let recovery = match &self.settings_file {
+            Some(path) => {
+                let provisioned = path.with_extension("toml.provisioned");
+                inner.data_store_fault
+                    || path.with_extension("toml.bad").exists()
+                    || (provisioned.exists() && !stored_credentials)
+                    || !path.parent().is_some_and(|p| p.is_dir())
+                    || (path.starts_with("/data") && !data_mounted_writable())
+            }
+            None => false,
+        };
         inner.state.entry(StateKey::System).or_default().insert(
             "settings-store-health".into(),
             Val::Text(
@@ -61,6 +419,7 @@ impl Broker {
                 .into(),
             ),
         );
+
         let mut seed = inner.schema.defaults();
         for (k, v) in over {
             if inner.schema.validate(&k, &v).is_ok() {
@@ -71,9 +430,6 @@ impl Broker {
         for (k, v) in seed {
             hash.insert(k, Val::Text(v));
         }
-        // Heal missing/invalid saved-location UUIDs before publishing settings
-        // and rewrite the TOML file if any record was repaired.
-        let repaired = crate::nav::heal_settings(&mut hash);
         let mut delta = Vec::with_capacity(hash.len());
         for (k, v) in &hash {
             let generation = inner.bump_generation(StateKey::Settings, k);
@@ -84,161 +440,128 @@ impl Broker {
                 value_changed: true,
             });
         }
+        let has_credentials = hash
+            .iter()
+            .any(|(k, v)| inner.schema.is_credential(k) && !v.to_string().trim().is_empty());
         inner.state.insert(StateKey::Settings, hash);
         inner.settings_ready = true;
         inner.seeded_fields = delta.len() as u32;
         inner.emit_state_delta(StateKey::Settings, &delta);
-        // Active navigation belongs to this boot, not persistent settings.
-        let settings = inner
-            .state
-            .get(&StateKey::Settings)
-            .cloned()
-            .unwrap_or_default();
-        let projected = apply_push(
-            &mut inner,
-            StateKey::Navigation,
-            crate::nav::projection(None),
-            false,
-        );
-        inner.emit_state_delta(StateKey::Navigation, &projected);
-        // Persist repaired records (or newly provisioned credentials) so
-        // assigned identities survive reboot. A store failure raises the
-        // data-store fault while the broker still boots and serves from memory.
-        let has_credentials = settings
-            .iter()
-            .any(|(k, v)| is_credential_setting(k) && !v.to_string().trim().is_empty());
-        if repaired || (has_credentials && !provisioned.exists()) {
-            let _ = self.persist_settings_with_fault(&mut inner);
-        }
-        // If the service-mode sidecar is active across a reboot, re-capture
-        // the persisted user base values and force the overlay in memory.
-        if load_overlay_active(&self.overlay_state_path()) {
-            if let Err(e) = self.apply_overlay_locked(&mut inner) {
-                log::warn!("scootie-broker: service overlay re-apply failed: {e}");
+
+        // Persist newly provisioned credentials at boot (before opening the
+        // socket) so the provisioned marker exists immediately.
+        if let Some(path) = &self.settings_file {
+            let provisioned = path.with_extension("toml.provisioned");
+            if has_credentials && !provisioned.exists() {
+                let mut candidate = inner
+                    .state
+                    .get(&StateKey::Settings)
+                    .cloned()
+                    .unwrap_or_default();
+                apply_overlay_base_to_snapshot(&mut candidate, inner.overlay.as_ref());
+                let schema = inner.schema.clone();
+                let res =
+                    MutexGuard::unlocked(&mut inner, || persist_settings(candidate, &schema, path));
+                update_data_store_fault(&mut inner, &res);
+            }
+            // If the service-mode sidecar is active across a reboot, re-capture
+            // the persisted user base values and force the overlay in memory.
+            if load_overlay_active(&overlay_state_path_for(path)) {
+                if let Err(e) = apply_overlay_in_memory("service", &mut inner) {
+                    log::warn!("scootie-broker: service overlay re-apply failed: {e}");
+                }
             }
         }
         Ok(inner.seeded_fields)
     }
 
-    /// Persist the settings state, surfacing a `/data` store failure as ONE
-    /// bus fault (`system`/`data-store-unwritable`) with one log line per
-    /// transition, and clearing it on the next successful persist.
-    ///
-    /// The broker never exits on this failure: the in-memory settings stay
-    /// authoritative (the scooter runs, possibly on factory defaults) and every
-    /// later accepted write retries the persist. `inner.data_store_fault` makes
-    /// repeated failures silent, so a full disk does not flood the log or the
-    /// fault stream.
-    pub(super) fn persist_settings_with_fault(
+    pub(super) fn enqueue_durable_push(
         &self,
-        inner: &mut MutexGuard<'_, Inner>,
-    ) -> Result<(), String> {
-        let hash = inner
-            .state
-            .get(&StateKey::Settings)
-            .cloned()
-            .unwrap_or_default();
-        let overlay = inner.overlay.clone();
-        self.persist_candidate_settings_with_overlay(inner, hash, overlay.as_ref())
+        conn: ConnId,
+        req_id: u64,
+        fields: Vec<(String, Val)>,
+        seed: bool,
+    ) {
+        if let Some(queue) = &self.writer_queue {
+            queue.push_job(WriterJob::DurablePush {
+                conn,
+                req_id,
+                fields,
+                seed,
+            });
+        }
     }
 
-    pub(super) fn persist_candidate_settings_with_overlay(
+    pub(super) fn enqueue_durable_transaction(
         &self,
-        inner: &mut MutexGuard<'_, Inner>,
-        mut candidate: Hash,
-        overlay: Option<&OverlayBase>,
-    ) -> Result<(), String> {
-        // Service mode is a temporary overlay; a periodic trip checkpoint must
-        // not turn its forced values into permanent user preferences.
-        if let Some(overlay) = overlay {
-            for (name, base) in &overlay.values {
-                match base {
-                    Some(value) => {
-                        candidate.insert(name.clone(), Val::Text(value.clone()));
-                    }
-                    None => {
-                        candidate.remove(name);
-                    }
-                }
-            }
+        conn: ConnId,
+        req_id: u64,
+        ops: Vec<DecodedOp>,
+    ) {
+        if let Some(queue) = &self.writer_queue {
+            queue.push_job(WriterJob::DurableTransaction { conn, req_id, ops });
         }
-        let schema = inner.schema.clone();
-        // The settings writer gate keeps this snapshot ordered with other
-        // settings writes. Live state reads/writes continue during disk I/O.
-        let result = MutexGuard::unlocked(inner, || {
-            persist_settings(candidate, &schema, &self.settings_file)
-        });
-        match &result {
-            Err(e) => {
-                if !inner.data_store_fault {
-                    inner.data_store_fault = true;
-                    inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, true);
-                    log::warn!(
-                        "scootie-broker: data store unwritable ({DATA_STORE_GROUP}/{DATA_STORE_CODE}): \
-                         {e}"
-                    );
-                }
-            }
-            Ok(()) => {
-                if inner.data_store_fault {
-                    inner.data_store_fault = false;
-                    inner.fault(DATA_STORE_GROUP, DATA_STORE_CODE, false);
-                    log::info!(
-                        "scootie-broker: data store writable again \
-                         ({DATA_STORE_GROUP}/{DATA_STORE_CODE} cleared)"
-                    );
-                }
-            }
-        }
-        result
     }
 
-    /// Capture the base values and force service mode atomically. The captured
-    /// base is what a later clear restores; the forced values are never
-    /// persisted to `/data/settings.toml`, so a reboot recovers the user's
-    /// configuration.
-    pub(super) fn apply_overlay_locked(
+    pub(super) fn enqueue_non_durable_persist(
         &self,
+        inner: &Inner,
+        conn: ConnId,
+        reply: Arc<[u8]>,
+    ) {
+        if let Some(queue) = &self.writer_queue {
+            queue.push_non_durable((conn, reply));
+        } else {
+            inner.send(conn, reply);
+        }
+    }
+
+    /// Apply a named overlay in memory and enqueue its sidecar persist (plus
+    /// deferred response) on the background writer thread.
+    pub(super) fn apply_overlay_named(
+        &self,
+        name: &str,
         inner: &mut MutexGuard<'_, Inner>,
-    ) -> Result<(), String> {
+        waiter: Option<(ConnId, Arc<[u8]>)>,
+    ) -> Result<(), StoreError> {
+        if inner.schema.overlay(name).is_none() {
+            return Err(StoreError::UnknownOverlayCommand(format!("apply:{name}")));
+        }
         if inner.overlay.is_some() {
+            if let Some((conn, reply)) = waiter {
+                inner.send(conn, reply);
+            }
             return Ok(());
         }
-        let current = inner
-            .state
-            .get(&StateKey::Settings)
-            .cloned()
-            .unwrap_or_default();
-        let mut base = BTreeMap::new();
-        let mut writes: Vec<(String, Val)> = Vec::with_capacity(settings::OVERLAY_FIELDS.len() + 1);
-        for (key, forced) in settings::OVERLAY_FIELDS {
-            base.insert(key.to_string(), current.get(key).map(|v| v.to_string()));
-            writes.push((key.to_string(), Val::Text(forced.to_string())));
-        }
-        writes.push((
-            settings::OVERLAY_STATUS.to_string(),
-            Val::Text("true".to_string()),
-        ));
-        log::info!("service overlay enabled");
-        inner.overlay = Some(OverlayBase { values: base });
-        let delta = apply_push(inner, StateKey::Settings, writes, false);
-        inner.emit_state_delta(StateKey::Settings, &delta);
-        if let Err(e) = MutexGuard::unlocked(inner, || {
-            save_overlay_active(&self.overlay_state_path(), true)
-        }) {
-            log::warn!("scootie-broker: persist service overlay flag: {e}");
+        apply_overlay_in_memory(name, inner)?;
+        if let Some(queue) = &self.writer_queue {
+            queue.push_job(WriterJob::OverlaySidecar {
+                active: true,
+                persist_toml: false,
+                waiter,
+            });
+        } else if let Some((conn, reply)) = waiter {
+            inner.send(conn, reply);
         }
         Ok(())
     }
 
-    /// Restore the captured base values (absent keys fall back to the schema
-    /// default or are dropped), clear the status flag and persist the restored
-    /// user base.
-    pub(super) fn clear_overlay_locked(
+    /// Restore the captured base values of a named overlay in memory and
+    /// enqueue TOML + sidecar persistence (plus deferred response) on the
+    /// background writer thread.
+    pub(super) fn clear_overlay_named(
         &self,
+        name: &str,
         inner: &mut MutexGuard<'_, Inner>,
-    ) -> Result<(), String> {
+        waiter: Option<(ConnId, Arc<[u8]>)>,
+    ) -> Result<(), StoreError> {
+        if inner.schema.overlay(name).is_none() {
+            return Err(StoreError::UnknownOverlayCommand(format!("clear:{name}")));
+        }
         let Some(base) = inner.overlay.take() else {
+            if let Some((conn, reply)) = waiter {
+                inner.send(conn, reply);
+            }
             return Ok(());
         };
         log::info!("service overlay disabled; restoring user settings");
@@ -254,40 +577,82 @@ impl Broker {
             };
             writes.push((key.clone(), val));
         }
-        writes.push((
-            settings::OVERLAY_STATUS.to_string(),
-            Val::Text("false".to_string()),
-        ));
+        writes.push((base.status_key, Val::Text("false".to_string())));
         let delta = apply_push(inner, StateKey::Settings, writes, false);
         inner.emit_state_delta(StateKey::Settings, &delta);
-        let _ = self.persist_settings_with_fault(inner);
-        if let Err(e) = MutexGuard::unlocked(inner, || {
-            save_overlay_active(&self.overlay_state_path(), false)
-        }) {
-            log::warn!("scootie-broker: persist service overlay flag: {e}");
+        if let Some(queue) = &self.writer_queue {
+            queue.push_job(WriterJob::OverlaySidecar {
+                active: false,
+                persist_toml: true,
+                waiter,
+            });
+        } else if let Some((conn, reply)) = waiter {
+            inner.send(conn, reply);
         }
         Ok(())
     }
 
-    /// Sidecar state file (`service-mode.json`), located beside the settings TOML.
-    pub(super) fn overlay_state_path(&self) -> PathBuf {
-        self.settings_file
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("service-mode.json")
+    #[cfg(test)]
+    pub(super) fn apply_overlay_locked(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+    ) -> Result<(), StoreError> {
+        self.apply_overlay_named("service", inner, None)
     }
 }
 
-/// Intercept writes to overlaid settings keys while service mode is active.
+fn apply_overlay_in_memory(
+    name: &str,
+    inner: &mut MutexGuard<'_, Inner>,
+) -> Result<(), StoreError> {
+    let Some(def) = inner.schema.overlay(name).cloned() else {
+        return Err(StoreError::UnknownOverlayCommand(format!("apply:{name}")));
+    };
+    if inner.overlay.is_some() {
+        return Ok(());
+    }
+    let current = inner
+        .state
+        .get(&StateKey::Settings)
+        .cloned()
+        .unwrap_or_default();
+    let mut base = BTreeMap::new();
+    let mut writes: Vec<(String, Val)> = Vec::with_capacity(def.fields.len() + 1);
+    for (key, forced) in &def.fields {
+        base.insert(key.clone(), current.get(key).map(|v| v.to_string()));
+        writes.push((key.clone(), Val::Text(forced.clone())));
+    }
+    writes.push((def.status_key.clone(), Val::Text("true".to_string())));
+    log::info!("service overlay enabled");
+    inner.overlay = Some(OverlayBase {
+        name: def.name,
+        status_key: def.status_key,
+        values: base,
+    });
+    let delta = apply_push(inner, StateKey::Settings, writes, false);
+    inner.emit_state_delta(StateKey::Settings, &delta);
+    Ok(())
+}
+
+/// Sidecar state file (`service-mode.json`), located beside the settings TOML.
+fn overlay_state_path_for(settings_file: &Path) -> PathBuf {
+    settings_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("service-mode.json")
+}
+
+/// Intercept writes to overlaid settings keys while an overlay is active.
 ///
 /// Updates `candidate_overlay` with any modified base values and rewrites live
-/// op values to the forced service-mode value so live state stays forced while
-/// the captured base (persisted to TOML and restored on `clear:service`) stays
-/// up to date. For `seed == true` (`SeedIfAbsent`), absent/empty checks run
+/// op values to the forced overlay value so live state stays forced while the
+/// captured base (persisted to TOML and restored on `clear:<name>`) stays up
+/// to date. For `seed == true` (`SeedIfAbsent`), absent/empty checks run
 /// against the captured base value rather than the forced live value.
 ///
 /// Returns `true` when at least one captured base value changed.
 pub(super) fn intercept_settings_overlay(
+    schema: &Schema,
     candidate_overlay: &mut Option<OverlayBase>,
     fields: &mut [(String, Val)],
     seed: bool,
@@ -295,9 +660,12 @@ pub(super) fn intercept_settings_overlay(
     let Some(overlay) = candidate_overlay.as_mut() else {
         return false;
     };
+    let Some(def) = schema.overlay(&overlay.name) else {
+        return false;
+    };
     let mut base_changed = false;
     for (name, val) in fields.iter_mut() {
-        let Some(forced) = settings::overlay_value(name) else {
+        let Some(forced) = def.value(name) else {
             continue;
         };
         let slot = overlay.values.entry(name.clone()).or_insert(None);
@@ -318,31 +686,64 @@ pub(super) fn intercept_settings_overlay(
 }
 
 /// Load the service-mode overlay sidecar; a missing or malformed file means
-/// "not active".
+/// "not active". Accepts both plain-text `active=true` and legacy JSON
+/// `{"active":true,...}` formats.
 pub(super) fn load_overlay_active(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("active").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("active=") {
+            return val.trim() == "true";
+        }
+    }
+    // Legacy JSON compatibility: `{"active":true,...}` or `{"active": true, ...}`.
+    if let Some(idx) = text.find("\"active\"") {
+        let rest = text[idx + "\"active\"".len()..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            return after_colon.trim_start().starts_with("true");
+        }
+    }
+    false
 }
 
 /// Atomically persist the service-mode overlay sidecar (separate from settings TOML).
-pub(super) fn save_overlay_active(path: &Path, active: bool) -> Result<(), String> {
+pub(super) fn save_overlay_active(path: &Path, active: bool) -> Result<(), StoreError> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| StoreError::Io {
+            op: "creating",
+            path: dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
     }
-    let body = serde_json::json!({"active": active, "name": "service"}).to_string();
+    let body = if active {
+        "active=true\n"
+    } else {
+        "active=false\n"
+    };
     let tmp = path.with_extension("json.tmp");
-    let mut file =
-        std::fs::File::create(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| StoreError::Io {
+        op: "creating",
+        path: tmp.display().to_string(),
+        detail: e.to_string(),
+    })?;
     file.write_all(body.as_bytes())
-        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("syncing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("renaming {}: {e}", path.display()))?;
+        .map_err(|e| StoreError::Io {
+            op: "writing",
+            path: tmp.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    file.sync_all().map_err(|e| StoreError::Io {
+        op: "syncing",
+        path: tmp.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| StoreError::Io {
+        op: "renaming",
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
     if let Some(dir) = path.parent() {
         let sync_dir = if dir.as_os_str().is_empty() {
             Path::new(".")
@@ -351,7 +752,11 @@ pub(super) fn save_overlay_active(path: &Path, active: bool) -> Result<(), Strin
         };
         std::fs::File::open(sync_dir)
             .and_then(|d| d.sync_all())
-            .map_err(|e| format!("syncing {}: {e}", sync_dir.display()))?;
+            .map_err(|e| StoreError::Io {
+                op: "syncing",
+                path: sync_dir.display().to_string(),
+                detail: e.to_string(),
+            })?;
     }
     Ok(())
 }
@@ -364,17 +769,6 @@ fn data_mounted_writable() -> bool {
             fields.len() > 3 && fields[1] == "/data" && fields[3].split(',').any(|f| f == "rw")
         })
     })
-}
-
-pub(super) fn is_credential_setting(name: &str) -> bool {
-    matches!(
-        name,
-        "keycard.masters" | "keycard.authorized" | "keycard.phone-keys"
-    )
-}
-
-pub(super) fn requires_durable_setting(name: &str) -> bool {
-    is_credential_setting(name) || name == "internal.trip-counter"
 }
 
 pub(super) fn stage_settings(hash: &mut Hash, fields: &[(String, Val)], seed: bool) {
@@ -390,7 +784,7 @@ pub(super) fn stage_settings(hash: &mut Hash, fields: &[(String, Val)], seed: bo
     }
 }
 
-fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), String> {
+fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), StoreError> {
     let map: BTreeMap<String, String> = hash
         .into_iter()
         .filter_map(|(k, v)| match v {
@@ -402,25 +796,42 @@ fn persist_settings(hash: Hash, schema: &Schema, path: &Path) -> Result<(), Stri
     // fails closed rather than looking like a new scooter on the next boot.
     if map
         .iter()
-        .any(|(k, v)| is_credential_setting(k) && !v.trim().is_empty())
+        .any(|(k, v)| schema.is_credential(k) && !v.trim().is_empty())
     {
         let marker = path.with_extension("toml.provisioned");
         if !marker.exists() {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(parent).map_err(|e| StoreError::Io {
+                    op: "creating",
+                    path: parent.display().to_string(),
+                    detail: e.to_string(),
+                })?;
             }
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&marker)
-                .map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
+                .map_err(|e| StoreError::Io {
+                    op: "creating",
+                    path: marker.display().to_string(),
+                    detail: e.to_string(),
+                })?;
+            f.sync_all().map_err(|e| StoreError::Io {
+                op: "syncing",
+                path: marker.display().to_string(),
+                detail: e.to_string(),
+            })?;
             if let Some(parent) = path.parent() {
                 std::fs::File::open(parent)
                     .and_then(|f| f.sync_all())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| StoreError::Io {
+                        op: "syncing",
+                        path: parent.display().to_string(),
+                        detail: e.to_string(),
+                    })?;
             }
         }
     }
-    settings::save(&map, schema, path)
+    settings::save(&map, schema, path)?;
+    Ok(())
 }

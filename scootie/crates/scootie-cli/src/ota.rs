@@ -23,9 +23,11 @@
 
 use std::path::Path;
 
+use scootie_bus::args::{Arg, Parser};
 use scootie_bus::client::Client;
 
-use crate::table;
+use crate::style::Style;
+use crate::{table, CliError};
 
 pub const HELP: &str = "ota check [--component mdb|dbc|all]\n\
 ota install <source> [--component mdb|dbc] [--swu PATH]\n\
@@ -50,31 +52,49 @@ struct Request {
     summary: String,
 }
 
-pub fn check(c: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn check(c: &mut Client, args: &[String], style: Style) -> Result<String, CliError> {
     let components = parse_check(args)?;
     for &component in &components {
         c.queue_send(&format!("scooter:update:{component}"), b"check-now")?;
     }
     Ok(table::section(
-        "ota check queued",
-        "",
+        style,
+        "OTA Check Queued",
+        None,
         &[
-            ("components", components.join(", ")),
-            ("command", "check-now".to_string()),
+            ("Components", style.bold(&components.join(", "))),
+            ("Command", "check-now".to_string()),
         ],
     ))
 }
 
-fn parse_check(args: &[String]) -> Result<Vec<&'static str>, String> {
+fn parse_check(args: &[String]) -> Result<Vec<&'static str>, CliError> {
     let mut component: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--component" => {
-                component = Some(it.next().ok_or_else(|| CHECK_USAGE.to_string())?.clone());
-            }
-            other => {
-                return Err(format!("{CHECK_USAGE}\nunexpected argument: {other}"));
+    let mut parser = Parser::new(args);
+    while let Some(arg) = parser
+        .next_arg()
+        .map_err(|e| CliError::Usage(format!("{CHECK_USAGE}\n{e}")))?
+    {
+        match arg {
+            Arg::Flag(flag) => match flag.as_ref() {
+                "--component" => {
+                    component = Some(
+                        parser
+                            .take_value("--component")
+                            .map_err(|_| CliError::Usage(CHECK_USAGE.to_string()))?,
+                    );
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                    return Err(CliError::Usage(format!(
+                        "{CHECK_USAGE}\nunexpected argument: {other}"
+                    )));
+                }
+            },
+            Arg::Positional(other) => {
+                return Err(CliError::Usage(format!(
+                    "{CHECK_USAGE}\nunexpected argument: {other}"
+                )));
             }
         }
     }
@@ -82,39 +102,59 @@ fn parse_check(args: &[String]) -> Result<Vec<&'static str>, String> {
         None | Some("all") => Ok(vec!["mdb", "dbc"]),
         Some("mdb") => Ok(vec!["mdb"]),
         Some("dbc") => Ok(vec!["dbc"]),
-        Some(_) => Err(format!(
+        Some(_) => Err(CliError::Usage(format!(
             "{CHECK_USAGE}\n--component must be mdb, dbc or all"
-        )),
+        ))),
     }
 }
 
-pub fn install(c: &mut Client, args: &[String]) -> Result<String, String> {
-    let request = parse(args)?;
+pub fn install(c: &mut Client, args: &[String], style: Style) -> Result<String, CliError> {
+    let request = parse(args, style)?;
     c.queue_send(&request.queue, request.command.as_bytes())?;
     Ok(request.summary)
 }
 
-fn parse(args: &[String]) -> Result<Request, String> {
+fn parse(args: &[String], style: Style) -> Result<Request, CliError> {
     let mut component: Option<String> = None;
     let mut swu: Option<String> = None;
     let mut source: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--component" => component = Some(it.next().ok_or_else(|| USAGE.to_string())?.clone()),
-            "--swu" => swu = Some(it.next().ok_or_else(|| USAGE.to_string())?.clone()),
-            flag if flag.starts_with("--") => {
-                return Err(format!("{USAGE}\nunknown option: {flag}"))
-            }
-            value => {
+    let mut parser = Parser::new(args);
+    while let Some(arg) = parser
+        .next_arg()
+        .map_err(|e| CliError::Usage(format!("{USAGE}\n{e}")))?
+    {
+        match arg {
+            Arg::Flag(flag) => match flag.as_ref() {
+                "--component" => {
+                    component = Some(
+                        parser
+                            .take_value("--component")
+                            .map_err(|_| CliError::Usage(USAGE.to_string()))?,
+                    );
+                }
+                "--swu" => {
+                    swu = Some(
+                        parser
+                            .take_value("--swu")
+                            .map_err(|_| CliError::Usage(USAGE.to_string()))?,
+                    );
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                    return Err(CliError::Usage(format!("{USAGE}\nunknown option: {other}")));
+                }
+            },
+            Arg::Positional(value) => {
                 if source.replace(value.to_string()).is_some() {
-                    return Err(format!("{USAGE}\nexactly one <source> is expected"));
+                    return Err(CliError::Usage(format!(
+                        "{USAGE}\nexactly one <source> is expected"
+                    )));
                 }
             }
         }
     }
     let Some(source) = source else {
-        return Err(USAGE.to_string());
+        return Err(CliError::Usage(USAGE.to_string()));
     };
     let (raw, checksum) = split_digest(&source);
     if let Some(checksum) = &checksum {
@@ -125,7 +165,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let component = match component {
         Some(explicit) => {
             if !matches!(explicit.as_str(), "mdb" | "dbc") {
-                return Err(format!("{USAGE}\n--component must be mdb or dbc"));
+                return Err(CliError::Usage(format!(
+                    "{USAGE}\n--component must be mdb or dbc"
+                )));
             }
             explicit
         }
@@ -139,46 +181,49 @@ fn parse(args: &[String]) -> Result<Request, String> {
     // An http(s) source is the existing online path, which installs a `.swu`.
     if raw.starts_with("http://") || raw.starts_with("https://") {
         if swu.is_some() {
-            return Err(format!("{USAGE}\n--swu is only used with a local .zck"));
+            return Err(CliError::Usage(format!(
+                "{USAGE}\n--swu is only used with a local .zck"
+            )));
         }
         if !raw.ends_with(".swu") {
-            return Err(format!(
+            return Err(CliError::Runtime(format!(
                 "unsupported file type: {raw} (a remote source must be a .swu; \
                  a .zck is served from a local file)"
-            ));
+            )));
         }
         if let Some((board, _)) = &identity_from_source {
             if board != &component {
-                return Err(format!(
+                return Err(CliError::Runtime(format!(
                     "board mismatch: {raw} is a {board} asset, --component is {component}"
-                ));
+                )));
             }
         }
         return Ok(Request {
             queue: format!("scooter:update:{component}"),
             command: format!("ota-install:{source}"),
-            summary: accepted(&component, &raw),
+            summary: accepted(&component, &raw, style),
         });
     }
 
     let path = local_path(&raw);
     let file = Path::new(&path);
-    std::fs::File::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    std::fs::File::open(file)
+        .map_err(|e| CliError::Runtime(format!("cannot read {}: {e}", file.display())))?;
     let is_zck = path.ends_with(".zck");
     let is_swu = path.ends_with(".swu");
     if !is_zck && !is_swu {
-        return Err(format!(
+        return Err(CliError::Runtime(format!(
             "unsupported file type: {} (expected .zck or .swu)",
             file.display()
-        ));
+        )));
     }
     let identity = asset_identity(&path);
     if let Some((board, _)) = &identity {
         if board != &component {
-            return Err(format!(
+            return Err(CliError::Runtime(format!(
                 "board mismatch: {} is a {board} asset, --component is {component}",
                 file.display()
-            ));
+            )));
         }
     }
     // A local digest is compared here, before anything is queued: the file is
@@ -194,25 +239,27 @@ fn parse(args: &[String]) -> Result<Request, String> {
         let swu_path = match &swu {
             Some(explicit) => {
                 if !explicit.ends_with(".swu") {
-                    return Err(format!("--swu must name a .swu file: {explicit}"));
+                    return Err(CliError::Runtime(format!(
+                        "--swu must name a .swu file: {explicit}"
+                    )));
                 }
                 explicit.clone()
             }
             None => match sibling_swu(&path) {
                 Some(candidate) => candidate,
                 None => {
-                    return Err(format!(
+                    return Err(CliError::Runtime(format!(
                         "no staged .swu for {}: stage the delta .swu beside it or pass --swu PATH",
                         file.display()
-                    ))
+                    )));
                 }
             },
         };
         if !Path::new(&swu_path).is_file() {
-            return Err(format!(
+            return Err(CliError::Runtime(format!(
                 "no staged .swu for {}: {swu_path} is not there; pass --swu PATH",
                 file.display()
-            ));
+            )));
         }
         // Board and tag must be resolvable here: the service refuses a `.zck`
         // it cannot attribute to a board and release, so the CLI says so now.
@@ -220,24 +267,24 @@ fn parse(args: &[String]) -> Result<Request, String> {
         // pairs with (which is the file the service installs).
         let identity = identity.or_else(|| asset_identity(&swu_path));
         let Some((board, tag)) = identity else {
-            return Err(format!(
+            return Err(CliError::Runtime(format!(
                 "cannot resolve the board/tag of {}: expected scootie-<board>-<tag>.img.zck, \
                  or pass --swu naming one",
                 file.display()
-            ));
+            )));
         };
         if board != component {
-            return Err(format!(
+            return Err(CliError::Runtime(format!(
                 "board mismatch: {} is a {board} asset, --component is {component}",
                 file.display()
-            ));
+            )));
         }
         if let Some((_, swu_tag)) = asset_identity(&swu_path) {
             if swu_tag != tag {
-                return Err(format!(
+                return Err(CliError::Runtime(format!(
                     "tag mismatch: {} carries tag {tag}, {swu_path} carries tag {swu_tag}",
                     file.display()
-                ));
+                )));
             }
         }
         if swu.is_some() {
@@ -246,28 +293,28 @@ fn parse(args: &[String]) -> Result<Request, String> {
         }
     } else if let Some(explicit) = &swu {
         if Path::new(explicit) != file {
-            return Err(format!(
+            return Err(CliError::Usage(format!(
                 "{USAGE}\n--swu is only used to pair a .zck with its .swu"
-            ));
+            )));
         }
     }
 
     Ok(Request {
         queue: format!("scooter:update:{component}"),
         command,
-        summary: accepted(&component, &format!("{}", file.display())),
+        summary: accepted(&component, &format!("{}", file.display()), style),
     })
 }
 
-/// What the user sees once the command is queued: the same words as before,
-/// laid out as an aligned block.
-fn accepted(component: &str, source: &str) -> String {
+/// What the user sees once the command is queued, laid out as a titled block.
+fn accepted(component: &str, source: &str, style: Style) -> String {
     table::section(
-        "ota install accepted",
-        "",
+        style,
+        "OTA Install Accepted",
+        None,
         &[
-            ("component", component.to_string()),
-            ("source", source.to_string()),
+            ("Component", style.bold(component)),
+            ("Source", source.to_string()),
         ],
     )
 }
@@ -284,12 +331,12 @@ fn split_digest(source: &str) -> (String, Option<String>) {
 }
 
 /// A digest is verified by the service; the CLI only rejects a malformed one.
-fn check_digest_shape(checksum: &str) -> Result<(), String> {
+fn check_digest_shape(checksum: &str) -> Result<(), CliError> {
     let hex = checksum.trim_start_matches("sha256:");
     if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
+        return Err(CliError::Runtime(format!(
             "invalid digest: expected 64 hex characters, got {hex:?}"
-        ));
+        )));
     }
     Ok(())
 }
@@ -298,12 +345,12 @@ fn check_digest_shape(checksum: &str) -> Result<(), String> {
 /// queued. A remote source's digest cannot be compared here (`ota install
 /// <url>#sha256=…` says so and leaves the comparison to the service after the
 /// download).
-fn verify_local_digest(file: &Path, expected: &str) -> Result<(), String> {
+fn verify_local_digest(file: &Path, expected: &str) -> Result<(), CliError> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
-    let mut handle =
-        std::fs::File::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let mut handle = std::fs::File::open(file)
+        .map_err(|e| CliError::Runtime(format!("cannot read {}: {e}", file.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -311,7 +358,12 @@ fn verify_local_digest(file: &Path, expected: &str) -> Result<(), String> {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+            Err(e) => {
+                return Err(CliError::Runtime(format!(
+                    "cannot read {}: {e}",
+                    file.display()
+                )));
+            }
         }
     }
     let actual: String = hasher
@@ -321,10 +373,10 @@ fn verify_local_digest(file: &Path, expected: &str) -> Result<(), String> {
         .collect();
     let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
     if actual != expected {
-        return Err(format!(
+        return Err(CliError::Runtime(format!(
             "digest mismatch: {} is sha256:{actual}, not sha256:{expected}",
             file.display()
-        ));
+        )));
     }
     Ok(())
 }

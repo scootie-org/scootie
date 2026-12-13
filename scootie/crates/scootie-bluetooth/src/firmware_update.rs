@@ -92,18 +92,53 @@ pub trait Clock {
     fn now_unix(&self) -> u64;
 }
 
+/// Typed error for DFU link control, bus queries, and external tool execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirmwareUpdateError {
+    Link(String),
+    Bus(String),
+    ToolTimedOut {
+        tool: &'static str,
+        timeout_s: u64,
+        output: String,
+    },
+    ToolFailed {
+        tool: &'static str,
+        code: Option<i32>,
+        output: String,
+    },
+}
+
+impl fmt::Display for FirmwareUpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Link(msg) | Self::Bus(msg) => f.write_str(msg),
+            Self::ToolTimedOut {
+                tool,
+                timeout_s,
+                output,
+            } => write!(f, "{tool} timed out after {timeout_s}s: {output}"),
+            Self::ToolFailed { tool, code, output } => {
+                write!(f, "{tool} exited with {code:?}: {output}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FirmwareUpdateError {}
+
 /// The UART state machine: exclusive ownership during DFU, bootloader probe,
 /// and the reconnection that returns ownership to normal link management.
 pub trait LinkControl {
     fn suspend(&mut self);
-    fn ensure_baud(&mut self, baud: u32) -> Result<(), String>;
-    fn stop_data_stream(&mut self) -> Result<(), String>;
+    fn ensure_baud(&mut self, baud: u32) -> Result<(), FirmwareUpdateError>;
+    fn stop_data_stream(&mut self) -> Result<(), FirmwareUpdateError>;
     fn stop_subscriptions(&mut self);
-    fn close(&mut self) -> Result<(), String>;
-    fn reconnect(&mut self) -> Result<(), String>;
+    fn close(&mut self) -> Result<(), FirmwareUpdateError>;
+    fn reconnect(&mut self) -> Result<(), FirmwareUpdateError>;
     fn subscribe(&mut self);
     /// `GET_FIRMWARE_VERSION` for the bootloader image over the serial port.
-    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, String>;
+    fn probe_bootloader_version(&mut self, timeout_ms: u64) -> Result<u32, FirmwareUpdateError>;
 }
 
 /// The `power:inhibits` entry pm-service watches while a flash is running.
@@ -139,35 +174,6 @@ impl InhibitRecord {
             created,
         }
     }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"id\":\"{}\",\"who\":\"{}\",\"what\":\"{}\",\"why\":\"{}\",\"type\":\"{}\",\"duration\":{},\"created\":{}}}",
-            json_escape(&self.id),
-            json_escape(&self.who),
-            json_escape(&self.what),
-            json_escape(&self.why),
-            json_escape(&self.kind),
-            self.duration,
-            self.created,
-        )
-    }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// External bus effects: the visible update status, the power inhibitor, the
@@ -176,7 +182,7 @@ pub trait DfuBus {
     fn set_status(&mut self, status: &str);
     fn set_inhibitor(&mut self, record: &InhibitRecord);
     fn clear_inhibitor(&mut self);
-    fn power_state(&mut self) -> Result<String, String>;
+    fn power_state(&mut self) -> Result<String, FirmwareUpdateError>;
     fn raise_fault(&mut self, message: &str);
     fn clear_fault(&mut self);
 }
@@ -648,7 +654,7 @@ impl FirmwareUpdater {
         Ok(())
     }
 
-    fn enter_dfu(&self, runner: &mut dyn Runner) -> Result<(), String> {
+    fn enter_dfu(&self, runner: &mut dyn Runner) -> Result<(), FirmwareUpdateError> {
         let script = self.config.nrfupdate_script.to_string_lossy().into_owned();
         let device = self.config.serial_device.as_str();
         let command = ProcessCommand::new(
@@ -662,7 +668,11 @@ impl FirmwareUpdater {
         )
     }
 
-    fn run_nordic_dfu(&self, path: &Path, runner: &mut dyn Runner) -> Result<(), String> {
+    fn run_nordic_dfu(
+        &self,
+        path: &Path,
+        runner: &mut dyn Runner,
+    ) -> Result<(), FirmwareUpdateError> {
         let path = path.to_string_lossy().into_owned();
         let device = self.config.serial_device.as_str();
         let cooldown = self.config.dfu_cooldown_s.to_string();
@@ -705,20 +715,20 @@ impl FirmwareUpdater {
             // Every other (stage, attempt) pair re-enters: a failed flash can
             // leave the bootloader in an unknown state.
             if !(stage_idx == 0 && attempt == 1) {
-                if let Err(message) = self.enter_dfu(runner) {
+                if let Err(err) = self.enter_dfu(runner) {
                     last = StageFailure {
                         phase: StagePhase::Enter,
-                        message,
+                        message: err.to_string(),
                     };
                     continue;
                 }
             }
             match self.run_nordic_dfu(&stage.path, runner) {
                 Ok(()) => return Ok(()),
-                Err(message) => {
+                Err(err) => {
                     last = StageFailure {
                         phase: StagePhase::Flash,
-                        message,
+                        message: err.to_string(),
                     };
                 }
             }
@@ -912,16 +922,22 @@ struct StageFailure {
     message: String,
 }
 
-fn map_run(outcome: RunOutcome, tool: &str, timeout_ms: u64) -> Result<(), String> {
+fn map_run(
+    outcome: RunOutcome,
+    tool: &'static str,
+    timeout_ms: u64,
+) -> Result<(), FirmwareUpdateError> {
     match outcome {
         RunOutcome::Success { .. } => Ok(()),
-        RunOutcome::TimedOut { output } => Err(format!(
-            "{tool} timed out after {}s: {}",
-            timeout_ms / 1000,
-            output.trim()
-        )),
-        RunOutcome::Failed { code, output } => {
-            Err(format!("{tool} exited with {:?}: {}", code, output.trim()))
-        }
+        RunOutcome::TimedOut { output } => Err(FirmwareUpdateError::ToolTimedOut {
+            tool,
+            timeout_s: timeout_ms / 1000,
+            output: output.trim().to_string(),
+        }),
+        RunOutcome::Failed { code, output } => Err(FirmwareUpdateError::ToolFailed {
+            tool,
+            code,
+            output: output.trim().to_string(),
+        }),
     }
 }

@@ -73,12 +73,12 @@ pub trait QueueBus {
             .map(|p| (Origin::Local, p)))
     }
 
-    fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError> {
-        self.queue_receive(queue, 0)
-    }
+    /// Non-blocking pop (`tryOnce = true` on the wire). Never calls
+    /// `queue_receive(queue, 0)` (which requests an infinite wait on the broker).
+    fn queue_try_receive(&mut self, queue: &str) -> Result<Option<Vec<u8>>, BusError>;
 
     fn queue_try_receive_tagged(&mut self, queue: &str) -> Result<Option<TaggedMessage>, BusError> {
-        self.queue_receive_tagged(queue, 0)
+        Ok(self.queue_try_receive(queue)?.map(|p| (Origin::Local, p)))
     }
 }
 

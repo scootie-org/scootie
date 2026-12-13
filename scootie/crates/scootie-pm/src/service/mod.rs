@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use scootie_bus::broker::Val;
 #[cfg(test)]
 use scootie_bus::client::Client;
+use scootie_bus::field_text;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::*;
@@ -282,6 +283,7 @@ pub struct Service {
     timer: Timer,
     sched: Scheduler,
     seen: BTreeMap<String, String>,
+    last_mirror_gen: Option<u64>,
 
     transition: TransitionState,
     battery_guard: BatteryGuardState,
@@ -318,6 +320,7 @@ impl Service {
             timer,
             sched,
             seen: BTreeMap::new(),
+            last_mirror_gen: None,
             transition: TransitionState::new(target),
             battery_guard: BatteryGuardState::default(),
             wake_timer: WakeTimerState::default(),
@@ -376,21 +379,23 @@ impl Service {
         self.clock_sync.sources = sources;
     }
 
-    fn log(&mut self, what: impl Into<String>) {
+    pub(super) fn log_debug(&mut self, what: impl Into<String>) {
         let what = what.into();
-        if what.starts_with("no transition ") {
-            log::debug!("{what}");
-        } else if what.contains("failed")
-            || what.contains("rejected")
-            || what.contains("abort")
-            || what.contains("Aborting")
-            || what.contains("timeout")
-            || what.contains("budget exhausted")
-        {
-            log::warn!("{what}");
-        } else {
-            log::info!("{what}");
-        }
+        log::debug!("{what}");
+        #[cfg(test)]
+        self.journal.push(what);
+    }
+
+    pub(super) fn log_info(&mut self, what: impl Into<String>) {
+        let what = what.into();
+        log::info!("{what}");
+        #[cfg(test)]
+        self.journal.push(what);
+    }
+
+    pub(super) fn log_warn(&mut self, what: impl Into<String>) {
+        let what = what.into();
+        log::warn!("{what}");
         #[cfg(test)]
         self.journal.push(what);
     }
@@ -438,7 +443,7 @@ impl Service {
 
         for tty in WAKEUP_SOURCES {
             if let Err(e) = dev.enable_wakeup(tty) {
-                self.log(format!("enable wakeup {tty} failed: {e}"));
+                self.log_warn(format!("enable wakeup {tty} failed: {e}"));
             }
         }
         self.sched.start(self.wall_ms, self.now_ms);
@@ -472,60 +477,58 @@ impl Service {
     }
 
     fn seed(&mut self, bus: &mut dyn Bus) {
-        if let Some(v) = get_field(bus, StateKey::Vehicle, F_STATE) {
-            self.transition.vehicle = v.clone();
-            self.transition.vehicle_standby = v == VEHICLE_STANDBY;
-            self.seen.insert("vehicle:state".into(), v);
+        if let Ok(h) = bus.state_get(StateKey::Vehicle) {
+            if let Some(v) = field_text(&h, F_STATE) {
+                self.transition.vehicle = v.clone();
+                self.transition.vehicle_standby = v == VEHICLE_STANDBY;
+                self.seen.insert("vehicle:state".into(), v);
+            }
         }
-        if let Some(v) = get_field(bus, StateKey::Battery0, F_STATE) {
-            self.transition.battery0 = v.clone();
-            self.seen.insert("battery0:state".into(), v);
-        }
-        if let Some(v) = get_field(bus, StateKey::Battery1, F_STATE) {
-            self.transition.battery1 = v.clone();
-            self.seen.insert("battery1:state".into(), v);
-        }
-        for (key, seen_key) in [
-            (StateKey::Battery0, "battery0:present"),
-            (StateKey::Battery1, "battery1:present"),
+        for (slot, key, prefix) in [
+            (0u8, StateKey::Battery0, "battery0"),
+            (1u8, StateKey::Battery1, "battery1"),
         ] {
-            if let Some(v) = get_field(bus, key, F_PRESENT) {
-                if seen_key == "battery0:present" {
-                    self.battery_guard.b0_present = parse_bool(&v);
-                } else {
-                    self.battery_guard.b1_present = parse_bool(&v);
+            if let Ok(h) = bus.state_get(key) {
+                if let Some(v) = field_text(&h, F_STATE) {
+                    if slot == 0 {
+                        self.transition.battery0 = v.clone();
+                    } else {
+                        self.transition.battery1 = v.clone();
+                    }
+                    self.seen.insert(format!("{prefix}:state"), v);
                 }
-                self.seen.insert(seen_key.into(), v);
-            }
-        }
-        for (key, seen_key) in [
-            (StateKey::Battery0, "battery0:power-confirmed-off"),
-            (StateKey::Battery1, "battery1:power-confirmed-off"),
-        ] {
-            if let Some(v) = get_field(bus, key, F_POWER_CONFIRMED_OFF) {
-                self.seen.insert(seen_key.into(), v);
-            }
-        }
-        for (key, seen_key) in [
-            (StateKey::Battery0, "battery0:charge"),
-            (StateKey::Battery1, "battery1:charge"),
-        ] {
-            if let Some(v) = get_field(bus, key, F_CHARGE) {
-                if seen_key == "battery0:charge" {
-                    self.battery_guard.b0_charge = parse_charge(&v);
-                } else {
-                    self.battery_guard.b1_charge = parse_charge(&v);
+                if let Some(v) = field_text(&h, F_PRESENT) {
+                    let present = parse_bool(&v);
+                    if slot == 0 {
+                        self.battery_guard.b0_present = present;
+                    } else {
+                        self.battery_guard.b1_present = present;
+                    }
+                    self.seen.insert(format!("{prefix}:present"), v);
                 }
-                self.seen.insert(seen_key.into(), v);
+                if let Some(v) = field_text(&h, F_POWER_CONFIRMED_OFF) {
+                    self.seen.insert(format!("{prefix}:power-confirmed-off"), v);
+                }
+                if let Some(v) = field_text(&h, F_CHARGE) {
+                    let charge = parse_charge(&v);
+                    if slot == 0 {
+                        self.battery_guard.b0_charge = charge;
+                    } else {
+                        self.battery_guard.b1_charge = charge;
+                    }
+                    self.seen.insert(format!("{prefix}:charge"), v);
+                }
             }
         }
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_PRESENT) {
-            self.battery_guard.cb_present = parse_bool(&v);
-            self.seen.insert("cb:present".into(), v);
-        }
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_CHARGE) {
-            self.battery_guard.cb_charge = parse_charge(&v);
-            self.seen.insert("cb:charge".into(), v);
+        if let Ok(h) = bus.state_get(StateKey::CbBattery) {
+            if let Some(v) = field_text(&h, F_PRESENT) {
+                self.battery_guard.cb_present = parse_bool(&v);
+                self.seen.insert("cb:present".into(), v);
+            }
+            if let Some(v) = field_text(&h, F_CHARGE) {
+                self.battery_guard.cb_charge = parse_charge(&v);
+                self.seen.insert("cb:charge".into(), v);
+            }
         }
         if let Some(v) = get_field(bus, StateKey::AuxBattery, F_VOLTAGE) {
             self.set_aux(parse_nonneg(&v));
@@ -553,7 +556,7 @@ impl Service {
         for k in SETTINGS_KEYS {
             if let Some(v) = h.get(*k).map(|v| v.to_string()) {
                 self.seen.insert(format!("settings:{k}"), v.clone());
-                self.apply_setting(k, &v, bus, false);
+                self.apply_setting(k, &v, None, false);
             }
         }
     }
@@ -627,7 +630,7 @@ impl Service {
         if let Some(gov) = self.transition.pending_governor.take() {
             if dev.set_governor(&gov).is_ok() {
                 self.publish(bus, StateKey::System, &[(F_CPU_GOVERNOR, &gov)]);
-                self.log(format!("governor:{gov}"));
+                self.log_info(format!("governor:{gov}"));
             }
         }
 
@@ -694,7 +697,7 @@ impl Service {
         let mut budget = 512usize;
         while let Some(ev) = self.queue.pop_front() {
             if budget == 0 {
-                self.log("event queue budget exhausted");
+                self.log_warn("event queue budget exhausted");
                 break;
             }
             budget -= 1;
@@ -712,7 +715,7 @@ impl Service {
             })
             .copied();
         let Some(tr) = found else {
-            self.log(format!("no transition {}/{}", self.state, ev.id));
+            self.log_debug(format!("no transition {}/{}", self.state, ev.id));
             return;
         };
         if on_exit(self.state) {

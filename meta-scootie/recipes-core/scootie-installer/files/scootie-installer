@@ -4,7 +4,7 @@
 #
 # Reads the board's U-Boot environment through the fw_env layout, picks the
 # inactive A/B slot, and prints/applies the install plan. Settings and channel
-# writes use the Scootie bus, DBC power uses vehicle-service/GPIO, and MDB->DBC
+# writes use the Scootie bus, DBC power uses scootie-vehicle/GPIO, and MDB->DBC
 # transfers use SSH.
 #
 # Board geometry:
@@ -113,7 +113,7 @@ echo "installer: inactive-slot=$inactive ($inactive_dev)"
 echo "installer: step 1: push artefact over ssh root@$board_ip (transport=ssh)"
 echo "installer: step 2: write inactive slot $inactive_dev (boot-area margin 6 blocks)"
 echo "installer: step 3: set u-boot mender_boot_part=$new_part (env $env_dev @ $env_offset)"
-echo "installer: step 4: dbc power via vehicle-service/gpio"
+echo "installer: step 4: dbc power via scootie-vehicle/gpio"
 echo "installer: step 5: settings via bus"
 
 if [ "$apply" != yes ]; then

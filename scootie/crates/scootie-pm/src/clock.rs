@@ -54,11 +54,7 @@ pub fn load_floor(root: &Path) -> Option<i64> {
         .max()
 }
 
-/// Join an absolute constant under a fake root: `Path::join` with an absolute
-/// argument would discard the root and silently read the host's real `/etc`.
-fn under(root: &Path, abs: &str) -> PathBuf {
-    root.join(abs.strip_prefix('/').unwrap_or(abs))
-}
+use crate::platform::under;
 
 /// The image build time (epoch seconds) as epoch milliseconds.
 pub fn parse_build_timestamp(text: &str) -> Option<i64> {

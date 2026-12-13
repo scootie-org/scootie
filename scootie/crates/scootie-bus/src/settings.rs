@@ -1,38 +1,70 @@
 //! The broker's settings capability.
 //!
-//! The broker owns the single global settings set, its schema and defaults,
-//! seeds it from `/data/settings.toml` at boot, and persists every accepted
-//! write back to that file. The types and defaults come from the generated
-//! schema (`scootie/schema/settings.capnp`), so validation at the boundary and
-//! the schema cannot drift apart.
+//! The broker owns the single global settings set, its schema, overlays, and
+//! defaults, seeds it from `/data/settings.toml` at boot, and persists every
+//! accepted write back to that file. The types, durability/credential flags,
+//! overlays, and defaults all come from the generated schema
+//! (`scootie/schema/settings.capnp`), so validation at the boundary and the
+//! schema cannot drift apart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 
+use crate::is_canonical_uuid;
 use crate::settings_capnp::{self, ScalarKind};
 
-/// The broker RPC for applying/clearing the service-mode settings overlay.
+/// The broker RPC for applying/clearing named settings overlays.
 pub const OVERLAY_METHOD: &str = "settings:overlay";
-/// The read-only UI/keycard gate key the overlay owns internally.
-pub const OVERLAY_STATUS: &str = "dashboard.service-mode-active";
-/// Service-mode overlay fields: six keys captured before apply and restored on clear.
-pub const OVERLAY_FIELDS: [(&str, &str); 6] = [
-    ("scooter.auto-standby-seconds", "0"),
-    ("pm.hibernation-timer", "0"),
-    ("pm.default-state", "run"),
-    ("alarm.enabled", "false"),
-    ("scooter.usb0-policy", "always-on"),
-    ("scooter.handlebar-unlocked", "true"),
-];
 pub const OVERLAY_APPLY: &str = "apply:service";
 pub const OVERLAY_CLEAR: &str = "clear:service";
 
-/// The forced value for one overlaid key, if it is in the overlay.
-pub(crate) fn overlay_value(key: &str) -> Option<&'static str> {
-    OVERLAY_FIELDS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
+/// Typed error returned by settings validation and TOML persistence helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsError {
+    UnknownKey(String),
+    ReadOnly(String),
+    InvalidValue {
+        key: String,
+        detail: String,
+    },
+    Io {
+        op: &'static str,
+        path: String,
+        detail: String,
+    },
+    TomlParse {
+        path: String,
+        detail: String,
+    },
+    TomlEncode(String),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownKey(key) => write!(f, "unknown settings key: {key}"),
+            Self::ReadOnly(key) => write!(f, "settings key is read-only: {key}"),
+            Self::InvalidValue { key, detail } => {
+                if key.is_empty() {
+                    f.write_str(detail)
+                } else {
+                    write!(f, "{key}: {detail}")
+                }
+            }
+            Self::Io { op, path, detail } => write!(f, "{op} {path}: {detail}"),
+            Self::TomlParse { path, detail } => write!(f, "parsing {path}: {detail}"),
+            Self::TomlEncode(detail) => write!(f, "encoding TOML: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+impl From<SettingsError> for String {
+    fn from(err: SettingsError) -> Self {
+        err.to_string()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,73 +94,139 @@ pub struct Def {
     pub duration: bool,
     /// Named custom string format validator (e.g. `"shortcut-items"`).
     pub format: String,
+    /// Must `fsync` to disk before becoming visible or acknowledged.
+    pub durable: bool,
+    /// Ownership credential key (implies durable + provisioned marker).
+    pub credential: bool,
+}
+
+/// Schema-driven named settings overlay (e.g. `"service"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayDef {
+    pub name: String,
+    pub status_key: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl OverlayDef {
+    /// Return the forced value for `key` if this overlay governs it.
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 #[derive(Clone)]
 pub struct Schema {
     defs: BTreeMap<String, Def>,
     sections: BTreeSet<String>,
+    overlays: BTreeMap<String, OverlayDef>,
 }
 
 impl Schema {
-    /// Build from the generated schema const. Panics only on a corrupt
-    /// generated constant, which a build error would have caught.
+    /// Build from the generated schema constants without panicking.
     pub fn load() -> Schema {
         let mut defs = BTreeMap::new();
         let mut sections = BTreeSet::new();
-        let list = settings_capnp::DEFAULTS
-            .get()
-            .expect("settings schema const");
-        for d in list.iter() {
-            let key = d
-                .get_key()
-                .expect("key")
-                .to_str()
-                .expect("utf8")
-                .to_string();
-            let kind = match d.get_kind().expect("kind") {
-                ScalarKind::Str => Kind::Str,
-                ScalarKind::Integer => Kind::Int,
-                ScalarKind::Boolean => Kind::Bool,
-                ScalarKind::Floating => Kind::Float,
-            };
-            let values = d
-                .get_values()
-                .expect("values")
-                .iter()
-                .map(|v| v.expect("value").to_str().expect("utf8").to_string())
-                .collect();
-            if let Some(sec) = key.split('.').next() {
-                sections.insert(sec.to_string());
+        let mut overlays = BTreeMap::new();
+
+        if let Ok(list) = settings_capnp::DEFAULTS.get() {
+            for d in list.iter() {
+                let Ok(key_r) = d.get_key() else { continue };
+                let Ok(key) = key_r.to_str() else { continue };
+                let kind = match d.get_kind() {
+                    Ok(ScalarKind::Str) => Kind::Str,
+                    Ok(ScalarKind::Integer) => Kind::Int,
+                    Ok(ScalarKind::Boolean) => Kind::Bool,
+                    Ok(ScalarKind::Floating) => Kind::Float,
+                    Err(_) => continue,
+                };
+                let values = d
+                    .get_values()
+                    .map(|vl| {
+                        vl.iter()
+                            .filter_map(|v| v.ok().and_then(|t| t.to_str().ok()).map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(sec) = key.split('.').next() {
+                    sections.insert(sec.to_string());
+                }
+                let default = d
+                    .get_default_text()
+                    .ok()
+                    .and_then(|t| t.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let format = d
+                    .get_format()
+                    .ok()
+                    .and_then(|t| t.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let credential = d.get_credential();
+                let durable = d.get_durable() || credential;
+                defs.insert(
+                    key.to_string(),
+                    Def {
+                        kind,
+                        default,
+                        has_default: d.get_has_default(),
+                        transient: d.get_transient(),
+                        read_only: d.get_read_only(),
+                        values,
+                        min: d.get_has_min().then(|| d.get_min()),
+                        max: d.get_has_max().then(|| d.get_max()),
+                        url: d.get_url(),
+                        duration: d.get_duration(),
+                        format,
+                        durable,
+                        credential,
+                    },
+                );
             }
-            defs.insert(
-                key,
-                Def {
-                    kind,
-                    default: d
-                        .get_default_text()
-                        .expect("default")
-                        .to_str()
-                        .expect("utf8")
-                        .to_string(),
-                    has_default: d.get_has_default(),
-                    transient: d.get_transient(),
-                    read_only: d.get_read_only(),
-                    values,
-                    min: d.get_has_min().then(|| d.get_min()),
-                    max: d.get_has_max().then(|| d.get_max()),
-                    url: d.get_url(),
-                    duration: d.get_duration(),
-                    format: d
-                        .get_format()
-                        .expect("format")
-                        .to_str()
-                        .expect("utf8")
-                        .to_string(),
-                },
-            );
         }
-        Schema { defs, sections }
+
+        if let Ok(list) = settings_capnp::OVERLAYS.get() {
+            for o in list.iter() {
+                let Ok(name_r) = o.get_name() else { continue };
+                let Ok(name) = name_r.to_str() else { continue };
+                let Ok(status_r) = o.get_status_key() else {
+                    continue;
+                };
+                let Ok(status_key) = status_r.to_str() else {
+                    continue;
+                };
+                let mut fields = Vec::new();
+                if let Ok(fl) = o.get_fields() {
+                    for f in fl.iter() {
+                        let Ok(k) = f.get_key().and_then(|t| Ok(t.to_str()?)) else {
+                            continue;
+                        };
+                        let Ok(v) = f.get_value().and_then(|t| Ok(t.to_str()?)) else {
+                            continue;
+                        };
+                        fields.push((k.to_string(), v.to_string()));
+                    }
+                }
+                overlays.insert(
+                    name.to_string(),
+                    OverlayDef {
+                        name: name.to_string(),
+                        status_key: status_key.to_string(),
+                        fields,
+                    },
+                );
+            }
+        }
+
+        Schema {
+            defs,
+            sections,
+            overlays,
+        }
     }
 
     pub fn defs(&self) -> &BTreeMap<String, Def> {
@@ -143,6 +241,27 @@ impl Schema {
         &self.sections
     }
 
+    pub fn overlay(&self, name: &str) -> Option<&OverlayDef> {
+        self.overlays.get(name)
+    }
+
+    pub fn overlays(&self) -> &BTreeMap<String, OverlayDef> {
+        &self.overlays
+    }
+
+    /// True when `key` requires synchronous disk durability before publishing
+    /// or acknowledging.
+    pub fn is_durable(&self, key: &str) -> bool {
+        self.defs
+            .get(key)
+            .is_some_and(|d| d.durable || d.credential)
+    }
+
+    /// True when `key` stores ownership credentials.
+    pub fn is_credential(&self, key: &str) -> bool {
+        self.defs.get(key).is_some_and(|d| d.credential)
+    }
+
     /// Defaults for every key that carries one. Transient keys hydrate into
     /// runtime state at boot and are excluded only on the persist path.
     pub fn defaults(&self) -> BTreeMap<String, String> {
@@ -153,10 +272,29 @@ impl Schema {
             .collect()
     }
 
+    /// Validate that `key` is known and writable so a `Val::Absent` deletion
+    /// can clear dynamic indexed records without running value-kind parsing on
+    /// an empty string.
+    pub fn validate_delete(&self, key: &str) -> Result<(), SettingsError> {
+        let indexed;
+        let def = match self.defs.get(key) {
+            Some(d) => d,
+            None => {
+                indexed = indexed_record_def(key)
+                    .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
+                &indexed
+            }
+        };
+        if def.read_only {
+            return Err(SettingsError::ReadOnly(key.to_string()));
+        }
+        Ok(())
+    }
+
     /// Reject an unknown key, a value that does not parse as its schema kind,
     /// an enum value outside `values`, or a read-only key at the boundary —
     /// never writing it to state or `/data/settings.toml`.
-    pub fn validate(&self, key: &str, value: &str) -> Result<(), String> {
+    pub fn validate(&self, key: &str, value: &str) -> Result<(), SettingsError> {
         // Indexed records (saved locations) are dynamic keys, not schema
         // entries: validate every `<family>.<index>.<field>` write against the
         // same field shape as slot 0.
@@ -165,52 +303,77 @@ impl Schema {
             Some(d) => d,
             None => {
                 indexed = indexed_record_def(key)
-                    .ok_or_else(|| format!("unknown settings key: {key}"))?;
+                    .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
                 &indexed
             }
         };
         if def.read_only {
-            return Err(format!("settings key is read-only: {key}"));
+            return Err(SettingsError::ReadOnly(key.to_string()));
         }
         match def.kind {
             Kind::Str => {}
             Kind::Int => {
                 let n = value
                     .parse::<i64>()
-                    .map_err(|_| format!("{key}: not an integer: {value:?}"))?;
+                    .map_err(|_| SettingsError::InvalidValue {
+                        key: key.to_string(),
+                        detail: format!("not an integer: {value:?}"),
+                    })?;
                 check_bounds(key, def, n as f64)?;
             }
             Kind::Bool => {
                 if value != "true" && value != "false" {
-                    return Err(format!("{key}: not a boolean: {value:?}"));
+                    return Err(SettingsError::InvalidValue {
+                        key: key.to_string(),
+                        detail: format!("not a boolean: {value:?}"),
+                    });
                 }
             }
             Kind::Float => {
                 let f = value
                     .parse::<f64>()
-                    .map_err(|_| format!("{key}: not a float: {value:?}"))?;
+                    .map_err(|_| SettingsError::InvalidValue {
+                        key: key.to_string(),
+                        detail: format!("not a float: {value:?}"),
+                    })?;
                 if !f.is_finite() {
-                    return Err(format!("{key}: not a finite float: {value:?}"));
+                    return Err(SettingsError::InvalidValue {
+                        key: key.to_string(),
+                        detail: format!("not a finite float: {value:?}"),
+                    });
                 }
                 check_bounds(key, def, f)?;
             }
         }
         if def.duration {
-            let secs = parse_duration_secs(value)
-                .ok_or_else(|| format!("{key}: not a duration: {value:?}"))?;
+            let secs = parse_duration_secs(value).ok_or_else(|| SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("not a duration: {value:?}"),
+            })?;
             check_bounds(key, def, secs)?;
         }
         if def.url && !value.is_empty() && !is_absolute_url(value) {
-            return Err(format!("{key}: not an absolute URL: {value:?}"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("not an absolute URL: {value:?}"),
+            });
         }
         if !def.values.is_empty() && !def.values.iter().any(|v| v == value) {
-            return Err(format!("{key}: value {value:?} is not allowed"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("value {value:?} is not allowed"),
+            });
         }
         match def.format.as_str() {
             "" => {}
-            "shortcut-items" => validate_shortcut_items(value)?,
+            "shortcut-items" => validate_shortcut_items(key, value)?,
             // Reject unknown format names rather than silently accepting them.
-            other => return Err(format!("{key}: unsupported setting format {other:?}")),
+            other => {
+                return Err(SettingsError::InvalidValue {
+                    key: key.to_string(),
+                    detail: format!("unsupported setting format {other:?}"),
+                });
+            }
         }
         Ok(())
     }
@@ -254,13 +417,15 @@ fn indexed_record_def(key: &str) -> Option<Def> {
         url: false,
         duration: false,
         format: String::new(),
+        durable: false,
+        credential: false,
     })
 }
 
 /// Client-side setting value validation used before issuing a bus write.
 /// The broker's [`Schema::validate`] remains the enforcing second line.
 pub fn client_value_error(def: &Def, value: &str) -> Option<String> {
-    if def.format == "shortcut-items" && validate_shortcut_items(value).is_err() {
+    if def.format == "shortcut-items" && validate_shortcut_items("", value).is_err() {
         return Some("invalid shortcut items".to_string());
     }
     match def.kind {
@@ -325,18 +490,27 @@ fn is_http_url(value: &str) -> bool {
     !rest.split(['/', '?', '#']).next().unwrap_or("").is_empty()
 }
 
-fn check_bounds(key: &str, def: &Def, value: f64) -> Result<(), String> {
+fn check_bounds(key: &str, def: &Def, value: f64) -> Result<(), SettingsError> {
     if !value.is_finite() {
-        return Err(format!("{key}: value {value} is not finite"));
+        return Err(SettingsError::InvalidValue {
+            key: key.to_string(),
+            detail: format!("value {value} is not finite"),
+        });
     }
     if let Some(min) = def.min {
         if value < min {
-            return Err(format!("{key}: value {value} is below minimum {min}"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("value {value} is below minimum {min}"),
+            });
         }
     }
     if let Some(max) = def.max {
         if value > max {
-            return Err(format!("{key}: value {value} is above maximum {max}"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("value {value} is above maximum {max}"),
+            });
         }
     }
     Ok(())
@@ -431,65 +605,217 @@ const SHORTCUT_ACTIONS: [&str; 7] = [
     "stop-navigation",
 ];
 
+/// Strict RFC 8259 parser for either JSON `null` or a JSON array of strings,
+/// avoiding a `serde`/`serde_json` dependency in `scootie-bus`.
+fn parse_json_string_array_or_null(input: &str) -> Result<Option<Vec<String>>, &'static str> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+
+    skip_ws(&mut i);
+    if bytes[i..].starts_with(b"null") {
+        i += 4;
+        skip_ws(&mut i);
+        return if i == bytes.len() {
+            Ok(None)
+        } else {
+            Err("trailing characters after null")
+        };
+    }
+    if i >= bytes.len() || bytes[i] != b'[' {
+        return Err("expected JSON array");
+    }
+    i += 1;
+    skip_ws(&mut i);
+
+    let mut out = Vec::new();
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+        skip_ws(&mut i);
+        return if i == bytes.len() {
+            Ok(Some(out))
+        } else {
+            Err("trailing characters after array")
+        };
+    }
+
+    loop {
+        skip_ws(&mut i);
+        let s = parse_json_string(input, &mut i)?;
+        out.push(s);
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err("unterminated JSON array");
+        }
+        match bytes[i] {
+            b',' => i += 1,
+            b']' => {
+                i += 1;
+                skip_ws(&mut i);
+                return if i == bytes.len() {
+                    Ok(Some(out))
+                } else {
+                    Err("trailing characters after array")
+                };
+            }
+            _ => return Err("expected ',' or ']' in JSON array"),
+        }
+    }
+}
+
+fn parse_json_string(input: &str, idx: &mut usize) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    if *idx >= bytes.len() || bytes[*idx] != b'"' {
+        return Err("expected JSON string");
+    }
+    *idx += 1;
+    let mut out = String::new();
+    while *idx < bytes.len() {
+        let b = bytes[*idx];
+        if b == b'"' {
+            *idx += 1;
+            return Ok(out);
+        }
+        if b == b'\\' {
+            *idx += 1;
+            if *idx >= bytes.len() {
+                return Err("unterminated escape in JSON string");
+            }
+            match bytes[*idx] {
+                b'"' => {
+                    out.push('"');
+                    *idx += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    *idx += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    *idx += 1;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    *idx += 1;
+                }
+                b'f' => {
+                    out.push('\u{000c}');
+                    *idx += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    *idx += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    *idx += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    *idx += 1;
+                }
+                b'u' => {
+                    *idx += 1;
+                    let end = (*idx).checked_add(4).ok_or("invalid unicode escape")?;
+                    if end > bytes.len() {
+                        return Err("truncated unicode escape");
+                    }
+                    let hex = &input[*idx..end];
+                    let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid hex escape")?;
+                    let ch = char::from_u32(u32::from(code)).ok_or("invalid unicode scalar")?;
+                    out.push(ch);
+                    *idx = end;
+                }
+                _ => return Err("invalid escape sequence"),
+            }
+        } else if b < 0x20 {
+            return Err("unescaped control character in JSON string");
+        } else {
+            let ch = input[*idx..].chars().next().ok_or("invalid utf8")?;
+            out.push(ch);
+            *idx += ch.len_utf8();
+        }
+    }
+    Err("unterminated JSON string")
+}
+
 /// `dashboard.shortcut-menu.items`: a JSON array of action ids and
 /// `destination:<uuid>:<icon>` tokens, deduplicated on action id / uuid.
-fn validate_shortcut_items(value: &str) -> Result<(), String> {
-    let items: Option<Vec<String>> = serde_json::from_str(value)
-        .map_err(|e| format!("shortcut items must be a JSON array of strings: {e}"))?;
+fn validate_shortcut_items(key: &str, value: &str) -> Result<(), SettingsError> {
+    let items =
+        parse_json_string_array_or_null(value).map_err(|e| SettingsError::InvalidValue {
+            key: key.to_string(),
+            detail: format!("shortcut items must be a JSON array of strings: {e}"),
+        })?;
     let items = items.unwrap_or_default();
     if items.len() > MAX_SHORTCUT_ITEMS {
-        return Err(format!(
-            "shortcut items has {} entries, max is {MAX_SHORTCUT_ITEMS}",
-            items.len()
-        ));
+        return Err(SettingsError::InvalidValue {
+            key: key.to_string(),
+            detail: format!(
+                "shortcut items has {} entries, max is {MAX_SHORTCUT_ITEMS}",
+                items.len()
+            ),
+        });
     }
     let mut seen = BTreeSet::new();
     for item in &items {
-        let identity = shortcut_item_identity(item)?;
+        let identity = shortcut_item_identity(key, item)?;
         if !seen.insert(identity.clone()) {
-            return Err(format!("duplicate shortcut item {identity:?}"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("duplicate shortcut item {identity:?}"),
+            });
         }
     }
     Ok(())
 }
 
-fn shortcut_item_identity(item: &str) -> Result<String, String> {
+fn shortcut_item_identity(key: &str, item: &str) -> Result<String, SettingsError> {
     if item.is_empty() {
-        return Err("empty shortcut item".to_string());
+        return Err(SettingsError::InvalidValue {
+            key: key.to_string(),
+            detail: "empty shortcut item".to_string(),
+        });
     }
     if let Some(rest) = item.strip_prefix("destination:") {
-        let (uuid, icon) = rest.split_once(':').ok_or_else(|| {
-            format!("destination shortcut {item:?} must be destination:<uuid>:<icon>")
-        })?;
+        let (uuid, icon) = rest
+            .split_once(':')
+            .ok_or_else(|| SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("destination shortcut {item:?} must be destination:<uuid>:<icon>"),
+            })?;
         if icon.is_empty() || icon.contains(':') {
-            return Err(format!(
-                "destination shortcut {item:?} must be destination:<uuid>:<icon>"
-            ));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("destination shortcut {item:?} must be destination:<uuid>:<icon>"),
+            });
         }
         if !is_canonical_uuid(uuid) {
-            return Err(format!(
-                "destination shortcut {item:?} has a malformed uuid"
-            ));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("destination shortcut {item:?} has a malformed uuid"),
+            });
         }
         if !matches!(icon, "home" | "work" | "favorite" | "place") {
-            return Err(format!("unknown destination icon {icon:?}"));
+            return Err(SettingsError::InvalidValue {
+                key: key.to_string(),
+                detail: format!("unknown destination icon {icon:?}"),
+            });
         }
         return Ok(format!("destination:{}", uuid.to_ascii_lowercase()));
     }
     if SHORTCUT_ACTIONS.contains(&item) {
         Ok(item.to_string())
     } else {
-        Err(format!("unknown shortcut item {item:?}"))
-    }
-}
-
-fn is_canonical_uuid(v: &str) -> bool {
-    let b = v.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
+        Err(SettingsError::InvalidValue {
+            key: key.to_string(),
+            detail: format!("unknown shortcut item {item:?}"),
         })
+    }
 }
 
 /// Read `/data/settings.toml` and flatten it to dotted keys.
@@ -497,17 +823,29 @@ fn is_canonical_uuid(v: &str) -> bool {
 /// An absent file, empty file, or empty section returns no overrides so the
 /// state is seeded purely from schema defaults. Unknown top-level sections are
 /// ignored.
-pub fn load_overrides(path: &Path, schema: &Schema) -> Result<BTreeMap<String, String>, String> {
+pub fn load_overrides(
+    path: &Path,
+    schema: &Schema,
+) -> Result<BTreeMap<String, String>, SettingsError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        Err(e) => {
+            return Err(SettingsError::Io {
+                op: "reading",
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            });
+        }
     };
     if text.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
     let root: toml::map::Map<String, toml::Value> =
-        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| SettingsError::TomlParse {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
     let mut out = BTreeMap::new();
     for (section, val) in &root {
         if !schema.sections().contains(section) {
@@ -538,9 +876,6 @@ fn scalar_to_string(v: &toml::Value) -> String {
         toml::Value::Float(f) => f.to_string(),
         toml::Value::Boolean(b) => b.to_string(),
         toml::Value::Datetime(d) => d.to_string(),
-        // Arrays are only reachable for keys the schema does not mark transient;
-        // revision 1 has one such key and no scenario reads it. Carried as TOML
-        // text rather than a second JSON codec — a named ceiling.
         other => format!("{other:?}"),
     }
 }
@@ -552,7 +887,11 @@ fn scalar_to_string(v: &toml::Value) -> String {
 /// Values are rendered in their schema kind (bare ints/bools, quoted strings)
 /// so a rewritten file keeps the shape a hand-written one has. Transient keys
 /// are excluded from TOML persistence.
-pub fn save(state: &BTreeMap<String, String>, schema: &Schema, path: &Path) -> Result<(), String> {
+pub fn save(
+    state: &BTreeMap<String, String>,
+    schema: &Schema,
+    path: &Path,
+) -> Result<(), SettingsError> {
     let mut root = toml::map::Map::new();
     for (key, value) in state {
         let indexed;
@@ -585,23 +924,43 @@ pub fn save(state: &BTreeMap<String, String>, schema: &Schema, path: &Path) -> R
         };
         insert_nested(&mut root, &segs, typed);
     }
-    let text = toml::to_string(&root).map_err(|e| format!("encoding TOML: {e}"))?;
+    let text = toml::to_string(&root).map_err(|e| SettingsError::TomlEncode(e.to_string()))?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| SettingsError::Io {
+            op: "creating",
+            path: dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
     }
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, text).map_err(|e| SettingsError::Io {
+        op: "writing",
+        path: tmp.display().to_string(),
+        detail: e.to_string(),
+    })?;
     std::fs::File::open(&tmp)
         .and_then(|file| file.sync_all())
-        .map_err(|e| format!("syncing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("renaming into {}: {e}", path.display()))?;
+        .map_err(|e| SettingsError::Io {
+            op: "syncing",
+            path: tmp.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    std::fs::rename(&tmp, path).map_err(|e| SettingsError::Io {
+        op: "renaming into",
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::File::open(dir)
         .and_then(|file| file.sync_all())
-        .map_err(|e| format!("syncing {}: {e}", dir.display()))?;
+        .map_err(|e| SettingsError::Io {
+            op: "syncing",
+            path: dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
     Ok(())
 }
 

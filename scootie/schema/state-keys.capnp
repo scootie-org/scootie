@@ -10,7 +10,7 @@
 # Text in `bus.capnp`.
 
 enum StateKey {
-  vehicle            @0;   # hash  — vehicle-service
+  vehicle            @0;   # hash  — scootie-vehicle
   settings           @1;   # hash  — broker settings capability
   powerManager       @2;   # hash  — pm-service
   powerManagerBusy   @3;   # hash  — pm-service
@@ -20,7 +20,7 @@ enum StateKey {
   cbBattery          @7;   # hash  — bluetooth-service
   engineEcu          @8;   # hash  — ecu-service
   dashboard          @9;   # hash  — scootui
-  system             @10;  # hash  — vehicle-service
+  system             @10;  # hash  — scootie-vehicle
   motion             @11;  # hash  — motion-service
   keycard            @12;  # hash  — keycard-service
   ble                @13;  # hash  — bluetooth-service
@@ -29,8 +29,8 @@ enum StateKey {
   ota                @16;  # hash  — update-service
   navigation         @17;  # hash  — scootui
   scooter            @18;  # hash  — bluetooth-service
-  trip               @19;  # hash  — vehicle-service (trip counter folded into scootie-vehicle)
-  tripCounter        @20;  # hash  — vehicle-service
+  trip               @19;  # hash  — scootie-vehicle (trip counter folded into scootie-vehicle)
+  tripCounter        @20;  # hash  — scootie-vehicle
   modem              @21;  # hash  — modem-service
   remoteAccess       @22;  # hash  — uplink-service
   alarm              @23;  # hash  — alarm-service
@@ -40,8 +40,8 @@ enum StateKey {
   powerMux           @27;  # hash  — bluetooth-service
   clock              @28;  # hash  — modem-service
   otaBle             @29;  # hash  — bluetooth-service (diagnostic-only)
-  tripReady          @30;  # key   — vehicle-service
-  tripCommandResult  @31;  # hash  — vehicle-service
+  tripReady          @30;  # key   — scootie-vehicle
+  tripCommandResult  @31;  # hash  — scootie-vehicle
   profile            @32;  # reserved/retired
   tripExpunge        @33;  # reserved/retired
 }
@@ -65,7 +65,7 @@ struct StateKeyDef {
 }
 
 const registry :List(StateKeyDef) = [
-  (key = vehicle,          wire = "vehicle",                       mechanism = hash, owner = "vehicle-service"),
+  (key = vehicle,          wire = "vehicle",                       mechanism = hash, owner = "scootie-vehicle"),
   (key = settings,         wire = "settings",                      mechanism = hash, owner = "broker (settings capability)"),
   (key = powerManager,     wire = "power-manager",                 mechanism = hash, owner = "pm-service"),
   (key = powerManagerBusy, wire = "power-manager:busy-services",   mechanism = hash, owner = "pm-service"),
@@ -75,7 +75,7 @@ const registry :List(StateKeyDef) = [
   (key = cbBattery,        wire = "cb-battery",                    mechanism = hash, owner = "bluetooth-service"),
   (key = engineEcu,        wire = "engine-ecu",                    mechanism = hash, owner = "ecu-service"),
   (key = dashboard,        wire = "dashboard",                     mechanism = hash, owner = "scootui"),
-  (key = system,           wire = "system",                        mechanism = hash, owner = "vehicle-service"),
+  (key = system,           wire = "system",                        mechanism = hash, owner = "scootie-vehicle"),
   (key = motion,           wire = "motion",                        mechanism = hash, owner = "motion-service"),
   (key = keycard,          wire = "keycard",                       mechanism = hash, owner = "keycard-service"),
   (key = ble,              wire = "ble",                           mechanism = hash, owner = "bluetooth-service"),
@@ -84,8 +84,8 @@ const registry :List(StateKeyDef) = [
   (key = ota,              wire = "ota",                           mechanism = hash, owner = "update-service"),
   (key = navigation,       wire = "navigation",                    mechanism = hash, owner = "scootui"),
   (key = scooter,          wire = "scooter",                       mechanism = hash, owner = "bluetooth-service"),
-  (key = trip,             wire = "trip",                          mechanism = hash, owner = "vehicle-service"),
-  (key = tripCounter,      wire = "trip:counter",                  mechanism = hash, owner = "vehicle-service"),
+  (key = trip,             wire = "trip",                          mechanism = hash, owner = "scootie-vehicle"),
+  (key = tripCounter,      wire = "trip:counter",                  mechanism = hash, owner = "scootie-vehicle"),
   (key = modem,            wire = "modem",                         mechanism = hash, owner = "modem-service"),
   (key = remoteAccess,     wire = "remote-access",                 mechanism = hash, owner = "uplink-service"),
   (key = alarm,            wire = "alarm",                         mechanism = hash, owner = "alarm-service"),
@@ -98,7 +98,7 @@ const registry :List(StateKeyDef) = [
   (key = clock,            wire = "clock",                         mechanism = hash, owner = "modem-service"),
   # bluetooth-service's OTA receiver diagnostic state.
   (key = otaBle,           wire = "ota:ble",                       mechanism = hash, owner = "bluetooth-service"),
-  # Trip readiness flag and command-result hash (vehicle-service).
-  (key = tripReady,        wire = "trip:ready",                    mechanism = key, owner = "vehicle-service"),
-  (key = tripCommandResult, wire = "trip:command-result",          mechanism = hash, owner = "vehicle-service"),
+  # Trip readiness flag and command-result hash (scootie-vehicle).
+  (key = tripReady,        wire = "trip:ready",                    mechanism = key, owner = "scootie-vehicle"),
+  (key = tripCommandResult, wire = "trip:command-result",          mechanism = hash, owner = "scootie-vehicle"),
 ];

@@ -91,12 +91,10 @@ pub const ASSERT_HOLD_AFTER_POWER_ON_MS: u64 = 1_500;
 /// to report and the blind assertion gives up.
 pub const POWER_ON_GRACE_MS: u64 = 8_000;
 
-/// The decoder plus the commanded state it puts back on the wire.
-#[derive(Clone, Debug)]
-pub struct Ecu {
-    gear_ratios_configured: Vec<u8>,
-    gears_sent_on_power: bool,
-
+/// Live motion, electrical, thermal, fault, and gear status decoded from the
+/// periodic ECU status frames (`0x7E0`–`0x7E4`).
+#[derive(Clone, Debug, Default)]
+struct EcuTelemetry {
     voltage: i32,
     current: i32,
     rpm: u16,
@@ -108,49 +106,107 @@ pub struct Ecu {
     fault_code: u32,
     odometer: u32,
     odometer_valid: bool,
+    gear: u8,
+    ecu_status_enabled: bool,
+    gear_mode_enabled: bool,
+    speed_buf: SpeedBuffer,
+}
 
+/// Commanded and controller-echoed KERS / boost / regen state.
+#[derive(Clone, Copy, Debug)]
+struct EcuKersState {
     kers_ecu: bool,
     kers_active: bool,
     boost_enabled: bool,
     boost_active: bool,
+    parked: bool,
     kers_current_ma: u16,
     accepted_regen_voltage_mv: i32,
     accepted_regen_current_ma: i32,
-    gear: u8,
+}
+
+impl Default for EcuKersState {
+    fn default() -> Self {
+        Self {
+            kers_ecu: false,
+            kers_active: false,
+            boost_enabled: false,
+            boost_active: false,
+            parked: false,
+            kers_current_ma: DEFAULT_KERS_CURRENT_MA,
+            accepted_regen_voltage_mv: 0,
+            accepted_regen_current_ma: 0,
+        }
+    }
+}
+
+/// Power-to-energy integrator tracking consumed and recovered mWh across
+/// Status1 frames.
+#[derive(Clone, Copy, Debug, Default)]
+struct EnergyIntegrator {
+    consumed_mwh: u64,
+    recovered_mwh: u64,
+    consumed_frac: f64,
+    recovered_frac: f64,
+    last_power_ms: Option<u64>,
+}
+
+impl EnergyIntegrator {
+    fn update(&mut self, voltage_mv: i32, current_ma: i32, now: u64) {
+        let Some(last) = self.last_power_ms else {
+            self.last_power_ms = Some(now);
+            return;
+        };
+        self.last_power_ms = Some(now);
+        let dt = (now.saturating_sub(last)) as f64 / 1000.0;
+        if dt > MAX_POWER_DELTA_SECONDS {
+            return;
+        }
+        // mV × mA / 1000 gives mW.
+        let power_mw = voltage_mv as i64 * current_ma as i64 / 1000;
+        let delta = power_mw as f64 * dt / 3600.0;
+        if delta > 0.0 {
+            self.consumed_frac += delta;
+            let whole = self.consumed_frac as u64;
+            self.consumed_mwh += whole;
+            self.consumed_frac -= whole as f64;
+        } else {
+            self.recovered_frac += -delta;
+            let whole = self.recovered_frac as u64;
+            self.recovered_mwh += whole;
+            self.recovered_frac -= whole as f64;
+        }
+    }
+}
+
+/// Firmware and warranty identification decoded from Status5 (`0x7E8`).
+#[derive(Clone, Debug)]
+struct EcuIdentity {
     firmware_version: u32,
     warranty_date: u32,
+    software_version: SoftwareVersion,
+}
 
-    ecu_status_enabled: bool,
-    gear_mode_enabled: bool,
-    parked: bool,
+impl Default for EcuIdentity {
+    fn default() -> Self {
+        Self {
+            firmware_version: 0,
+            warranty_date: 0,
+            software_version: SoftwareVersion {
+                motor_rated_power_kw: 0,
+                motor_max_speed_kmh: 0,
+                base_version: format_bcd_version(0),
+                app_version: format_app_version(0),
+            },
+        }
+    }
+}
 
-    gear_ratio_high_current: u8,
-    gear_ratio_mid_current: u8,
-    gear_ratio_low_current: u8,
-    gear_ratio_high_torque: u8,
-    gear_ratio_mid_torque: u8,
-    gear_ratio_low_torque: u8,
-
-    motor_rated_power_kw: u8,
-    motor_max_speed_kmh: u8,
-    sw_base_version: u8,
-    sw_app_version: u8,
-
-    ov_threshold_mv: u32,
-    uv_threshold_mv: u32,
-    speed_limit_ratio: u8,
-    wheel_circumference_cm: u8,
-    max_phase_current_ma: u32,
-    startup_phase_current_ma: u32,
-
-    energy_consumed_mwh: u64,
-    energy_recovered_mwh: u64,
-    energy_consumed_frac: f64,
-    energy_recovered_frac: f64,
-    last_power_ms: Option<u64>,
-
-    /// Controller liveness: set only by a recognised, well-formed frame.
-    /// Short or unknown frames never touch it.
+/// Controller power-rail gate and frame-level liveness state.
+#[derive(Clone, Copy, Debug, Default)]
+struct ControllerLiveness {
+    /// Set only by a recognised, well-formed frame. Short or unknown frames
+    /// never touch it.
     saw_frame: bool,
     last_frame_ms: Option<u64>,
     power: PowerState,
@@ -159,8 +215,20 @@ pub struct Ecu {
     /// The controller has answered since the last power cycle, so the commanded
     /// state needs no further assertion.
     state_acked: bool,
+}
 
-    speed_buf: SpeedBuffer,
+/// The decoder plus the commanded state it puts back on the wire.
+#[derive(Clone, Debug)]
+pub struct Ecu {
+    telemetry: EcuTelemetry,
+    kers: EcuKersState,
+    energy: EnergyIntegrator,
+    identity: EcuIdentity,
+    gear_ratios: GearRatios,
+    gear_ratios_configured: Vec<u8>,
+    gears_sent_on_power: bool,
+    config: ConfigReport,
+    liveness: ControllerLiveness,
 }
 
 impl Default for Ecu {
@@ -172,59 +240,15 @@ impl Default for Ecu {
 impl Ecu {
     pub fn new(gear_ratios_configured: Vec<u8>) -> Ecu {
         Ecu {
+            telemetry: EcuTelemetry::default(),
+            kers: EcuKersState::default(),
+            energy: EnergyIntegrator::default(),
+            identity: EcuIdentity::default(),
+            gear_ratios: GearRatios::default(),
             gear_ratios_configured,
             gears_sent_on_power: false,
-            voltage: 0,
-            current: 0,
-            rpm: 0,
-            speed: 0,
-            raw_speed: 0,
-            throttle_on: false,
-            brake_on: false,
-            temperature: 0,
-            fault_code: 0,
-            odometer: 0,
-            odometer_valid: false,
-            kers_ecu: false,
-            kers_active: false,
-            boost_enabled: false,
-            boost_active: false,
-            kers_current_ma: DEFAULT_KERS_CURRENT_MA,
-            accepted_regen_voltage_mv: 0,
-            accepted_regen_current_ma: 0,
-            gear: 0,
-            firmware_version: 0,
-            warranty_date: 0,
-            ecu_status_enabled: false,
-            gear_mode_enabled: false,
-            parked: false,
-            gear_ratio_high_current: 0,
-            gear_ratio_mid_current: 0,
-            gear_ratio_low_current: 0,
-            gear_ratio_high_torque: 0,
-            gear_ratio_mid_torque: 0,
-            gear_ratio_low_torque: 0,
-            motor_rated_power_kw: 0,
-            motor_max_speed_kmh: 0,
-            sw_base_version: 0,
-            sw_app_version: 0,
-            ov_threshold_mv: 0,
-            uv_threshold_mv: 0,
-            speed_limit_ratio: 0,
-            wheel_circumference_cm: 0,
-            max_phase_current_ma: 0,
-            startup_phase_current_ma: 0,
-            energy_consumed_mwh: 0,
-            energy_recovered_mwh: 0,
-            energy_consumed_frac: 0.0,
-            energy_recovered_frac: 0.0,
-            last_power_ms: None,
-            saw_frame: false,
-            last_frame_ms: None,
-            power: PowerState::Unknown,
-            power_on_ms: None,
-            state_acked: false,
-            speed_buf: SpeedBuffer::default(),
+            config: ConfigReport::default(),
+            liveness: ControllerLiveness::default(),
         }
     }
 
@@ -244,8 +268,8 @@ impl Ecu {
         // `ReconnectingCanDevice::send` silently drops them while `state_acked`
         // and `gears_sent_on_power` latch true for the rest of the power cycle.
         dev.note_frame_accepted();
-        self.saw_frame = true;
-        self.last_frame_ms = Some(now);
+        self.liveness.saw_frame = true;
+        self.liveness.last_frame_ms = Some(now);
         // Frame arrival is the one thing that proves the controller is
         // listening, so it acknowledges and re-asserts commanded state.
         self.apply_commanded_state(true, now, dev);
@@ -257,29 +281,29 @@ impl Ecu {
 
     /// The last power state `scootie-vehicle` reported for the ECU's supply.
     pub fn power_state(&self) -> PowerState {
-        self.power
+        self.liveness.power
     }
 
     /// Update the power-rail gate. `Unknown` is the pre-observation state
     /// only — once a read has landed it is unreachable, so passing `Unknown`
     /// back is ignored rather than reopening the frame window.
     pub fn set_powered(&mut self, state: PowerState, now: u64) {
-        if state == PowerState::Unknown || state == self.power {
+        if state == PowerState::Unknown || state == self.liveness.power {
             return;
         }
-        self.power = state;
+        self.liveness.power = state;
         if state == PowerState::Off {
             // Whatever we sent is void once the rail drops: the controller comes
             // back with none of it, so the next reachable edge re-applies — the
             // gear ratios too, which are sent once per power-up.
-            self.state_acked = false;
+            self.liveness.state_acked = false;
             self.gears_sent_on_power = false;
-            self.power_on_ms = None;
+            self.liveness.power_on_ms = None;
         } else {
             // The power edge itself asserts nothing: the controller needs a beat
             // to boot and the watchdog tick comes back to make the attempt once
             // the hold has passed.
-            self.power_on_ms = Some(now);
+            self.liveness.power_on_ms = Some(now);
         }
     }
 
@@ -287,12 +311,12 @@ impl Ecu {
     /// never transmitted to, whatever arrives on the wire; an unknown command
     /// defers to a fresh frame.
     fn may_transmit(&self, now: u64) -> bool {
-        match self.power {
+        match self.liveness.power {
             PowerState::On => true,
             PowerState::Off => false,
             PowerState::Unknown => {
-                self.saw_frame
-                    && matches!(self.last_frame_ms, Some(last) if now.saturating_sub(last) < ECU_SILENCE_MS)
+                self.liveness.saw_frame
+                    && matches!(self.liveness.last_frame_ms, Some(last) if now.saturating_sub(last) < ECU_SILENCE_MS)
             }
         }
     }
@@ -315,15 +339,16 @@ impl Ecu {
     }
 
     fn handle_status1(&mut self, frame: &Frame, now: u64, dev: &mut dyn CanDevice) {
-        self.voltage = frame.u16_be(0) as i32 * 10;
-        self.current = (frame.u16_be(2) as i16) as i32 * 10;
-        self.rpm = frame.u16_be(4);
-        self.raw_speed = frame.data[6] as u16;
-        self.speed = self.calibrated_speed(self.raw_speed);
-        self.throttle_on = frame.data[7] & 0x01 != 0;
-        self.brake_on = frame.data[7] & 0x02 != 0;
+        self.telemetry.voltage = frame.u16_be(0) as i32 * 10;
+        self.telemetry.current = (frame.u16_be(2) as i16) as i32 * 10;
+        self.telemetry.rpm = frame.u16_be(4);
+        self.telemetry.raw_speed = frame.data[6] as u16;
+        self.telemetry.speed = self.calibrated_speed(self.telemetry.raw_speed);
+        self.telemetry.throttle_on = frame.data[7] & 0x01 != 0;
+        self.telemetry.brake_on = frame.data[7] & 0x02 != 0;
 
-        self.update_power(now);
+        self.energy
+            .update(self.telemetry.voltage, self.telemetry.current, now);
 
         // Send the configured gear ratios once per power-up, detected by the
         // first Status1 frame. The configured list is kept so a later power
@@ -338,7 +363,7 @@ impl Ecu {
     }
 
     fn handle_status2(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.temperature = frame.data[0] as i8;
+        self.telemetry.temperature = frame.data[0] as i8;
         let mut code = frame.u32_be(2);
         // Code 15 is the controller reporting the engine-brake line asserted;
         // the vehicle asserts it itself while parked, so it is not a defect and
@@ -346,150 +371,128 @@ impl Ecu {
         if code == FAULT_CODE_BRAKE_APPLIED {
             code = 0;
         }
-        self.fault_code = code;
+        self.telemetry.fault_code = code;
     }
 
     fn handle_status3(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
         let raw = frame.u32_be(0);
         // ECU odometer units are 0.1 km; publish calibrated meters.
-        self.odometer = (raw as f64 * ODOMETER_CALIBRATION * 100.0) as u32;
-        self.odometer_valid = true;
+        self.telemetry.odometer = (raw as f64 * ODOMETER_CALIBRATION * 100.0) as u32;
+        self.telemetry.odometer_valid = true;
     }
 
     fn handle_status4(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
         // Paired enable/disable flags: the disable bit is authoritative.
         let b = frame.data[0];
         if b & 0x02 != 0 {
-            self.ecu_status_enabled = false;
+            self.telemetry.ecu_status_enabled = false;
         } else if b & 0x01 != 0 {
-            self.ecu_status_enabled = true;
+            self.telemetry.ecu_status_enabled = true;
         }
         if b & 0x08 != 0 {
-            self.boost_active = false;
+            self.kers.boost_active = false;
         } else if b & 0x04 != 0 {
-            self.boost_active = true;
+            self.kers.boost_active = true;
         }
         if b & 0x20 != 0 {
-            self.gear_mode_enabled = false;
+            self.telemetry.gear_mode_enabled = false;
         } else if b & 0x10 != 0 {
-            self.gear_mode_enabled = true;
+            self.telemetry.gear_mode_enabled = true;
         }
         if b & 0x80 != 0 {
-            self.kers_ecu = false;
+            self.kers.kers_ecu = false;
         } else if b & 0x40 != 0 {
-            self.kers_ecu = true;
+            self.kers.kers_ecu = true;
         }
     }
 
     fn handle_gear(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.gear = frame.data[0];
+        self.telemetry.gear = frame.data[0];
         // The ratios are an optional tail on the same frame.
         if frame.len >= 7 {
-            self.gear_ratio_high_current = frame.data[1];
-            self.gear_ratio_mid_current = frame.data[2];
-            self.gear_ratio_low_current = frame.data[3];
-            self.gear_ratio_high_torque = frame.data[4];
-            self.gear_ratio_mid_torque = frame.data[5];
-            self.gear_ratio_low_torque = frame.data[6];
+            self.gear_ratios = GearRatios {
+                high_current: frame.data[1],
+                mid_current: frame.data[2],
+                low_current: frame.data[3],
+                high_torque: frame.data[4],
+                mid_torque: frame.data[5],
+                low_torque: frame.data[6],
+            };
         }
     }
 
     fn handle_ebs_status(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
         // The echo uses the same 10 mV / 10 mA per-LSB steps as the EBS Set frame.
-        self.accepted_regen_voltage_mv = frame.u16_be(0) as i32 * 10;
-        self.accepted_regen_current_ma = frame.u16_be(2) as i32 * 10;
+        self.kers.accepted_regen_voltage_mv = frame.u16_be(0) as i32 * 10;
+        self.kers.accepted_regen_current_ma = frame.u16_be(2) as i32 * 10;
     }
 
     fn handle_status5(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.warranty_date = frame.u32_be(0);
-        self.firmware_version = frame.u32_be(4);
-        self.motor_rated_power_kw = bcd_byte_to_decimal(frame.data[4]);
-        self.motor_max_speed_kmh = bcd_byte_to_decimal(frame.data[5]);
-        self.sw_base_version = frame.data[6];
-        self.sw_app_version = frame.data[7];
+        self.identity.warranty_date = frame.u32_be(0);
+        self.identity.firmware_version = frame.u32_be(4);
+        self.identity.software_version = SoftwareVersion {
+            motor_rated_power_kw: bcd_byte_to_decimal(frame.data[4]),
+            motor_max_speed_kmh: bcd_byte_to_decimal(frame.data[5]),
+            base_version: format_bcd_version(frame.data[6]),
+            app_version: format_app_version(frame.data[7]),
+        };
     }
 
     // The configuration burst: each field is one big-endian word or byte.
 
     fn handle_max_voltage(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.ov_threshold_mv = frame.u16_be(0) as u32 * 10;
+        self.config.over_voltage_threshold_mv = frame.u16_be(0) as u32 * 10;
     }
 
     fn handle_min_voltage(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.uv_threshold_mv = frame.u16_be(0) as u32 * 10;
+        self.config.under_voltage_threshold_mv = frame.u16_be(0) as u32 * 10;
     }
 
     fn handle_speed_limit(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.speed_limit_ratio = frame.data[0];
+        self.config.speed_limit_ratio = frame.data[0];
     }
 
     fn handle_wheel_circumference(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.wheel_circumference_cm = frame.data[0];
+        self.config.wheel_circumference_cm = frame.data[0];
     }
 
     fn handle_max_phase_current(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.max_phase_current_ma = frame.u16_be(0) as u32 * 10;
+        self.config.max_phase_current_ma = frame.u16_be(0) as u32 * 10;
     }
 
     fn handle_startup_phase_current(&mut self, frame: &Frame, _now: u64, _dev: &mut dyn CanDevice) {
-        self.startup_phase_current_ma = frame.u16_be(0) as u32 * 10;
+        self.config.startup_phase_current_ma = frame.u16_be(0) as u32 * 10;
     }
 
     fn calibrated_speed(&mut self, raw: u16) -> u16 {
         if raw == 0 {
-            self.speed_buf.reset();
+            self.telemetry.speed_buf.reset();
             return 0;
         }
-        corrected_speed(self.speed_buf.moving_average(raw))
-    }
-
-    fn update_power(&mut self, now: u64) {
-        let Some(last) = self.last_power_ms else {
-            self.last_power_ms = Some(now);
-            return;
-        };
-        self.last_power_ms = Some(now);
-        let dt = (now.saturating_sub(last)) as f64 / 1000.0;
-        if dt > MAX_POWER_DELTA_SECONDS {
-            return;
-        }
-        // mV × mA / 1000 gives mW.
-        let power_mw = self.voltage as i64 * self.current as i64 / 1000;
-        let delta = power_mw as f64 * dt / 3600.0;
-        if delta > 0.0 {
-            self.energy_consumed_frac += delta;
-            let whole = self.energy_consumed_frac as u64;
-            self.energy_consumed_mwh += whole;
-            self.energy_consumed_frac -= whole as f64;
-        } else {
-            self.energy_recovered_frac += -delta;
-            let whole = self.energy_recovered_frac as u64;
-            self.energy_recovered_mwh += whole;
-            self.energy_recovered_frac -= whole as f64;
-        }
+        corrected_speed(self.telemetry.speed_buf.moving_average(raw))
     }
 
     // ------------------------------------------------------------ commanded state
 
     /// Update parked state, which masks the effective KERS bit sent to the ECU.
     pub fn set_parked(&mut self, parked: bool) {
-        self.parked = parked;
+        self.kers.parked = parked;
     }
 
     /// Record the KERS policy state and assert it on the wire.
     pub fn set_kers_enabled(&mut self, enabled: bool, now: u64, dev: &mut dyn CanDevice) {
-        self.kers_active = enabled;
+        self.kers.kers_active = enabled;
         self.send_kers_state(now, dev);
     }
 
     pub fn set_boost_enabled(&mut self, enabled: bool, now: u64, dev: &mut dyn CanDevice) {
-        self.boost_enabled = enabled;
+        self.kers.boost_enabled = enabled;
         self.send_kers_state(now, dev);
     }
 
     /// Set the KERS current cap used in the EBS Set frame on the next assertion.
     pub fn set_kers_current(&mut self, ma: u16) {
-        self.kers_current_ma = ma;
+        self.kers.kers_current_ma = ma;
     }
 
     /// Put the commanded KERS and boost state back on the wire if the
@@ -500,18 +503,18 @@ impl Ecu {
     /// boot hold and then repeats on every watchdog tick until the controller
     /// speaks, giving up at the power-on grace.
     pub fn apply_commanded_state(&mut self, heard: bool, now: u64, dev: &mut dyn CanDevice) {
-        if self.state_acked || !self.may_transmit(now) {
+        if self.liveness.state_acked || !self.may_transmit(now) {
             return;
         }
         if !heard {
             // `may_transmit` only passes while `On`, and `On` always records the
             // edge; the fallback keeps a broken invariant from asserting blind.
-            let since = now.saturating_sub(self.power_on_ms.unwrap_or(now));
+            let since = now.saturating_sub(self.liveness.power_on_ms.unwrap_or(now));
             if !(ASSERT_HOLD_AFTER_POWER_ON_MS..=POWER_ON_GRACE_MS).contains(&since) {
                 return;
             }
         }
-        self.state_acked = heard;
+        self.liveness.state_acked = heard;
         self.send_kers_state(now, dev);
     }
 
@@ -519,141 +522,122 @@ impl Ecu {
     /// then the Control frame with the gear-mode/boost/KERS bits.
     fn send_kers_state(&mut self, now: u64, dev: &mut dyn CanDevice) {
         let volts = (DEFAULT_KERS_VOLTAGE_MV / 10).to_be_bytes();
-        let amps = (self.kers_current_ma / 10).to_be_bytes();
+        let amps = (self.kers.kers_current_ma / 10).to_be_bytes();
         let ebs = Frame::new(TX_EBS_SET, &[volts[0], volts[1], amps[0], amps[1]]);
         self.transmit(&ebs, now, dev);
-        let effective_kers = self.kers_active && !self.parked;
-        let ctrl = 0x01 | bool_bit(self.boost_enabled, 1) | bool_bit(effective_kers, 2);
+        let effective_kers = self.kers.kers_active && !self.kers.parked;
+        let ctrl = 0x01 | bool_bit(self.kers.boost_enabled, 1) | bool_bit(effective_kers, 2);
         self.transmit(&Frame::new(TX_CONTROL, &[ctrl]), now, dev);
     }
 
     // ------------------------------------------------------------------ accessors
 
     pub fn voltage(&self) -> i32 {
-        self.voltage
+        self.telemetry.voltage
     }
     pub fn current(&self) -> i32 {
-        self.current
+        self.telemetry.current
     }
     pub fn rpm(&self) -> u16 {
-        self.rpm
+        self.telemetry.rpm
     }
     pub fn speed(&self) -> u16 {
-        self.speed
+        self.telemetry.speed
     }
     pub fn raw_speed(&self) -> u16 {
-        self.raw_speed
+        self.telemetry.raw_speed
     }
     pub fn corrected_speed(&self) -> u16 {
-        corrected_speed(self.raw_speed as f64)
+        corrected_speed(self.telemetry.raw_speed as f64)
     }
     pub fn throttle_on(&self) -> bool {
-        self.throttle_on
+        self.telemetry.throttle_on
     }
     pub fn brake_on(&self) -> bool {
-        self.brake_on
+        self.telemetry.brake_on
     }
     pub fn temperature(&self) -> i8 {
-        self.temperature
+        self.telemetry.temperature
     }
     pub fn fault_code(&self) -> u32 {
-        self.fault_code
+        self.telemetry.fault_code
     }
     /// Forget the last CAN-reported code so a later clear cannot republish a
     /// value from before an episode.
     pub fn invalidate_fault(&mut self) {
-        self.fault_code = 0;
+        self.telemetry.fault_code = 0;
     }
     /// Whether any recognised, well-formed frame has ever arrived.
     pub fn saw_frame(&self) -> bool {
-        self.saw_frame
+        self.liveness.saw_frame
     }
     /// When the last recognised, well-formed frame arrived.
     pub fn last_frame_ms(&self) -> Option<u64> {
-        self.last_frame_ms
+        self.liveness.last_frame_ms
     }
     /// When the current `On` episode began; `None` while the gate is not `On`.
     pub fn power_on_ms(&self) -> Option<u64> {
-        self.power_on_ms
+        self.liveness.power_on_ms
     }
     pub fn odometer(&self) -> u32 {
-        self.odometer
+        self.telemetry.odometer
     }
     pub fn odometer_valid(&self) -> bool {
-        self.odometer_valid
+        self.telemetry.odometer_valid
     }
     pub fn kers_ecu_enabled(&self) -> bool {
-        self.kers_ecu
+        self.kers.kers_ecu
     }
     pub fn kers_policy_enabled(&self) -> bool {
-        self.kers_active
+        self.kers.kers_active
     }
     pub fn boost_enabled(&self) -> bool {
-        self.boost_enabled
+        self.kers.boost_enabled
     }
     pub fn boost_active(&self) -> bool {
-        self.boost_active
+        self.kers.boost_active
     }
     pub fn ecu_status_enabled(&self) -> bool {
-        self.ecu_status_enabled
+        self.telemetry.ecu_status_enabled
     }
     pub fn gear_mode_enabled(&self) -> bool {
-        self.gear_mode_enabled
+        self.telemetry.gear_mode_enabled
     }
     pub fn gear(&self) -> u8 {
-        self.gear
+        self.telemetry.gear
     }
     pub fn firmware_version(&self) -> u32 {
-        self.firmware_version
+        self.identity.firmware_version
     }
     pub fn warranty_date(&self) -> u32 {
-        self.warranty_date
+        self.identity.warranty_date
     }
     pub fn accepted_regen_voltage(&self) -> i32 {
-        self.accepted_regen_voltage_mv
+        self.kers.accepted_regen_voltage_mv
     }
     pub fn accepted_regen_current(&self) -> i32 {
-        self.accepted_regen_current_ma
+        self.kers.accepted_regen_current_ma
     }
     pub fn power_mw(&self) -> i64 {
-        self.voltage as i64 * self.current as i64 / 1000
+        self.telemetry.voltage as i64 * self.telemetry.current as i64 / 1000
     }
     pub fn energy_consumed_mwh(&self) -> u64 {
-        self.energy_consumed_mwh
+        self.energy.consumed_mwh
     }
     pub fn energy_recovered_mwh(&self) -> u64 {
-        self.energy_recovered_mwh
+        self.energy.recovered_mwh
     }
 
     pub fn gear_ratios(&self) -> GearRatios {
-        GearRatios {
-            high_current: self.gear_ratio_high_current,
-            mid_current: self.gear_ratio_mid_current,
-            low_current: self.gear_ratio_low_current,
-            high_torque: self.gear_ratio_high_torque,
-            mid_torque: self.gear_ratio_mid_torque,
-            low_torque: self.gear_ratio_low_torque,
-        }
+        self.gear_ratios
     }
 
     pub fn software_version(&self) -> SoftwareVersion {
-        SoftwareVersion {
-            motor_rated_power_kw: self.motor_rated_power_kw,
-            motor_max_speed_kmh: self.motor_max_speed_kmh,
-            base_version: format_bcd_version(self.sw_base_version),
-            app_version: format_app_version(self.sw_app_version),
-        }
+        self.identity.software_version.clone()
     }
 
     pub fn config_report(&self) -> ConfigReport {
-        ConfigReport {
-            over_voltage_threshold_mv: self.ov_threshold_mv,
-            under_voltage_threshold_mv: self.uv_threshold_mv,
-            speed_limit_ratio: self.speed_limit_ratio,
-            wheel_circumference_cm: self.wheel_circumference_cm,
-            max_phase_current_ma: self.max_phase_current_ma,
-            startup_phase_current_ma: self.startup_phase_current_ma,
-        }
+        self.config
     }
 }
 

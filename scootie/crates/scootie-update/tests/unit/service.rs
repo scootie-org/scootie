@@ -67,7 +67,7 @@ fn tag_validation() {
 
 #[test]
 /// Inhibitor member format: `<id>[:<type>]`, omitting the type suffix when it
-/// is `block`. The DBC rootfs write is the block vehicle-service looks for.
+/// is `block`. The DBC rootfs write is the block scootie-vehicle looks for.
 fn inhibitor_member_shape() {
     assert_eq!(inhibit_member(Component::Mdb, "boot"), "install:mdb-boot");
     assert_eq!(inhibit_member(Component::Dbc, "boot"), "install:dbc-boot");
@@ -144,6 +144,7 @@ fn open_window() -> crate::gate::Window {
     crate::gate::Window {
         marker: crate::commitgate::Marker::default(),
         next_tick_ms: 0,
+        bootcount_held: false,
     }
 }
 

@@ -78,10 +78,10 @@ fn pulse_survives_hold_bookkeeping_and_a_committed_sleep_refuses_observably() {
     assert!(!r.members().iter().any(|m| m == "vehicle-actuator"));
 }
 
-/// A bus that cannot take the inhibit or answer the pm read loses the *hold*,
-/// not the pulse: the press is a physical control.
+/// Fail closed: if `power:inhibits` cannot be acquired (disconnected bus),
+/// neither seatbox nor steering solenoids may be energized.
 #[test]
-fn pulse_runs_when_the_hold_cannot_be_acquired() {
+fn pulse_fails_closed_when_inhibit_cannot_be_acquired() {
     let mut r = Rig::new();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("drop.sock");
@@ -91,12 +91,180 @@ fn pulse_runs_when_the_hold_cannot_be_acquired() {
     });
     r.bus = Client::connect(&socket).unwrap();
     close.join().unwrap();
+
     r.svc.open_seatbox(&mut r.bus, &mut Hw::new(&r.dev));
     assert!(
-        r.svc.seatbox_pulse_off_at.is_some(),
-        "an unavailable bus must not disable the seatbox"
+        r.svc.seatbox_pulse_off_at.is_none(),
+        "seatbox solenoid must not energize without a confirmed suspend inhibitor"
     );
-    assert!(r.svc.safety.coil_maybe_high[0]);
+    assert!(!r.svc.safety.coil_maybe_high[0]);
+    assert!(
+        !r.svc
+            .pulse_handlebar_lock(&mut r.bus, &mut Hw::new(&r.dev), false),
+        "handlebar unlock solenoid must not energize without a confirmed suspend inhibitor"
+    );
+    assert!(!r.svc.safety.coil_maybe_high[2]);
+}
+
+/// Fail closed: even when `set_add` succeeds, if `state_get_fresh(PowerManager)`
+/// fails, the pulse is refused and the acquired inhibitor is released.
+#[test]
+fn pulse_fails_closed_when_pm_state_is_unreadable() {
+    struct FailPmReadBus {
+        inhibits: Vec<String>,
+        removed: Vec<String>,
+    }
+    impl StateBus for FailPmReadBus {
+        fn state_get(
+            &mut self,
+            _key: StateKey,
+        ) -> Result<scootie_bus::broker::Hash, scootie_bus::BusError> {
+            Err(scootie_bus::BusError::Disconnected("pm unreadable".into()))
+        }
+        fn state_push(
+            &mut self,
+            _key: StateKey,
+            _fields: &[(String, Val)],
+        ) -> Result<Vec<String>, scootie_bus::BusError> {
+            Ok(Vec::new())
+        }
+    }
+    impl scootie_bus::QueueBus for FailPmReadBus {
+        fn queue_send(&mut self, _q: &str, _p: &[u8]) -> Result<(), scootie_bus::BusError> {
+            Ok(())
+        }
+        fn queue_receive(
+            &mut self,
+            _q: &str,
+            _d: u64,
+        ) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
+            Ok(None)
+        }
+        fn queue_try_receive(
+            &mut self,
+            _q: &str,
+        ) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
+            Ok(None)
+        }
+    }
+    impl SetBus for FailPmReadBus {
+        fn set_add(&mut self, _set: &str, member: &str) -> Result<bool, scootie_bus::BusError> {
+            self.inhibits.push(member.to_string());
+            Ok(true)
+        }
+        fn set_remove(&mut self, _set: &str, member: &str) -> Result<bool, scootie_bus::BusError> {
+            self.removed.push(member.to_string());
+            Ok(true)
+        }
+        fn set_has(&mut self, _set: &str, _member: &str) -> Result<bool, scootie_bus::BusError> {
+            Ok(false)
+        }
+        fn set_all(&mut self, _set: &str) -> Result<Vec<String>, scootie_bus::BusError> {
+            Ok(Vec::new())
+        }
+    }
+    impl scootie_bus::TopicBus for FailPmReadBus {
+        fn topic_publish(
+            &mut self,
+            _t: &str,
+            _p: &[u8],
+            _m: u32,
+        ) -> Result<u64, scootie_bus::BusError> {
+            Ok(1)
+        }
+    }
+    impl scootie_bus::FaultBus for FailPmReadBus {
+        fn fault_raise(&mut self, _g: &str, _c: &str) -> Result<bool, scootie_bus::BusError> {
+            Ok(true)
+        }
+        fn fault_clear(&mut self, _g: &str, _c: &str) -> Result<bool, scootie_bus::BusError> {
+            Ok(true)
+        }
+    }
+    impl scootie_bus::StatusBus for FailPmReadBus {
+        fn status(&mut self) -> Result<scootie_bus::BrokerStatus, scootie_bus::BusError> {
+            Ok((true, 0))
+        }
+    }
+    impl scootie_bus::RpcBus for FailPmReadBus {
+        fn rpc_call(
+            &mut self,
+            _method: &str,
+            _payload: &[u8],
+            _deadline_ms: u64,
+        ) -> Result<Vec<u8>, scootie_bus::BusError> {
+            Ok(Vec::new())
+        }
+    }
+    impl scootie_bus::MirrorMeta for FailPmReadBus {}
+
+    let r = Rig::new();
+    let mut svc = Service::new(ServiceConfig::default());
+    let mut fake_bus = FailPmReadBus {
+        inhibits: Vec::new(),
+        removed: Vec::new(),
+    };
+    svc.open_seatbox(&mut fake_bus, &mut Hw::new(&r.dev));
+    assert!(svc.seatbox_pulse_off_at.is_none());
+    assert!(!svc.safety.coil_maybe_high[0]);
+    assert!(fake_bus.inhibits.iter().any(|m| m == "vehicle-actuator"));
+    assert!(
+        fake_bus.removed.iter().any(|m| m == "vehicle-actuator"),
+        "inhibitor must be released when PM read refuses the pulse"
+    );
+    assert!(!svc.pulse_handlebar_lock(&mut fake_bus, &mut Hw::new(&r.dev), false));
+    assert!(!svc.safety.coil_maybe_high[2]);
+}
+
+/// Handlebar unlock retries are bounded to `HANDLEBAR_UNLOCK_MAX_ATTEMPTS`:
+/// when the lock sensor stays locked, verification raises
+/// `FAULT_STEERING_UNLOCK_FAILED` and cancels instead of pulsing forever.
+#[test]
+fn handlebar_unlock_caps_retries_and_raises_fault() {
+    let mut r = Rig::new();
+    r.svc.state = VehicleState::Parked;
+    // Sensor reads 0 = locked (never unlocks).
+    r.dev.inject(&format!("in:{IN_HANDLEBAR_LOCK_SENSOR}"), "0");
+
+    r.svc.unlock_handlebar(&mut r.bus, &mut Hw::new(&r.dev));
+    let mut steps = 0;
+    while let Some(due) = r.svc.steering.unlock_at {
+        steps += 1;
+        assert!(
+            steps <= HANDLEBAR_UNLOCK_MAX_ATTEMPTS + 2,
+            "unlock verification must terminate"
+        );
+        r.svc.advance_to(due, &mut r.bus, &mut Hw::new(&r.dev));
+    }
+
+    assert_eq!(steps, HANDLEBAR_UNLOCK_MAX_ATTEMPTS);
+    assert_eq!(r.svc.steering.unlock_at, None);
+    assert_eq!(r.svc.steering.unlock_attempts, 0);
+    let unlock_pulses = r
+        .svc
+        .journal()
+        .iter()
+        .filter(|l| l.starts_with(&format!("gpio:{OUT_HANDLEBAR_LOCK_OPEN}=1")))
+        .count();
+    assert_eq!(unlock_pulses, HANDLEBAR_UNLOCK_MAX_ATTEMPTS as usize);
+
+    assert!(
+        r.fault_active(&FAULT_STEERING_UNLOCK_FAILED.to_string()),
+        "expected FAULT_STEERING_UNLOCK_FAILED in faults, got {:?}",
+        r.faults()
+    );
+
+    // Advancing far into the future must not trigger any further unlock pulse.
+    let now = r.svc.now();
+    r.svc
+        .advance_to(now + 60_000, &mut r.bus, &mut Hw::new(&r.dev));
+    let unlock_pulses_after = r
+        .svc
+        .journal()
+        .iter()
+        .filter(|l| l.starts_with(&format!("gpio:{OUT_HANDLEBAR_LOCK_OPEN}=1")))
+        .count();
+    assert_eq!(unlock_pulses_after, HANDLEBAR_UNLOCK_MAX_ATTEMPTS as usize);
 }
 
 struct Hw<'a> {

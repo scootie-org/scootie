@@ -7,11 +7,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use scootie_bus::broker::{Hash, Val};
-use scootie_bus::client::BusError;
+use scootie_bus::client::{BusError, Invoke};
 use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::{
-    BrokerStatus, DisconnectPolicy, FaultBus, MirrorMeta, MirroredClient, Origin, QueueBus, SetBus,
-    StateBus, StateMirror, StatusBus, StopHandle, TaggedMessage, TopicBus, WakePipe,
+    BrokerStatus, DisconnectPolicy, FaultBus, MirrorMeta, MirroredClient, Origin, QueueBus, RpcBus,
+    SetBus, StateBus, StateMirror, StatusBus, StopHandle, TaggedMessage, TopicBus, WakePipe,
 };
 
 use crate::consts::{COMMAND_QUEUES, SET_POWER_INHIBITS};
@@ -43,10 +43,13 @@ const INITIAL_SEED_TIMEOUT: Duration = Duration::from_secs(2);
 /// The bus interface consumed by [`crate::Service`], composed from the shared
 /// `scootie-bus` capability traits (automatically covering both [`LiveBus`]
 /// and raw [`scootie_bus::client::Client`]).
-pub trait Bus: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + MirrorMeta {}
+pub trait Bus:
+    StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + RpcBus + MirrorMeta
+{
+}
 
 impl<T> Bus for T where
-    T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + MirrorMeta
+    T: StateBus + QueueBus + SetBus + TopicBus + FaultBus + StatusBus + RpcBus + MirrorMeta
 {
 }
 
@@ -116,6 +119,12 @@ impl LiveBus {
     /// loops to wake early.
     pub fn wake_fd(&self) -> Option<libc::c_int> {
         Some(self.wake.raw_fd())
+    }
+
+    /// Raw file descriptor of the foreground command socket, allowing `poll(2)`
+    /// to wake immediately when the broker routes an `rpcInvoke` frame.
+    pub fn cmd_raw_fd(&self) -> Option<libc::c_int> {
+        self.inner.cmd_raw_fd()
     }
 
     /// Drain pending wake bytes after `poll(2)` reports [`LiveBus::wake_fd`]
@@ -237,6 +246,33 @@ impl FaultBus for LiveBus {
 impl StatusBus for LiveBus {
     fn status(&mut self) -> Result<BrokerStatus, BusError> {
         self.inner.status()
+    }
+}
+
+impl RpcBus for LiveBus {
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        deadline_ms: u64,
+    ) -> Result<Vec<u8>, BusError> {
+        self.inner.rpc_call(method, payload, deadline_ms)
+    }
+
+    fn rpc_register(&mut self, method: &str) -> Result<(), BusError> {
+        self.inner.rpc_register(method)
+    }
+
+    fn next_invoke(&mut self) -> Result<Invoke, BusError> {
+        self.inner.next_invoke()
+    }
+
+    fn try_next_invoke(&mut self) -> Result<Option<Invoke>, BusError> {
+        self.inner.try_next_invoke()
+    }
+
+    fn rpc_reply(&mut self, call_id: u64, payload: &[u8], error: &str) -> Result<(), BusError> {
+        self.inner.rpc_reply(call_id, payload, error)
     }
 }
 

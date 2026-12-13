@@ -20,6 +20,8 @@ scootie-bus = { workspace = true }
 # The release index and artifact are fetched over HTTP with resume; no
 # async runtime. `tls` is ureq's rustls backend (no OpenSSL on the target).
 ureq = { version = "2.12", features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+webpki-roots = "1"
 serde_json.workspace = true
 # Already in the workspace lockfile; crash-safe sibling temporary files.
 tempfile = "3"

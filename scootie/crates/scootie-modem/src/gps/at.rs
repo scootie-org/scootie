@@ -11,6 +11,7 @@
 //! clock. That keeps the whole path deterministic in tests.
 
 use super::clock::civil_from_days;
+use super::GpsError;
 use crate::device::{mm::MmControl, ModemError};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,7 +35,7 @@ pub const DEFAULT_ACCURACY_M: i32 = 50;
 /// The AT seam. Production delegates commands to ModemManager; only it owns
 /// the AT serial port. gpsd owns the separate NMEA port.
 pub trait AtChannel {
-    fn command(&mut self, command: &str) -> Result<String, String>;
+    fn command(&mut self, command: &str) -> Result<String, GpsError>;
 
     /// Wait between stop-confirmation queries. Scripted channels may advance
     /// virtual time instead; production must let the receiver settle.
@@ -67,13 +68,13 @@ impl<C: ModemCommands> MmAtChannel<C> {
 }
 
 impl<C: ModemCommands> AtChannel for MmAtChannel<C> {
-    fn command(&mut self, command: &str) -> Result<String, String> {
+    fn command(&mut self, command: &str) -> Result<String, GpsError> {
         // Ten-second AT command timeout; object rediscovery and D-Bus
         // reconnection belong to the shared MM adapter.
         self.control
             .borrow_mut()
             .command(command, Duration::from_secs(10))
-            .map_err(|error| format!("ModemManager GPS command {command:?}: {error}"))
+            .map_err(|error| GpsError::At(format!("ModemManager GPS command {command:?}: {error}")))
     }
 }
 
@@ -101,7 +102,7 @@ impl Default for AtConfig {
 
 /// Stop the receiver and apply the settings that require it stopped. Returns
 /// the earliest instant the receiver may be started again.
-pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64, String> {
+pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64, GpsError> {
     let stop_err = ch.command("AT+CGPS=0").err();
     wait_for_receiver_stopped(ch)?;
     if let Some(e) = stop_err {
@@ -111,17 +112,17 @@ pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64,
     }
 
     ch.command(&format!("AT+CGPSPMD={REQUIRED_POWER_MODE}"))
-        .map_err(|e| format!("set CGPSPMD={REQUIRED_POWER_MODE}: {e}"))?;
+        .map_err(|e| GpsError::At(format!("set CGPSPMD={REQUIRED_POWER_MODE}: {e}")))?;
     let response = ch
         .command("AT+CGPSPMD?")
-        .map_err(|e| format!("verify CGPSPMD={REQUIRED_POWER_MODE}: {e}"))?;
+        .map_err(|e| GpsError::At(format!("verify CGPSPMD={REQUIRED_POWER_MODE}: {e}")))?;
     match parse_single(&response, "+CGPSPMD:") {
         Some(mode) if mode == REQUIRED_POWER_MODE => {}
         _ => {
-            return Err(format!(
+            return Err(GpsError::Protocol(format!(
                 "verify CGPSPMD={REQUIRED_POWER_MODE}: response {:?}",
                 response.trim()
-            ))
+            )))
         }
     }
 
@@ -150,9 +151,9 @@ pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64,
         }
     }
     ch.command(&format!("AT+CVAUXV={}", cfg.antenna_mv))
-        .map_err(|e| format!("failed to set antenna voltage: {e}"))?;
+        .map_err(|e| GpsError::At(format!("failed to set antenna voltage: {e}")))?;
     ch.command("AT+CVAUXS=1")
-        .map_err(|e| format!("failed to enable antenna power: {e}"))?;
+        .map_err(|e| GpsError::At(format!("failed to enable antenna power: {e}")))?;
     log::info!(
         "GPS antenna power enabled at requested {} mV",
         cfg.antenna_mv
@@ -164,20 +165,20 @@ pub fn stop_and_configure(ch: &mut dyn AtChannel, cfg: &AtConfig) -> Result<u64,
 
 /// Poll `AT+CGPS?` until the receiver reports stopped, up to
 /// [`STOP_TIMEOUT_MS`]. The query, not the stop command, decides.
-fn wait_for_receiver_stopped(ch: &mut dyn AtChannel) -> Result<(), String> {
+fn wait_for_receiver_stopped(ch: &mut dyn AtChannel) -> Result<(), GpsError> {
     let deadline = Instant::now() + Duration::from_millis(STOP_TIMEOUT_MS);
     for _ in 0..MAX_STOP_POLLS {
         let response = ch
             .command("AT+CGPS?")
-            .map_err(|e| format!("verify stopped receiver: {e}"))?;
+            .map_err(|e| GpsError::At(format!("verify stopped receiver: {e}")))?;
         match parse_cgps(&response) {
             Some((false, _)) => return Ok(()),
             Some((true, _)) => {}
             None => {
-                return Err(format!(
+                return Err(GpsError::Protocol(format!(
                     "verify stopped receiver: malformed CGPS? response {:?}",
                     response.trim()
-                ))
+                )))
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -186,22 +187,22 @@ fn wait_for_receiver_stopped(ch: &mut dyn AtChannel) -> Result<(), String> {
         }
         ch.wait(Duration::from_millis(STOP_POLL_INTERVAL_MS).min(remaining));
     }
-    Err(format!(
+    Err(GpsError::Timeout(format!(
         "receiver did not stop within {STOP_TIMEOUT_MS} ms (CGPS? still running)"
-    ))
+    )))
 }
 
 /// Start the standalone receiver and confirm the mode from the query. The
 /// start command's error is tolerated only when the query proves it worked.
-pub fn start_standalone(ch: &mut dyn AtChannel) -> Result<(), String> {
+pub fn start_standalone(ch: &mut dyn AtChannel) -> Result<(), GpsError> {
     let start_err = ch.command("AT+CGPS=1,1").err();
     let response = match ch.command("AT+CGPS?") {
         Ok(r) => r,
         Err(query_err) => {
-            return Err(match start_err {
+            return Err(GpsError::At(match start_err {
                 Some(start) => format!("start standalone receiver: {start}; verify: {query_err}"),
                 None => format!("verify standalone receiver: {query_err}"),
-            })
+            }))
         }
     };
     match parse_cgps(&response) {
@@ -211,10 +212,10 @@ pub fn start_standalone(ch: &mut dyn AtChannel) -> Result<(), String> {
             }
         }
         _ => {
-            return Err(format!(
+            return Err(GpsError::Protocol(format!(
                 "start standalone receiver failed (CGPS? = {:?}; start error: {start_err:?})",
                 response.trim()
-            ))
+            )))
         }
     }
     // Best effort: notification events are unused by this service.
@@ -225,11 +226,11 @@ pub fn start_standalone(ch: &mut dyn AtChannel) -> Result<(), String> {
 }
 
 /// Push the system time into the modem's RTC (`AT+CCLK`).
-fn sync_modem_clock(ch: &mut dyn AtChannel, clock_ms: i64) -> Result<(), String> {
+fn sync_modem_clock(ch: &mut dyn AtChannel, clock_ms: i64) -> Result<(), GpsError> {
     let command = format!("AT+CCLK=\"{}\"", cclk_time(clock_ms));
     ch.command(&command)
         .map(|_| ())
-        .map_err(|e| format!("sync modem clock: {e}"))
+        .map_err(|e| GpsError::At(format!("sync modem clock: {e}")))
 }
 
 /// SIMCom clock format: `YY/MM/DD,HH:MM:SS+TZ` (UTC, always `+00`).

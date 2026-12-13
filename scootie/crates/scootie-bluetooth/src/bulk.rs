@@ -529,8 +529,16 @@ pub fn decode_data_frame(frame: &[u8]) -> Result<(u32, u64, &[u8]), u16> {
     if frame.len() < DATA_HEADER {
         return Err(E_INVALID);
     }
-    let session = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-    let offset = u64::from_le_bytes(frame[4..12].try_into().unwrap());
+    let session_bytes: [u8; 4] = frame
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(E_INVALID)?;
+    let offset_bytes: [u8; 8] = frame
+        .get(4..12)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(E_INVALID)?;
+    let session = u32::from_le_bytes(session_bytes);
+    let offset = u64::from_le_bytes(offset_bytes);
     Ok((session, offset, &frame[12..]))
 }
 
@@ -956,10 +964,13 @@ impl Ota {
             .iter()
             .rev()
             .find(|s| s.first() == Some(&otap::OP_RANGE_END_ACK) && s.len() >= 17)
-            .map(|ack| {
-                let fetched = u64::from_le_bytes(ack[1..9].try_into().expect("8 bytes"));
-                let reused = u64::from_le_bytes(ack[9..17].try_into().expect("8 bytes"));
-                (fetched, reused)
+            .and_then(|ack| {
+                let fetched_bytes: [u8; 8] = ack.get(1..9)?.try_into().ok()?;
+                let reused_bytes: [u8; 8] = ack.get(9..17)?.try_into().ok()?;
+                Some((
+                    u64::from_le_bytes(fetched_bytes),
+                    u64::from_le_bytes(reused_bytes),
+                ))
             })
             .unwrap_or((0, 0));
         Ok(crate::ble_cbor::map([

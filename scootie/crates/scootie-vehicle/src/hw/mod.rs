@@ -15,15 +15,17 @@ use crate::device::{HwError, VehicleHardware};
 pub use gpio::GpioOutputs;
 pub use input::InputReader;
 pub use pwm::Pwm;
-pub use usb0::CommandRunner;
+pub use usb0::{SystemUsb0Link, Usb0Link};
 
 /// The real board backend.
 pub struct BoardHardware {
     outputs: GpioOutputs,
     pwm: Option<Pwm>,
-    runner: Box<dyn CommandRunner>,
+    usb0: Box<dyn Usb0Link>,
     inputs: Option<InputReader>,
-    /// The DBC LP5562 blinker mirror; absent on the host and the MDB.
+    /// The LP5562 ring/blinker LED driver on `/dev/i2c-2`, owned exclusively
+    /// by `scootie-vehicle` (keycard cues arrive via `Q_LED_RING`); absent on
+    /// hosts without the chip.
     dbc: Option<dbc_led::DbcLed>,
     /// Edges produced by an explicit `resync_inputs` (which returns `()` on the
     /// trait), drained by the next `poll_inputs`.
@@ -69,7 +71,7 @@ impl BoardHardware {
         BoardHardware {
             outputs,
             pwm,
-            runner: Box::new(usb0::SystemRunner),
+            usb0: Box::new(usb0::SystemUsb0Link),
             inputs,
             dbc: dbc_led::DbcLed::open(dbc_led::DBC_LED_I2C_DEVICE).ok(),
             pending: Vec::new(),
@@ -87,10 +89,16 @@ impl BoardHardware {
         edges
     }
 
+    fn needs_recovery(&self) -> bool {
+        self.outputs.has_failed()
+            || self.inputs.as_ref().is_none_or(|r| !r.healthy())
+            || self.pwm.is_none()
+    }
+
     /// Retry missing devices at most once a second. The caller suppresses
     /// potentially slow PWM setup while riding or an actuator pulse is live.
     pub fn recover(&mut self, now_ms: u64, allow_setup: bool) {
-        if now_ms < self.retry_at_ms {
+        if !self.needs_recovery() || now_ms < self.retry_at_ms {
             return;
         }
         self.retry_at_ms = now_ms.saturating_add(1000);
@@ -121,8 +129,9 @@ impl BoardHardware {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
+        let retry = self.needs_recovery().then_some(self.retry_at_ms);
         [
-            Some(self.retry_at_ms),
+            retry,
             self.inputs.as_ref().and_then(InputReader::next_deadline),
         ]
         .into_iter()
@@ -150,6 +159,19 @@ impl BoardHardware {
         wake_fd: Option<libc::c_int>,
         stop_fd: Option<libc::c_int>,
     ) {
+        self.wait_with_fds(timeout_ms, wake_fd, stop_fd, None);
+    }
+
+    /// Like [`BoardHardware::wait_with_wake_and_stop`], also waking immediately
+    /// when `extra_fd` (e.g. a broker command socket awaiting routed RPC
+    /// invocations) becomes readable.
+    pub fn wait_with_fds(
+        &mut self,
+        timeout_ms: u64,
+        wake_fd: Option<libc::c_int>,
+        stop_fd: Option<libc::c_int>,
+        extra_fd: Option<libc::c_int>,
+    ) {
         let input_fd = self
             .inputs
             .as_ref()
@@ -157,6 +179,7 @@ impl BoardHardware {
             .unwrap_or(-1);
         let wake_fd = wake_fd.unwrap_or(-1);
         let stop_fd = stop_fd.unwrap_or(-1);
+        let extra_fd = extra_fd.unwrap_or(-1);
         let mut pollfds = [
             libc::pollfd {
                 fd: input_fd,
@@ -170,6 +193,11 @@ impl BoardHardware {
             },
             libc::pollfd {
                 fd: stop_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: extra_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -240,7 +268,7 @@ impl VehicleHardware for BoardHardware {
     }
 
     fn set_usb0(&mut self, enabled: bool) -> Result<(), HwError> {
-        usb0::set_usb0(self.runner.as_mut(), enabled)
+        usb0::set_usb0(self.usb0.as_ref(), enabled)
     }
 
     fn resync_inputs(&mut self) {

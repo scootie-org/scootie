@@ -646,10 +646,13 @@ impl Service {
         artifact: &str,
         dbc_started: bool,
     ) -> Result<TransferStats, backends::DeltaFailure> {
-        let backend = self
-            .range
-            .clone()
-            .expect("serve_delta is only called with a range backend");
+        let Some(backend) = self.range.clone() else {
+            return Err(backends::DeltaFailure {
+                trigger: None,
+                message: "range backend not configured (delta installs refused)".to_string(),
+                stats: None,
+            });
+        };
         if self.range_blocked {
             // Fail closed: a delta install must never proceed with no server.
             // (The plan already refuses a delta in this boot, so reaching here

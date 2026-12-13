@@ -212,11 +212,109 @@ fn dropped_hard_reboot_and_usb_mode_are_rejected_as_unknown_methods() {
 
 #[test]
 fn navigation_saved_delete_removes_all_slot_keys_from_broker_and_settings_toml() {
+    use scootie_bus::broker::Val;
+    use scootie_bus::client::Client;
     use scootie_bus::state_keys_capnp::StateKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     let (mut bus, mut svc, mut link) = start_service("rpc-nav-saved-delete");
     bus.seed_settings();
     owner_session(&mut svc, &mut bus.client, &mut link);
+
+    // Lightweight in-test RPC handler for `settings:destinations.*` and
+    // `navigation.destination.*` (hosted in production by `scootie-vehicle`).
+    let mut rpc_client = Client::connect(&bus.dir.join("bus.sock")).expect("connect rpc handler");
+    for method in [
+        "settings:destinations.destination.save",
+        "settings:destinations.destination.delete",
+        "navigation.destination.set",
+        "navigation.destination.clear",
+    ] {
+        rpc_client.rpc_register(method).expect("register rpc");
+    }
+    let nav_calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let nav_calls_bg = Arc::clone(&nav_calls);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let rpc_thread = std::thread::spawn(move || {
+        let mut next_uuid: u64 = 1;
+        while !stop_bg.load(Ordering::Relaxed) {
+            match rpc_client.try_next_invoke() {
+                Ok(Some(inv)) => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&inv.payload).unwrap_or(serde_json::Value::Null);
+                    match inv.method.as_str() {
+                        "settings:destinations.destination.save" => {
+                            let hash = rpc_client.state_get(StateKey::Settings).unwrap_or_default();
+                            let slot = (0..30).find(|s| {
+                                !hash.contains_key(&format!(
+                                    "dashboard.saved-locations.{s}.latitude"
+                                ))
+                            });
+                            let Some(slot) = slot else {
+                                let _ = rpc_client.rpc_reply(inv.call_id, b"", "slots full");
+                                continue;
+                            };
+                            let uuid = format!("00000000-0000-4000-8000-{next_uuid:012x}");
+                            next_uuid += 1;
+                            let lat = body["latitude"].as_f64().unwrap_or(0.0).to_string();
+                            let lon = body["longitude"].as_f64().unwrap_or(0.0).to_string();
+                            let label = body["label"].as_str().unwrap_or("").to_string();
+                            let prefix = format!("dashboard.saved-locations.{slot}");
+                            let fields = vec![
+                                (format!("{prefix}.uuid"), Val::Text(uuid.clone())),
+                                (format!("{prefix}.latitude"), Val::Text(lat)),
+                                (format!("{prefix}.longitude"), Val::Text(lon)),
+                                (format!("{prefix}.label"), Val::Text(label)),
+                                (
+                                    format!("{prefix}.created-at"),
+                                    Val::Text("2026-01-01T00:00:00Z".into()),
+                                ),
+                                (
+                                    format!("{prefix}.last-used-at"),
+                                    Val::Text("2026-01-01T00:00:00Z".into()),
+                                ),
+                            ];
+                            rpc_client
+                                .state_push(StateKey::Settings, &fields)
+                                .expect("push saved location");
+                            let reply = serde_json::json!({ "uuid": uuid, "id": slot });
+                            let _ = rpc_client.rpc_reply(
+                                inv.call_id,
+                                &serde_json::to_vec(&reply).unwrap(),
+                                "",
+                            );
+                        }
+                        "settings:destinations.destination.delete" => {
+                            let slot = body["id"].as_u64().unwrap_or(0);
+                            let prefix = format!("dashboard.saved-locations.{slot}.");
+                            let hash = rpc_client.state_get(StateKey::Settings).unwrap_or_default();
+                            let clears: Vec<(String, Val)> = hash
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .map(|k| (k.clone(), Val::Absent))
+                                .collect();
+                            if !clears.is_empty() {
+                                let _ = rpc_client.state_push(StateKey::Settings, &clears);
+                            }
+                            let _ = rpc_client.rpc_reply(inv.call_id, b"{}", "");
+                        }
+                        "navigation.destination.set" | "navigation.destination.clear" => {
+                            nav_calls_bg.lock().unwrap().push((inv.method, body));
+                            let _ = rpc_client.rpc_reply(inv.call_id, b"{}", "");
+                        }
+                        _ => {
+                            let _ = rpc_client.rpc_reply(inv.call_id, b"", "unknown method");
+                        }
+                    }
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
 
     // Save a destination via BLE RPC.
     let saved = rpc(
@@ -328,4 +426,41 @@ fn navigation_saved_delete_removes_all_slot_keys_from_broker_and_settings_toml()
         Some(E_NOT_FOUND as u64),
         "{missing:?}"
     );
+
+    // Exercise BLE -> navigation.destination.{set,clear} delegation as well.
+    let set_resp = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_DESTINATION_SET,
+        14,
+        ble_cbor::map([
+            ("lat", Value::Float(52.52)),
+            ("lon", Value::Float(13.405)),
+            ("label", Value::Text("Home".into())),
+        ]),
+    );
+    assert_eq!(set_resp.bool_field("o"), Some(true), "{set_resp:?}");
+
+    let clear_resp = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_NAV_DESTINATION_CLEAR,
+        15,
+        ble_cbor::map([]),
+    );
+    assert_eq!(clear_resp.bool_field("o"), Some(true), "{clear_resp:?}");
+
+    let recorded = nav_calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "navigation.destination.set");
+    assert_eq!(recorded[0].1["label"], "Home");
+    assert_eq!(recorded[1].0, "navigation.destination.clear");
+    drop(recorded);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = rpc_thread.join();
 }

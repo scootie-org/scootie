@@ -50,6 +50,7 @@ pub use service::Service;
 use crate::config::{Role, ServiceConfig};
 use crate::device::{NfcDevice, NfcError, Tag};
 use scootie_bus::broker::Val;
+use scootie_bus::sleep_budget;
 use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::sys::{boottime_ms, install_shutdown_stop};
 use scootie_bus::StopHandle;
@@ -68,14 +69,6 @@ const DEVICE_PATHS: [&str; 2] = ["/dev/pn5xx_i2c0", "/dev/pn5xx_i2c1"];
 /// bounds how long a silently dead subscription or a stale interlock
 /// publication can go unnoticed.
 const LIVENESS_CAP_MS: u64 = 60_000;
-
-/// How long the bin may sleep before the next due work. A due/past deadline
-/// wakes immediately (1 ms); otherwise the caller's cap applies.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64, cap_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, cap_ms))
-        .unwrap_or(cap_ms)
-}
 
 /// Map the reader's failure taxonomy onto the battery service's.
 ///
@@ -222,11 +215,14 @@ fn build_readers(opts: &RunOptions) -> Vec<Reader> {
     readers
 }
 
-fn bool_flag(inline: Option<&str>, name: &str) -> bool {
-    match inline {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(v) => usage_error(&format!("invalid boolean value {v:?} for -{name}")),
+fn parse_bool_flag(parser: &mut scootie_bus::args::Parser<'_>, flag: &str) -> bool {
+    match parser.take_bool(flag) {
+        Ok(v) => v,
+        Err(scootie_bus::args::ArgError::InvalidValue { value, .. }) => {
+            let name = flag.trim_start_matches('-');
+            usage_error(&format!("invalid boolean value {value:?} for -{name}"));
+        }
+        Err(e) => usage_error(&e.to_string()),
     }
 }
 
@@ -235,40 +231,48 @@ fn parse_args(argv: &[String]) -> Command {
     let mut debug = false;
     let mut battery1_active = false;
     let mut disable_battery1 = false;
-    let mut i = 1;
-    while i < argv.len() {
-        let arg = &argv[i];
-        if !arg.starts_with('-') || arg == "-" {
-            // The port's positional form names the bus socket.
-            socket = arg.clone();
-            i += 1;
-            continue;
-        }
-        let name = arg.trim_start_matches('-');
-        let (name, inline) = match name.split_once('=') {
-            Some((n, v)) => (n, Some(v)),
-            None => (name, None),
-        };
-        let take = |i: &mut usize| -> String {
-            if let Some(v) = inline {
-                return v.to_string();
+    let mut parser = scootie_bus::args::Parser::from_argv(argv).allow_single_dash(true);
+    loop {
+        match parser.next_arg() {
+            Ok(None) => break,
+            Err(scootie_bus::args::ArgError::Help) => return Command::Help,
+            Err(scootie_bus::args::ArgError::InvalidValue { flag, value, .. }) => {
+                let name = flag.trim_start_matches('-');
+                usage_error(&format!("invalid boolean value {value:?} for -{name}"));
             }
-            *i += 1;
-            match argv.get(*i) {
-                Some(v) => v.clone(),
-                None => usage_error(&format!("flag needs an argument: -{name}")),
+            Err(scootie_bus::args::ArgError::MissingValue(flag)) => {
+                let name = flag.trim_start_matches('-');
+                usage_error(&format!("flag needs an argument: -{name}"));
             }
-        };
-        match name {
-            "socket" => socket = take(&mut i),
-            "version" => return Command::Version,
-            "help" | "h" => return Command::Help,
-            "debug" => debug = bool_flag(inline, name),
-            "battery1-active" => battery1_active = bool_flag(inline, name),
-            "disable-battery1" => disable_battery1 = bool_flag(inline, name),
-            other => usage_error(&format!("flag provided but not defined: -{other}")),
+            Err(scootie_bus::args::ArgError::UnknownFlag(flag)) => {
+                let name = flag.trim_start_matches('-');
+                usage_error(&format!("flag provided but not defined: -{name}"));
+            }
+            Err(e) => usage_error(&e.to_string()),
+            Ok(Some(scootie_bus::args::Arg::Positional(p))) => {
+                // The port's positional form names the bus socket.
+                socket = p.to_string();
+            }
+            Ok(Some(scootie_bus::args::Arg::Flag(flag))) => match flag.as_ref() {
+                "--socket" => match parser.take_value("--socket") {
+                    Ok(v) => socket = v,
+                    Err(_) => usage_error("flag needs an argument: -socket"),
+                },
+                "--version" => return Command::Version,
+                "--debug" => debug = parse_bool_flag(&mut parser, "--debug"),
+                "--battery1-active" => {
+                    battery1_active = parse_bool_flag(&mut parser, "--battery1-active");
+                }
+                "--disable-battery1" => {
+                    disable_battery1 = parse_bool_flag(&mut parser, "--disable-battery1");
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                    let name = other.trim_start_matches('-');
+                    usage_error(&format!("flag provided but not defined: -{name}"));
+                }
+            },
         }
-        i += 1;
     }
 
     Command::Run(RunOptions {
@@ -330,78 +334,78 @@ fn run(opts: RunOptions) {
         reader.use_boottime(origin);
         let wake = Arc::new(AtomicU64::new(boottime_ms().saturating_sub(origin)));
         next_wake.push(wake.clone());
-        workers.push(
-            std::thread::Builder::new()
-                .name(format!("battery-{index}"))
-                .spawn(move || {
-                    let mut bus =
-                        match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
-                            Ok(bus) => bus,
-                            Err(error) => {
-                                log::error!("battery {index}: cannot connect to {socket}: {error}");
-                                std::process::exit(1);
-                            }
-                        };
-                    bus.set_reconnect_override(
-                        StateKey::Battery0,
-                        "power-confirmed-off",
-                        Val::Bool(false),
-                    );
-                    bus.set_reconnect_override(
-                        StateKey::Battery1,
-                        "power-confirmed-off",
-                        Val::Bool(false),
-                    );
-                    let mut service = Service::with_readers(ServiceConfig::default(), vec![reader]);
-                    service.share_admission(admission);
-                    let mut dev = Pn7150::new();
-                    service.start(&mut bus, &mut dev);
-                    // The mirror may have been seeded before this worker
-                    // started; apply it once so no input is missed. Read the
-                    // generation first: a delta arriving after the snapshot is
-                    // then re-applied next pass instead of being skipped.
-                    let mut seen = mirror.generation();
-                    service.apply_inputs(&mirror.snapshot(), &mut bus, &mut dev);
-                    log::info!("battery {index}: running");
-                    loop {
-                        if SHUTDOWN.load(Ordering::SeqCst) {
-                            service.stop(&mut bus, &mut dev);
-                            break;
+        let worker = match std::thread::Builder::new()
+            .name(format!("battery-{index}"))
+            .spawn(move || {
+                let mut bus =
+                    match scootie_bus::client::Client::connect(std::path::Path::new(&socket)) {
+                        Ok(bus) => bus,
+                        Err(error) => {
+                            log::error!("battery {index}: cannot connect to {socket}: {error}");
+                            std::process::exit(1);
                         }
-                        // Input evidence precedes activation decisions. Bounded bus
-                        // failure preserves established supply but blocks new ONs.
-                        let gen = mirror.generation();
-                        if gen != seen {
-                            let inputs = mirror.snapshot();
-                            seen = gen;
-                            service.apply_inputs(&inputs, &mut bus, &mut dev);
-                        }
-                        service.advance_to(
-                            boottime_ms().saturating_sub(origin),
-                            &mut bus,
-                            &mut dev,
-                        );
-                        // A reconnect drops the published suspend interlock, so
-                        // republish it before sleeping on the reader deadline.
-                        service.refresh_power_state(&mut bus, &mut dev);
-                        let now = boottime_ms().saturating_sub(origin);
-                        let cap = if service.needs_refresh(&bus) {
-                            250
-                        } else {
-                            LIVENESS_CAP_MS
-                        };
-                        let sleep = sleep_budget(service.next_deadline(), now, cap);
-                        // Publish the wake time before blocking: the supervisor
-                        // treats a pass past its own deadline as a stall.
-                        wake.store(now + sleep, Ordering::Relaxed);
-                        // Do not advance `seen` here: the top of the loop
-                        // compares `mirror.generation() != seen` to apply any
-                        // delta that woke us from `wait`.
-                        let _ = mirror.wait(seen, Duration::from_millis(sleep));
+                    };
+                bus.set_reconnect_override(
+                    StateKey::Battery0,
+                    "power-confirmed-off",
+                    Val::Bool(false),
+                );
+                bus.set_reconnect_override(
+                    StateKey::Battery1,
+                    "power-confirmed-off",
+                    Val::Bool(false),
+                );
+                let mut service = Service::with_readers(ServiceConfig::default(), vec![reader]);
+                service.share_admission(admission);
+                let mut dev = Pn7150::new();
+                service.start(&mut bus, &mut dev);
+                // The mirror may have been seeded before this worker
+                // started; apply it once so no input is missed. Read the
+                // generation first: a delta arriving after the snapshot is
+                // then re-applied next pass instead of being skipped.
+                let mut seen = mirror.generation();
+                service.apply_inputs(&mirror.snapshot(), &mut bus, &mut dev);
+                log::info!("battery {index}: running");
+                loop {
+                    if SHUTDOWN.load(Ordering::SeqCst) {
+                        service.stop(&mut bus, &mut dev);
+                        break;
                     }
-                })
-                .expect("spawn battery reader worker"),
-        );
+                    // Input evidence precedes activation decisions. Bounded bus
+                    // failure preserves established supply but blocks new ONs.
+                    let gen = mirror.generation();
+                    if gen != seen {
+                        let inputs = mirror.snapshot();
+                        seen = gen;
+                        service.apply_inputs(&inputs, &mut bus, &mut dev);
+                    }
+                    service.advance_to(boottime_ms().saturating_sub(origin), &mut bus, &mut dev);
+                    // A reconnect drops the published suspend interlock, so
+                    // republish it before sleeping on the reader deadline.
+                    service.refresh_power_state(&mut bus, &mut dev);
+                    let now = boottime_ms().saturating_sub(origin);
+                    let cap = if service.needs_refresh(&bus) {
+                        250
+                    } else {
+                        LIVENESS_CAP_MS
+                    };
+                    let sleep = sleep_budget(service.next_deadline(), now, cap);
+                    // Publish the wake time before blocking: the supervisor
+                    // treats a pass past its own deadline as a stall.
+                    wake.store(now + sleep, Ordering::Relaxed);
+                    // Do not advance `seen` here: the top of the loop
+                    // compares `mirror.generation() != seen` to apply any
+                    // delta that woke us from `wait`.
+                    let _ = mirror.wait(seen, Duration::from_millis(sleep));
+                }
+            }) {
+            Ok(worker) => worker,
+            Err(error) => {
+                log::error!("battery {index}: failed to spawn reader worker: {error}");
+                std::process::exit(1);
+            }
+        };
+        workers.push(worker);
     }
     // Worker liveness watchdog: a worker that stops making passes is a dead
     // battery monitor even if its thread has not returned, so exit for the

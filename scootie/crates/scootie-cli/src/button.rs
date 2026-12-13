@@ -8,6 +8,9 @@ use scootie_bus::{
     state_keys_capnp::StateKey,
 };
 
+use crate::style::Style;
+use crate::CliError;
+
 pub const HELP: &str = "button <press|release|tap|double-tap> <brakeleft|brakeright|brakes>\n\
 Also accepts joined commands, e.g. button tap-brakeleft.\n\
 Inject dashboard input state and button edges for bench testing.\n\
@@ -19,20 +22,26 @@ Examples:\n\
   scootie-cli button press brakes\n\
   scootie-cli button release brakes";
 
-pub fn run(client: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn run(client: &mut Client, args: &[String], style: Style) -> Result<String, CliError> {
     let (action, button) = match args {
-        [joined] => joined.rsplit_once('-').ok_or(HELP)?,
+        [joined] => joined
+            .rsplit_once('-')
+            .ok_or_else(|| CliError::Usage(HELP.into()))?,
         [action, button] => (action.as_str(), button.as_str()),
-        _ => return Err(HELP.into()),
+        _ => return Err(CliError::Usage(HELP.into())),
     };
     if !matches!(action, "press" | "release" | "tap" | "double-tap") {
-        return Err(format!("unknown button action: {action}\n{HELP}"));
+        return Err(CliError::Usage(format!(
+            "unknown button action: {action}\n{HELP}"
+        )));
     }
     let fields: &[&str] = match button {
         "brakeleft" => &["brake:left"],
         "brakeright" => &["brake:right"],
         "brakes" => &["brake:left", "brake:right"],
-        _ => return Err(format!("unknown button: {button}\n{HELP}")),
+        _ => {
+            return Err(CliError::Usage(format!("unknown button: {button}\n{HELP}")));
+        }
     };
     match action {
         "press" => edge(client, fields, true)?,
@@ -45,10 +54,10 @@ pub fn run(client: &mut Client, args: &[String]) -> Result<String, String> {
             }
         }
     }
-    Ok(format!("{button}: {action}"))
+    Ok(format!("{}: {}", style.bold(button), style.green(action)))
 }
 
-fn tap(client: &mut Client, fields: &[&str]) -> Result<(), String> {
+fn tap(client: &mut Client, fields: &[&str]) -> Result<(), CliError> {
     let press = edge(client, fields, true);
     if press.is_ok() {
         thread::sleep(Duration::from_millis(100));
@@ -60,7 +69,7 @@ fn tap(client: &mut Client, fields: &[&str]) -> Result<(), String> {
     release
 }
 
-fn edge(client: &mut Client, fields: &[&str], pressed: bool) -> Result<(), String> {
+fn edge(client: &mut Client, fields: &[&str], pressed: bool) -> Result<(), CliError> {
     let level = if pressed { "on" } else { "off" };
     let mut ops = vec![Op::Push(
         StateKey::Vehicle,

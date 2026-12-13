@@ -8,8 +8,48 @@
 //! reader is a std-only central-directory walk with no decompressor.
 
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Typed error for DFU version parsing, zip inspection, and serial probe
+/// protocol decoding.
+#[derive(Debug)]
+pub enum DfuError {
+    Version(String),
+    Io { context: String, source: io::Error },
+    Zip(String),
+    InitPacket(String),
+    Slip(SlipError),
+    Protocol(String),
+}
+
+impl fmt::Display for DfuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Version(msg) | Self::Zip(msg) | Self::InitPacket(msg) | Self::Protocol(msg) => {
+                f.write_str(msg)
+            }
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Slip(err) => write!(f, "reading response: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DfuError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Slip(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SlipError> for DfuError {
+    fn from(err: SlipError) -> Self {
+        Self::Slip(err)
+    }
+}
 
 // ------------------------------------------------------------------ versions
 
@@ -34,9 +74,9 @@ pub const MIN_PATCH: u32 = 0;
 
 impl FirmwareVersion {
     /// Parse `v1.12.0`, `1.12.0`, `v2.0.0-1-ls`, `v1.12.0+alarm`.
-    pub fn parse(s: &str) -> Result<FirmwareVersion, String> {
+    pub fn parse(s: &str) -> Result<FirmwareVersion, DfuError> {
         if s.is_empty() {
-            return Err("version string is empty".into());
+            return Err(DfuError::Version("version string is empty".into()));
         }
         let raw = s.to_string();
         let mut body = s.strip_prefix('v').unwrap_or(s);
@@ -47,20 +87,20 @@ impl FirmwareVersion {
         }
         let parts: Vec<&str> = body.split('.').collect();
         if parts.len() != 3 {
-            return Err(format!(
+            return Err(DfuError::Version(format!(
                 "invalid version format: expected major.minor.patch, got {raw}"
-            ));
+            )));
         }
         let major = parts[0]
             .parse::<u32>()
-            .map_err(|e| format!("invalid major version: {e}"))?;
+            .map_err(|e| DfuError::Version(format!("invalid major version: {e}")))?;
         let minor = parts[1]
             .parse::<u32>()
-            .map_err(|e| format!("invalid minor version: {e}"))?;
+            .map_err(|e| DfuError::Version(format!("invalid minor version: {e}")))?;
         let patch_parts: Vec<&str> = parts[2].split('-').collect();
         let patch = patch_parts[0]
             .parse::<u32>()
-            .map_err(|e| format!("invalid patch version: {e}"))?;
+            .map_err(|e| DfuError::Version(format!("invalid patch version: {e}")))?;
         let mut build = 0;
         let mut suffix = String::new();
         for part in &patch_parts[1..] {
@@ -314,12 +354,13 @@ impl ZipDfuInfo {
 }
 
 /// Parse every `.dat` init packet in a Nordic DFU zip.
-pub fn parse_zip_dfu_info(path: &Path) -> Result<ZipDfuInfo, String> {
+pub fn parse_zip_dfu_info(path: &Path) -> Result<ZipDfuInfo, DfuError> {
     let entries = read_stored_entries(path, ".dat")?;
     let mut info = ZipDfuInfo::default();
     for (name, data) in entries {
-        let packet = parse_init_packet(&data)
-            .map_err(|e| format!("parsing {name} in {}: {e}", path.display()))?;
+        let packet = parse_init_packet(&data).map_err(|e| {
+            DfuError::InitPacket(format!("parsing {name} in {}: {e}", path.display()))
+        })?;
         info.init_packets.push((name, packet));
     }
     Ok(info)
@@ -328,26 +369,29 @@ pub fn parse_zip_dfu_info(path: &Path) -> Result<ZipDfuInfo, String> {
 /// Walk `Packet → signed_command(2) → command(1) → init(2)` and read
 /// `fw_version(1)` and `type(4)` out of `InitCommand`. No signature check — the
 /// bootloader does that during the real transaction.
-pub fn parse_init_packet(data: &[u8]) -> Result<InitPacketInfo, String> {
-    let signed = find_len_delim(data, 2).map_err(|e| format!("read Packet.signed_command: {e}"))?;
-    let command =
-        find_len_delim(signed, 1).map_err(|e| format!("read SignedCommand.command: {e}"))?;
-    let init = find_len_delim(command, 2).map_err(|e| format!("read Command.init: {e}"))?;
-    let fw_version =
-        find_varint(init, 1).map_err(|e| format!("read InitCommand.fw_version: {e}"))?;
-    let fw_type = find_varint(init, 4).map_err(|e| format!("read InitCommand.type: {e}"))?;
+pub fn parse_init_packet(data: &[u8]) -> Result<InitPacketInfo, DfuError> {
+    let signed = find_len_delim(data, 2)
+        .map_err(|e| DfuError::InitPacket(format!("read Packet.signed_command: {e}")))?;
+    let command = find_len_delim(signed, 1)
+        .map_err(|e| DfuError::InitPacket(format!("read SignedCommand.command: {e}")))?;
+    let init = find_len_delim(command, 2)
+        .map_err(|e| DfuError::InitPacket(format!("read Command.init: {e}")))?;
+    let fw_version = find_varint(init, 1)
+        .map_err(|e| DfuError::InitPacket(format!("read InitCommand.fw_version: {e}")))?;
+    let fw_type = find_varint(init, 4)
+        .map_err(|e| DfuError::InitPacket(format!("read InitCommand.type: {e}")))?;
     Ok(InitPacketInfo {
         fw_version: fw_version as u32,
         fw_type: FwType::from_raw(fw_type as u32),
     })
 }
 
-fn read_varint(data: &[u8], mut at: usize) -> Result<(u64, usize), String> {
+fn read_varint(data: &[u8], mut at: usize) -> Result<(u64, usize), DfuError> {
     let mut result: u64 = 0;
     let mut shift = 0;
     loop {
         if at >= data.len() {
-            return Err("varint truncated".into());
+            return Err(DfuError::InitPacket("varint truncated".into()));
         }
         let b = data[at];
         at += 1;
@@ -357,12 +401,12 @@ fn read_varint(data: &[u8], mut at: usize) -> Result<(u64, usize), String> {
         }
         shift += 7;
         if shift >= 63 {
-            return Err("varint too long".into());
+            return Err(DfuError::InitPacket("varint too long".into()));
         }
     }
 }
 
-fn find_varint(data: &[u8], target: u32) -> Result<u64, String> {
+fn find_varint(data: &[u8], target: u32) -> Result<u64, DfuError> {
     let mut at = 0;
     while at < data.len() {
         let (tag, next) = read_varint(data, at)?;
@@ -378,32 +422,39 @@ fn find_varint(data: &[u8], target: u32) -> Result<u64, String> {
             }
             2 => {
                 let (len, next) = read_varint(data, at)?;
-                let len = usize::try_from(len)
-                    .map_err(|_| format!("length-delimited field {field} out of bounds"))?;
-                at = next
-                    .checked_add(len)
-                    .ok_or_else(|| format!("length-delimited field {field} out of bounds"))?;
+                let len = usize::try_from(len).map_err(|_| {
+                    DfuError::InitPacket(format!("length-delimited field {field} out of bounds"))
+                })?;
+                at = next.checked_add(len).ok_or_else(|| {
+                    DfuError::InitPacket(format!("length-delimited field {field} out of bounds"))
+                })?;
                 if at > data.len() {
-                    return Err(format!("length-delimited field {field} out of bounds"));
+                    return Err(DfuError::InitPacket(format!(
+                        "length-delimited field {field} out of bounds"
+                    )));
                 }
             }
             1 => {
-                at = at
-                    .checked_add(8)
-                    .ok_or_else(|| format!("fixed64 field {field} out of bounds"))?;
+                at = at.checked_add(8).ok_or_else(|| {
+                    DfuError::InitPacket(format!("fixed64 field {field} out of bounds"))
+                })?;
             }
             5 => {
-                at = at
-                    .checked_add(4)
-                    .ok_or_else(|| format!("fixed32 field {field} out of bounds"))?;
+                at = at.checked_add(4).ok_or_else(|| {
+                    DfuError::InitPacket(format!("fixed32 field {field} out of bounds"))
+                })?;
             }
-            w => return Err(format!("unsupported wire type {w} for field {field}")),
+            w => {
+                return Err(DfuError::InitPacket(format!(
+                    "unsupported wire type {w} for field {field}"
+                )))
+            }
         }
     }
-    Err(format!("field {target} not found"))
+    Err(DfuError::InitPacket(format!("field {target} not found")))
 }
 
-fn find_len_delim(data: &[u8], target: u32) -> Result<&[u8], String> {
+fn find_len_delim(data: &[u8], target: u32) -> Result<&[u8], DfuError> {
     let mut at = 0;
     while at < data.len() {
         let (tag, next) = read_varint(data, at)?;
@@ -416,34 +467,39 @@ fn find_len_delim(data: &[u8], target: u32) -> Result<&[u8], String> {
             }
             2 => {
                 let (len, next) = read_varint(data, at)?;
-                let len = usize::try_from(len)
-                    .map_err(|_| format!("length-delimited field {field} out of bounds"))?;
+                let len = usize::try_from(len).map_err(|_| {
+                    DfuError::InitPacket(format!("length-delimited field {field} out of bounds"))
+                })?;
                 let start = next;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| format!("length-delimited field {field} out of bounds"))?;
-                let slice = data
-                    .get(start..end)
-                    .ok_or_else(|| format!("length-delimited field {field} out of bounds"))?;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    DfuError::InitPacket(format!("length-delimited field {field} out of bounds"))
+                })?;
+                let slice = data.get(start..end).ok_or_else(|| {
+                    DfuError::InitPacket(format!("length-delimited field {field} out of bounds"))
+                })?;
                 if field == target {
                     return Ok(slice);
                 }
                 at = end;
             }
             1 => {
-                at = at
-                    .checked_add(8)
-                    .ok_or_else(|| format!("fixed64 field {field} out of bounds"))?;
+                at = at.checked_add(8).ok_or_else(|| {
+                    DfuError::InitPacket(format!("fixed64 field {field} out of bounds"))
+                })?;
             }
             5 => {
-                at = at
-                    .checked_add(4)
-                    .ok_or_else(|| format!("fixed32 field {field} out of bounds"))?;
+                at = at.checked_add(4).ok_or_else(|| {
+                    DfuError::InitPacket(format!("fixed32 field {field} out of bounds"))
+                })?;
             }
-            w => return Err(format!("unsupported wire type {w} for field {field}")),
+            w => {
+                return Err(DfuError::InitPacket(format!(
+                    "unsupported wire type {w} for field {field}"
+                )))
+            }
         }
     }
-    Err(format!("field {target} not found"))
+    Err(DfuError::InitPacket(format!("field {target} not found")))
 }
 
 fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
@@ -462,60 +518,66 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
 /// `suffix`, by walking the central directory. Deflated entries are an error:
 /// every nrfutil DFU zip stores its `.dat`/`manifest.json`, and refusing loudly
 /// beats silently reporting "no firmware".
-fn read_stored_entries(path: &Path, suffix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let buf = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    read_stored_entries_from_bytes(&buf, suffix).map_err(|e| format!("{}: {e}", path.display()))
+fn read_stored_entries(path: &Path, suffix: &str) -> Result<Vec<(String, Vec<u8>)>, DfuError> {
+    let buf = std::fs::read(path).map_err(|source| DfuError::Io {
+        context: format!("reading {}", path.display()),
+        source,
+    })?;
+    read_stored_entries_from_bytes(&buf, suffix)
+        .map_err(|e| DfuError::Zip(format!("{}: {e}", path.display())))
 }
 
 fn read_stored_entries_from_bytes(
     buf: &[u8],
     suffix: &str,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let cd = central_directory(buf).ok_or_else(|| "no end-of-central-directory".to_string())?;
+) -> Result<Vec<(String, Vec<u8>)>, DfuError> {
+    let cd = central_directory(buf)
+        .ok_or_else(|| DfuError::Zip("no end-of-central-directory".to_string()))?;
     let mut out = Vec::new();
     for e in cd {
         if !e.name.ends_with(suffix) {
             continue;
         }
         if e.method != 0 {
-            return Err(format!(
+            return Err(DfuError::Zip(format!(
                 "entry {} uses compression method {}; only stored DFU entries are read",
                 e.name, e.method
-            ));
+            )));
         }
         let lh = usize::try_from(e.local_offset)
-            .map_err(|_| format!("bad local header for {}", e.name))?;
+            .map_err(|_| DfuError::Zip(format!("bad local header for {}", e.name)))?;
         let header_end = lh
             .checked_add(30)
-            .ok_or_else(|| format!("bad local header for {}", e.name))?;
+            .ok_or_else(|| DfuError::Zip(format!("bad local header for {}", e.name)))?;
         if header_end > buf.len() || read_u32_le(buf, lh) != Some(0x0403_4b50) {
-            return Err(format!("bad local header for {}", e.name));
+            return Err(DfuError::Zip(format!("bad local header for {}", e.name)));
         }
         let name_len = read_u16_le(
             buf,
             lh.checked_add(26)
-                .ok_or_else(|| format!("bad local header for {}", e.name))?,
+                .ok_or_else(|| DfuError::Zip(format!("bad local header for {}", e.name)))?,
         )
-        .ok_or_else(|| format!("bad local header for {}", e.name))? as usize;
+        .ok_or_else(|| DfuError::Zip(format!("bad local header for {}", e.name)))?
+            as usize;
         let extra_len = read_u16_le(
             buf,
             lh.checked_add(28)
-                .ok_or_else(|| format!("bad local header for {}", e.name))?,
+                .ok_or_else(|| DfuError::Zip(format!("bad local header for {}", e.name)))?,
         )
-        .ok_or_else(|| format!("bad local header for {}", e.name))?
+        .ok_or_else(|| DfuError::Zip(format!("bad local header for {}", e.name)))?
             as usize;
         let start = header_end
             .checked_add(name_len)
             .and_then(|v| v.checked_add(extra_len))
-            .ok_or_else(|| format!("entry {} runs past EOF", e.name))?;
+            .ok_or_else(|| DfuError::Zip(format!("entry {} runs past EOF", e.name)))?;
         let compressed_size = usize::try_from(e.compressed_size)
-            .map_err(|_| format!("entry {} runs past EOF", e.name))?;
+            .map_err(|_| DfuError::Zip(format!("entry {} runs past EOF", e.name)))?;
         let end = start
             .checked_add(compressed_size)
-            .ok_or_else(|| format!("entry {} runs past EOF", e.name))?;
+            .ok_or_else(|| DfuError::Zip(format!("entry {} runs past EOF", e.name)))?;
         let data = buf
             .get(start..end)
-            .ok_or_else(|| format!("entry {} runs past EOF", e.name))?;
+            .ok_or_else(|| DfuError::Zip(format!("entry {} runs past EOF", e.name)))?;
         out.push((e.name, data.to_vec()));
     }
     Ok(out)
@@ -681,6 +743,8 @@ impl fmt::Display for SlipError {
     }
 }
 
+impl std::error::Error for SlipError {}
+
 /// Read SLIP-framed bytes until a complete packet is recovered (terminated by
 /// `0xC0`) or `max_size` bytes have been buffered, skipping leading end
 /// markers. Reads one byte at a time over the serial port, so a reader that
@@ -735,36 +799,46 @@ pub fn slip_read_packet<R: Read>(r: &mut R, max_size: usize) -> Result<Vec<u8>, 
 ///
 /// Byte 0 `0x60`, byte 1 `0x0B`, byte 2 result code (0x01 = success), byte 3
 /// image type, bytes 4..8 version, 8..12 address, 12..16 length, all LE.
-pub fn parse_firmware_version_response(packet: &[u8]) -> Result<DfuFirmwareVersionInfo, String> {
+pub fn parse_firmware_version_response(packet: &[u8]) -> Result<DfuFirmwareVersionInfo, DfuError> {
     if packet.len() < 16 {
-        return Err(format!(
+        return Err(DfuError::Protocol(format!(
             "response too short: {} bytes (expected 16)",
             packet.len()
-        ));
+        )));
     }
     if packet[0] != NRF_DFU_OP_RESPONSE {
-        return Err(format!(
+        return Err(DfuError::Protocol(format!(
             "unexpected response marker 0x{:02x} (expected 0x{:02x})",
             packet[0], NRF_DFU_OP_RESPONSE
-        ));
+        )));
     }
     if packet[1] != NRF_DFU_OP_FIRMWARE_VERSION {
-        return Err(format!(
+        return Err(DfuError::Protocol(format!(
             "response for wrong opcode 0x{:02x} (expected 0x{:02x})",
             packet[1], NRF_DFU_OP_FIRMWARE_VERSION
-        ));
+        )));
     }
     if packet[2] != NRF_DFU_RES_CODE_SUCCESS {
-        return Err(format!(
+        return Err(DfuError::Protocol(format!(
             "bootloader returned result code 0x{:02x}",
             packet[2]
-        ));
+        )));
     }
+    let (Some(version), Some(addr), Some(length)) = (
+        read_u32_le(packet, 4),
+        read_u32_le(packet, 8),
+        read_u32_le(packet, 12),
+    ) else {
+        return Err(DfuError::Protocol(format!(
+            "response too short: {} bytes (expected 16)",
+            packet.len()
+        )));
+    };
     Ok(DfuFirmwareVersionInfo {
         image_type: packet[3],
-        version: u32::from_le_bytes(packet[4..8].try_into().unwrap()),
-        addr: u32::from_le_bytes(packet[8..12].try_into().unwrap()),
-        length: u32::from_le_bytes(packet[12..16].try_into().unwrap()),
+        version,
+        addr,
+        length,
     })
 }
 
@@ -774,11 +848,14 @@ pub fn query_firmware_version<W: Write, R: Read>(
     writer: &mut W,
     reader: &mut R,
     image_idx: u8,
-) -> Result<DfuFirmwareVersionInfo, String> {
+) -> Result<DfuFirmwareVersionInfo, DfuError> {
     writer
         .write_all(&slip_encode(&[NRF_DFU_OP_FIRMWARE_VERSION, image_idx]))
-        .map_err(|e| format!("writing request: {e}"))?;
-    let packet = slip_read_packet(reader, 64).map_err(|e| format!("reading response: {e}"))?;
+        .map_err(|source| DfuError::Io {
+            context: "writing request".into(),
+            source,
+        })?;
+    let packet = slip_read_packet(reader, 64)?;
     parse_firmware_version_response(&packet)
 }
 

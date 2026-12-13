@@ -69,13 +69,13 @@ impl Service {
                 }
                 let generation = gens.get(*field).copied().unwrap_or(0);
                 let slot = format!("{key:?}.{field}");
-                if self.seen.get(&slot) == Some(&(text.clone(), generation)) {
+                if self.bridge.seen.get(&slot) == Some(&(text.clone(), generation)) {
                     continue;
                 }
                 self.emit(*key, field, &text, &hash, bus, link)?;
                 // Only a delivered value is marked seen: a failed write must be
                 // retried on the next tick instead of being lost.
-                self.seen.insert(slot, (text, generation));
+                self.bridge.seen.insert(slot, (text, generation));
             }
         }
         Ok(())
@@ -154,11 +154,11 @@ impl Service {
             }
             (StateKey::PowerManager, "state") => self.emit_pm_state(value, hash, bus, link)?,
             (StateKey::PowerManager, "wakeup-seq") => match value.parse::<u64>() {
-                Ok(seq) if seq > self.last_wakeup_seq => {
+                Ok(seq) if seq > self.wake.last_wakeup_seq => {
                     self.perform_post_wake_recovery(link)?;
-                    self.last_wakeup_seq = seq;
-                    self.needs_wake_recovery = false;
-                    self.wake_recovered_seq = Some(seq);
+                    self.wake.last_wakeup_seq = seq;
+                    self.wake.needs_wake_recovery = false;
+                    self.wake.wake_recovered_seq = Some(seq);
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("invalid wakeup-seq {value:?}: {e}"),
@@ -205,7 +205,9 @@ impl Service {
                 // tap re-arms but a re-sent identical hash does not.
                 let kind = hash.get("type").map(|v| v.to_string()).unwrap_or_default();
                 let tap = hash.get("tap").map(|v| v.to_string()).unwrap_or_default();
-                if kind == "scooter" && self.keycard_armed_tap.as_deref() != Some(tap.as_str()) {
+                if kind == "scooter"
+                    && self.phone.keycard_armed_tap.as_deref() != Some(tap.as_str())
+                {
                     let frame =
                         usock::try_encode_frame(T_BLE_PAIRING_WINDOW, &[PAIRING_BOOTSTRAP_TTL_S])
                             .map_err(|e| e.to_string())?;
@@ -213,7 +215,7 @@ impl Service {
                     log::info!(
                         "window armed by keycard authentication, ttl={PAIRING_BOOTSTRAP_TTL_S}s"
                     );
-                    self.keycard_armed_tap = Some(tap);
+                    self.phone.keycard_armed_tap = Some(tap);
                 }
             }
             (StateKey::Ble, "pin-code") if value.is_empty() => {
@@ -256,32 +258,32 @@ impl Service {
 
         match state {
             "suspending" => {
-                self.needs_wake_recovery = true;
-                self.wake_recovered_seq = None;
+                self.wake.needs_wake_recovery = true;
+                self.wake.wake_recovered_seq = None;
             }
             "suspending-imminent" => {
-                self.needs_wake_recovery = true;
-                self.wake_recovered_seq = None;
+                self.wake.needs_wake_recovery = true;
+                self.wake.wake_recovered_seq = None;
                 self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_ENABLE, 0)?;
             }
             "running" => {
                 let current_seq = wakeup_seq_from_hash(hash);
                 let already_recovered =
-                    current_seq.is_some() && current_seq == self.wake_recovered_seq;
-                if self.needs_wake_recovery && !already_recovered {
+                    current_seq.is_some() && current_seq == self.wake.wake_recovered_seq;
+                if self.wake.needs_wake_recovery && !already_recovered {
                     self.perform_post_wake_recovery(link)?;
-                    self.needs_wake_recovery = false;
+                    self.wake.needs_wake_recovery = false;
                     if let Some(seq) = current_seq {
-                        if seq > self.last_wakeup_seq {
-                            self.last_wakeup_seq = seq;
+                        if seq > self.wake.last_wakeup_seq {
+                            self.wake.last_wakeup_seq = seq;
                         }
-                        self.wake_recovered_seq = Some(seq);
+                        self.wake.wake_recovered_seq = Some(seq);
                     }
                 }
             }
             "hibernating" | "hibernating-manual" | "hibernating-timer" | "hibernating-for" => {
-                self.needs_wake_recovery = true;
-                self.wake_recovered_seq = None;
+                self.wake.needs_wake_recovery = true;
+                self.wake.wake_recovered_seq = None;
                 // Silence the stream first, so nothing wakes the iMX again.
                 self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_ENABLE, 0)?;
                 self.w_u16(link, T_POWER_MANAGEMENT, S_PM_POWER_REQUEST, HIBERNATION_L1)?;
@@ -291,8 +293,8 @@ impl Service {
                 )?;
             }
             "hibernating-l2" => {
-                self.needs_wake_recovery = true;
-                self.wake_recovered_seq = None;
+                self.wake.needs_wake_recovery = true;
+                self.wake.wake_recovered_seq = None;
                 self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_ENABLE, 0)?;
                 self.w_u16(link, T_POWER_MANAGEMENT, S_PM_POWER_REQUEST, HIBERNATION_L2)?;
                 bus.state_push(
@@ -312,7 +314,7 @@ impl Service {
         self.w_u16(link, T_DATA_STREAM, S_DATA_STREAM_SYNC, 1)?;
         // Resume: the port is back at the boot baud, so renegotiate the
         // fast link behind the stream restart.
-        self.link.start_negotiation(self.now_ms, link);
+        self.nrf.link.start_negotiation(self.lifecycle.now_ms, link);
         Ok(())
     }
 

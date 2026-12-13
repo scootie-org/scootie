@@ -18,16 +18,46 @@
 //! svc.read_once(&mut bus)?;
 //! ```
 
-use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use scootie_bus::broker::{Hash, Val};
 #[cfg(test)]
 use scootie_bus::client::Client;
 use scootie_bus::client::{Inbound, Notification};
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::{field_text, inhibitor_who, BusError};
 
 use crate::bus::*;
 use crate::fsm::*;
+
+/// Typed error returned by [`Service`] operations.
+#[derive(Debug)]
+pub enum AlarmError {
+    Bus(BusError),
+}
+
+impl fmt::Display for AlarmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bus(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AlarmError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bus(err) => Some(err),
+        }
+    }
+}
+
+impl From<BusError> for AlarmError {
+    fn from(err: BusError) -> Self {
+        Self::Bus(err)
+    }
+}
 
 /// Runtime configuration for the alarm service.
 #[derive(Clone, Debug)]
@@ -79,15 +109,6 @@ const BLINK_STEPS: [(&str, u64); 6] = [
     ("both", 400),
     ("off", 600),
 ];
-
-fn hash_text(h: &Hash, k: &str) -> Option<String> {
-    match h.get(k) {
-        Some(Val::Text(t)) => Some(t.clone()),
-        Some(Val::Int(i)) => Some(i.to_string()),
-        Some(Val::Bool(b)) => Some(b.to_string()),
-        _ => None,
-    }
-}
 
 /// The alarm service.
 pub struct Service {
@@ -254,11 +275,11 @@ impl Service {
         bus: &mut dyn Bus,
         now_ms: u64,
         wall_now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), AlarmError> {
         self.now = now_ms;
         clear_stale_inhibitors(bus);
 
-        if self.consume_wake_cause(bus, wall_now_ms)? {
+        if self.consume_wake_cause(bus, wall_now_ms) {
             log::info!("wake:wake-cause consumed");
             self.record_journal("wake:wake-cause consumed");
             self.events.push(Event::MotionInterrupt {
@@ -275,7 +296,7 @@ impl Service {
     /// Subscribe to the topics the alarm consumes. On the harness's single SUT
     /// connection this is called right after [`Service::start`]; the shipped
     /// binary calls it on the connection its reader thread owns.
-    pub fn subscribe(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn subscribe(&mut self, bus: &mut dyn Bus) -> Result<(), AlarmError> {
         bus.topic_subscribe(T_INTERRUPT, 0)?;
         bus.topic_subscribe(T_VEHICLE, 0)?;
         Ok(())
@@ -285,7 +306,7 @@ impl Service {
     /// Uses `next_notification` so an entry already buffered by an in-flight
     /// request is not missed.
     #[cfg(test)]
-    pub fn read_once(&mut self, bus: &mut dyn Bus) -> Result<(), String> {
+    pub fn read_once(&mut self, bus: &mut dyn Bus) -> Result<(), AlarmError> {
         let n = bus.next_notification()?;
         self.handle_notification(bus, n);
         Ok(())
@@ -335,18 +356,18 @@ impl Service {
 
     /// The HGET+HDEL of the durable wake cause; `true` when it is fresh enough
     /// to mean "we just woke from hibernation" (≤ 30 s old).
-    fn consume_wake_cause(&mut self, bus: &mut dyn Bus, wall_now_ms: u64) -> Result<bool, String> {
+    fn consume_wake_cause(&mut self, bus: &mut dyn Bus, wall_now_ms: u64) -> bool {
         let h = bus.state_get(StateKey::Motion).unwrap_or_default();
-        let Some(raw) = hash_text(&h, F_WAKE_CAUSE) else {
-            return Ok(false);
+        let Some(raw) = field_text(&h, F_WAKE_CAUSE) else {
+            return false;
         };
         // Consume even a malformed or stale value: it must not replay.
         let _ = bus.state_push(StateKey::Motion, &[(F_WAKE_CAUSE.to_string(), Val::Absent)]);
         let Ok(ts) = raw.parse::<i64>() else {
-            return Ok(false);
+            return false;
         };
         let age = wall_now_ms as i64 - ts;
-        Ok(age <= 30_000)
+        age <= 30_000
     }
 
     // ------------------------------------------------------------------- inputs
@@ -359,7 +380,7 @@ impl Service {
         let Ok(veh) = bus.state_get(StateKey::Vehicle) else {
             return;
         };
-        let vehicle_state = hash_text(&veh, F_VEHICLE_STATE);
+        let vehicle_state = field_text(&veh, F_VEHICLE_STATE);
         if vehicle_state.is_some() && vehicle_state != self.seen_vehicle_state {
             self.seen_vehicle_state = vehicle_state.clone();
             if let Some(s) = &vehicle_state {
@@ -370,7 +391,7 @@ impl Service {
             }
         }
 
-        let seatbox = hash_text(&veh, F_SEATBOX_LOCK);
+        let seatbox = field_text(&veh, F_SEATBOX_LOCK);
         if seatbox.is_some() && seatbox != self.seen_seatbox_lock {
             self.seen_seatbox_lock = seatbox.clone();
             if let Some(v) = seatbox {
@@ -378,7 +399,7 @@ impl Service {
             }
         }
 
-        let hlock = hash_text(&veh, F_HANDLEBAR_LOCK);
+        let hlock = field_text(&veh, F_HANDLEBAR_LOCK);
         if hlock.is_some() && hlock != self.seen_handlebar_lock {
             let prev = self.seen_handlebar_lock.clone();
             self.seen_handlebar_lock = hlock.clone();
@@ -387,7 +408,7 @@ impl Service {
             }
         }
 
-        let hpos = hash_text(&veh, F_HANDLEBAR_POSITION);
+        let hpos = field_text(&veh, F_HANDLEBAR_POSITION);
         if hpos.is_some() && hpos != self.seen_handlebar_position {
             let prev = self.seen_handlebar_position.clone();
             self.seen_handlebar_position = hpos.clone();
@@ -403,7 +424,7 @@ impl Service {
         let Ok(pm) = bus.state_get(StateKey::PowerManager) else {
             return;
         };
-        let pm_state = hash_text(&pm, F_PM_STATE);
+        let pm_state = field_text(&pm, F_PM_STATE);
         if pm_state.is_some() && pm_state != self.seen_pm_state {
             self.seen_pm_state = pm_state.clone();
             if let Some(s) = pm_state {
@@ -427,7 +448,7 @@ impl Service {
             S_TRIGGER_MOTION,
             S_TRIGGER_HANDLEBAR,
         ] {
-            let Some(v) = hash_text(set, key) else {
+            let Some(v) = field_text(set, key) else {
                 continue;
             };
             if self.seen_settings.get(key) == Some(&v) {
@@ -1286,13 +1307,6 @@ fn wake_profile_confirmed(reply: &[u8]) -> bool {
 /// Is the next wake-profile verification attempt due?
 fn hold_expired(until: Option<u64>, now: u64) -> bool {
     until.is_some_and(|u| now >= u)
-}
-
-fn inhibitor_who(member: &str) -> &str {
-    match member.rsplit_once(':') {
-        Some((who, "block" | "delay" | "suspend-only")) => who,
-        _ => member,
-    }
 }
 
 /// Remove crash-orphaned alarm inhibitors (`scootie-alarm`,

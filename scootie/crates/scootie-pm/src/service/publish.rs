@@ -43,7 +43,7 @@ impl Service {
         };
         let command = if enabled { "enable" } else { "disable" };
         if bus.queue_send(Q_MODEM, command.as_bytes()).is_ok() {
-            self.log(format!("modem:{command}"));
+            self.log_info(format!("modem:{command}"));
             self.transition.modem_command_pending = None;
         }
     }

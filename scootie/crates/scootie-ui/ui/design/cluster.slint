@@ -104,7 +104,7 @@ export global DesignState {
     in property <bool> turtle-visible: false;
 }
 
-// Bottom-row / road-row layout selection (PDF p.2). One place decides, so the
+// Bottom-row / road-row layout selection. One place decides, so the
 // two layouts, the lamp side and the pill/sign presence cannot drift apart.
 global Layout {
     out property <bool> street: DesignState.road-layout == "street";
@@ -115,9 +115,8 @@ global Layout {
         || (DesignState.road-layout == "overspeed" && DesignState.overspeed));
     out property <bool> pill: DesignState.road-layout == "street"
         && DesignState.road-name != "";
-    // The upper layout puts the lamps above the range line at the left edge
-    // (PDF p.2 upper board, measured at 480: engine x 16.3 = the range line's
-    // left edge); the street layout keeps the measured right-hand slot.
+    // The upper layout puts the lamps above the range line at the left edge;
+    // the street layout keeps the right-hand slot.
     out property <length> lamp-dx: DesignState.road-layout == "street"
         ? 0px : -299.5px;
 }
@@ -177,9 +176,8 @@ component Tick inherits Path {
     }
 }
 
-// One dial label, centred on the measured glyph box (the six tick labels and
-// the `0 %` caption). The labels are upright (not rotated): measured from the
-// finals, they sit along the inner radius.
+// One dial label (the six tick labels and the `0 %` caption), upright along
+// the inner dial radius.
 component DialLabel inherits Text {
     in property <length> cx;
     in property <length> cy;
@@ -610,9 +608,8 @@ export component DesignChrome inherits Rectangle {
     property <float> soc-r: Geo.soc-r * battery-scale;
     property <float> reku-r: Geo.reku-r * battery-scale;
     // --- battery cluster ---------------------------------------------------------
-    // Ring centre/radius from a fresh Kasa fit of the finals' blue reku bar
-    // (359.41, 310.51, r 67.82); the SoC band is concentric at r 60.24, w 8.
-    // Both strokes have round caps: the finals' leading edges are semicircles.
+    // Concentric SoC band (r 60.62, w 7.82) and outer recuperation bar (r 67.82),
+    // both using round caps.
     // Track: the empty remainder under the SoC fill (grey, #424242).
     Path {
         fit: ImageFit.preserve;
@@ -874,12 +871,7 @@ export component DesignCluster inherits Rectangle {
     Tick { at: 286.57deg; }
     Tick { at: 326.47deg; major: true; }
 
-    // --- tick labels, at their measured centres -------------------------
-    // Centres are the measured ink bboxes of both finals (union centre,
-    // 480 px); the first pass had them up to 19 px off (the labels were
-    // outside every scored region, so the diff could not see it). "10" is
-    // nudged 1.13 px up and 0.33 px left so its intensity centroid
-    // (`label_centre`) lands within ±0.2 px of the reference.
+    // --- tick labels, centred along the inner dial radius ---------------
     DialLabel { cx: 169.17px; cy: 326.87px; text: "10"; }
     DialLabel { cx: 132px; cy: 264px; text: "25"; }
     DialLabel { cx: 142px; cy: 193px; text: "50"; }
@@ -910,11 +902,8 @@ export component DesignCluster inherits Rectangle {
         background: transparent;
         visible: !root.navigation-mode;
     // --- bottom row --------------------------------------------------------------
-    // Street layout: `RANGE` caption + value on two lines (measured ink
-    // 43.7-98.2 x 384.6-396.9 and 37.0-103.1 x 404.9-422.7). Upper layout:
-    // one line `RANGE: 86 KM` (ink 16.1-170.1 x 438.4-456.6). `TRIP`/`TOTAL`
-    // and their values are the same in both layouts (the two references
-    // differ by 0.7 px vertically, inside the ±1 px gate).
+    // Street layout: `RANGE` caption + value on two lines. Upper layout: one
+    // line `RANGE: 86 KM`. `TRIP`/`TOTAL` stay in the same columns in both.
     BottomText {
         visible: Layout.street;
         x: T.range-caption-x;
@@ -1119,10 +1108,8 @@ export component DesignCluster inherits Rectangle {
         background: transparent;
         visible: !root.navigation-mode;
     // --- road row: pill, address, speed-limit sign -----------------------
-    // `street`: subdued dark pill (x 17.8-281.2, y 443.7-464.3, r = h/2)
-    // with the address and the sign inside its right end. `limit`/`overspeed`:
-    // the same sign alone in the measured slot (PDF p.2 uses the upper layout
-    // for both; the sign is the only road element then).
+    // `street`: subdued dark pill with the address and the sign inside its
+    // right end. `limit`/`overspeed`: the sign alone in the upper layout.
     Rectangle {
         visible: Layout.pill;
         x: T.pill-x;

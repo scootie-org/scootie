@@ -1,6 +1,8 @@
 //! Bus input pumping, settings application, command queue draining, and
 //! time-sync / scheduled-hibernation dispatch.
 
+use scootie_bus::broker::Hash;
+use scootie_bus::field_text;
 use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::*;
@@ -86,7 +88,7 @@ impl Service {
     /// `hibernate-for` never comes here.
     pub(super) fn dispatch_scheduled_hibernate(&mut self, secs: u32, dev: &mut dyn PmDevice) {
         if let Err(e) = dev.write_marker(SCHEDULED_MARKER) {
-            self.log(format!("scheduled-hibernate marker: {e}"));
+            self.log_warn(format!("scheduled-hibernate marker: {e}"));
         }
         self.enqueue(Event::power(
             EV_POWER_HIBERNATE_FOR,
@@ -107,44 +109,69 @@ impl Service {
 
     pub fn pump(&mut self, bus: &mut dyn Bus, dev: &mut dyn PmDevice) {
         self.flush_modem_command(bus);
+        let mirror_gen = bus.mirror_generation();
+        if mirror_gen != 0 && self.last_mirror_gen == Some(mirror_gen) {
+            // Mirrored state, sets, and queues have not changed since the last
+            // pass; skip redundant hash clones while still checking external
+            // NTP time-sync evidence when unsynced.
+            if !self.clock_sync.time_synced {
+                if let Some(secs) = self.accept_time_sync_from(None) {
+                    self.dispatch_scheduled_hibernate(secs, dev);
+                }
+            }
+            return;
+        }
+
+        // Fetch each watched StateKey at most once per pump pass.
+        let vehicle_hash = bus.state_get(StateKey::Vehicle).ok();
+        let vehicle_state = vehicle_hash.as_ref().and_then(|h| field_text(h, F_STATE));
+
         // Settings are read first, so a target change is in effect before any
         // telemetry event it should gate.
         if let Ok(h) = bus.state_get(StateKey::Settings) {
             let mut changed: Vec<(String, String)> = Vec::new();
             for k in SETTINGS_KEYS {
-                if let Some(v) = h.get(*k).map(|v| v.to_string()) {
+                if let Some(v) = field_text(&h, k) {
                     if self.changed(&format!("settings:{k}"), &v) {
                         changed.push((k.to_string(), v));
                     }
                 }
             }
             for (k, v) in changed {
-                self.apply_setting(&k, &v, bus, true);
+                self.apply_setting(&k, &v, vehicle_state.as_deref(), true);
             }
         }
-        if let Some(v) = get_field(bus, StateKey::Vehicle, F_STATE) {
+        if let Some(v) = vehicle_state {
             if self.changed("vehicle:state", &v) {
                 self.on_vehicle_input(&v, dev);
             }
         }
-        self.pump_battery(bus, 0, StateKey::Battery0);
-        self.pump_battery(bus, 1, StateKey::Battery1);
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_PRESENT) {
-            if self.changed("cb:present", &v) {
-                self.battery_guard.cb_present = parse_bool(&v);
-                self.send_last_ditch_check();
+        if let Ok(h) = bus.state_get(StateKey::Battery0) {
+            self.pump_battery(0, &h);
+        }
+        if let Ok(h) = bus.state_get(StateKey::Battery1) {
+            self.pump_battery(1, &h);
+        }
+        if let Ok(h) = bus.state_get(StateKey::CbBattery) {
+            if let Some(v) = field_text(&h, F_PRESENT) {
+                if self.changed("cb:present", &v) {
+                    self.battery_guard.cb_present = parse_bool(&v);
+                    self.send_last_ditch_check();
+                }
+            }
+            if let Some(v) = field_text(&h, F_CHARGE) {
+                if self.changed("cb:charge", &v) {
+                    self.battery_guard.cb_charge = parse_charge(&v);
+                    self.send_last_ditch_check();
+                }
             }
         }
-        if let Some(v) = get_field(bus, StateKey::CbBattery, F_CHARGE) {
-            if self.changed("cb:charge", &v) {
-                self.battery_guard.cb_charge = parse_charge(&v);
-                self.send_last_ditch_check();
-            }
-        }
-        if let Some(v) = get_field(bus, StateKey::AuxBattery, F_VOLTAGE) {
-            if self.changed("aux:voltage", &v) {
-                self.set_aux(parse_nonneg(&v));
-                self.send_last_ditch_check();
+        if let Ok(h) = bus.state_get(StateKey::AuxBattery) {
+            if let Some(v) = field_text(&h, F_VOLTAGE) {
+                if self.changed("aux:voltage", &v) {
+                    self.set_aux(parse_nonneg(&v));
+                    self.send_last_ditch_check();
+                }
             }
         }
         // Time-sync evidence: accept a confirmed GPS clock set (`gps.synced-at`
@@ -152,57 +179,53 @@ impl Service {
         // `gps`/`ble`/`nrf-rtc`/`ntp` with non-empty `synced-at`), or NTP
         // (`chronyc tracking`). A bare GPS fix without a confirmed clock set
         // sets none of these.
-        let gps_synced = get_field(bus, StateKey::Gps, F_SYNCED_AT)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            || get_field(bus, StateKey::Gps, F_ACTIVE)
-                .map(|v| parse_bool(&v))
-                .unwrap_or(false);
+        let gps_synced = bus.state_get(StateKey::Gps).ok().is_some_and(|h| {
+            field_text(&h, F_SYNCED_AT).is_some_and(|v| !v.trim().is_empty())
+                || field_text(&h, F_ACTIVE).is_some_and(|v| parse_bool(&v))
+        });
         let bus_clock_source: Option<&'static str> = if gps_synced {
             Some("gps")
         } else {
-            let synced_at = get_field(bus, StateKey::Clock, F_SYNCED_AT)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-            if synced_at {
-                match get_field(bus, StateKey::Clock, F_SOURCE)
-                    .as_deref()
-                    .map(str::trim)
-                {
+            bus.state_get(StateKey::Clock).ok().and_then(|h| {
+                let synced_at = field_text(&h, F_SYNCED_AT).is_some_and(|v| !v.trim().is_empty());
+                if !synced_at {
+                    return None;
+                }
+                match field_text(&h, F_SOURCE).as_deref().map(str::trim) {
                     Some("gps") => Some("gps"),
                     Some("ble") => Some("ble"),
                     Some("nrf-rtc") => Some("nrf-rtc"),
                     Some("ntp") => Some("ntp"),
                     _ => None,
                 }
-            } else {
-                None
-            }
+            })
         };
         if let Some(secs) = self.accept_time_sync_from(bus_clock_source) {
             self.dispatch_scheduled_hibernate(secs, dev);
         }
-        if let Some(v) = get_field(bus, StateKey::PowerManager, F_WAKE_TIMER_ACK_SECONDS) {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                self.wake_timer.ack_seconds = None;
-            } else if let Ok(n) = trimmed.parse::<u32>() {
-                if n > 0 {
-                    self.wake_timer.ack_seconds = Some(n);
+        if let Ok(h) = bus.state_get(StateKey::PowerManager) {
+            if let Some(v) = field_text(&h, F_WAKE_TIMER_ACK_SECONDS) {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    self.wake_timer.ack_seconds = None;
+                } else if let Ok(n) = trimmed.parse::<u32>() {
+                    if n > 0 {
+                        self.wake_timer.ack_seconds = Some(n);
+                    }
                 }
             }
-        }
-        if let Some(v) = get_field(bus, StateKey::PowerManager, F_WAKE_TIMER_ARMED) {
-            self.wake_timer.ack_armed_flag = parse_bool(&v);
-        }
-        // Read the nRF quiesce ack as live state rather than a delta:
-        // `begin_issue` / `start_hibernate_quiesce` clears the field before
-        // announcing, so every round is a fresh transition and a repeat ack is
-        // visible without the `changed` tracker.
-        if self.quiesce.awaiting && !self.quiesce.expected.is_empty() {
-            if let Some(v) = get_field(bus, StateKey::PowerManager, F_POWER_STATE_SENT) {
-                if v.trim() == self.quiesce.expected {
-                    self.quiesce.acked = true;
+            if let Some(v) = field_text(&h, F_WAKE_TIMER_ARMED) {
+                self.wake_timer.ack_armed_flag = parse_bool(&v);
+            }
+            // Read the nRF quiesce ack as live state rather than a delta:
+            // `begin_issue` / `start_hibernate_quiesce` clears the field before
+            // announcing, so every round is a fresh transition and a repeat ack is
+            // visible without the `changed` tracker.
+            if self.quiesce.awaiting && !self.quiesce.expected.is_empty() {
+                if let Some(v) = field_text(&h, F_POWER_STATE_SENT) {
+                    if v.trim() == self.quiesce.expected {
+                        self.quiesce.acked = true;
+                    }
                 }
             }
         }
@@ -219,9 +242,10 @@ impl Service {
         // An unavailable snapshot is itself a blocking inhibitor. Never turn
         // broker loss into permission to cut power or suspend an active pack.
         let had_modem = self.inhibitors.iter().any(|i| i.who == INHIBIT_MODEM);
-        let members = bus
-            .set_all(SET_POWER_INHIBITS)
-            .unwrap_or_else(|_| vec!["scootie-pm:inhibitor-state-unknown".into()]);
+        let inhibitors_result = bus.set_all(SET_POWER_INHIBITS);
+        let inhibitors_ok = inhibitors_result.is_ok();
+        let members =
+            inhibitors_result.unwrap_or_else(|_| vec!["scootie-pm:inhibitor-state-unknown".into()]);
         let mut sorted = members.clone();
         sorted.sort();
         sorted.dedup();
@@ -239,6 +263,9 @@ impl Service {
         }
 
         self.drain_commands(bus);
+        if mirror_gen != 0 && inhibitors_ok {
+            self.last_mirror_gen = Some(mirror_gen);
+        }
     }
 
     /// Evaluate time-sync evidence: on the first acceptance anchor the guard,
@@ -275,7 +302,7 @@ impl Service {
             .unwrap_or(false);
         self.sched.set_clock_valid(valid);
         self.clock_sync.time_synced = true;
-        self.log(match bus_source {
+        self.log_info(match bus_source {
             Some("gps") => "clock:validated-gps",
             Some("ble") => "clock:validated-ble",
             Some("nrf-rtc") => "clock:validated-nrf-rtc",
@@ -283,7 +310,7 @@ impl Service {
             Some(_) => "clock:validated-gps",
         });
         if !valid {
-            self.log("clock guard not anchored; scheduled hibernation suppressed");
+            self.log_warn("clock guard not anchored; scheduled hibernation suppressed");
         }
         self.sched.set_time_synced(true, self.wall_ms, self.now_ms)
     }
@@ -307,10 +334,10 @@ impl Service {
         self.clock_sync.ntp_ok
     }
 
-    fn pump_battery(&mut self, bus: &mut dyn Bus, slot: u8, key: StateKey) {
+    fn pump_battery(&mut self, slot: u8, hash: &Hash) {
         let prefix = if slot == 0 { "battery0" } else { "battery1" };
         let mut emitted_inactive = false;
-        if let Some(v) = get_field(bus, key, F_STATE) {
+        if let Some(v) = field_text(hash, F_STATE) {
             if self.changed(&format!("{prefix}:state"), &v) {
                 if slot == 0 {
                     self.transition.battery0 = v.clone();
@@ -332,7 +359,7 @@ impl Service {
                 ));
             }
         }
-        if let Some(v) = get_field(bus, key, F_PRESENT) {
+        if let Some(v) = field_text(hash, F_PRESENT) {
             if self.changed(&format!("{prefix}:present"), &v) {
                 let b = parse_bool(&v);
                 if slot == 0 {
@@ -352,7 +379,7 @@ impl Service {
                 }
             }
         }
-        if let Some(v) = get_field(bus, key, F_POWER_CONFIRMED_OFF) {
+        if let Some(v) = field_text(hash, F_POWER_CONFIRMED_OFF) {
             if self.changed(&format!("{prefix}:power-confirmed-off"), &v) {
                 let slot_state = if slot == 0 {
                     &self.transition.battery0
@@ -364,7 +391,7 @@ impl Service {
                 }
             }
         }
-        if let Some(v) = get_field(bus, key, F_CHARGE) {
+        if let Some(v) = field_text(hash, F_CHARGE) {
             if self.changed(&format!("{prefix}:charge"), &v) {
                 let c = parse_charge(&v);
                 if slot == 0 {
@@ -405,7 +432,7 @@ impl Service {
         &mut self,
         key: &str,
         value: &str,
-        bus: &mut dyn Bus,
+        vehicle_state: Option<&str>,
         runtime: bool,
     ) {
         match key {
@@ -422,7 +449,7 @@ impl Service {
                             self.enqueue(Event::power(EV_POWER_RUN, T_RUN, false, 0));
                         } else {
                             self.enqueue(Event::power(EV_DEFAULT_STATE_CHANGED, value, false, 0));
-                            let v = get_field(bus, StateKey::Vehicle, F_STATE).unwrap_or_default();
+                            let v = vehicle_state.unwrap_or_default();
                             self.enqueue(Event::vehicle(v));
                         }
                     }

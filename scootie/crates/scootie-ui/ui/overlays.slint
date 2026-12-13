@@ -535,7 +535,7 @@ export component HibernationOverlay inherits Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: 0px;
                     halo-size: 64px;
-                    active: root.visible && root.prompt;
+                    active: false;
                     accent: T.accent-ui;
 
                     Text {
@@ -674,7 +674,7 @@ export component HibernationOverlay inherits Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: 0px;
                     halo-size: 108px;
-                    active: root.visible && root.seatbox;
+                    active: false;
                     accent: T.warn;
                     soft-fill: T.warn-soft;
                     rim-color: T.warn-border;
@@ -961,7 +961,7 @@ export component OnboardingScreen inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: 0px;
                 halo-size: 120px;
-                active: root.visible;
+                active: false;
                 accent: T.accent-ui;
 
                 Rectangle {

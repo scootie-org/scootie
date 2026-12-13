@@ -117,8 +117,13 @@ const RX_STATUS0: [u8; 17] = [
 
 /// An adapter with slot 0 bound to `fd` and the tag already activated.
 fn adapter_with_activated_tag(fd: libc::c_int, peer: libc::c_int) -> Pn7150 {
+    use std::os::fd::{FromRawFd, OwnedFd};
     let mut adapter = Pn7150::new();
-    adapter.devs[0] = Some(ReaderDev::from_descriptor(fd));
+    // SAFETY: `fd` is a freshly created socketpair descriptor whose ownership
+    // transfers into `Pn7150`.
+    adapter.devs[0] = Some(ReaderDev::from_owned_fd(unsafe {
+        OwnedFd::from_raw_fd(fd)
+    }));
     write_bytes(peer, &RX_ACTIVATED_T2T);
     assert_eq!(
         adapter.detect_tags(0).expect("activation notification"),
@@ -179,9 +184,14 @@ fn map_err_covers_every_reader_error() {
 
 #[test]
 fn initialize_on_a_non_ioctl_descriptor_is_a_hal_error() {
+    use std::os::fd::{FromRawFd, OwnedFd};
     let (fd, peer) = socket_pair();
     let mut adapter = Pn7150::new();
-    adapter.devs[0] = Some(ReaderDev::from_descriptor(fd));
+    // SAFETY: `fd` is a freshly created socketpair descriptor whose ownership
+    // transfers into `Pn7150`.
+    adapter.devs[0] = Some(ReaderDev::from_owned_fd(unsafe {
+        OwnedFd::from_raw_fd(fd)
+    }));
 
     // The vendor power ioctl cannot run on a socket: a wedged reader.
     assert_eq!(adapter.initialize(0), Err(NfcError::Hal));

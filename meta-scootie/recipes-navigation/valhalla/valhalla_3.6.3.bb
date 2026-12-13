@@ -28,8 +28,10 @@ DEPENDS = " \
     lz4 \
 "
 
-# Optional features: device images only ship the routing daemon (valhalla_service).
-PACKAGECONFIG ??= "services"
+# Optional features: upstream only builds valhalla_service when both
+# ENABLE_SERVICES and ENABLE_TOOLS are ON; device images strip all other
+# binaries in do_install:append when data-tools is disabled.
+PACKAGECONFIG ??= "services tools"
 PACKAGECONFIG[tools] = "-DENABLE_TOOLS=ON,-DENABLE_TOOLS=OFF"
 PACKAGECONFIG[data-tools] = "-DENABLE_DATA_TOOLS=ON,-DENABLE_DATA_TOOLS=OFF,luajit libspatialite sqlite3 protobuf-c,libspatialite sqlite3"
 PACKAGECONFIG[http] = "-DENABLE_HTTP=ON,-DENABLE_HTTP=OFF,curl"
@@ -55,8 +57,9 @@ EXTRA_OECMAKE = " \
 "
 
 do_install:append() {
-    if ${@bb.utils.contains_any('PACKAGECONFIG', 'tools data-tools', 'false', 'true', d)}; then
+    if ${@bb.utils.contains('PACKAGECONFIG', 'data-tools', 'false', 'true', d)}; then
         find ${D}${bindir} -maxdepth 1 ! -type d ! -name valhalla_service -delete
+        test -x ${D}${bindir}/valhalla_service || bbfatal "valhalla_service was not installed into ${D}${bindir}"
     fi
     install -d ${D}${sysconfdir}/valhalla
     install -m 0644 ${UNPACKDIR}/valhalla_config.json ${D}${sysconfdir}/valhalla/
@@ -64,7 +67,7 @@ do_install:append() {
 
 # Package files
 FILES:${PN} = " \
-    ${@bb.utils.contains_any('PACKAGECONFIG', 'tools data-tools', '${bindir}/valhalla_*', '${bindir}/valhalla_service', d)} \
+    ${@bb.utils.contains('PACKAGECONFIG', 'data-tools', '${bindir}/valhalla_*', '${bindir}/valhalla_service', d)} \
     ${libdir}/lib*.so.* \
     ${sysconfdir}/valhalla/valhalla_config.json \
 "
@@ -84,7 +87,3 @@ FILES:${PN}-staticdev = " \
 CXXFLAGS:append = " -std=c++17"
 
 BBCLASSEXTEND = "native nativesdk"
-
-# valhalla (large CMake/submodule project) bakes a build path into the shipped
-# library; not worth source surgery for a routing lib. Skip the buildpaths check.
-INSANE_SKIP:${PN} += "buildpaths"

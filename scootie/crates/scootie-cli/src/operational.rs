@@ -1,38 +1,208 @@
-//! Small operational commands over the existing owner-controlled bus API.
+//! Operational commands over the owner-controlled bus API.
+
+use std::collections::BTreeMap;
+
 use scootie_bus::broker::{Hash, Val};
 use scootie_bus::client::Client;
 use scootie_bus::state_keys_capnp::StateKey;
+use serde_json::{json, Map, Value};
 
-use crate::table;
+use crate::style::{format_temp, format_temp_num, visible_len, Style};
+use crate::{pretty_json, raw_value, table, val_to_json, CliError, RenderCtx};
 
-fn value(h: &Hash, name: &str) -> String {
-    match h.get(name) {
-        Some(Val::Text(v)) if !v.is_empty() => v.clone(),
-        Some(Val::Int(v)) => v.to_string(),
-        Some(Val::Float(v)) => v.to_string(),
-        Some(Val::Bool(v)) => v.to_string(),
-        _ => "unknown".into(),
-    }
+fn parse_f64(h: &Hash, name: &str) -> Option<f64> {
+    raw_value(h, name)?
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
 }
-fn scaled(h: &Hash, name: &str, divisor: f64, unit: &str) -> String {
-    match value(h, name).parse::<f64>() {
-        Ok(n) if n.is_finite() => format!("{:.2} {unit}", n / divisor),
-        _ => "unknown".into(),
-    }
+
+fn scaled_num(h: &Hash, name: &str, divisor: f64) -> Option<f64> {
+    parse_f64(h, name).map(|n| n / divisor)
 }
-fn get(c: &mut Client, key: StateKey) -> Result<Hash, String> {
+
+fn scaled_opt(h: &Hash, name: &str, divisor: f64, unit: &str) -> Option<String> {
+    scaled_num(h, name, divisor).map(|n| format!("{n:.2} {unit}"))
+}
+
+fn get(c: &mut Client, key: StateKey) -> Result<Hash, CliError> {
     c.state_get(key)
-        .map_err(|e| format!("{}: {e}", scootie_bus::state_key_wire(key)))
+        .map_err(|e| CliError::Runtime(format!("{}: {e}", scootie_bus::state_key_wire(key))))
 }
-fn status_only(args: &[String]) -> Result<(), String> {
+
+fn status_only(args: &[String]) -> Result<(), CliError> {
     if args.is_empty() || args == ["status"] {
         Ok(())
     } else {
-        Err("expected no argument or 'status'".into())
+        Err(CliError::Usage(
+            "expected no argument or 'status'".to_string(),
+        ))
     }
 }
 
-pub fn batteries(c: &mut Client, args: &[String]) -> Result<String, String> {
+fn fmt_brake(val: Option<&str>, style: Style) -> String {
+    match val {
+        Some("on") => style.yellow_bold("on"),
+        Some("off") => style.dim("off"),
+        Some(other) => other.to_string(),
+        None => style.missing(),
+    }
+}
+
+fn fmt_capacity(h: &Hash, divisor: f64, style: Style) -> String {
+    let rem = scaled_opt(h, "remaining-capacity", divisor, "Ah");
+    let full = scaled_opt(h, "full-capacity", divisor, "Ah");
+    match (rem, full) {
+        (None, None) => style.missing(),
+        (r, f) => format!(
+            "{} / {}",
+            r.unwrap_or_else(|| style.missing()),
+            f.unwrap_or_else(|| style.missing())
+        ),
+    }
+}
+
+fn fmt_pack_temperature(h: &Hash, style: Style) -> String {
+    let temps: [Option<f64>; 4] = [
+        parse_f64(h, "temperature:0"),
+        parse_f64(h, "temperature:1"),
+        parse_f64(h, "temperature:2"),
+        parse_f64(h, "temperature:3"),
+    ];
+    let state = raw_value(h, "temperature-state");
+    let known: Vec<f64> = temps.iter().copied().flatten().collect();
+
+    if !known.is_empty() {
+        let mean = known.iter().sum::<f64>() / (known.len() as f64);
+        let list: Vec<String> = temps
+            .iter()
+            .map(|t| match t {
+                Some(v) => format_temp_num(*v),
+                None => style.missing(),
+            })
+            .collect();
+        let base = format!("{} [{}]", format_temp(mean), list.join(", "));
+        match state.as_deref() {
+            Some(st) => format!("{base} ({})", style.status_text(st)),
+            None => base,
+        }
+    } else if let Some(st) = state.as_deref() {
+        style.status(st)
+    } else {
+        style.missing()
+    }
+}
+
+fn fmt_satellites(h: &Hash, style: Style) -> String {
+    let used = raw_value(h, "satellites-used");
+    let visible = raw_value(h, "satellites-visible");
+    match (used, visible) {
+        (None, None) => style.missing(),
+        (u, v) => format!(
+            "{} used / {} visible",
+            u.unwrap_or_else(|| style.missing()),
+            v.unwrap_or_else(|| style.missing())
+        ),
+    }
+}
+
+fn battery_title(id: &str) -> &'static str {
+    match id {
+        "0" => "Battery 0",
+        "1" => "Battery 1",
+        "aux" => "Aux Battery",
+        _ => "CB Battery",
+    }
+}
+
+fn battery_key(id: &str) -> StateKey {
+    match id {
+        "0" => StateKey::Battery0,
+        "1" => StateKey::Battery1,
+        "aux" => StateKey::AuxBattery,
+        _ => StateKey::CbBattery,
+    }
+}
+
+fn battery_state_field(id: &str) -> &'static str {
+    if matches!(id, "aux" | "cb") {
+        "charge-status"
+    } else {
+        "state"
+    }
+}
+
+fn battery_json(c: &mut Client, id: &str, h: &Hash) -> Result<Value, CliError> {
+    let mut obj = Map::new();
+    obj.insert("published".into(), json!(!h.is_empty()));
+    let present = raw_value(h, "present");
+    if id != "aux" {
+        obj.insert(
+            "present".into(),
+            match present.as_deref() {
+                Some("true") => json!(true),
+                Some("false") => json!(false),
+                _ => Value::Null,
+            },
+        );
+    }
+    if !h.is_empty() && present.as_deref() != Some("false") {
+        obj.insert("state".into(), json!(raw_value(h, battery_state_field(id))));
+        obj.insert("charge_percent".into(), json!(parse_f64(h, "charge")));
+        let v_field = if id == "cb" {
+            "cell-voltage"
+        } else {
+            "voltage"
+        };
+        let v_div = if id == "cb" { 1_000_000.0 } else { 1000.0 };
+        obj.insert("voltage_v".into(), json!(scaled_num(h, v_field, v_div)));
+        if id != "aux" {
+            obj.insert("current_a".into(), json!(scaled_num(h, "current", v_div)));
+            obj.insert(
+                "health_percent".into(),
+                json!(parse_f64(h, "state-of-health")),
+            );
+            obj.insert("cycles".into(), json!(raw_value(h, "cycle-count")));
+            obj.insert(
+                "remaining_capacity_ah".into(),
+                json!(scaled_num(h, "remaining-capacity", v_div)),
+            );
+            obj.insert(
+                "full_capacity_ah".into(),
+                json!(scaled_num(h, "full-capacity", v_div)),
+            );
+            if id == "cb" {
+                obj.insert("temperature_c".into(), json!(parse_f64(h, "temperature")));
+            } else {
+                let sensors: Vec<Option<f64>> = (0..4)
+                    .map(|i| parse_f64(h, &format!("temperature:{i}")))
+                    .collect();
+                obj.insert("temperatures_c".into(), json!(sensors));
+                obj.insert(
+                    "temperature_state".into(),
+                    json!(raw_value(h, "temperature-state")),
+                );
+                obj.insert("serial".into(), json!(raw_value(h, "serial-number")));
+                obj.insert("firmware".into(), json!(raw_value(h, "fw-version")));
+            }
+        }
+    }
+    if matches!(id, "0" | "1") {
+        let faults = c.set_all(&format!("battery:{id}:fault"))?;
+        obj.insert(
+            "power_confirmed_off".into(),
+            match raw_value(h, "power-confirmed-off").as_deref() {
+                Some("true") => json!(true),
+                Some("false") => json!(false),
+                _ => Value::Null,
+            },
+        );
+        obj.insert("faults".into(), json!(faults));
+    }
+    Ok(Value::Object(obj))
+}
+
+pub fn batteries(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     let args = if args.first().map(String::as_str) == Some("status") {
         &args[1..]
     } else {
@@ -47,40 +217,57 @@ pub fn batteries(c: &mut Client, args: &[String]) -> Result<String, String> {
         .iter()
         .any(|id| !matches!(*id, "0" | "1" | "aux" | "cb"))
     {
-        return Err("battery IDs: 0, 1, aux, cb".into());
+        return Err(CliError::Usage("battery IDs: 0, 1, aux, cb".into()));
     }
+
+    if ctx.json {
+        let mut out = Map::new();
+        for id in ids {
+            let h = get(c, battery_key(id))?;
+            out.insert(id.to_string(), battery_json(c, id, &h)?);
+        }
+        return pretty_json(&Value::Object(out));
+    }
+
+    let style = ctx.style;
     let mut sections = Vec::new();
     for id in ids {
-        let key = match id {
-            "0" => StateKey::Battery0,
-            "1" => StateKey::Battery1,
-            "aux" => StateKey::AuxBattery,
-            _ => StateKey::CbBattery,
+        let h = get(c, battery_key(id))?;
+        let present = raw_value(&h, "present");
+        let state = raw_value(&h, battery_state_field(id));
+
+        let subtitle = if present.as_deref() == Some("false") {
+            Some(style.dim("not present"))
+        } else if h.is_empty() {
+            Some(style.dim("no data"))
+        } else {
+            state.as_deref().map(|st| style.status(st))
         };
-        let h = get(c, key)?;
+
         let mut rows: Vec<(&str, String)> = Vec::new();
         if h.is_empty() {
-            rows.push(("status", "unknown (no published data)".into()));
+            rows.push(("Status", style.dim("no published data")));
         } else {
             if id != "aux" {
-                rows.push(("present", value(&h, "present")));
+                rows.push(("Present", style.bool_status(present.as_deref(), false)));
             }
-            if value(&h, "present") != "false" {
+            if present.as_deref() != Some("false") {
                 rows.push((
-                    "state",
-                    value(
-                        &h,
-                        if matches!(id, "aux" | "cb") {
-                            "charge-status"
-                        } else {
-                            "state"
-                        },
-                    ),
+                    "State",
+                    state
+                        .as_deref()
+                        .map(|s| style.status(s))
+                        .unwrap_or_else(|| style.missing()),
                 ));
-                rows.push(("charge", format!("{} %", value(&h, "charge"))));
                 rows.push((
-                    "voltage",
-                    scaled(
+                    "Charge",
+                    parse_f64(&h, "charge")
+                        .map(|pct| style.charge_bar(pct))
+                        .unwrap_or_else(|| style.missing()),
+                ));
+                rows.push((
+                    "Voltage",
+                    scaled_opt(
                         &h,
                         if id == "cb" {
                             "cell-voltage"
@@ -89,52 +276,45 @@ pub fn batteries(c: &mut Client, args: &[String]) -> Result<String, String> {
                         },
                         if id == "cb" { 1_000_000.0 } else { 1000.0 },
                         "V",
-                    ),
+                    )
+                    .unwrap_or_else(|| style.missing()),
                 ));
                 if id != "aux" {
+                    let div = if id == "cb" { 1_000_000.0 } else { 1000.0 };
                     rows.push((
-                        "current",
-                        scaled(
-                            &h,
-                            "current",
-                            if id == "cb" { 1_000_000.0 } else { 1000.0 },
-                            "A",
-                        ),
+                        "Current",
+                        scaled_opt(&h, "current", div, "A").unwrap_or_else(|| style.missing()),
                     ));
-                    rows.push(("health", format!("{} %", value(&h, "state-of-health"))));
-                    rows.push(("cycles", value(&h, "cycle-count")));
+                    rows.push((
+                        "Health",
+                        parse_f64(&h, "state-of-health")
+                            .map(|pct| style.percent_colored(pct, 80.0, 50.0))
+                            .unwrap_or_else(|| style.missing()),
+                    ));
+                    rows.push((
+                        "Cycles",
+                        raw_value(&h, "cycle-count").unwrap_or_else(|| style.missing()),
+                    ));
+                    rows.push(("Capacity", fmt_capacity(&h, div, style)));
                     if id == "cb" {
-                        rows.push(("temperature", format!("{} C", value(&h, "temperature"))));
                         rows.push((
-                            "capacity",
-                            format!(
-                                "{} / {}",
-                                scaled(&h, "remaining-capacity", 1_000_000.0, "Ah"),
-                                scaled(&h, "full-capacity", 1_000_000.0, "Ah")
-                            ),
+                            "Temperature",
+                            parse_f64(&h, "temperature")
+                                .map(format_temp)
+                                .unwrap_or_else(|| style.missing()),
                         ));
                     } else {
+                        rows.push(("Temperature", fmt_pack_temperature(&h, style)));
                         rows.push((
-                            "capacity",
-                            format!(
-                                "{} / {}",
-                                scaled(&h, "remaining-capacity", 1000.0, "Ah"),
-                                scaled(&h, "full-capacity", 1000.0, "Ah")
-                            ),
+                            "Serial",
+                            raw_value(&h, "serial-number").unwrap_or_else(|| style.missing()),
                         ));
                         rows.push((
-                            "temperature",
-                            format!(
-                                "{} [{}, {}, {}, {}] C",
-                                value(&h, "temperature-state"),
-                                value(&h, "temperature:0"),
-                                value(&h, "temperature:1"),
-                                value(&h, "temperature:2"),
-                                value(&h, "temperature:3")
-                            ),
+                            "Firmware",
+                            raw_value(&h, "fw-version")
+                                .map(|v| style.bold(&v))
+                                .unwrap_or_else(|| style.missing()),
                         ));
-                        rows.push(("serial", value(&h, "serial-number")));
-                        rows.push(("firmware", value(&h, "fw-version")));
                     }
                 }
             }
@@ -143,156 +323,341 @@ pub fn batteries(c: &mut Client, args: &[String]) -> Result<String, String> {
             // Presence is not proof that an energized pack was powered off.
             // Keep fault and shutdown evidence visible even after removal.
             let faults = c.set_all(&format!("battery:{id}:fault"))?;
-            rows.push(("power-confirmed-off", value(&h, "power-confirmed-off")));
             rows.push((
-                "faults",
+                "Power confirmed off",
+                style.bool_status(raw_value(&h, "power-confirmed-off").as_deref(), true),
+            ));
+            rows.push((
+                "Faults",
                 if faults.is_empty() {
-                    "none reported".into()
+                    style.badge_ok("none")
                 } else {
-                    faults.join(", ")
+                    style.badge_err(&faults.join(", "))
                 },
             ));
         }
-        sections.push(table::section(&format!("Battery {id}"), "", &rows));
+        sections.push(table::section(
+            style,
+            battery_title(id),
+            subtitle.as_deref(),
+            &rows,
+        ));
     }
     Ok(sections.join("\n\n"))
 }
 
-pub fn version(c: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     status_only(args)?;
-    let mut out = Vec::new();
-    for (label, key) in [("MDB", StateKey::VersionMdb), ("DBC", StateKey::VersionDbc)] {
-        let h = get(c, key)?;
-        let version = if value(&h, "version") != "unknown" {
-            value(&h, "version")
-        } else {
-            value(&h, "version_id")
-        };
-        let mut rows: Vec<(&str, String)> = Vec::new();
-        for field in ["kernel_release", "kernel_check", "kernel_check_detail"] {
-            if h.contains_key(field) {
-                rows.push((field, value(&h, field)));
-            }
-        }
-        out.push(table::section(label, &version, &rows));
-    }
-    out.push(table::section(
-        "nRF",
-        &value(&get(c, StateKey::System)?, "nrf-fw-version"),
-        &[],
-    ));
-    out.push(table::section(
-        "ECU",
-        &value(&get(c, StateKey::EngineEcu)?, "fw-version"),
-        &[],
-    ));
-    for (id, key) in [(0, StateKey::Battery0), (1, StateKey::Battery1)] {
-        let h = get(c, key)?;
-        out.push(table::section(
-            &format!("Battery {id}"),
-            &if value(&h, "present") == "false" {
-                "not present".into()
-            } else {
-                value(&h, "fw-version")
-            },
-            &[],
-        ));
-    }
+    let mdb = get(c, StateKey::VersionMdb)?;
+    let dbc = get(c, StateKey::VersionDbc)?;
+    let system = get(c, StateKey::System)?;
+    let ecu = get(c, StateKey::EngineEcu)?;
+    let bat0 = get(c, StateKey::Battery0)?;
+    let bat1 = get(c, StateKey::Battery1)?;
     let ota = get(c, StateKey::Ota)?;
-    for component in ["mdb", "dbc"] {
-        let mut rows: Vec<(&str, String)> = Vec::new();
-        for field in ["update-version", "error", "error-message"] {
-            let key = format!("{field}:{component}");
-            if matches!(ota.get(&key), Some(Val::Text(v)) if !v.is_empty()) {
-                rows.push((field, value(&ota, &key)));
-            }
+
+    let board_ver = |h: &Hash| raw_value(h, "version").or_else(|| raw_value(h, "version_id"));
+    let bat_ver = |h: &Hash| {
+        if raw_value(h, "present").as_deref() == Some("false") {
+            Some("not present".to_string())
+        } else {
+            raw_value(h, "fw-version")
         }
-        out.push(table::section(
-            &format!("OTA {component}"),
-            &format!("status={}", value(&ota, &format!("status:{component}"))),
-            &rows,
-        ));
+    };
+
+    if ctx.json {
+        let board_json = |h: &Hash| {
+            json!({
+                "version": board_ver(h),
+                "kernel_release": raw_value(h, "kernel_release"),
+                "kernel_check": raw_value(h, "kernel_check"),
+                "kernel_check_detail": raw_value(h, "kernel_check_detail"),
+            })
+        };
+        let ota_json = |comp: &str| {
+            json!({
+                "status": raw_value(&ota, &format!("status:{comp}")),
+                "update_version": raw_value(&ota, &format!("update-version:{comp}")),
+                "error": raw_value(&ota, &format!("error:{comp}")),
+                "error_message": raw_value(&ota, &format!("error-message:{comp}")),
+            })
+        };
+        return pretty_json(&json!({
+            "mdb": board_json(&mdb),
+            "dbc": board_json(&dbc),
+            "nrf": raw_value(&system, "nrf-fw-version"),
+            "ecu": raw_value(&ecu, "fw-version"),
+            "battery_0": bat_ver(&bat0),
+            "battery_1": bat_ver(&bat1),
+            "ota": {
+                "mdb": ota_json("mdb"),
+                "dbc": ota_json("dbc"),
+            },
+        }));
     }
-    Ok(out.join("\n"))
+
+    let style = ctx.style;
+    let mut comp_rows: Vec<(&str, String)> = Vec::new();
+    for (label, h) in [("MDB", &mdb), ("DBC", &dbc)] {
+        comp_rows.push((
+            label,
+            board_ver(h)
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ));
+        if let Some(rel) = raw_value(h, "kernel_release") {
+            comp_rows.push(("  Kernel release", rel));
+        }
+        if let Some(chk) = raw_value(h, "kernel_check") {
+            comp_rows.push(("  Kernel check", style.status(&chk)));
+        }
+        if let Some(detail) = raw_value(h, "kernel_check_detail") {
+            comp_rows.push(("  Kernel detail", detail));
+        }
+    }
+    comp_rows.push((
+        "nRF",
+        raw_value(&system, "nrf-fw-version")
+            .map(|v| style.bold(&v))
+            .unwrap_or_else(|| style.missing()),
+    ));
+    comp_rows.push((
+        "ECU",
+        raw_value(&ecu, "fw-version")
+            .map(|v| style.bold(&v))
+            .unwrap_or_else(|| style.missing()),
+    ));
+    for (label, h) in [("Battery 0", &bat0), ("Battery 1", &bat1)] {
+        let val = if raw_value(h, "present").as_deref() == Some("false") {
+            style.dim("not present")
+        } else {
+            raw_value(h, "fw-version")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing())
+        };
+        comp_rows.push((label, val));
+    }
+
+    let mut ota_rows: Vec<(&str, String)> = Vec::new();
+    for (label, comp) in [("OTA (MDB)", "mdb"), ("OTA (DBC)", "dbc")] {
+        let status = raw_value(&ota, &format!("status:{comp}"))
+            .map(|s| style.status(&s))
+            .unwrap_or_else(|| style.missing());
+        ota_rows.push((label, status));
+        if let Some(ver) = raw_value(&ota, &format!("update-version:{comp}")) {
+            ota_rows.push(("  Update version", style.bold(&ver)));
+        }
+        if let Some(err) = raw_value(&ota, &format!("error:{comp}")) {
+            ota_rows.push(("  Error", style.red_bold(&err)));
+        }
+        if let Some(msg) = raw_value(&ota, &format!("error-message:{comp}")) {
+            ota_rows.push(("  Error detail", msg));
+        }
+    }
+
+    let shared_width = table::max_key_width(&comp_rows).max(table::max_key_width(&ota_rows));
+    let parts = [
+        table::section_with_width(style, "Versions", None, shared_width, &comp_rows),
+        table::section_with_width(style, "OTA", None, shared_width, &ota_rows),
+    ];
+    Ok(parts.join("\n\n"))
 }
 
-pub fn vehicle(c: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn vehicle(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     match args.first().map(String::as_str) {
-        Some("lock" | "unlock" | "open") if args.len() == 1 => command(c, &args[0]),
+        Some("lock" | "unlock" | "open") if args.len() == 1 => command(c, &args[0], ctx.style),
         _ => {
             status_only(args)?;
             let h = get(c, StateKey::Vehicle)?;
-            let rows: Vec<(&str, String)> = [
-                "state",
-                "kickstand",
-                "handlebar:lock-sensor",
-                "handlebar:position",
-                "seatbox:lock",
-                "brake:left",
-                "brake:right",
-            ]
-            .iter()
-            .map(|k| (*k, value(&h, k)))
-            .collect();
-            Ok(table::render(0, &rows))
+            if ctx.json {
+                return pretty_json(&json!({
+                    "state": raw_value(&h, "state"),
+                    "kickstand": raw_value(&h, "kickstand"),
+                    "handlebar_lock": raw_value(&h, "handlebar:lock-sensor"),
+                    "handlebar_position": raw_value(&h, "handlebar:position"),
+                    "seatbox": raw_value(&h, "seatbox:lock"),
+                    "left_brake": raw_value(&h, "brake:left"),
+                    "right_brake": raw_value(&h, "brake:right"),
+                }));
+            }
+            let style = ctx.style;
+            let rows = [
+                (
+                    "State",
+                    raw_value(&h, "state")
+                        .map(|s| style.status(&s))
+                        .unwrap_or_else(|| style.missing()),
+                ),
+                (
+                    "Kickstand",
+                    raw_value(&h, "kickstand").unwrap_or_else(|| style.missing()),
+                ),
+                (
+                    "Handlebar lock",
+                    raw_value(&h, "handlebar:lock-sensor")
+                        .map(|s| style.status(&s))
+                        .unwrap_or_else(|| style.missing()),
+                ),
+                (
+                    "Handlebar position",
+                    raw_value(&h, "handlebar:position").unwrap_or_else(|| style.missing()),
+                ),
+                (
+                    "Seatbox",
+                    raw_value(&h, "seatbox:lock")
+                        .map(|s| style.status(&s))
+                        .unwrap_or_else(|| style.missing()),
+                ),
+                (
+                    "Left brake",
+                    fmt_brake(raw_value(&h, "brake:left").as_deref(), style),
+                ),
+                (
+                    "Right brake",
+                    fmt_brake(raw_value(&h, "brake:right").as_deref(), style),
+                ),
+            ];
+            Ok(table::section(style, "Vehicle", None, &rows))
         }
     }
 }
-pub fn modem(c: &mut Client, args: &[String]) -> Result<String, String> {
+
+pub fn modem(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     match args {
         [verb] if matches!(verb.as_str(), "enable" | "disable") => {
             c.queue_send("scooter:modem", verb.as_bytes())?;
             return Ok(format!(
-                "modem {verb} request queued; completion is not confirmed. Check 'modem status'."
+                "modem {} request {}; completion is not confirmed. Check 'modem status'.",
+                ctx.style.bold(verb),
+                ctx.style.yellow_bold("queued")
             ));
         }
-        [apn] if apn == "apn" => return apn_status(c),
-        [apn, get] if apn == "apn" && get == "get" => return apn_status(c),
-        [apn, set, value] if apn == "apn" && set == "set" => {
+        [apn] if apn == "apn" => return apn_status(c, ctx),
+        [apn, get_verb] if apn == "apn" && get_verb == "get" => return apn_status(c, ctx),
+        [apn, set_verb, value] if apn == "apn" && set_verb == "set" => {
             c.state_push(
                 StateKey::Settings,
                 &[("cellular.apn".into(), Val::Text(value.clone()))],
             )?;
-            return Ok("APN setting saved; modem application is asynchronous. Check 'modem apn get' and 'modem status'.".into());
+            return Ok(format!(
+                "APN setting {}; modem application is asynchronous. Check 'modem apn get' and 'modem status'.",
+                ctx.style.green_bold("saved")
+            ));
         }
         _ => status_only(args)?,
     }
     let modem = get(c, StateKey::Modem)?;
     let internet = get(c, StateKey::Internet)?;
-    let quality = match value(&internet, "signal-quality").parse::<u8>() {
-        Ok(percent @ 0..=100) => format!("{percent}%"),
-        _ => "unknown".into(),
-    };
-    let healthy_context = value(&modem, "power-state") == "on"
-        && matches!(value(&modem, "sim-state").as_str(), "present" | "ready")
-        && matches!(value(&modem, "registration").as_str(), "home" | "roaming");
+    let quality_pct = raw_value(&internet, "signal-quality")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|p| *p <= 100);
+    let healthy_context = raw_value(&modem, "power-state").as_deref() == Some("on")
+        && matches!(
+            raw_value(&modem, "sim-state").as_deref(),
+            Some("present" | "ready")
+        )
+        && matches!(
+            raw_value(&modem, "registration").as_deref(),
+            Some("home" | "roaming")
+        );
     let optional_state = |field| match modem.get(field) {
-        Some(Val::Text(v)) if v.is_empty() && healthy_context => "none".to_string(),
-        _ => value(&modem, field),
+        Some(Val::Text(v)) if v.is_empty() && healthy_context => Some("none".to_string()),
+        _ => raw_value(&modem, field),
     };
     let apn = match modem.get("apn") {
-        Some(Val::Text(v)) if !v.is_empty() => v.clone(),
-        Some(Val::Text(_)) if value(&modem, "apn-known") == "true" => "operator default".into(),
-        _ => "unknown".into(),
+        Some(Val::Text(v)) if !v.is_empty() => Some(v.clone()),
+        Some(Val::Text(_)) if raw_value(&modem, "apn-known").as_deref() == Some("true") => {
+            Some("operator default".into())
+        }
+        _ => None,
+    };
+
+    let sim_lock = optional_state("sim-lock");
+    let error_state = optional_state("error-state");
+
+    if ctx.json {
+        return pretty_json(&json!({
+            "power_state": raw_value(&modem, "power-state"),
+            "sim_status": raw_value(&modem, "sim-state"),
+            "sim_lock": sim_lock,
+            "registration": raw_value(&modem, "registration"),
+            "connection_status": raw_value(&internet, "modem-state"),
+            "internet_status": raw_value(&internet, "status"),
+            "apn_profile": apn,
+            "access_tech": raw_value(&internet, "access-tech"),
+            "link_quality_percent": quality_pct,
+            "ip_address": raw_value(&internet, "ip-address"),
+            "error_state": error_state,
+        }));
+    }
+
+    let style = ctx.style;
+    let fmt_opt_none_ok = |opt: Option<String>, bad_is_err: bool| match opt.as_deref() {
+        Some("none") => style.green("none"),
+        Some(v) if bad_is_err => style.badge_err(v),
+        Some(v) => style.status(v),
+        None => style.missing(),
     };
     // The debounced dashboard connectivity flag intentionally lags outages.
     // Diagnostics show the current bearer and internet probe separately.
-    let rows: Vec<(&str, String)> = vec![
-        ("power-state", value(&modem, "power-state")),
-        ("SIM status", value(&modem, "sim-state")),
-        ("SIM lock", optional_state("sim-lock")),
-        ("registration", value(&modem, "registration")),
-        ("connection status", value(&internet, "modem-state")),
-        ("internet status", value(&internet, "status")),
-        ("APN (modem profile)", apn),
-        ("access-tech", value(&internet, "access-tech")),
-        ("link quality", quality),
-        ("ip-address", value(&internet, "ip-address")),
-        ("error-state", optional_state("error-state")),
+    let rows = vec![
+        (
+            "Power state",
+            raw_value(&modem, "power-state")
+                .map(|v| style.status(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "SIM status",
+            raw_value(&modem, "sim-state")
+                .map(|v| style.status(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        ("SIM lock", fmt_opt_none_ok(sim_lock, false)),
+        (
+            "Registration",
+            raw_value(&modem, "registration")
+                .map(|v| style.status(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Connection status",
+            raw_value(&internet, "modem-state")
+                .map(|v| style.status(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Internet status",
+            raw_value(&internet, "status")
+                .map(|v| style.status(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "APN (modem profile)",
+            apn.unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Access tech",
+            raw_value(&internet, "access-tech").unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Link quality",
+            quality_pct
+                .map(|p| style.percent_colored(f64::from(p), 50.0, 20.0))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "IP address",
+            raw_value(&internet, "ip-address")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        ("Error state", fmt_opt_none_ok(error_state, true)),
     ];
-    Ok(table::render(0, &rows))
+    Ok(table::section(style, "Modem", None, &rows))
 }
-pub fn command(c: &mut Client, command: &str) -> Result<String, String> {
+
+pub fn command(c: &mut Client, command: &str, style: Style) -> Result<String, CliError> {
     let queue = if command == "open" {
         "scooter:seatbox"
     } else {
@@ -304,51 +669,131 @@ pub fn command(c: &mut Client, command: &str) -> Result<String, String> {
     // `Origin::Local` to `Principal::local` and authorizes every verb.
     c.queue_send(queue, command.as_bytes())?;
     Ok(format!(
-        "{command} request queued; completion is not confirmed. Check 'vehicle status'."
+        "{} request {}; completion is not confirmed. Check 'vehicle status'.",
+        style.bold(command),
+        style.yellow_bold("queued")
     ))
 }
 
-fn apn_status(c: &mut Client) -> Result<String, String> {
+fn apn_status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     let settings = get(c, StateKey::Settings)?;
     let modem = get(c, StateKey::Modem)?;
-    let configured = match settings.get("cellular.apn") {
-        Some(Val::Text(v)) if v.is_empty() => "(empty)".into(),
-        _ => value(&settings, "cellular.apn"),
+    let configured_raw = match settings.get("cellular.apn") {
+        Some(Val::Text(v)) => Some(v.clone()),
+        _ => raw_value(&settings, "cellular.apn"),
     };
     let applied = match modem.get("apn") {
-        Some(Val::Text(v)) if !v.is_empty() => v.clone(),
-        Some(Val::Text(_)) if value(&modem, "apn-known") == "true" => "operator default".into(),
-        _ => "unknown".into(),
+        Some(Val::Text(v)) if !v.is_empty() => Some(v.clone()),
+        Some(Val::Text(_)) if raw_value(&modem, "apn-known").as_deref() == Some("true") => {
+            Some("operator default".into())
+        }
+        _ => None,
     };
-    Ok(table::render(
-        0,
+
+    if ctx.json {
+        return pretty_json(&json!({
+            "configured_apn": configured_raw,
+            "modem_profile_apn": applied,
+        }));
+    }
+
+    let style = ctx.style;
+    let configured_fmt = match configured_raw.as_deref() {
+        Some("") => style.dim("(empty)"),
+        Some(v) => style.bold(v),
+        None => style.missing(),
+    };
+    Ok(table::section(
+        style,
+        "Modem APN",
+        None,
         &[
-            ("configured APN", configured),
-            ("modem profile APN", applied),
+            ("Configured APN", configured_fmt),
+            (
+                "Modem profile APN",
+                applied.unwrap_or_else(|| style.missing()),
+            ),
         ],
     ))
 }
 
-pub fn settings(c: &mut Client, args: &[String]) -> Result<String, String> {
+fn fmt_setting_val(v: &Val, style: Style) -> String {
+    match v {
+        Val::Text(s) if s.is_empty() => style.dim("(empty)"),
+        Val::Text(s) => s.clone(),
+        Val::Bool(true) => style.green("true"),
+        Val::Bool(false) => style.dim("false"),
+        Val::Int(i) => i.to_string(),
+        Val::Float(f) => f.to_string(),
+        Val::Absent => style.dim("<deleted>"),
+    }
+}
+
+fn render_settings_grouped(h: &Hash, style: Style) -> String {
+    let mut groups: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
+    for (k, v) in h {
+        let prefix = k.split_once('.').map(|(p, _)| p).unwrap_or("general");
+        groups
+            .entry(prefix)
+            .or_default()
+            .push((k.as_str(), fmt_setting_val(v, style)));
+    }
+    if groups.is_empty() {
+        return table::section(style, "Settings", None, &[("Status", style.dim("empty"))]);
+    }
+    groups
+        .into_iter()
+        .map(|(prefix, rows)| table::section(style, prefix, None, &rows))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn settings(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     match args {
-        [] => get(c, StateKey::Settings).map(|h| crate::fmt_hash(&h)),
+        [] => {
+            let h = get(c, StateKey::Settings)?;
+            if ctx.json {
+                pretty_json(&crate::hash_to_json(&h))
+            } else {
+                Ok(render_settings_grouped(&h, ctx.style))
+            }
+        }
         [verb] if matches!(verb.as_str(), "list" | "get") => {
-            get(c, StateKey::Settings).map(|h| crate::fmt_hash(&h))
+            let h = get(c, StateKey::Settings)?;
+            if ctx.json {
+                pretty_json(&crate::hash_to_json(&h))
+            } else {
+                Ok(render_settings_grouped(&h, ctx.style))
+            }
         }
         [verb, keys @ ..] if verb == "get" => {
             let h = get(c, StateKey::Settings)?;
-            let mut out = Vec::new();
+            if ctx.json {
+                let mut obj = Map::new();
+                for key in keys {
+                    let v = h
+                        .get(key)
+                        .ok_or_else(|| CliError::Runtime(format!("setting not found: {key}")))?;
+                    obj.insert(key.clone(), val_to_json(v));
+                }
+                return pretty_json(&Value::Object(obj));
+            }
+            if keys.len() == 1 {
+                let key = &keys[0];
+                let v = h
+                    .get(key)
+                    .ok_or_else(|| CliError::Runtime(format!("setting not found: {key}")))?;
+                // Single-key get stays bare and script-friendly (zero ANSI).
+                return Ok(crate::fmt_val(v));
+            }
+            let mut rows: Vec<(&str, String)> = Vec::with_capacity(keys.len());
             for key in keys {
                 let v = h
                     .get(key)
-                    .ok_or_else(|| format!("setting not found: {key}"))?;
-                out.push(if keys.len() == 1 {
-                    crate::fmt_val(v)
-                } else {
-                    format!("{key}={}", crate::fmt_val(v))
-                });
+                    .ok_or_else(|| CliError::Runtime(format!("setting not found: {key}")))?;
+                rows.push((key.as_str(), fmt_setting_val(v, ctx.style)));
             }
-            Ok(out.join("\n"))
+            Ok(table::render(0, &rows))
         }
         [verb, key, value] if verb == "set" => {
             let changed = c.state_push(
@@ -356,38 +801,99 @@ pub fn settings(c: &mut Client, args: &[String]) -> Result<String, String> {
                 &[(key.clone(), Val::Text(value.clone()))],
             )?;
             Ok(if changed.is_empty() {
-                "unchanged".into()
+                ctx.style.dim("unchanged")
             } else {
-                format!("saved {key}; services apply settings asynchronously")
+                format!(
+                    "{} {}; services apply settings asynchronously",
+                    ctx.style.green_bold("saved"),
+                    ctx.style.bold(key)
+                )
             })
         }
-        _ => Err("usage: settings [list|get [KEY ...]|set KEY VALUE]".into()),
+        _ => Err(CliError::Usage(
+            "usage: settings [list|get [KEY ...]|set KEY VALUE]".into(),
+        )),
     }
 }
 
-pub fn gps(c: &mut Client, args: &[String]) -> Result<String, String> {
+pub fn gps(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     status_only(args)?;
     let h = get(c, StateKey::Gps)?;
-    let mut rows: Vec<(&str, String)> = vec![
-        ("state", value(&h, "state")),
-        ("fix", value(&h, "fix")),
-        ("active", value(&h, "active")),
-        (
-            "satellites",
-            format!(
-                "{} used / {} visible",
-                value(&h, "satellites-used"),
-                value(&h, "satellites-visible")
-            ),
-        ),
-    ];
-    if matches!(value(&h, "fix").as_str(), "2d" | "3d") {
-        rows.push(("latitude", value(&h, "latitude")));
-        rows.push(("longitude", value(&h, "longitude")));
-        rows.push(("altitude", scaled(&h, "altitude", 1.0, "m")));
-        rows.push(("speed", scaled(&h, "speed", 1.0, "km/h")));
+    let fix = raw_value(&h, "fix");
+    let has_fix = matches!(fix.as_deref(), Some("2d" | "3d"));
+
+    if ctx.json {
+        let mut obj = Map::new();
+        obj.insert("state".into(), json!(raw_value(&h, "state")));
+        obj.insert("fix".into(), json!(fix));
+        obj.insert(
+            "active".into(),
+            match raw_value(&h, "active").as_deref() {
+                Some("true") => json!(true),
+                Some("false") => json!(false),
+                _ => Value::Null,
+            },
+        );
+        obj.insert(
+            "satellites_used".into(),
+            json!(raw_value(&h, "satellites-used").and_then(|v| v.parse::<i64>().ok())),
+        );
+        obj.insert(
+            "satellites_visible".into(),
+            json!(raw_value(&h, "satellites-visible").and_then(|v| v.parse::<i64>().ok())),
+        );
+        if has_fix {
+            obj.insert("latitude".into(), json!(raw_value(&h, "latitude")));
+            obj.insert("longitude".into(), json!(raw_value(&h, "longitude")));
+            obj.insert("altitude_m".into(), json!(scaled_num(&h, "altitude", 1.0)));
+            obj.insert("speed_kmh".into(), json!(scaled_num(&h, "speed", 1.0)));
+        }
+        return pretty_json(&Value::Object(obj));
     }
-    Ok(table::render(0, &rows))
+
+    let style = ctx.style;
+    let mut rows: Vec<(&str, String)> = vec![
+        (
+            "State",
+            raw_value(&h, "state")
+                .map(|s| style.status(&s))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Fix",
+            fix.as_deref()
+                .map(|s| style.status(s))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Active",
+            style.bool_status(raw_value(&h, "active").as_deref(), false),
+        ),
+        ("Satellites", fmt_satellites(&h, style)),
+    ];
+    if has_fix {
+        rows.push((
+            "Latitude",
+            raw_value(&h, "latitude")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ));
+        rows.push((
+            "Longitude",
+            raw_value(&h, "longitude")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ));
+        rows.push((
+            "Altitude",
+            scaled_opt(&h, "altitude", 1.0, "m").unwrap_or_else(|| style.missing()),
+        ));
+        rows.push((
+            "Speed",
+            scaled_opt(&h, "speed", 1.0, "km/h").unwrap_or_else(|| style.missing()),
+        ));
+    }
+    Ok(table::section(style, "GPS", None, &rows))
 }
 
 // The bus exposes named fault sets, not set enumeration. Cover current service
@@ -404,23 +910,52 @@ const FAULT_GROUPS: &[&str] = &[
     "ble",
     "system",
 ];
-pub fn faults(c: &mut Client, args: &[String]) -> Result<String, String> {
+
+pub fn faults(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String, CliError> {
     let groups: Vec<&str> = if args.is_empty() {
         FAULT_GROUPS.to_vec()
     } else {
         args.iter().map(String::as_str).collect()
     };
     let rows = fault_rows(c, &groups)?;
+
+    if ctx.json {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|(g, code)| json!({ "group": g, "code": code }))
+            .collect();
+        return pretty_json(&json!({
+            "groups": groups,
+            "faults": items,
+        }));
+    }
+
+    let style = ctx.style;
     if rows.is_empty() {
-        Ok(format!("none reported (groups: {})", groups.join(", ")))
+        Ok(table::section(
+            style,
+            "Faults",
+            None,
+            &[
+                ("Status", style.badge_ok("none reported")),
+                ("Groups", style.dim(&groups.join(", "))),
+            ],
+        ))
     } else {
-        Ok(table::render(0, &rows))
+        let styled: Vec<(&str, String)> = rows
+            .into_iter()
+            .map(|(g, code)| (g, style.badge_err(&code)))
+            .collect();
+        Ok(table::section(style, "Faults", None, &styled))
     }
 }
 
 /// `(group, code)` pairs for every reported fault in `groups`, in the bus's
 /// own order.
-fn fault_rows<'a>(c: &mut Client, groups: &'a [&'a str]) -> Result<Vec<(&'a str, String)>, String> {
+fn fault_rows<'a>(
+    c: &mut Client,
+    groups: &'a [&'a str],
+) -> Result<Vec<(&'a str, String)>, CliError> {
     let mut rows = Vec::new();
     for group in groups {
         for code in c.set_all(&format!("{group}:fault"))? {
@@ -430,93 +965,192 @@ fn fault_rows<'a>(c: &mut Client, groups: &'a [&'a str]) -> Result<Vec<(&'a str,
     Ok(rows)
 }
 
-/// The inline fault summary used by `status`; the same rows as `faults`, kept
-/// on one line so the surrounding table stays aligned.
-fn fault_summary(c: &mut Client) -> Result<String, String> {
-    let rows = fault_rows(c, FAULT_GROUPS)?;
-    Ok(if rows.is_empty() {
-        format!("none reported (groups: {})", FAULT_GROUPS.join(", "))
+fn pad_visible(s: &str, target_width: usize) -> String {
+    let len = visible_len(s);
+    if len >= target_width {
+        s.to_string()
     } else {
-        rows.iter()
-            .map(|(group, code)| format!("{group}: {code}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
+        format!("{s}{}", " ".repeat(target_width - len))
+    }
 }
 
-pub fn status(c: &mut Client) -> Result<String, String> {
+pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     let vehicle = get(c, StateKey::Vehicle)?;
     let ecu = get(c, StateKey::EngineEcu)?;
     let internet = get(c, StateKey::Internet)?;
     let modem = get(c, StateKey::Modem)?;
     let gps = get(c, StateKey::Gps)?;
-    let mut rows: Vec<(&str, String)> = vec![
+    let bat_hashes = [
+        ("0", "Battery 0", get(c, StateKey::Battery0)?),
+        ("1", "Battery 1", get(c, StateKey::Battery1)?),
+        ("aux", "Aux Battery", get(c, StateKey::AuxBattery)?),
+        ("cb", "CB Battery", get(c, StateKey::CbBattery)?),
+    ];
+    let active_faults = fault_rows(c, FAULT_GROUPS)?;
+
+    if ctx.json {
+        let mut bats = Map::new();
+        for (id, _, h) in &bat_hashes {
+            let present = raw_value(h, "present");
+            let state = raw_value(h, battery_state_field(id));
+            let charge = parse_f64(h, "charge");
+            bats.insert(
+                (*id).to_string(),
+                json!({
+                    "published": !h.is_empty(),
+                    "present": match present.as_deref() {
+                        Some("true") => json!(true),
+                        Some("false") => json!(false),
+                        _ => Value::Null,
+                    },
+                    "state": state,
+                    "charge_percent": charge,
+                }),
+            );
+        }
+        let fault_items: Vec<Value> = active_faults
+            .iter()
+            .map(|(g, code)| json!({ "group": g, "code": code }))
+            .collect();
+        return pretty_json(&json!({
+            "vehicle": {
+                "state": raw_value(&vehicle, "state"),
+                "kickstand": raw_value(&vehicle, "kickstand"),
+                "seatbox": raw_value(&vehicle, "seatbox:lock"),
+                "steering": raw_value(&vehicle, "handlebar:lock-sensor"),
+                "speed_kmh": scaled_num(&ecu, "speed", 1.0),
+                "odometer_km": scaled_num(&ecu, "odometer", 1000.0),
+            },
+            "batteries": bats,
+            "connectivity": {
+                "cellular": {
+                    "sim": raw_value(&modem, "sim-state"),
+                    "registration": raw_value(&modem, "registration"),
+                    "bearer": raw_value(&internet, "modem-state"),
+                    "internet": raw_value(&internet, "status"),
+                },
+                "gps": {
+                    "state": raw_value(&gps, "state"),
+                    "fix": raw_value(&gps, "fix"),
+                    "satellites_used": raw_value(&gps, "satellites-used").and_then(|v| v.parse::<i64>().ok()),
+                    "satellites_visible": raw_value(&gps, "satellites-visible").and_then(|v| v.parse::<i64>().ok()),
+                },
+            },
+            "faults": fault_items,
+        }));
+    }
+
+    let style = ctx.style;
+    let vehicle_rows = [
         (
-            "Vehicle",
-            format!(
-                "{} | kickstand: {} | seatbox: {} | steering: {}",
-                value(&vehicle, "state"),
-                value(&vehicle, "kickstand"),
-                value(&vehicle, "seatbox:lock"),
-                value(&vehicle, "handlebar:lock-sensor")
-            ),
+            "State",
+            raw_value(&vehicle, "state")
+                .map(|s| style.status(&s))
+                .unwrap_or_else(|| style.missing()),
         ),
         (
-            "Motor",
-            format!(
-                "speed {} | odometer {}",
-                scaled(&ecu, "speed", 1.0, "km/h"),
-                scaled(&ecu, "odometer", 1000.0, "km")
-            ),
+            "Kickstand",
+            raw_value(&vehicle, "kickstand").unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Seatbox",
+            raw_value(&vehicle, "seatbox:lock")
+                .map(|s| style.status(&s))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Steering",
+            raw_value(&vehicle, "handlebar:lock-sensor")
+                .map(|s| style.status(&s))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Speed",
+            scaled_opt(&ecu, "speed", 1.0, "km/h")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Odometer",
+            scaled_opt(&ecu, "odometer", 1000.0, "km").unwrap_or_else(|| style.missing()),
         ),
     ];
-    for (label, key) in [
-        ("Battery 0", StateKey::Battery0),
-        ("Battery 1", StateKey::Battery1),
-        ("Aux battery", StateKey::AuxBattery),
-        ("CB battery", StateKey::CbBattery),
-    ] {
-        let h = get(c, key)?;
-        let summary = if value(&h, "present") == "false" {
-            "not present".into()
+
+    // `[██████████] 100%` is 17 visible characters wide; pad the bar column so
+    // the trailing status badge aligns across all battery rows.
+    const BAR_COL_WIDTH: usize = 17;
+    let mut battery_rows: Vec<(&str, String)> = Vec::with_capacity(4);
+    for (id, label, h) in &bat_hashes {
+        let present = raw_value(h, "present");
+        let summary = if present.as_deref() == Some("false") {
+            style.dim("not present")
         } else if h.is_empty() {
-            "unknown (no published data)".into()
+            style.missing()
         } else {
-            format!(
-                "{} | charge {}",
-                value(
-                    &h,
-                    if matches!(key, StateKey::AuxBattery | StateKey::CbBattery) {
-                        "charge-status"
-                    } else {
-                        "state"
-                    }
-                ),
-                scaled(&h, "charge", 1.0, "%")
-            )
+            let st = raw_value(h, battery_state_field(id));
+            let bar = parse_f64(h, "charge").map(|pct| style.charge_bar(pct));
+            match (bar, st.as_deref()) {
+                (Some(b), Some(s)) => {
+                    format!("{}  {}", pad_visible(&b, BAR_COL_WIDTH), style.status(s))
+                }
+                (Some(b), None) => b,
+                (None, Some(s)) => style.status(s),
+                (None, None) => style.missing(),
+            }
         };
-        rows.push((label, summary));
+        battery_rows.push((label, summary));
     }
-    rows.push((
-        "Cellular",
-        format!(
-            "SIM {} | registration {} | bearer {} | internet {}",
-            value(&modem, "sim-state"),
-            value(&modem, "registration"),
-            value(&internet, "modem-state"),
-            value(&internet, "status")
-        ),
-    ));
-    rows.push((
-        "GPS",
-        format!(
-            "{} | fix {} | satellites {} used / {} visible",
-            value(&gps, "state"),
-            value(&gps, "fix"),
-            value(&gps, "satellites-used"),
-            value(&gps, "satellites-visible")
-        ),
-    ));
-    rows.push(("Faults", fault_summary(c)?));
-    Ok(table::render(0, &rows))
+
+    let sep = format!(" {} ", style.dim("·"));
+    let cellular_summary = if modem.is_empty() && internet.is_empty() {
+        style.missing()
+    } else {
+        let part = |label: &str, opt: Option<String>| {
+            let val = opt
+                .as_deref()
+                .map(|v| style.status_text(v))
+                .unwrap_or_else(|| style.missing());
+            format!("{label} {val}")
+        };
+        [
+            part("SIM", raw_value(&modem, "sim-state")),
+            part("reg", raw_value(&modem, "registration")),
+            part("bearer", raw_value(&internet, "modem-state")),
+            part("internet", raw_value(&internet, "status")),
+        ]
+        .join(&sep)
+    };
+
+    let gps_summary = if gps.is_empty() {
+        style.missing()
+    } else {
+        let st = raw_value(&gps, "state")
+            .map(|v| style.status_text(&v))
+            .unwrap_or_else(|| style.missing());
+        let fix = raw_value(&gps, "fix")
+            .map(|v| style.status_text(&v))
+            .unwrap_or_else(|| style.missing());
+        let sats = fmt_satellites(&gps, style);
+        [st, format!("fix {fix}"), format!("satellites {sats}")].join(&sep)
+    };
+
+    let conn_rows = [("Cellular", cellular_summary), ("GPS", gps_summary)];
+
+    let fault_section = if active_faults.is_empty() {
+        table::section(style, "Faults", None, &[("Active", style.badge_ok("none"))])
+    } else {
+        let styled: Vec<(&str, String)> = active_faults
+            .into_iter()
+            .map(|(g, code)| (g, style.badge_err(&code)))
+            .collect();
+        table::section(style, "Faults", None, &styled)
+    };
+
+    let sections = [
+        table::section(style, "Vehicle", None, &vehicle_rows),
+        table::section(style, "Batteries", None, &battery_rows),
+        table::section(style, "Connectivity", None, &conn_rows),
+        fault_section,
+    ];
+    Ok(sections.join("\n\n"))
 }

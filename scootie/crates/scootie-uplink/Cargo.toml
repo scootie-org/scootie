@@ -23,9 +23,9 @@ scootie-bus = { workspace = true }
 # `rustls` is already in the lock/recipe via ureq; the direct dep only forces
 # the ring provider so this crate builds alone without relying on another
 # crate's feature unification.
-tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 url = "2"
 
 [lints]

@@ -95,7 +95,10 @@ impl Reader {
                 let mut s = self.st;
                 while s != l {
                     self.on_exit(s, env);
-                    s = parent(s).expect("ancestor to lca");
+                    let Some(p) = parent(s) else {
+                        break;
+                    };
+                    s = p;
                 }
                 if target == l {
                     // Target is a strict ancestor: re-enter it (its on_enter
@@ -107,7 +110,10 @@ impl Reader {
                     let mut t = target;
                     while t != l {
                         path.push(t);
-                        t = parent(t).expect("path to lca");
+                        let Some(p) = parent(t) else {
+                            break;
+                        };
+                        t = p;
                     }
                     path.reverse();
                     for st in path {

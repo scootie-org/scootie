@@ -997,20 +997,18 @@ impl Service {
     }
 
     fn update_gps_freshness(&mut self) {
-        let valid = self.cluster.gps.lat.is_some()
-            && self.cluster.gps.lon.is_some()
-            && self.cluster.gps.active != Some(false)
-            && self.cluster.gps.fix.as_deref() != Some("none");
-        if !valid {
+        let (Some(lat), Some(lon)) = (self.cluster.gps.lat, self.cluster.gps.lon) else {
+            self.last_gps_fix_ms = None;
+            self.last_gps_sample = None;
+            return;
+        };
+        if self.cluster.gps.active == Some(false) || self.cluster.gps.fix.as_deref() == Some("none")
+        {
             self.last_gps_fix_ms = None;
             self.last_gps_sample = None;
             return;
         }
-        let sample = (
-            self.cluster.gps.lat.unwrap(),
-            self.cluster.gps.lon.unwrap(),
-            self.cluster.gps.timestamp.clone(),
-        );
+        let sample = (lat, lon, self.cluster.gps.timestamp.clone());
         if self.last_gps_sample.as_ref() != Some(&sample)
             || (self.cluster.gps.timestamp.is_none() && self.cluster.gps.active == Some(true))
         {
@@ -1649,61 +1647,14 @@ fn default_shortcut_items() -> Vec<String> {
 /// Parse `dashboard.shortcut-menu.items` (a JSON array of strings). Deduplicates
 /// repeated entries while preserving order. Returns `None` on malformed JSON.
 pub fn parse_shortcut_items(raw: &str) -> Option<Vec<String>> {
-    let mut s = raw.trim();
-    s = s.strip_prefix('[')?.trim_start();
-    let mut out = Vec::new();
-    if let Some(rest) = s.strip_prefix(']') {
-        return rest.trim().is_empty().then_some(out);
-    }
-    loop {
-        let (item, rest) = parse_json_string(s)?;
+    let items: Vec<String> = serde_json::from_str(raw).ok()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
         if !item.is_empty() && !out.contains(&item) {
             out.push(item);
         }
-        s = rest.trim_start();
-        if let Some(rest) = s.strip_prefix(',') {
-            s = rest.trim_start();
-        } else {
-            let rest = s.strip_prefix(']')?;
-            return rest.trim().is_empty().then_some(out);
-        }
     }
-}
-
-fn parse_json_string(input: &str) -> Option<(String, &str)> {
-    let rest = input.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, &rest[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let mut code = 0u32;
-                        for _ in 0..4 {
-                            let (_, h) = chars.next()?;
-                            code = (code << 4) | h.to_digit(16)?;
-                        }
-                        out.push(char::from_u32(code)?);
-                    }
-                    _ => return None,
-                }
-            }
-            c if (c as u32) < 0x20 => return None,
-            c => out.push(c),
-        }
-    }
-    None
+    Some(out)
 }
 
 fn read_set(bus: &mut (impl UiBus + ?Sized), set: &str) -> Vec<String> {

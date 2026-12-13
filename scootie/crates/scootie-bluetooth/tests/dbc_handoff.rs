@@ -14,8 +14,8 @@ use parking_lot::{Condvar, Mutex};
 use std::time::Duration;
 
 use scootie_bluetooth::ota::dbc_handoff::{
-    await_reachable, ssh_transfer, CommandRunner, Handoff, Transport, DBC_HEARTBEAT_INTERVAL_MS,
-    DBC_OTA_DIR,
+    await_reachable, ssh_transfer, CommandRunner, DbcHandoffError, Handoff, Transport,
+    DBC_HEARTBEAT_INTERVAL_MS, DBC_OTA_DIR,
 };
 use scootie_bus::broker::{self, Broker, Val};
 use scootie_bus::client::Client;
@@ -133,7 +133,7 @@ impl Transport for FakeTransport {
     fn probe(&mut self) -> bool {
         self.probe_ok
     }
-    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), String> {
+    fn transfer(&mut self, local: &Path, remote: &str) -> Result<(), DbcHandoffError> {
         if let Some(started) = &self.started {
             let _ = started.send(());
         }
@@ -144,7 +144,12 @@ impl Transport for FakeTransport {
             .transfers
             .lock()
             .push((local.to_path_buf(), remote.to_owned()));
-        self.transfer_result.clone()
+        self.transfer_result
+            .clone()
+            .map_err(|detail| DbcHandoffError::Command {
+                step: "ssh stream",
+                detail,
+            })
     }
 }
 
@@ -176,7 +181,7 @@ impl Transport for NeverProbe {
     fn probe(&mut self) -> bool {
         false
     }
-    fn transfer(&mut self, _local: &Path, _remote: &str) -> Result<(), String> {
+    fn transfer(&mut self, _local: &Path, _remote: &str) -> Result<(), DbcHandoffError> {
         unreachable!("not reached")
     }
 }
@@ -187,7 +192,7 @@ impl Transport for AlwaysProbe {
     fn probe(&mut self) -> bool {
         true
     }
-    fn transfer(&mut self, _local: &Path, _remote: &str) -> Result<(), String> {
+    fn transfer(&mut self, _local: &Path, _remote: &str) -> Result<(), DbcHandoffError> {
         unreachable!("not reached")
     }
 }
@@ -208,7 +213,7 @@ fn boot_wait_times_out_on_the_virtual_clock() {
     )
     .unwrap_err();
 
-    assert!(err.contains("not reachable"), "err={err}");
+    assert!(err.to_string().contains("not reachable"), "err={err}");
     // Probes at t=0,1,2: the loop stops at the deadline.
     assert_eq!(sleeps.get(), 3);
     assert_eq!(clock.get(), 3_000);
@@ -273,7 +278,7 @@ fn failure_releases_the_lock_and_reports_the_handoff_error() {
     let path = bundle_file(&dir, "scootie-dbc-9.swu");
     let rec = Records::default();
     let mut transport = FakeTransport::ok(rec.clone());
-    transport.transfer_result = Err("ssh stream: exit status 1".into());
+    transport.transfer_result = Err("exit status 1".into());
     let mut handoff = Handoff::new();
 
     handoff
@@ -353,11 +358,17 @@ impl CommandRunner for RecordingRunner {
         program: &str,
         args: &[String],
         stdin_file: Option<&Path>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DbcHandoffError> {
         let mut argv = vec![program.to_owned()];
         argv.extend_from_slice(args);
         self.calls.push((argv, stdin_file.map(Path::to_path_buf)));
-        self.results.pop_front().unwrap_or(Ok(()))
+        self.results
+            .pop_front()
+            .unwrap_or(Ok(()))
+            .map_err(|detail| DbcHandoffError::Command {
+                step: "command",
+                detail,
+            })
     }
 }
 
@@ -423,7 +434,7 @@ fn ssh_transfer_cleans_up_part_and_reports_which_step_failed() {
         results: VecDeque::from([Err("exit status 255".to_owned()), Ok(())]),
     };
     let err = ssh_transfer(&mut runner, &local, remote).unwrap_err();
-    assert!(err.starts_with("ssh stream:"), "err={err}");
+    assert!(err.to_string().starts_with("ssh stream:"), "err={err}");
     assert_eq!(
         runner.calls.len(),
         2,
@@ -439,7 +450,7 @@ fn ssh_transfer_cleans_up_part_and_reports_which_step_failed() {
         results: VecDeque::from([Ok(()), Err("exit status 1".to_owned()), Ok(())]),
     };
     let err = ssh_transfer(&mut runner, &local, remote).unwrap_err();
-    assert!(err.starts_with("ssh verify:"), "err={err}");
+    assert!(err.to_string().starts_with("ssh verify:"), "err={err}");
     assert_eq!(
         runner.calls.len(),
         3,
@@ -461,7 +472,10 @@ fn ssh_transfer_rejects_unsafe_remote_paths() {
             results: VecDeque::new(),
         };
         let err = ssh_transfer(&mut runner, &local, bad).unwrap_err();
-        assert!(err.contains("invalid remote path"), "bad={bad:?} err={err}");
+        assert!(
+            err.to_string().contains("invalid remote path"),
+            "bad={bad:?} err={err}"
+        );
         assert!(runner.calls.is_empty(), "must reject before running ssh");
     }
 }

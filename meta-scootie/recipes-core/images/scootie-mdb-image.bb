@@ -24,6 +24,7 @@ IMAGE_INSTALL:append = " \
     scootie-alarm \
     scootie-pm \
     scootie-bluetooth \
+    scootie-udhcpd \
 "
 
 IMAGE_INSTALL:append = " gpsd scootie-gpsd"
@@ -34,6 +35,7 @@ BAD_RECOMMENDATIONS:append = " shared-mime-info"
 require scootie-slot-payload.inc
 
 IMAGE_INSTALL:append = " libubootenv-bin"
+IMAGE_INSTALL:append = " boot-assets"
 # Used by MDB to flash DBC over USB in U-Boot Fastboot mode.
 IMAGE_INSTALL:append = " android-tools-fastboot"
 IMAGE_INSTALL:append = " wireguard-tools"

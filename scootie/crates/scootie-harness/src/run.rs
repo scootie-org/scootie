@@ -210,29 +210,20 @@ pub fn record_text(r: &RunRecord) -> String {
     out
 }
 
-/// Machine-readable one-line JSON record for CI. Hand-rolled (no serde
-/// dependency) — the record is flat scalars plus string lists.
+/// Machine-readable one-line JSON record for CI.
 pub fn record_json(r: &RunRecord) -> String {
-    let mut fields = [
-        ("scenario", json_str(&r.scenario)),
-        ("layer", json_str(r.layer.as_str())),
-        ("hw", json_str(r.hw.as_str())),
-        ("result", json_str(r.result.as_str())),
-        ("reason", json_opt(reason(r))),
-        ("steps", json_list(&r.steps)),
-        (
-            "trace",
-            json_list(&r.trace.0.iter().map(|e| e.to_line()).collect::<Vec<_>>()),
-        ),
-        ("duration_ms", r.duration_ms.to_string()),
-    ];
-    fields.sort_by(|a, b| a.0.cmp(b.0));
-    let body = fields
-        .iter()
-        .map(|(k, v)| format!("\"{k}\":{v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{{body}}}")
+    let trace: Vec<String> = r.trace.0.iter().map(|e| e.to_line()).collect();
+    serde_json::json!({
+        "duration_ms": r.duration_ms,
+        "hw": r.hw.as_str(),
+        "layer": r.layer.as_str(),
+        "reason": reason(r),
+        "result": r.result.as_str(),
+        "scenario": r.scenario,
+        "steps": r.steps,
+        "trace": trace,
+    })
+    .to_string()
 }
 
 fn reason(r: &RunRecord) -> Option<&str> {
@@ -240,37 +231,4 @@ fn reason(r: &RunRecord) -> Option<&str> {
         Outcome::Failed(m) | Outcome::Blocked(m) => Some(m),
         Outcome::Passed => None,
     }
-}
-
-fn json_opt(v: Option<&str>) -> String {
-    v.map(json_str).unwrap_or_else(|| "null".to_string())
-}
-
-fn json_list(items: &[String]) -> String {
-    format!(
-        "[{}]",
-        items
-            .iter()
-            .map(|s| json_str(s))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }

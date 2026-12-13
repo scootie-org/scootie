@@ -40,19 +40,20 @@ pub mod bus_capnp {
     include!("gen/bus_capnp.rs");
 }
 
+pub mod args;
 pub mod bridge;
 pub mod broker;
 pub mod client;
 pub mod mirror;
-pub mod nav;
 pub mod settings;
 pub mod sys;
 pub mod traits;
 pub mod wire;
 
+pub use broker::field_text;
 pub use client::{BusError, TaggedMessage};
 pub use mirror::{DisconnectPolicy, MirroredClient, MirroredClientBuilder, StateMirror, WakePipe};
-pub use sys::StopHandle;
+pub use sys::{poll_wait, sleep_budget, Epoll, StopHandle};
 pub use traits::{
     BrokerStatus, FaultBus, MirrorMeta, QueueBus, RpcBus, SetBus, StateBus, StatusBus, TopicBus,
     TransactionBus,
@@ -115,18 +116,37 @@ pub fn socket_arg(args: &[String]) -> Option<&str> {
     args.get(i + 1).map(String::as_str)
 }
 
+/// Extract the `who` of a `power:inhibits` member under the shared grammar
+/// (`who[:block|delay|suspend-only]`; no suffix means `block`). An unknown
+/// suffix stays part of `who`, preserving names that contain `:`.
+pub fn inhibitor_who(member: &str) -> &str {
+    match member.rsplit_once(':') {
+        Some((who, "block" | "delay" | "suspend-only")) => who,
+        _ => member,
+    }
+}
+
+/// True when `v` is a canonical 36-character hyphenated UUID
+/// (`8-4-4-4-12` ASCII hex digits).
+pub fn is_canonical_uuid(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 /// Wire name of a state key, from the generated registry const — the registry
 /// is the single source of truth, so this never drifts from the schema.
 pub fn state_key_wire(key: state_keys_capnp::StateKey) -> String {
-    let reg = state_keys_capnp::REGISTRY.get().expect("registry const");
-    for d in reg.iter() {
-        if d.get_key().expect("key") == key {
-            return d
-                .get_wire()
-                .expect("wire")
-                .to_str()
-                .expect("utf8")
-                .to_string();
+    if let Ok(reg) = state_keys_capnp::REGISTRY.get() {
+        for d in reg.iter() {
+            if d.get_key().ok() == Some(key) {
+                if let Ok(w) = d.get_wire().and_then(|t| Ok(t.to_str()?)) {
+                    return w.to_string();
+                }
+            }
         }
     }
     format!("{key:?}")
@@ -135,10 +155,13 @@ pub fn state_key_wire(key: state_keys_capnp::StateKey) -> String {
 /// Resolve a wire key name (e.g. `battery:0`) to its typed handle, or `None` if
 /// it is not in the registry.
 pub fn state_key_from_wire(wire: &str) -> Option<state_keys_capnp::StateKey> {
-    let reg = state_keys_capnp::REGISTRY.get().expect("registry const");
+    let reg = state_keys_capnp::REGISTRY.get().ok()?;
     for d in reg.iter() {
-        if d.get_wire().expect("wire").to_str().expect("utf8") == wire {
-            return Some(d.get_key().expect("key"));
+        let Ok(w) = d.get_wire().and_then(|t| Ok(t.to_str()?)) else {
+            continue;
+        };
+        if w == wire {
+            return d.get_key().ok();
         }
     }
     None
@@ -186,37 +209,48 @@ struct BrokerArgs {
 }
 
 /// Parse the applet argv after `args[0]`: each flag consumes its value, and a
-/// flag with no value is the unknown-argument error carrying that token.
+/// missing value or unknown token returns `Err(token)` (or `Err("--help")` for
+/// help requests; `applet_main` handles `ArgError::Help` directly).
+#[cfg(test)]
 fn parse_args(args: &[String]) -> Result<BrokerArgs, String> {
+    match parse_broker_args(args) {
+        Ok(parsed) => Ok(parsed),
+        Err(args::ArgError::Help) => Err("--help".to_string()),
+        Err(
+            args::ArgError::MissingValue(tok)
+            | args::ArgError::UnknownFlag(tok)
+            | args::ArgError::UnexpectedPositional(tok),
+        ) => Err(tok),
+        Err(args::ArgError::InvalidValue { flag, .. }) => Err(flag),
+    }
+}
+
+fn parse_broker_args(args: &[String]) -> Result<BrokerArgs, args::ArgError> {
     let mut parsed = BrokerArgs {
         socket: PathBuf::from(DEFAULT_SOCKET),
         settings_file: PathBuf::from(DEFAULT_SETTINGS_FILE),
         bridge_listen: None,
         bridge_connect: None,
     };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" => match socket_arg(&args[i..]) {
-                Some(path) => {
-                    parsed.socket = PathBuf::from(path);
-                    i += 2;
+    let mut parser = args::Parser::new(args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            args::Arg::Flag(flag) => match flag.as_ref() {
+                "--socket" => parsed.socket = PathBuf::from(parser.take_value("--socket")?),
+                "--settings-file" => {
+                    parsed.settings_file = PathBuf::from(parser.take_value("--settings-file")?);
                 }
-                None => return Err("--socket".to_string()),
+                "--bridge-listen" => {
+                    parsed.bridge_listen = Some(parser.take_value("--bridge-listen")?);
+                }
+                "--bridge-connect" => {
+                    parsed.bridge_connect = Some(parser.take_value("--bridge-connect")?);
+                }
+                other => return Err(parser.unknown_flag(other)),
             },
-            "--settings-file" if i + 1 < args.len() => {
-                parsed.settings_file = PathBuf::from(&args[i + 1]);
-                i += 2;
+            args::Arg::Positional(other) => {
+                return Err(args::ArgError::UnexpectedPositional(other.to_string()));
             }
-            "--bridge-listen" if i + 1 < args.len() => {
-                parsed.bridge_listen = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--bridge-connect" if i + 1 < args.len() => {
-                parsed.bridge_connect = Some(args[i + 1].clone());
-                i += 2;
-            }
-            other => return Err(other.to_string()),
         }
     }
     Ok(parsed)
@@ -225,20 +259,27 @@ fn parse_args(args: &[String]) -> Result<BrokerArgs, String> {
 /// Run the `broker` applet. `args` is the full argv, `args[0]` being the applet
 /// name; logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!("{USAGE}");
-        return 0;
-    }
-    let args: Vec<String> = args.into_iter().skip(1).collect();
+    let rest: &[String] = args.get(1..).unwrap_or(&[]);
     let BrokerArgs {
         socket,
         settings_file,
         bridge_listen,
         bridge_connect,
-    } = match parse_args(&args) {
+    } = match parse_broker_args(rest) {
         Ok(parsed) => parsed,
-        Err(other) => {
-            eprintln!("scootie-broker: unknown argument {other:?}");
+        Err(args::ArgError::Help) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Err(err) => {
+            let tok = match &err {
+                args::ArgError::MissingValue(t)
+                | args::ArgError::UnknownFlag(t)
+                | args::ArgError::UnexpectedPositional(t) => t.as_str(),
+                args::ArgError::InvalidValue { flag, .. } => flag.as_str(),
+                args::ArgError::Help => "--help",
+            };
+            eprintln!("scootie-broker: unknown argument {tok:?}");
             eprintln!("{USAGE}");
             exit(2);
         }

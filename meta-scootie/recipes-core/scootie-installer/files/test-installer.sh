@@ -82,7 +82,7 @@ assert_contains "installer picks active slot B" "active-slot=B (/dev/mmcblk3p3)"
 assert_contains "installer picks inactive slot A" "inactive-slot=A (/dev/mmcblk3p2)" "$out"
 assert_contains "installer flips the env to A" "mender_boot_part=2" "$out"
 assert_contains "installer transfer is ssh" "transport=ssh" "$out"
-assert_contains "installer uses vehicle-service/gpio for DBC power" "dbc power via vehicle-service/gpio" "$out"
+assert_contains "installer uses scootie-vehicle/gpio for DBC power" "dbc power via scootie-vehicle/gpio" "$out"
 
 # Active A → inactive B = /dev/mmcblk3p3 (scootie-dbc.conf:48).
 out=$("$installer" --board dbc --fw-env "$tmp/fw_env-dbc.config" --env "$tmp/env-active-a" 2>&1)

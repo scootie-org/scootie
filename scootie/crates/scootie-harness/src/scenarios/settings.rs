@@ -216,6 +216,10 @@ fn settings_factory_reset(ctx: &mut Ctx) -> Result<(), Fail> {
 /// status key stays unwritable from outside.
 fn settings_service_overlay(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("service-mode:on applies the seven-key overlay through the broker RPC");
+    let schema = scootie_bus::settings::Schema::load();
+    let overlay = schema
+        .overlay("service")
+        .ok_or_else(|| Fail::new("service overlay missing from settings schema"))?;
     let before = ctx.settings()?;
     let before_key = |key: &str| before.get(key).map(|v| v.to_string()).unwrap_or_default();
     ctx.client
@@ -228,14 +232,14 @@ fn settings_service_overlay(ctx: &mut Ctx) -> Result<(), Fail> {
     let applied = ctx.settings()?;
     check!(
         applied
-            .get(scootie_bus::settings::OVERLAY_STATUS)
+            .get(overlay.status_key.as_str())
             .map(|v| v.to_string())
             == Some("true".into()),
         "apply must set dashboard.service-mode-active=true"
     );
-    for (key, forced) in scootie_bus::settings::OVERLAY_FIELDS {
+    for (key, forced) in &overlay.fields {
         check!(
-            applied.get(key).map(|v| v.to_string()).as_deref() == Some(forced),
+            applied.get(key.as_str()).map(|v| v.to_string()).as_deref() == Some(forced.as_str()),
             "apply must force {key}={forced}"
         );
     }
@@ -266,12 +270,12 @@ fn settings_service_overlay(ctx: &mut Ctx) -> Result<(), Fail> {
     let restored = ctx.settings()?;
     check!(
         restored
-            .get(scootie_bus::settings::OVERLAY_STATUS)
+            .get(overlay.status_key.as_str())
             .map(|v| v.to_string())
             == Some("false".into()),
         "clear must set dashboard.service-mode-active=false"
     );
-    for (key, _) in scootie_bus::settings::OVERLAY_FIELDS {
+    for (key, _) in &overlay.fields {
         let want = if key == "alarm.enabled" {
             // The external edit above is the user's new base.
             "true".to_string()
@@ -279,7 +283,11 @@ fn settings_service_overlay(ctx: &mut Ctx) -> Result<(), Fail> {
             before_key(key)
         };
         check!(
-            restored.get(key).map(|v| v.to_string()).unwrap_or_default() == want,
+            restored
+                .get(key.as_str())
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+                == want,
             "clear must restore {key}={want}"
         );
     }

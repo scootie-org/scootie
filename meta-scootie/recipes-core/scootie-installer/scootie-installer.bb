@@ -1,7 +1,7 @@
 SUMMARY = "scootie-installer — on-board factory installer mechanics"
 DESCRIPTION = "The on-board half of the factory path: the first-boot marker gate \
 (scootie-firstboot) and the install-step planner (scootie-installer). Settings \
-and channel writes go through the bus, DBC power through vehicle-service/GPIO, \
+and channel writes go through the bus, DBC power through scootie-vehicle/GPIO, \
 and MDB->DBC image transfers over SSH. The dry-run/testable form of each step \
 lives in files/ and is exercised host-side by files/test-installer.sh; flashing a \
 board is a separate, destructive, board-only step."

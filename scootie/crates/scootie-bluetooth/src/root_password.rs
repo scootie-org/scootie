@@ -5,13 +5,45 @@
 //! the password via glibc `crypt()` with zero external tools or crates, and
 //! without modifying the read-only squashfs rootfs.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha512};
+
+/// Typed error for MDB root-password validation and persistence.
+#[derive(Debug)]
+pub enum RootPasswordError {
+    InvalidPassword(&'static str),
+    Entropy(io::Error),
+    Io {
+        op: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for RootPasswordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPassword(msg) => f.write_str(msg),
+            Self::Entropy(err) => write!(f, "read /dev/urandom: {err}"),
+            Self::Io { op, path, source } => write!(f, "{op} {}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for RootPasswordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Entropy(err) | Self::Io { source: err, .. } => Some(err),
+            Self::InvalidPassword(_) => None,
+        }
+    }
+}
 
 /// Persistent hash path on the MDB's writable `/data` partition.
 pub const DEFAULT_HASH_PATH: &str = "/data/scootie/root-password.hash";
@@ -47,23 +79,27 @@ const SALT_LEN: usize = 16;
 const CRYPT_B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// Validate a plaintext root password before hashing.
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
+pub fn validate_password(password: &str) -> Result<(), RootPasswordError> {
     let bytes = password.as_bytes();
     if bytes.len() < MIN_PASSWORD_LEN || bytes.len() > MAX_PASSWORD_LEN {
-        return Err("password length must be between 4 and 128 bytes");
+        return Err(RootPasswordError::InvalidPassword(
+            "password length must be between 4 and 128 bytes",
+        ));
     }
     if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
-        return Err("password must not contain control characters");
+        return Err(RootPasswordError::InvalidPassword(
+            "password must not contain control characters",
+        ));
     }
     Ok(())
 }
 
 /// Generate a 16-character crypt-base64 salt from `/dev/urandom`.
-fn generate_salt() -> Result<String, String> {
+fn generate_salt() -> Result<String, RootPasswordError> {
     let mut raw = [0u8; SALT_LEN];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut raw))
-        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+        .map_err(RootPasswordError::Entropy)?;
     let mut salt = String::with_capacity(SALT_LEN);
     for b in raw {
         salt.push(CRYPT_B64[(b & 0x3f) as usize] as char);
@@ -218,58 +254,121 @@ pub fn render_shadow_with_root_hash(template: &str, hash: &str) -> String {
     out
 }
 
-fn write_secret_atomic(path: &Path, content: &str) -> Result<(), String> {
+fn write_secret_atomic(path: &Path, content: &str) -> Result<(), RootPasswordError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|source| RootPasswordError::Io {
+                op: "mkdir",
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
     }
     let tmp = path.with_extension("tmp");
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("unlink {}: {e}", tmp.display())),
+        Err(source) => {
+            return Err(RootPasswordError::Io {
+                op: "unlink",
+                path: tmp,
+                source,
+            })
+        }
     }
     let mut f = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&tmp)
-        .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        .map_err(|source| RootPasswordError::Io {
+            op: "open",
+            path: tmp.clone(),
+            source,
+        })?;
     f.set_permissions(Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        .map_err(|source| RootPasswordError::Io {
+            op: "chmod",
+            path: tmp.clone(),
+            source,
+        })?;
     f.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        .map_err(|source| RootPasswordError::Io {
+            op: "write",
+            path: tmp.clone(),
+            source,
+        })?;
+    f.sync_all().map_err(|source| RootPasswordError::Io {
+        op: "sync",
+        path: tmp.clone(),
+        source,
+    })?;
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|source| RootPasswordError::Io {
+        op: "rename",
+        path: path.to_path_buf(),
+        source,
+    })?;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|e| format!("sync dir {}: {e}", dir.display()))?;
+        .map_err(|source| RootPasswordError::Io {
+            op: "sync dir",
+            path: dir.to_path_buf(),
+            source,
+        })?;
     Ok(())
 }
 
-/// Update `path` in-place when it already exists so a bind-mounted `/etc/shadow`
-/// never detaches from the underlying inode. When `path` does not exist yet,
-/// create it atomically with `0o600` permissions via [`write_secret_atomic`].
-fn write_runtime_shadow(path: &Path, content: &str) -> Result<(), String> {
+/// Update `path` atomically when `/etc/shadow` is a symlink (the standard image
+/// layout `/etc/shadow -> /run/shadow`), so `/run/shadow` is never truncated to
+/// 0 bytes while Dropbear inspects it. Falls back to in-place update only when
+/// `/etc/shadow` is an existing non-symlink regular file (bind-mount fallback).
+fn write_runtime_shadow(path: &Path, content: &str) -> Result<(), RootPasswordError> {
+    write_runtime_shadow_for(path, content, Path::new("/etc/shadow"))
+}
+
+fn write_runtime_shadow_for(
+    path: &Path,
+    content: &str,
+    etc_shadow: &Path,
+) -> Result<(), RootPasswordError> {
+    let etc_is_symlink = fs::symlink_metadata(etc_shadow)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true);
+    if etc_is_symlink {
+        return write_secret_atomic(path, content);
+    }
     match OpenOptions::new().write(true).truncate(true).open(path) {
         Ok(mut f) => {
             f.set_permissions(Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+                .map_err(|source| RootPasswordError::Io {
+                    op: "chmod",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
             f.write_all(content.as_bytes())
-                .map_err(|e| format!("write {}: {e}", path.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("sync {}: {e}", path.display()))?;
+                .map_err(|source| RootPasswordError::Io {
+                    op: "write",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            f.sync_all().map_err(|source| RootPasswordError::Io {
+                op: "sync",
+                path: path.to_path_buf(),
+                source,
+            })?;
             Ok(())
         }
         Err(e) if e.kind() == ErrorKind::NotFound => write_secret_atomic(path, content),
-        Err(e) => Err(format!("open {}: {e}", path.display())),
+        Err(source) => Err(RootPasswordError::Io {
+            op: "open",
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -280,8 +379,8 @@ pub fn set_root_password_at(
     hash_path: &Path,
     shadow_template: &Path,
     runtime_shadow: &Path,
-) -> Result<String, String> {
-    validate_password(password).map_err(str::to_string)?;
+) -> Result<String, RootPasswordError> {
+    validate_password(password)?;
     let salt = generate_salt()?;
     let hash = sha512_crypt(password, &salt);
 
@@ -300,7 +399,7 @@ pub fn set_root_password_at(
 pub fn set_root_password_with_paths(
     password: &str,
     paths: &RootPasswordPaths,
-) -> Result<String, String> {
+) -> Result<String, RootPasswordError> {
     let hash = set_root_password_at(
         password,
         &paths.hash_path,
@@ -316,7 +415,7 @@ pub fn set_root_password_with_paths(
 }
 
 /// Set the MDB root password using the production paths.
-pub fn set_default(password: &str) -> Result<(), String> {
+pub fn set_default(password: &str) -> Result<(), RootPasswordError> {
     set_root_password_with_paths(password, &RootPasswordPaths::default()).map(|_| ())
 }
 
@@ -412,6 +511,46 @@ mod tests {
             .unwrap()
             .contains(&format!("root:{hash}:0:0:99999:7:::")));
         assert_eq!(fs::read_to_string(&hash_path).unwrap().trim(), hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_runtime_shadow_replaces_atomically_when_etc_shadow_is_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("scootie-pw-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rt_path = dir.join("run-shadow");
+        let etc_link = dir.join("etc-shadow");
+        fs::write(&rt_path, "root::0:0:99999:7:::\n").unwrap();
+        fs::set_permissions(&rt_path, Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&rt_path, &etc_link).unwrap();
+
+        let original_ino = fs::metadata(&rt_path).unwrap().ino();
+        let updated = "root:$6$atomic:0:0:99999:7:::\n";
+        write_runtime_shadow_for(&rt_path, updated, &etc_link).unwrap();
+
+        let after = fs::metadata(&rt_path).unwrap();
+        assert_ne!(
+            after.ino(),
+            original_ino,
+            "symlink layout must atomically rename a new inode rather than truncating in-place"
+        );
+        assert_eq!(after.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&rt_path).unwrap(), updated);
+        assert_eq!(fs::read_to_string(&etc_link).unwrap(), updated);
+        assert!(!rt_path.with_extension("tmp").exists());
+
+        // Absent `/etc/shadow` also defaults to atomic replacement.
+        let missing_etc = dir.join("missing-etc-shadow");
+        let ino_before = after.ino();
+        let updated2 = "root:$6$atomic2:0:0:99999:7:::\n";
+        write_runtime_shadow_for(&rt_path, updated2, &missing_etc).unwrap();
+        let after2 = fs::metadata(&rt_path).unwrap();
+        assert_ne!(after2.ino(), ino_before);
+        assert_eq!(after2.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&rt_path).unwrap(), updated2);
 
         let _ = fs::remove_dir_all(&dir);
     }

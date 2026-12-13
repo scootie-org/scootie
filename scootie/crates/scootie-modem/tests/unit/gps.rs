@@ -20,10 +20,10 @@ struct FakeClock {
 }
 
 impl ClockSetter for FakeClock {
-    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), String> {
+    fn set_system_time(&mut self, unix_ms: i64) -> Result<(), GpsError> {
         self.calls.push(unix_ms);
         if self.fail {
-            Err("chronyc refused".into())
+            Err(GpsError::Clock("chronyc refused".into()))
         } else {
             Ok(())
         }
@@ -36,10 +36,10 @@ struct FakeRestarter {
 }
 
 impl ServiceRestarter for FakeRestarter {
-    fn restart_gpsd(&mut self) -> Result<(), String> {
+    fn restart_gpsd(&mut self) -> Result<(), GpsError> {
         self.restarts += 1;
         if self.fail {
-            Err("s6-svc failed".into())
+            Err(GpsError::Restart("s6-svc failed".into()))
         } else {
             Ok(())
         }
@@ -73,10 +73,10 @@ impl FakeAt {
 
 impl AtChannel for FakeAt {
     fn wait(&mut self, _: std::time::Duration) {}
-    fn command(&mut self, command: &str) -> Result<String, String> {
+    fn command(&mut self, command: &str) -> Result<String, GpsError> {
         self.calls.push(command.to_string());
         if self.fail_cmd.as_deref() == Some(command) {
-            return Err("at failure".into());
+            return Err(GpsError::At("at failure".into()));
         }
         match command {
             "AT+CGPS=0" => {
@@ -114,8 +114,8 @@ struct FakeGpsd {
     connects: usize,
     closes: usize,
     connected: bool,
-    connect_result: Result<(), String>,
-    batches: VecDeque<Result<Vec<Report>, String>>,
+    connect_result: Result<(), GpsError>,
+    batches: VecDeque<Result<Vec<Report>, GpsError>>,
 }
 
 impl FakeGpsd {
@@ -137,7 +137,7 @@ impl FakeGpsd {
 }
 
 impl GpsdSession for FakeGpsd {
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), GpsError> {
         self.connects += 1;
         match &self.connect_result {
             Ok(()) => {
@@ -153,7 +153,7 @@ impl GpsdSession for FakeGpsd {
         self.connected = false;
     }
 
-    fn poll(&mut self) -> Result<Vec<Report>, String> {
+    fn poll(&mut self) -> Result<Vec<Report>, GpsError> {
         if !self.connected {
             return Ok(Vec::new());
         }
@@ -557,7 +557,7 @@ fn retry_delay_doubles_to_the_cap() {
 #[test]
 fn gpsd_not_ready_retries_without_cycling_the_receiver() {
     let mut gpsd = FakeGpsd {
-        connect_result: Err("connection refused".into()),
+        connect_result: Err(GpsError::Gpsd("connection refused".into())),
         ..FakeGpsd::new()
     };
     let mut at = FakeAt::new();
@@ -595,7 +595,7 @@ fn gpsd_not_ready_retries_without_cycling_the_receiver() {
 #[test]
 fn no_attempt_before_the_backoff_expires() {
     let mut gpsd = FakeGpsd {
-        connect_result: Err("connection refused".into()),
+        connect_result: Err(GpsError::Gpsd("connection refused".into())),
         ..FakeGpsd::new()
     };
     let mut at = FakeAt::new();
@@ -654,7 +654,8 @@ fn gpsd_read_failure_reconnects_immediately() {
         },
     );
     let mut g = connected(&mut gpsd, &mut at, &mut clock, &mut restarter);
-    gpsd.batches.push_back(Err("gpsd closed".into()));
+    gpsd.batches
+        .push_back(Err(GpsError::Gpsd("gpsd closed".into())));
     g.tick(NOW + 3_000, &mut gpsd, &mut at, &mut clock, &mut restarter);
     assert_eq!(g.state(), State::Searching);
     assert!(!g.connected());
@@ -1112,7 +1113,11 @@ fn s6_restarter_reports_success_and_failure() {
         program: "/nonexistent/s6-svc".into(),
         args: Vec::new(),
     };
-    assert!(missing.restart_gpsd().unwrap_err().contains("spawn"));
+    assert!(missing
+        .restart_gpsd()
+        .unwrap_err()
+        .to_string()
+        .contains("spawn"));
 
     let mut failing = S6Restarter {
         program: "/bin/false".into(),

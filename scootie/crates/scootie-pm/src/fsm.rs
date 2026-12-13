@@ -848,7 +848,7 @@ pub static STATES: &[StateDef] = &[
 ];
 
 pub fn state_def(id: StateId) -> &'static StateDef {
-    STATES.iter().find(|s| s.id == id).expect("state declared")
+    STATES.iter().find(|s| s.id == id).unwrap_or(&STATES[0])
 }
 
 /// State entry hooks.

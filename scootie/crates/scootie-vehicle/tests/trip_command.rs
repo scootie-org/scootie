@@ -69,6 +69,10 @@ impl QueueBus for FakeBus {
     ) -> Result<Option<Vec<u8>>, BusError> {
         Ok(self.queue.pop_front())
     }
+
+    fn queue_try_receive(&mut self, _queue: &str) -> Result<Option<Vec<u8>>, BusError> {
+        Ok(self.queue.pop_front())
+    }
 }
 
 impl MirrorMeta for FakeBus {}

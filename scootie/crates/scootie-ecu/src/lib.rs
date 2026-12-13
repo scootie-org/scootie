@@ -64,7 +64,7 @@ pub use can::{CanDevice, Frame, LinkCounters, LinkEvent, LinkLevel, LinkSample, 
 pub use decode::{ConfigReport, Ecu, GearRatios, PowerState, SoftwareVersion};
 pub use faults::{Diagnostics, Fault, FaultCfg};
 pub use kers::{BatteryTracker, KersActions, KersController, KersReason, RegenState, TempState};
-pub use odometer::{FileStore, Store};
+pub use odometer::{FileStore, OdometerError, Store};
 pub use service::{Service, ServiceConfig};
 pub use watchdog::{CommLostWatcher, WatchdogEvent};
 
@@ -90,11 +90,14 @@ pub use watchdog::{CommLostWatcher, WatchdogEvent};
 // `#[ignore]`d because that link is created by the host owner. Bus timing,
 // ACK/bus-off, controller cold start and the suspend path stay board-only.
 
-use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use scootie_bus::{DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
+use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
+use scootie_bus::sys::POLL_WAKE;
+use scootie_bus::{
+    poll_wait, sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe,
+};
 
 use crate::backend::reconnect::{ReconnectingCanDevice, SocketCanTransport};
 use crate::odometer::DEFAULT_ODOMETER_FILE;
@@ -107,46 +110,6 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// quiet case, while incoming CAN frames and bus mirror updates wake `poll(2)`
 /// immediately.
 const IDLE_CAP_MS: u64 = 500;
-
-/// Compute the `poll(2)` timeout until the earliest armed timer or CAN socket
-/// reconnect retry, capped at `IDLE_CAP_MS`.
-fn poll_timeout_ms(next_deadline: Option<u64>, retry_at: Option<u64>, now_ms: u64) -> u64 {
-    [next_deadline, retry_at]
-        .into_iter()
-        .flatten()
-        .min()
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
-}
-
-/// Wait for an incoming CAN frame, a mirrored bus update, a shutdown signal, or
-/// the next service deadline without busy-polling.
-fn poll_wait(can_fd: Option<RawFd>, wake: &WakePipe, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: wake.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: can_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds = if can_fd.is_some() { 3 } else { 2 };
-    let timeout = timeout_ms.min(i32::MAX as u64) as libc::c_int;
-    // SAFETY: `fds[..nfds]` is a valid array of `pollfd` structs.
-    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
-    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-        wake.drain();
-    }
-}
 
 /// Write the comm-lost lines the watchdog decided on: E20 raises warn, clears
 /// are info, and a power-off clear is not a recovery.
@@ -185,6 +148,7 @@ fn log_watchdog_events(service: &mut Service) {
 }
 
 /// The ecu applet's parsed command line.
+#[derive(Debug, PartialEq, Eq)]
 struct EcuArgs {
     socket: String,
     can_device: String,
@@ -192,66 +156,64 @@ struct EcuArgs {
     gear_ratios: Vec<u8>,
 }
 
-/// Parse the applet argv from `args[1]`: each flag consumes its value, an
-/// unknown flag is ignored and a bare (non-flag) argument is the socket.
-fn parse_args(args: &[String]) -> EcuArgs {
+/// Parse the applet argv from `args[1]`: each flag consumes its value, a bare
+/// positional argument sets the socket path, and malformed/unknown flags fail
+/// with [`ArgError`].
+fn parse_args(args: &[String]) -> Result<EcuArgs, ArgError> {
     let mut parsed = EcuArgs {
         socket: scootie_bus::DEFAULT_SOCKET.to_string(),
         can_device: "can0".to_string(),
         odometer_file: DEFAULT_ODOMETER_FILE.to_string(),
         gear_ratios: Vec::new(),
     };
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" => {
-                if let Some(path) = scootie_bus::socket_arg(&args[i..]) {
-                    parsed.socket = path.to_string();
-                    i += 1;
+    let mut parser = Parser::from_argv(args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Flag(flag) => match flag.as_ref() {
+                "--socket" => parsed.socket = parser.take_value("--socket")?,
+                "--can-device" => parsed.can_device = parser.take_value("--can-device")?,
+                "--odometer-file" => parsed.odometer_file = parser.take_value("--odometer-file")?,
+                "--gear-ratios" => {
+                    let raw = parser.take_value("--gear-ratios")?;
+                    parsed.gear_ratios = raw
+                        .split(',')
+                        .filter(|p| !p.trim().is_empty())
+                        .filter_map(|p| p.trim().parse::<u8>().ok())
+                        .take(3)
+                        .collect();
                 }
-            }
-            "--can-device" if i + 1 < args.len() => {
-                parsed.can_device = args[i + 1].clone();
-                i += 1;
-            }
-            "--odometer-file" if i + 1 < args.len() => {
-                parsed.odometer_file = args[i + 1].clone();
-                i += 1;
-            }
-            "--gear-ratios" if i + 1 < args.len() => {
-                parsed.gear_ratios = args[i + 1]
-                    .split(',')
-                    .filter(|p| !p.trim().is_empty())
-                    .filter_map(|p| p.trim().parse::<u8>().ok())
-                    .take(3)
-                    .collect();
-                i += 1;
-            }
-            other if !other.starts_with('-') => parsed.socket = other.to_string(),
-            _ => {}
+                other => return Err(parser.unknown_flag(other)),
+            },
+            Arg::Positional(other) => parsed.socket = other.to_string(),
         }
-        i += 1;
     }
-    parsed
+    Ok(parsed)
 }
 
 /// Run the `ecu` applet. `args` is the full argv, `args[0]` being the applet
 /// name; logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!(
-            "usage: {} [--socket PATH] [--can-device NAME] [--odometer-file PATH] \
-             [--gear-ratios A,B,C]",
-            args[0]
-        );
-        return 0;
-    }
+    let prog = prog_name(&args, "scootie-ecu");
+    let usage = format!(
+        "usage: {prog} [--socket PATH] [--can-device NAME] [--odometer-file PATH] \
+         [--gear-ratios A,B,C]"
+    );
     let EcuArgs {
         socket,
         can_device,
         odometer_file,
         gear_ratios,
-    } = parse_args(&args);
+    } = match parse_args(&args) {
+        Ok(parsed) => parsed,
+        Err(ArgError::Help) => {
+            println!("{usage}");
+            return 0;
+        }
+        Err(err) => {
+            eprintln!("{prog}: {err}\n{usage}");
+            return 2;
+        }
+    };
 
     let cfg = ServiceConfig {
         can_device,
@@ -292,7 +254,6 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         move || start.elapsed().as_millis() as u64
     });
 
-    bus.client_mut().set_io_timeout(Duration::from_millis(10));
     service.use_realtime_motion_clock();
     let start = Instant::now();
     service.start(&mut bus, &mut dev, 0);
@@ -341,12 +302,19 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         for line in service.drain_frame_summaries() {
             log::debug!("{line}");
         }
-        let wait_ms = poll_timeout_ms(
-            service.next_deadline(),
-            dev.retry_at_ms(),
-            start.elapsed().as_millis() as u64,
-        );
-        poll_wait(dev.raw_fd(), &wake, stop.raw_fd(), wait_ms);
+        let earliest = [service.next_deadline(), dev.retry_at_ms()]
+            .into_iter()
+            .flatten()
+            .min();
+        let wait_ms = sleep_budget(earliest, start.elapsed().as_millis() as u64, IDLE_CAP_MS);
+        let ready = if let Some(can_fd) = dev.raw_fd() {
+            poll_wait(&[can_fd], wake.raw_fd(), stop.raw_fd(), wait_ms)
+        } else {
+            poll_wait(&[], wake.raw_fd(), stop.raw_fd(), wait_ms)
+        };
+        if (ready & POLL_WAKE) != 0 {
+            wake.drain();
+        }
     }
     drop(bus);
     drop(wake);

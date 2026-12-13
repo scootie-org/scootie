@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::clock::parse_rfc3339;
+use super::GpsError;
 
 /// A `TPV` report. Fields absent from the JSON are `None`/zero, as gpsd omits
 /// them per fix mode.
@@ -62,11 +63,11 @@ pub enum Report {
 
 /// The gpsd seam.
 pub trait GpsdSession {
-    fn connect(&mut self) -> Result<(), String>;
+    fn connect(&mut self) -> Result<(), GpsError>;
     fn close(&mut self);
     /// Return every complete report the socket has right now. `Err` means the
     /// connection is gone and the service must reconnect.
-    fn poll(&mut self) -> Result<Vec<Report>, String>;
+    fn poll(&mut self) -> Result<Vec<Report>, GpsError>;
 }
 
 /// Parse one gpsd JSON line. Other classes, and anything malformed, yield
@@ -145,16 +146,16 @@ impl TcpSession {
 }
 
 impl GpsdSession for TcpSession {
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), GpsError> {
         self.close();
-        let mut stream =
-            TcpStream::connect(&self.addr).map_err(|e| format!("connect {}: {e}", self.addr))?;
+        let mut stream = TcpStream::connect(&self.addr)
+            .map_err(|e| GpsError::Gpsd(format!("connect {}: {e}", self.addr)))?;
         stream
             .set_read_timeout(Some(Duration::from_millis(READ_TIMEOUT_MS)))
-            .map_err(|e| format!("gpsd read timeout: {e}"))?;
+            .map_err(|e| GpsError::Gpsd(format!("gpsd read timeout: {e}")))?;
         stream
             .write_all(b"?WATCH={\"enable\":true,\"json\":true}\n")
-            .map_err(|e| format!("gpsd watch: {e}"))?;
+            .map_err(|e| GpsError::Gpsd(format!("gpsd watch: {e}")))?;
         self.stream = Some(stream);
         Ok(())
     }
@@ -164,28 +165,28 @@ impl GpsdSession for TcpSession {
         self.pending.clear();
     }
 
-    fn poll(&mut self) -> Result<Vec<Report>, String> {
+    fn poll(&mut self) -> Result<Vec<Report>, GpsError> {
         let TcpSession {
             stream,
             pending,
             addr,
         } = self;
         if pending.len() > MAX_LINE {
-            return Err("gpsd line too long".into());
+            return Err(GpsError::Protocol("gpsd line too long".into()));
         }
         let Some(stream) = stream.as_mut() else {
             return Ok(Vec::new());
         };
         let mut chunk = [0u8; 4096];
         match stream.read(&mut chunk) {
-            Ok(0) => return Err(format!("gpsd {addr} closed the connection")),
+            Ok(0) => return Err(GpsError::Gpsd(format!("gpsd {addr} closed the connection"))),
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
             Err(e)
                 if matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                 ) => {}
-            Err(e) => return Err(format!("gpsd read: {e}")),
+            Err(e) => return Err(GpsError::Gpsd(format!("gpsd read: {e}"))),
         }
         let mut out = Vec::new();
         while let Some(pos) = pending.iter().position(|&b| b == b'\n') {

@@ -53,7 +53,8 @@ pub use service::{RpcHandled, Service};
 
 use crate::bmx055::{Bmx055, EVDEV_DEVICE};
 use crate::bus::live_bus_builder;
-use scootie_bus::{StopHandle, WakePipe};
+use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
+use scootie_bus::{poll_wait, sleep_budget, StopHandle, WakePipe};
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -62,15 +63,8 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Idle cap for bus/input servicing. The sensor/heading/interrupt/apply timers
 /// are real work and pull the sleep down to their own deadline; watched state
-/// updates and RPC invokes wake earlier via `poll(2)`.
+/// updates, hardware motion IRQs, and RPC invokes wake earlier via `poll(2)`.
 const IDLE_CAP_MS: u64 = 500;
-
-/// Sleep before the next pass: to the earliest armed deadline, capped.
-fn sleep_budget(next_deadline: Option<u64>, now_ms: u64) -> u64 {
-    next_deadline
-        .map(|due| due.saturating_sub(now_ms).clamp(1, IDLE_CAP_MS))
-        .unwrap_or(IDLE_CAP_MS)
-}
 
 /// Unix epoch milliseconds (`CLOCK_REALTIME`) for durable cross-service wake
 /// timestamps (`motion:wake-cause`), matching `scootie-alarm::consume_wake_cause`.
@@ -87,66 +81,38 @@ fn sync_wall(svc: &mut Service) {
     }
 }
 
-/// Wait for an incoming RPC invoke on `cmd_fd`, a mirrored state update on
-/// `wake`, a shutdown signal on `stop_fd`, or `timeout_ms`.
-fn poll_wait(cmd_fd: Option<RawFd>, wake: &WakePipe, stop_fd: RawFd, timeout_ms: u64) {
-    let mut fds = [
-        libc::pollfd {
-            fd: wake.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: cmd_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds = if cmd_fd.is_some() { 3 } else { 2 };
-    let timeout = timeout_ms.min(i32::MAX as u64) as libc::c_int;
-    // SAFETY: `fds[..nfds]` is a valid array of `pollfd` structs.
-    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
-    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-        wake.drain();
-    }
-}
-
-/// The applet name from `args[0]`, for usage lines (`cargo run` passes a path).
-fn prog_name(args: &[String]) -> &str {
-    args.first()
-        .and_then(|a| a.rsplit('/').next())
-        .unwrap_or("scootie-motion")
-}
-
 /// The motion applet. `args[0]` is `scootie-motion` (the multicall binary
 /// normalizes it); logging is already initialised by the caller.
 pub fn applet_main(args: Vec<String>) -> i32 {
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!("usage: {} [--socket PATH]", prog_name(&args));
-        return 0;
+    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
+    let mut parser = Parser::from_argv(&args);
+    loop {
+        match parser.next_arg() {
+            Ok(None) => break,
+            Ok(Some(Arg::Flag(flag))) => match flag.as_ref() {
+                "--socket" => {
+                    if let Ok(v) = parser.take_value("--socket") {
+                        socket = v;
+                    }
+                }
+                other => {
+                    let _ = parser.unknown_flag(other);
+                }
+            },
+            Ok(Some(Arg::Positional(pos))) => {
+                socket = pos.to_string();
+            }
+            Err(ArgError::Help) => {
+                println!(
+                    "usage: {} [--socket PATH]",
+                    prog_name(&args, "scootie-motion")
+                );
+                return 0;
+            }
+            Err(_) => {}
+        }
     }
     log::info!("starting motion service");
-    let mut socket = scootie_bus::DEFAULT_SOCKET.to_string();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => {
-                socket = args[i + 1].clone();
-                i += 1;
-            }
-            other => {
-                if !other.starts_with('-') {
-                    socket = other.to_string();
-                }
-            }
-        }
-        i += 1;
-    }
 
     let stop = match StopHandle::new() {
         Ok(s) => s,
@@ -204,8 +170,25 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         sync_wall(&mut service);
         service.pump(&mut bus, &mut dev);
         service.drain_rpcs(&mut bus, &mut dev);
-        let wait_ms = sleep_budget(service.next_deadline(), start.elapsed().as_millis() as u64);
-        poll_wait(bus.cmd_raw_fd(), &wake, stop.raw_fd(), wait_ms);
+        let wait_ms = sleep_budget(
+            service.next_deadline(),
+            start.elapsed().as_millis() as u64,
+            IDLE_CAP_MS,
+        );
+        let mut extra = [0 as RawFd; 2];
+        let mut n = 0;
+        if let Some(fd) = bus.cmd_raw_fd() {
+            extra[n] = fd;
+            n += 1;
+        }
+        if let Some(fd) = dev.irq_raw_fd() {
+            extra[n] = fd;
+            n += 1;
+        }
+        let mask = poll_wait(&extra[..n], wake.raw_fd(), stop.raw_fd(), wait_ms);
+        if (mask & scootie_bus::sys::POLL_WAKE) != 0 {
+            wake.drain();
+        }
     }
     drop(bus);
     drop(wake);
