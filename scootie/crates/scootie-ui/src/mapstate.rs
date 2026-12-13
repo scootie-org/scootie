@@ -75,6 +75,17 @@ pub fn chevron_path(deg: f32) -> String {
     )
 }
 
+/// Right facet triangle of the two-tone map chevron, rotated in lockstep with
+/// [`chevron_path`].
+pub fn chevron_right_path(deg: f32) -> String {
+    let p = |x: f64, y: f64| rotate_pt(x, y, deg as f64);
+    let (a, b, c) = (p(12.0, 2.0), p(20.0, 20.0), p(12.0, 15.0));
+    format!(
+        "M {:.3} {:.3} L {:.3} {:.3} L {:.3} {:.3} Z",
+        a.0, a.1, b.0, b.1, c.0, c.1
+    )
+}
+
 /// Navigating camera zoom as a logarithmic function of the distance to the
 /// next maneuver — `ZOOM_MAX` at ≤ 50 m, `ZOOM_MIN` at ≥ 2000 m, interpolated
 /// between on `log2(dist / 50) / log2(40)`. The caller folds in close

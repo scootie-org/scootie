@@ -106,7 +106,13 @@ fn chevron_is_notched_dart() {
         chevron_path(0.0),
         "M 12.000 2.000 L 20.000 20.000 L 12.000 15.000 L 4.000 20.000 Z"
     );
+    assert_eq!(
+        chevron_right_path(0.0),
+        "M 12.000 2.000 L 20.000 20.000 L 12.000 15.000 Z"
+    );
     // A heading 55° clockwise from the map bearing moves the top point right.
     let p55 = chevron_path(55.0);
     assert!(p55.starts_with("M 20.192 6.264"), "{p55}");
+    let r55 = chevron_right_path(55.0);
+    assert!(r55.starts_with("M 20.192 6.264"), "{r55}");
 }

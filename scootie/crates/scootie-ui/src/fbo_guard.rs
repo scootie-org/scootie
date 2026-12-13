@@ -586,6 +586,7 @@ fn slint_sources_have_no_unapproved_stencil_paths_or_oversized_fonts() {
         ("design/cluster.slint", "visible: DesignState.charging;"),
         ("design/cluster.slint", "visible: root.navigation-mode;"),
         ("map.slint", "commands: Map.chevron-path;"),
+        ("map.slint", "commands: Map.chevron-right-path;"),
         (
             "map.slint",
             "commands: \"M 12 2 L 20 20 L 12 15 L 4 20 Z\";",

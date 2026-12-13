@@ -496,9 +496,9 @@ fn apply_map_frame(ui: &Dashboard, frame: ReadyMapFrame, sink: &mut UiMapSink) {
     map.set_view_2d(frame.camera.pitch == 0.0);
     map.set_vehicle_offset_y(frame.camera.offset_y as f32);
     map.set_vehicle_pitch(frame.camera.pitch as f32);
-    map.set_chevron_path(
-        crate::mapstate::chevron_path((frame.course - frame.camera.bearing) as f32).into(),
-    );
+    let rel_deg = (frame.course - frame.camera.bearing) as f32;
+    map.set_chevron_path(crate::mapstate::chevron_path(rel_deg).into());
+    map.set_chevron_right_path(crate::mapstate::chevron_right_path(rel_deg).into());
 }
 
 #[cfg(test)]

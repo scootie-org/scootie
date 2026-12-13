@@ -39,6 +39,8 @@ export global Map {
     /// The chevron dart path, pre-rotated by the screen rotation
     /// (`mapstate::chevron_path`); the default is the 2-D (unrotated) dart.
     in property <string> chevron-path: "M 12 2 L 20 20 L 12 15 L 4 20 Z";
+    /// Right facet of the two-tone rider chevron, rotated with `chevron-path`.
+    in property <string> chevron-right-path: "M 12 2 L 20 20 L 12 15 Z";
 
     /// Active navigation data. The compact strip shows the current turn,
     /// distance, instruction and remaining-trip summary.
@@ -140,11 +142,17 @@ component VehicleChevron inherits Rectangle {
             width: Map.eph-circle;
             height: Map.eph-circle;
             border-radius: Map.eph-circle / 2;
-            background: Map.has-recent-fix ? rgba(66, 66, 66, 0.7) : rgba(128, 128, 128, 0.5);
+            background: Map.has-recent-fix
+                ? T.accent.with-alpha(T.dark ? 0.16 : 0.13)
+                : rgba(128, 128, 128, 0.22);
             border-width: 1px;
-            border-color: Map.has-recent-fix ? rgba(117, 117, 117, 0.9) : rgba(153, 153, 153, 0.6);
+            border-color: Map.has-recent-fix
+                ? T.accent.with-alpha(T.dark ? 0.48 : 0.38)
+                : rgba(153, 153, 153, 0.45);
         }
 
+        // High-contrast halo + two-tone faceted dart so the rider position pops
+        // cleanly over the active blue route line.
         Path {
             x: (tilt.width - 24px) / 2;
             y: (tilt.height - 24px) / 2;
@@ -152,7 +160,23 @@ component VehicleChevron inherits Rectangle {
             height: 24px;
             viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
             commands: Map.chevron-path;
-            fill: Map.has-recent-fix ? T.accent : #888888;
+            fill: Map.has-recent-fix
+                ? (T.dark ? #F5FBFF : #0B121E)
+                : #94A3B8;
+            stroke: T.background.with-alpha(0.85);
+            stroke-width: 2px;
+            stroke-line-join: round;
+        }
+        Path {
+            x: (tilt.width - 24px) / 2;
+            y: (tilt.height - 24px) / 2;
+            width: 24px;
+            height: 24px;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+            commands: Map.chevron-right-path;
+            fill: Map.has-recent-fix
+                ? (T.dark ? #91DAFF : #0066DD)
+                : #64748B;
         }
     }
 }
@@ -174,14 +198,32 @@ export component MapScreen inherits Rectangle {
             opacity: Map.map-ready ? 1 : 0;
             animate opacity { duration: Map.animate ? 180ms : 0ms; easing: ease-out; }
         }
-        // Fade the map into the cluster, leaving the live marker above the
-        // shading. Keep 15% of the map visible even at the darkest edge.
+        // Dissolve the map cleanly into the dashboard background at the rim,
+        // leaving the live rider chevron crisp above the fade.
         Rectangle {
             x: 0px; y: 0px; width: T.nav-map-size; height: T.nav-map-size;
             background: !Map.map-ready ? T.map-background
                 : Map.route-overview || Map.view-2d
-                ? @radial-gradient(circle 150px, T.background.with-alpha(0) 90%, T.background.with-alpha(0.85) 100%)
-                : @radial-gradient(circle 150px, T.background.with-alpha(0) 78%, T.background.with-alpha(0.85) 100%);
+                ? @radial-gradient(circle 150px,
+                    T.background.with-alpha(0) 70%,
+                    T.background.with-alpha(0.28) 83%,
+                    T.background.with-alpha(0.74) 93%,
+                    T.background 100%)
+                : @radial-gradient(circle 150px,
+                    T.background.with-alpha(0) 56%,
+                    T.background.with-alpha(0.26) 72%,
+                    T.background.with-alpha(0.72) 87%,
+                    T.background 99%);
+        }
+        // Soft top-horizon fade in 3-D view so distant foreshortened roads
+        // dissolve into the background instead of crowding the top edge.
+        Rectangle {
+            visible: Map.map-ready && !Map.route-overview && !Map.view-2d;
+            x: 0px; y: 0px; width: T.nav-map-size; height: 86px;
+            background: @linear-gradient(180deg,
+                T.background.with-alpha(0.85) 0%,
+                T.background.with-alpha(0.38) 45%,
+                T.background.with-alpha(0) 100%);
         }
         // The same restrained pulse and navigation dart as the live marker.
         // Driven by the existing 25 Hz UI timer, only while this view loads.
