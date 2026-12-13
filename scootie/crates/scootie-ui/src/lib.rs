@@ -46,6 +46,8 @@ pub mod sim_bus;
 pub mod viewmodel;
 
 mod applet;
+#[cfg(test)]
+mod fbo_guard;
 pub use applet::applet_main;
 
 pub use address_search::{AddressAction, AddressListItem, AddressSearch, AddressView};
