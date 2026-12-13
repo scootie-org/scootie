@@ -132,9 +132,9 @@ export component ShortcutMenuOverlay inherits Rectangle {
                 horizontal-alignment: center;
                 text: root.count > 0 ? root.actions[min(root.selected, root.count - 1)].label : "";
                 color: root.title-ink;
-                font-family: "Roboto Light";
+                font-family: "Roboto";
                 font-size: 19px;
-                font-weight: 300;
+                font-weight: 400;
                 overflow: elide;
             }
             HorizontalLayout {
@@ -156,8 +156,8 @@ export component ShortcutMenuOverlay inherits Rectangle {
                     text: "Release to select · Press to confirm";
                     color: root.sub-ink;
                     font-family: "Roboto";
-                    font-size: 12px;
-                    letter-spacing: 0.3px;
+                    font-size: 13px;
+                    letter-spacing: 0.2px;
                 }
             }
         }

@@ -191,9 +191,9 @@ component DialLabel inherits Text {
     horizontal-alignment: center;
     vertical-alignment: center;
     color: T.label;
-    font-family: "Roboto Light";
+    font-family: "Roboto";
     font-size: size;
-    font-weight: 300;
+    font-weight: 400;
 }
 
 // Regular-weight speed figures keep the measured face and cap geometry.
@@ -224,12 +224,12 @@ component SpeedLayer inherits Text {
 }
 
 
-// Primary charge uses Regular; supporting runs use Thin.
+// Regular weight throughout keeps small readouts crisp on the 480×480 LCD.
 component BatteryText inherits Text {
     in property <length> size;
     in property <color> ink;
     in property <float> op: 1;
-    in property <int> weight: 100;
+    in property <int> weight: 400;
     width: 160px;
     height: 60px;
     opacity: op;
@@ -244,17 +244,18 @@ component BatteryText inherits Text {
 // One bottom-row run. Left aligned so the tokens carry the measured ink-left;
 // top aligned with the box top = measured cap top - (ascent - cap).
 component BottomText inherits Text {
-    in property <int> weight: 100;
+    in property <int> weight: 400;
     in property <length> spacing: 0px;
     in property <color> ink;
     in property <length> size;
     in property <length> box-w: 210px;
+    in property <length> box-h: 26px;
     width: box-w;
-    height: 40px;
+    height: box-h;
     horizontal-alignment: left;
-    vertical-alignment: top;
+    vertical-alignment: bottom;
     color: ink;
-    font-family: weight == 300 ? "Roboto Light" : "Roboto";
+    font-family: weight >= 500 ? "Roboto Medium" : "Roboto";
     font-weight: weight;
     font-size: size;
     letter-spacing: spacing;
@@ -278,8 +279,8 @@ export component DesignHeader inherits Rectangle {
         horizontal-alignment: left;
         vertical-alignment: top;
         color: T.top-white;
-        font-family: "Roboto Light";
-        font-weight: 300;
+        font-family: "Roboto";
+        font-weight: 400;
         font-size: T.clock-size;
     }
 
@@ -333,8 +334,8 @@ export component DesignHeader inherits Rectangle {
         horizontal-alignment: right;
         vertical-alignment: top;
         color: T.top-temp;
-        font-family: "Roboto Light";
-        font-weight: 300;
+        font-family: "Roboto";
+        font-weight: 400;
         font-size: T.clock-size;
     }
 
@@ -593,7 +594,7 @@ export component DesignChrome inherits Rectangle {
     property <length> speed-size: mode == 0 ? T.speed-size : mode == 1 ? 56px : 52px;
     property <length> caption-center: mode == 0 ? T.text-cx + T.unit-dx : mode == 1 ? 62px : 42px;
     property <length> caption-top: mode == 0 ? T.unit-box-top : mode == 1 ? 314px : 333px;
-    property <length> caption-size: mode == 0 ? T.unit-size : mode == 1 ? 12px : 11px;
+    property <length> caption-size: mode == 0 ? T.unit-size : mode == 1 ? 13px : 12px;
     animate speed-center, speed-top, speed-width, speed-size, caption-center, caption-top, caption-size { duration: root.animate ? 220ms : 0ms; easing: ease-in-out; }
     SpeedLayer {
         txt: DesignState.speed-text;
@@ -605,8 +606,8 @@ export component DesignChrome inherits Rectangle {
         x: root.caption-center - 60px; y: root.caption-top; width: 120px; height: 32px;
         horizontal-alignment: center; vertical-alignment: top;
         text: root.mode == 2 ? "PARKED" : "KM/H";
-        font-family: root.mode == 0 ? "Roboto" : "Roboto Light";
-        font-weight: root.mode == 0 ? 100 : 300;
+        font-family: "Roboto";
+        font-weight: 400;
         font-size: root.caption-size; color: root.mode == 0 ? T.text-primary : T.map-caption;
     }
 
@@ -735,7 +736,6 @@ export component DesignChrome inherits Rectangle {
         x: primary-battery-text.x + primary-battery-text.width + 1px;
         y: T.pct-sup-top + (root.battery-y - T.ring-cy) + (T.pct-sup-top - T.ring-cy) * (root.battery-scale - 1);
         size: T.pct-sup-size * root.battery-scale;
-        weight: 100;
         ink: T.pct-sup-grey;
         text: "2";
     }
@@ -746,7 +746,6 @@ export component DesignChrome inherits Rectangle {
             + ((T.ring-cx - T.pct-small-x) * root.battery-scale - self.width / 2) * (1 - root.cluster-amount);
         y: T.pct-small-top + (root.battery-y - T.ring-cy) + (T.pct-small-top - T.ring-cy) * (root.battery-scale - 1);
         size: T.pct-small-size * root.battery-scale;
-        weight: 100;
         ink: T.pct-grey;
         text: DesignState.battery-small-text;
     }
@@ -756,7 +755,6 @@ export component DesignChrome inherits Rectangle {
         x: T.power-x + (root.battery-x - T.ring-cx) + (T.power-x - T.ring-cx) * (root.battery-scale - 1);
         y: T.power-top + (root.battery-y - T.ring-cy) + (T.power-top - T.ring-cy) * (root.battery-scale - 1);
         size: T.power-size * root.battery-scale;
-        weight: 100;
         ink: T.power-green;
         text: DesignState.power-text;
     }
@@ -920,47 +918,26 @@ export component DesignCluster inherits Rectangle {
         background: transparent;
         visible: !root.navigation-mode;
     // --- bottom row --------------------------------------------------------------
-    // Street layout: `RANGE` caption + value on two lines. Upper layout: one
-    // line `RANGE: 86 KM`. `TRIP`/`TOTAL` stay in the same columns in both.
+    // Unified two-line caption + value grid across RANGE, TRIP, and TOTAL.
+    // In `street` layout, RANGE lifts above the road pill; in `upper` layout
+    // all three columns share the exact same caption and value baselines.
     BottomText {
-        visible: Layout.street;
-        x: T.range-caption-x;
-        y: T.range-caption-top;
-        size: T.range-caption-size;
-        weight: 300;
+        x: Layout.street ? T.range-caption-x : T.range-column-x;
+        y: Layout.street ? T.range-caption-top : T.bottom-caption-top;
+        size: Layout.street ? T.range-caption-size : T.bottom-caption-size;
+        spacing: T.bottom-caption-tracking;
+        weight: 500;
         ink: T.bottom-caption-ink;
-        box-w: 100px;
+        box-w: T.range-column-w;
+        box-h: 18px;
         text: "RANGE";
     }
     BottomText {
-        visible: Layout.street;
-        x: T.range-value-x;
-        y: T.range-value-top;
-        size: T.range-value-size;
+        x: Layout.street ? T.range-value-x : T.range-column-x;
+        y: Layout.street ? T.range-value-top : T.bottom-value-top;
+        size: Layout.street ? T.range-value-size : T.bottom-value-size;
         ink: T.bottom-value-ink;
-        box-w: 120px;
-        text: DesignState.range-text;
-    }
-    BottomText {
-        visible: Layout.upper;
-        x: T.range-line-x;
-        y: T.range-line-top;
-        size: T.range-line-size;
-        spacing: T.range-line-tracking;
-        ink: T.bottom-value-ink;
-        // Fixed caption advance at this font size and tracking.
-        box-w: 90.2px;
-        weight: 300;
-        text: "RANGE: ";
-    }
-    BottomText {
-        visible: Layout.upper;
-        x: T.range-line-x + 90.2px;
-        y: T.range-line-top;
-        size: T.range-line-size;
-        spacing: T.range-line-tracking;
-        ink: T.bottom-value-ink;
-        box-w: 100px;
+        box-w: T.range-column-w;
         text: DesignState.range-text;
     }
     BottomText {
@@ -968,9 +945,10 @@ export component DesignCluster inherits Rectangle {
         y: T.bottom-caption-top;
         size: T.bottom-caption-size;
         spacing: T.bottom-caption-tracking;
-        weight: 300;
+        weight: 500;
         ink: T.bottom-caption-ink;
         box-w: T.trip-column-w;
+        box-h: 18px;
         horizontal-alignment: center;
         text: "TRIP";
     }
@@ -979,9 +957,10 @@ export component DesignCluster inherits Rectangle {
         y: T.bottom-caption-top;
         size: T.bottom-caption-size;
         spacing: T.bottom-caption-tracking;
-        weight: 300;
+        weight: 500;
         ink: T.bottom-caption-ink;
         box-w: T.total-column-w;
+        box-h: 18px;
         horizontal-alignment: center;
         text: "TOTAL";
     }
@@ -1140,9 +1119,10 @@ export component DesignCluster inherits Rectangle {
     BottomText {
         visible: Layout.pill;
         x: T.pill-text-x;
-        y: T.pill-text-top;
+        y: T.pill-y;
+        box-h: T.pill-h;
+        vertical-alignment: center;
         size: T.pill-text-size;
-        weight: 300;
         ink: T.pill-text-ink;
         spacing: -0.3px;
         box-w: Layout.sign ? T.sign-cx - T.sign-r - T.pill-text-x - 2px

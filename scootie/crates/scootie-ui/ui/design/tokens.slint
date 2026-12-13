@@ -19,7 +19,7 @@ export global DesignTokens {
     in property <color> hairline: dark ? #FFFFFF : #18232D;
     in property <color> accent: dark ? #038FFF : #0066DD;
     in property <color> tick: dark ? #FFFFFF : #18232D;           // white 2 px dashes
-    in property <color> label: dark ? #848484 : #4A5564;          // native Light coverage matched to downsampled export
+    in property <color> label: dark ? #B0B8C2 : #3C4656;
     in property <color> text-primary: dark ? #FFFFFF : #0B0E14;   // speed digits / KM/H
     // Turn/hazard indicators (measured at the panel edge): white arrow ink;
     // the live halo uses pre-tinted left/right PNG profiles.
@@ -28,8 +28,8 @@ export global DesignTokens {
     in property <color> halo-hazard: #6E3800;
 
     // Shared content surfaces, scrims, and semantic accents (dark OLED + crisp daylight).
-    out property <color> text-secondary: dark ? #A9ADB2 : #3C4656;
-    out property <color> text-muted: dark ? #78828E : #525E6E;
+    out property <color> text-secondary: dark ? #C2C8D0 : #334155;
+    out property <color> text-muted: dark ? #9AA4B2 : #475569;
     out property <color> text-body: dark ? #D0D6DE : #1F2937;
     out property <color> panel: dark ? #0D1117 : #F3F5F8;
     out property <color> panel-elevated: dark ? #141922 : #FFFFFF;
@@ -53,7 +53,7 @@ export global DesignTokens {
     out property <color> danger-soft: dark ? #FF453A1E : #C9203014;
     out property <color> danger-border: dark ? #FF453A60 : #C9203055;
     out property <color> map-background: dark ? #101010 : #EDF1F4;
-    out property <color> map-caption: dark ? #9AA8B2 : #3C4656;
+    out property <color> map-caption: dark ? #B8C4CE : #334155;
     out property <color> energy-caption: dark ? #B4B4B4 : #4A5564;
 
     // --- dial geometry --------------------------------------------------
@@ -167,8 +167,8 @@ export global DesignTokens {
     in property <length> chevron-top: 267.47px;
     in property <float> chevron-opacity: 0.8;
     in property <color> power-green: dark ? #21DF82 : #007A4C;
-    in property <color> pct-grey: dark ? #C3C3C3 : #43515C;       // small % core (195,195,195)
-    in property <color> pct-sup-grey: dark ? #979797 : #56616B;   // superscript core (151,151,151)
+    in property <color> pct-grey: dark ? #D2D8DE : #43515C;
+    in property <color> pct-sup-grey: dark ? #B8C0C8 : #56616B;
 
     // --- top strip ------------------------------------------------------
     // Clock readout (`11:30`): Roboto Light 27 px, box top offset by
@@ -184,37 +184,28 @@ export global DesignTokens {
     in property <color> top-cloud: dark ? #D2D2D2 : #43515C;
 
     // --- bottom row -----------------------------------------------------
-    // Two layouts: `street` draws a two-line `RANGE` + value above the road
-    // pill; `upper` draws a single-line `RANGE: 86 KM`. Roboto Light for
-    // captions, Roboto Thin for values. Box tops offset by (ascent - cap).
-    in property <length> bottom-caption-size: 15.2px;
-    in property <length> bottom-caption-top: 434.5px;
-    // The two captions are 2-3 px narrower than the reference at 15.2 px;
-    // +0.6 px tracking brings TRIP to 31.8 and TOTAL to 44.4 px against the
-    // measured 31.1 / 45.1 px without changing the 10.5 px cap height.
-    in property <length> bottom-caption-tracking: 0.6px;
-    // Shared caption/value columns keep live numbers centered beneath labels.
-    in property <length> trip-column-x: 284px;
-    in property <length> trip-column-w: 72px;
-    in property <length> total-column-x: 360px;
-    in property <length> total-column-w: 108px;
-    in property <length> bottom-value-size: 21.7px;
-    in property <length> bottom-value-top: 452.2px;
-    in property <length> range-caption-size: 17.2px;
-    in property <length> range-caption-x: 42.7px;
-    in property <length> range-caption-top: 380.9px;
-    in property <length> range-value-size: 25px;
-    in property <length> range-value-x: 36px;
-    in property <length> range-value-top: 399.5px;
-    in property <length> range-line-size: 25.6px;
-    in property <length> range-line-x: 14.1px;
-    in property <length> range-line-top: 432.9px;
-    // Tracking adjustment for the one-line range readout at 25.6 px Roboto Thin.
-    in property <length> range-line-tracking: -0.55px;
-    // Caption grey: the measured core of `RANGE` / `TRIP` / `TOTAL` is
-    // (103-111) grey, i.e. the darker secondary token (the dial labels use
-    // #B4B4B4). The values are the design's white.
-    in property <color> bottom-caption-ink: dark ? #6A6A6A : #56616B;
+    // Shared two-line caption + value band across RANGE, TRIP, and TOTAL.
+    // In `street` layout, RANGE moves above the road pill while TRIP/TOTAL
+    // stay anchored to the same bottom columns.
+    in property <length> bottom-caption-size: 13px;
+    in property <length> bottom-caption-top: 429px;
+    in property <length> bottom-caption-tracking: 0.8px;
+    // Shared caption/value columns keep live numbers locked on one baseline.
+    in property <length> range-column-x: 18px;
+    in property <length> range-column-w: 140px;
+    in property <length> trip-column-x: 272px;
+    in property <length> trip-column-w: 80px;
+    in property <length> total-column-x: 354px;
+    in property <length> total-column-w: 112px;
+    in property <length> bottom-value-size: 21px;
+    in property <length> bottom-value-top: 447px;
+    in property <length> range-caption-size: 13px;
+    in property <length> range-caption-x: 18px;
+    in property <length> range-caption-top: 394px;
+    in property <length> range-value-size: 21px;
+    in property <length> range-value-x: 18px;
+    in property <length> range-value-top: 412px;
+    in property <color> bottom-caption-ink: dark ? #9CA6B2 : #475569;
     in property <color> bottom-value-ink: dark ? #FFFFFF : #15202B;
 
     // --- road row (street layout) ---------------------------------------

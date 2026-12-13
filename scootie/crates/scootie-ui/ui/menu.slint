@@ -50,7 +50,7 @@ component MenuGlyph inherits Path {
 }
 
 component MenuText inherits Text {
-    font-family: "Roboto Light"; font-weight: 300;
+    font-family: "Roboto"; font-weight: 400;
     color: T.text-primary; font-size: 15px;
     horizontal-alignment: center; vertical-alignment: center;
 }
@@ -157,18 +157,18 @@ export component MenuScreen inherits Rectangle {
             text: root.focused.title; font-size: 30px; overflow: elide;
         }
         MenuText {
-            x: 170px; y: 264px; width: 140px; height: 34px;
+            x: 165px; y: 264px; width: 150px; height: 36px;
             text: root.focused.value-label != "" ? root.focused.value-label : root.focused.subtitle;
-            font-size: 13px; color: T.text-secondary; wrap: word-wrap; overflow: elide;
+            font-size: 14px; color: T.text-secondary; wrap: word-wrap; overflow: elide;
         }
         Rectangle {
             visible: Menu.items.length > 1;
             x: 0px; y: 0px;
             width: 480px; height: 300px; background: transparent;
-            MenuGlyph { x: 33px; y: 198px; width: 34px; height: 34px; kind: root.previous.leading-icon; ink: T.text-muted; stroke-width: 1.1px; }
-            MenuText { x: 7px; y: 239px; width: 86px; height: 36px; text: root.previous.title; font-size: 12px; color: T.text-muted; wrap: word-wrap; overflow: elide; }
-            MenuGlyph { x: 413px; y: 198px; width: 34px; height: 34px; kind: root.next.leading-icon; ink: T.text-muted; stroke-width: 1.1px; }
-            MenuText { x: 387px; y: 239px; width: 86px; height: 36px; text: root.next.title; font-size: 12px; color: T.text-muted; wrap: word-wrap; overflow: elide; }
+            MenuGlyph { x: 33px; y: 198px; width: 34px; height: 34px; kind: root.previous.leading-icon; ink: T.text-secondary; stroke-width: 1.4px; }
+            MenuText { x: 4px; y: 239px; width: 92px; height: 38px; text: root.previous.title; font-size: 13px; color: T.text-secondary; wrap: word-wrap; overflow: elide; }
+            MenuGlyph { x: 413px; y: 198px; width: 34px; height: 34px; kind: root.next.leading-icon; ink: T.text-secondary; stroke-width: 1.4px; }
+            MenuText { x: 384px; y: 239px; width: 92px; height: 38px; text: root.next.title; font-size: 13px; color: T.text-secondary; wrap: word-wrap; overflow: elide; }
         }
     }
 
@@ -200,24 +200,28 @@ export component MenuScreen inherits Rectangle {
         menu-index: Menu.selected; menu-count: Menu.items.length;
         animate: Menu.animate;
     }
-    MenuText { x: 170px; y: 369px; width: 140px; height: 23px; text: Menu.items.length > 0 ? (Menu.selected + 1) + " / " + Menu.items.length : ""; font-size: 13px; color: T.label; letter-spacing: 1px; }
+    MenuText { x: 170px; y: 369px; width: 140px; height: 23px; text: Menu.items.length > 0 ? (Menu.selected + 1) + " / " + Menu.items.length : ""; font-size: 14px; color: T.text-secondary; letter-spacing: 1px; }
 
     Rectangle { x: 18px; y: 424px; width: 444px; height: 1px; background: T.divider; }
     MenuText {
-        x: 20px; y: 429px; width: 215px; height: 25px; horizontal-alignment: left;
+        x: 20px; y: 428px; width: 215px; height: 25px; horizontal-alignment: left;
         text: Menu.items.length > 1 ? "L · TAP  Next" : "L · HOLD  Back"; color: T.text-secondary;
     }
     MenuText {
-        x: 245px; y: 429px; width: 215px; height: 25px; horizontal-alignment: right;
+        x: 245px; y: 428px; width: 215px; height: 25px; horizontal-alignment: right;
         text: (root.focused.id == "settings_theme"
             || root.focused.id == "settings_backlight"
             || root.focused.id == "settings_alarm"
             || root.focused.id == "hazard_lights" ? "Change" : "Select") + "  TAP · R";
     }
     MenuText {
-        x: 20px; y: 453px; width: 270px; height: 20px; horizontal-alignment: left;
+        x: 20px; y: 453px; width: 265px; height: 21px; horizontal-alignment: left;
         text: Menu.items.length > 1 ? (Menu.parent-title == "" ? "HOLD  Close" : "HOLD  Back") : Menu.parent-title;
-        font-size: 12px; color: T.text-muted; overflow: elide;
+        font-size: 13px; color: T.text-secondary; overflow: elide;
     }
-    MenuText { x: 300px; y: 453px; width: 160px; height: 20px; horizontal-alignment: right; text: "BRAKE CONTROLS"; font-size: 10px; color: T.text-muted; }
+    MenuText {
+        x: 290px; y: 453px; width: 170px; height: 21px; horizontal-alignment: right;
+        text: "BRAKE CONTROLS";
+        font-family: "Roboto Medium"; font-weight: 500; font-size: 11.5px; color: T.text-muted;
+    }
 }

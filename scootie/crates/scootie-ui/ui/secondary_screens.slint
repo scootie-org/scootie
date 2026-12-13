@@ -110,7 +110,7 @@ export component FaultsScreen inherits Rectangle {
             text: "DIAGNOSTICS";
             font-family: "Roboto Medium";
             font-weight: 500;
-            font-size: 10px;
+            font-size: 11.5px;
             letter-spacing: 1.5px;
             color: root.has-faults ? T.warn : T.ok;
         }
@@ -121,9 +121,9 @@ export component FaultsScreen inherits Rectangle {
             height: 28px;
             vertical-alignment: center;
             text: "Faults";
-            font-family: "Roboto Light";
+            font-family: "Roboto";
             font-size: 22px;
-            font-weight: 300;
+            font-weight: 400;
             color: T.text-primary;
         }
 
@@ -191,8 +191,8 @@ export component FaultsScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: "All Systems Normal";
-                font-family: "Roboto Light";
-                font-weight: 300;
+                font-family: "Roboto";
+                font-weight: 400;
                 font-size: 24px;
                 color: T.text-primary;
             }
@@ -298,7 +298,7 @@ export component FaultsScreen inherits Rectangle {
                         text: "ACTIVE";
                         font-family: "Roboto Medium";
                         font-weight: 500;
-                        font-size: 9.5px;
+                        font-size: 11.5px;
                         letter-spacing: 0.9px;
                         color: T.warn;
                     }
@@ -363,9 +363,9 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: SecondaryScreens.addr-title;
-                font-family: "Roboto Light";
+                font-family: "Roboto";
                 font-size: 24px;
-                font-weight: 300;
+                font-weight: 400;
                 color: T.text-primary;
             }
 
@@ -399,7 +399,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 horizontal-alignment: center;
                 text: SecondaryScreens.addr-eyebrow;
                 font-family: "Roboto Medium";
-                font-size: 10px;
+                font-size: 11.5px;
                 font-weight: 500;
                 letter-spacing: 1.5px;
                 color: T.accent;
@@ -410,9 +410,9 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: SecondaryScreens.addr-title;
-                font-family: "Roboto Light";
+                font-family: "Roboto";
                 font-size: 22px;
-                font-weight: 300;
+                font-weight: 400;
                 color: T.text-primary;
             }
 
@@ -506,7 +506,7 @@ export component AddressSelectionScreen inherits Rectangle {
                 horizontal-alignment: center;
                 text: SecondaryScreens.addr-eyebrow;
                 font-family: "Roboto Medium";
-                font-size: 10px;
+                font-size: 11.5px;
                 font-weight: 500;
                 letter-spacing: 1.5px;
                 color: T.accent;
@@ -517,9 +517,9 @@ export component AddressSelectionScreen inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: SecondaryScreens.addr-prefix == "" ? SecondaryScreens.addr-title : (SecondaryScreens.addr-title + " · " + SecondaryScreens.addr-prefix);
-                font-family: "Roboto Light";
+                font-family: "Roboto";
                 font-size: 19px;
-                font-weight: 300;
+                font-weight: 400;
                 color: T.text-primary;
                 overflow: elide;
             }
@@ -704,9 +704,9 @@ export component KeycardEnrollScreen inherits Rectangle {
             horizontal-alignment: center;
             wrap: word-wrap;
             text: SecondaryScreens.kc-title;
-            font-family: "Roboto Light";
+            font-family: "Roboto";
             font-size: 23px;
-            font-weight: 300;
+            font-weight: 400;
             color: T.text-primary;
         }
 
@@ -795,9 +795,9 @@ export component HopOnInfoScreen inherits Rectangle {
             width: parent.width;
             horizontal-alignment: center;
             text: SecondaryScreens.hopon-title;
-            font-family: "Roboto Light";
+            font-family: "Roboto";
             font-size: 23px;
-            font-weight: 300;
+            font-weight: 400;
             color: T.text-primary;
         }
 
@@ -901,9 +901,9 @@ export component HopOnLearnOverlay inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: "Press your sequence";
-                font-family: "Roboto Light";
+                font-family: "Roboto";
                 font-size: 24px;
-                font-weight: 300;
+                font-weight: 400;
                 color: T.text-primary;
             }
 
@@ -929,8 +929,8 @@ export component HopOnLearnOverlay inherits Rectangle {
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         text: SecondaryScreens.learn-seconds;
-                        font-family: "Roboto Light";
-                        font-weight: 300;
+                        font-family: "Roboto";
+                        font-weight: 400;
                         font-size: 46px;
                         color: T.text-primary;
                     }
@@ -945,7 +945,7 @@ export component HopOnLearnOverlay inherits Rectangle {
                         text: "SEC LEFT";
                         font-family: "Roboto Medium";
                         font-weight: 500;
-                        font-size: 9.5px;
+                        font-size: 11.5px;
                         letter-spacing: 1.4px;
                         color: T.text-muted;
                     }
@@ -979,7 +979,7 @@ export component HopOnLearnOverlay inherits Rectangle {
                         text: filled ? (slot + 1) : "·";
                         font-family: "Roboto Medium";
                         font-weight: 500;
-                        font-size: 11px;
+                        font-size: 12px;
                         color: filled ? T.accent-ui : T.text-muted;
                     }
                 }
@@ -1086,8 +1086,8 @@ export component BluetoothPinOverlay inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: root.has-pin ? "Confirm PIN on your device" : "Bluetooth Pairing";
-                font-family: "Roboto Light";
-                font-weight: 300;
+                font-family: "Roboto";
+                font-weight: 400;
                 font-size: 22px;
                 color: T.text-primary;
             }
@@ -1120,9 +1120,9 @@ export component BluetoothPinOverlay inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     text: SecondaryScreens.bt-pin;
-                    font-family: "Roboto Light";
+                    font-family: "Roboto";
                     font-size: 48px;
-                    font-weight: 300;
+                    font-weight: 400;
                     letter-spacing: 18px;
                     color: T.text-primary;
                 }

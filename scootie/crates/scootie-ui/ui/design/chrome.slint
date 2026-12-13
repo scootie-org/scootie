@@ -24,8 +24,8 @@ export component BrakeFooter inherits Rectangle {
     private property <color> surface-bg: force-dark ? #000000 : T.background;
     private property <color> rule-ink: force-dark ? #232B35 : T.divider;
     private property <color> primary-ink: force-dark ? #FFFFFF : T.text-primary;
-    private property <color> secondary-ink: force-dark ? #A9ADB2 : T.text-secondary;
-    private property <color> muted-ink: force-dark ? #78828E : T.text-muted;
+    private property <color> secondary-ink: force-dark ? #C2C8D0 : T.text-secondary;
+    private property <color> muted-ink: force-dark ? #9AA4B2 : T.text-muted;
 
     private property <string> left-primary:
         left-tap != "" ? ("L · TAP  " + left-tap)
@@ -63,8 +63,8 @@ export component BrakeFooter inherits Rectangle {
         horizontal-alignment: left;
         vertical-alignment: center;
         text: root.left-primary;
-        font-family: "Roboto Light";
-        font-weight: 300;
+        font-family: "Roboto";
+        font-weight: 400;
         font-size: 15px;
         color: root.secondary-ink;
         overflow: elide;
@@ -79,8 +79,8 @@ export component BrakeFooter inherits Rectangle {
         horizontal-alignment: right;
         vertical-alignment: center;
         text: root.right-primary;
-        font-family: "Roboto Light";
-        font-weight: 300;
+        font-family: "Roboto";
+        font-weight: 400;
         font-size: 15px;
         color: root.primary-ink;
         overflow: elide;
@@ -91,29 +91,29 @@ export component BrakeFooter inherits Rectangle {
         x: 20px;
         y: 29px;
         width: 260px;
-        height: 20px;
+        height: 21px;
         horizontal-alignment: left;
         vertical-alignment: center;
         text: root.left-secondary;
-        font-family: "Roboto Light";
-        font-weight: 300;
-        font-size: 12px;
-        color: root.muted-ink;
+        font-family: "Roboto";
+        font-weight: 400;
+        font-size: 13px;
+        color: root.secondary-ink;
         overflow: elide;
     }
 
     Text {
-        x: parent.width - 180px;
+        x: parent.width - 190px;
         y: 29px;
-        width: 160px;
-        height: 20px;
+        width: 170px;
+        height: 21px;
         horizontal-alignment: right;
         vertical-alignment: center;
         text: root.right-secondary;
-        font-family: "Roboto Light";
-        font-weight: 300;
-        font-size: 10px;
-        letter-spacing: 0.9px;
+        font-family: "Roboto Medium";
+        font-weight: 500;
+        font-size: 11.5px;
+        letter-spacing: 0.6px;
         color: root.muted-ink;
     }
 }
@@ -173,7 +173,7 @@ export component StatusPill inherits Rectangle {
             text: root.label;
             font-family: "Roboto Medium";
             font-weight: 500;
-            font-size: 11px;
+            font-size: 12px;
             letter-spacing: 0.9px;
             color: root.fg;
         }

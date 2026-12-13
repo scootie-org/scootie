@@ -215,7 +215,7 @@ export component MapScreen inherits Rectangle {
             y: 106px; width: 264px; height: 32px;
             horizontal-alignment: center;
             text: Map.load-error;
-            font-family: "Roboto Light"; font-size: 20px; color: T.text-secondary;
+            font-family: "Roboto"; font-weight: 400; font-size: 20px; color: T.text-secondary;
         }
         VehicleChevron {
             active: root.visible;
@@ -276,7 +276,7 @@ export component MapScreen inherits Rectangle {
         x: root.shown-limit != "" ? 118px : 76px;
         y: 427px; width: 130px; height: 30px;
         text: Map.nav-distance;
-        font-family: "Roboto Light"; font-size: 25px; color: T.text-primary;
+        font-family: "Roboto"; font-weight: 400; font-size: 25px; color: T.text-primary;
     }
     Text {
         visible: Map.navigating;
@@ -284,7 +284,7 @@ export component MapScreen inherits Rectangle {
         horizontal-alignment: right; overflow: elide;
         text: Map.nav-dest-distance + (Map.nav-dest-time != "" ? " · " + Map.nav-dest-time : "")
             + (Map.nav-dest-eta != "" ? " · " + Map.nav-dest-eta : "");
-        font-family: "Roboto Light"; font-size: 12px; color: T.map-caption;
+        font-family: "Roboto"; font-weight: 400; font-size: 13px; color: T.map-caption;
     }
     Text {
         x: Map.navigating ? (root.shown-limit != "" ? 118px : 76px)
@@ -293,6 +293,6 @@ export component MapScreen inherits Rectangle {
         width: 462px - self.x; height: 24px;
         overflow: elide;
         text: Map.navigating ? Map.nav-instruction : DesignState.road-name;
-        font-family: "Roboto Light"; font-size: 17px; color: T.text-primary;
+        font-family: "Roboto"; font-weight: 400; font-size: 17px; color: T.text-primary;
     }
 }
