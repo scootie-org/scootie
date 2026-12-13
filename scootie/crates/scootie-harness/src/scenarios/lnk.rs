@@ -618,7 +618,10 @@ fn link_backup_routes(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.step("the route monitor keeps the metric-50 USB route while the peer answers");
     clear_log(&tools);
     let sysroot = mkdir_sysroot_usb0(&ctx.dir);
-    std::fs::write(tools.join("ping.ok"), "").expect("ping flag");
+    let carrier_path = sysroot.join("sys/class/net/usb0/carrier");
+    std::fs::write(&carrier_path, "1\n").expect("usb0 carrier up");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
+    let probe_addr = listener.local_addr().expect("probe addr").to_string();
     let bin = link_bin()?;
     let child = Command::new(bin)
         .args([
@@ -629,6 +632,8 @@ fn link_backup_routes(ctx: &mut Ctx) -> Result<(), Fail> {
             &sysroot.display().to_string(),
             "--tools",
             &tools_str(&tools),
+            "--probe-addr",
+            &probe_addr,
             "--interval-ms",
             "100",
         ])
@@ -645,13 +650,14 @@ fn link_backup_routes(ctx: &mut Ctx) -> Result<(), Fail> {
         Duration::from_secs(10),
     )?;
 
-    ctx.step("the peer stops answering → the route is withdrawn, no black hole");
-    std::fs::remove_file(tools.join("ping.ok")).expect("drop ping flag");
+    ctx.step("the USB link drops → the route is withdrawn, no black hole");
+    std::fs::write(&carrier_path, "0\n").expect("usb0 carrier down");
     wait_log(
         &tools,
         "ip route del 192.168.7.2/32 via 192.168.9.2 dev usb0 metric 50",
         Duration::from_secs(10),
     )?;
+    drop(listener);
 
     ctx.observe_state(
         "route",

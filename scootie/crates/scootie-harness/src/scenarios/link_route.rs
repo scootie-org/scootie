@@ -604,7 +604,8 @@ fn link_route_precedence(ctx: &mut Ctx) -> Result<(), Fail> {
         ],
         &[],
     )?;
-    std::fs::write(tools.join("ping.ok"), "").expect("ping flag");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
+    let probe_addr = listener.local_addr().expect("probe addr").to_string();
     run_ok(
         ctx,
         &tools,
@@ -617,10 +618,13 @@ fn link_route_precedence(ctx: &mut Ctx) -> Result<(), Fail> {
             &sysroot_s,
             "--tools",
             &tools.display().to_string(),
+            "--probe-addr",
+            &probe_addr,
             "--once",
         ],
         &[],
     )?;
+    drop(listener);
     let dbc = read_table(&tools, "dbc");
     let def = dbc.route_for("default").cloned();
     check!(

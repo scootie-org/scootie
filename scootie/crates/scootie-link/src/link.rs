@@ -97,6 +97,7 @@ impl Manage {
             tools: Tools::new(self.paths.tools.clone()),
             interval: self.interval,
             once: false,
+            probe_addr: None,
         };
         let _monitor_thread = std::thread::spawn(move || monitor.run());
 
@@ -489,15 +490,18 @@ fn netlink_has_route_or_link_event(buf: &[u8]) -> bool {
 /// In-process TCP reachability check for `peer_ip:port` without spawning `ping`.
 /// Both `Ok` (SYN-ACK) and `ConnectionRefused` (RST) prove the peer host IP
 /// stack actively answered over `usb0`.
-fn probe_tcp_reachable(peer_ip: &str, port: u16, timeout: Duration) -> bool {
-    let Ok(ip) = peer_ip.parse::<IpAddr>() else {
-        return false;
-    };
-    let addr = SocketAddr::new(ip, port);
+fn probe_tcp_addr(addr: SocketAddr, timeout: Duration) -> bool {
     match TcpStream::connect_timeout(&addr, timeout) {
         Ok(_) => true,
         Err(e) => e.kind() == ErrorKind::ConnectionRefused,
     }
+}
+
+fn probe_tcp_reachable(peer_ip: &str, port: u16, timeout: Duration) -> bool {
+    let Ok(ip) = peer_ip.parse::<IpAddr>() else {
+        return false;
+    };
+    probe_tcp_addr(SocketAddr::new(ip, port), timeout)
 }
 
 /// Mutable state maintained across [`Monitor`] passes.
@@ -526,6 +530,8 @@ pub struct Monitor {
     pub interval: Duration,
     /// Run one pass, then stop (`--once`).
     pub once: bool,
+    /// Optional TCP probe target override (`ip:port`), used by host tests.
+    pub probe_addr: Option<SocketAddr>,
 }
 
 impl Monitor {
@@ -536,8 +542,9 @@ impl Monitor {
             let nl_event = netlink
                 .as_ref()
                 .is_some_and(NetlinkRouteWatcher::drain_events);
-            self.step(&mut state, nl_event, |peer| {
-                probe_tcp_reachable(peer, PEER_PROBE_PORT, PEER_PROBE_TIMEOUT)
+            self.step(&mut state, nl_event, |peer| match self.probe_addr {
+                Some(addr) => probe_tcp_addr(addr, PEER_PROBE_TIMEOUT),
+                None => probe_tcp_reachable(peer, PEER_PROBE_PORT, PEER_PROBE_TIMEOUT),
             });
             if self.once {
                 return 0;
@@ -555,14 +562,9 @@ impl Monitor {
         state.initialized = true;
         state.last_snap = snap;
 
-        // Never trust a stale `installed` flag across `usb0` flaps, carrier
-        // bounces, or netlink link/route events.
-        if nl_event || iface_changed {
-            state.installed = false;
-        }
-
+        let needs_reverify = nl_event || iface_changed;
         let reachable = snap.link_up && probe(self.plan.usb_peer_second);
-        if reachable && !state.installed {
+        if reachable && (!state.installed || needs_reverify) {
             let mut args = vec!["route".to_string(), "replace".to_string()];
             args.extend(self.plan.monitor_route());
             if self.tools.call("ip", &args) {
@@ -570,6 +572,7 @@ impl Monitor {
                 state.installed = true;
             } else {
                 log::warn!("USB peer reachable, but ip route replace failed; will retry");
+                state.installed = false;
             }
         } else if !reachable && state.installed {
             let mut args = vec!["route".to_string(), "del".to_string()];
@@ -724,6 +727,7 @@ mod tests {
             tools: Tools::new(Some(tools)),
             interval: Duration::from_millis(50),
             once: true,
+            probe_addr: None,
         };
         let mut state = MonitorState::default();
 

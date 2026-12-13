@@ -178,6 +178,13 @@ fn route_monitor(args: &Args) -> i32 {
             "route-monitor needs --role <mdb|dbc> (or SCOOTIE_ROLE in /etc/scootie/netcfg)",
         );
     };
+    let probe_addr = match args.opt("probe-addr") {
+        None => None,
+        Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+            Ok(addr) => Some(addr),
+            Err(_) => return args.usage(&format!("--probe-addr {raw:?} (want ip:port)")),
+        },
+    };
     let tools = Tools::new(args.opt("tools").map(PathBuf::from));
     let monitor = Monitor {
         plan: Plan::for_role(role),
@@ -185,6 +192,7 @@ fn route_monitor(args: &Args) -> i32 {
         tools,
         interval: Duration::from_millis(args.num("interval-ms", 2000)),
         once: args.flag("once"),
+        probe_addr,
     };
     monitor.run()
 }
@@ -254,7 +262,8 @@ impl Args {
                         }
                     }
                     "--role" | "--tools" | "--sysroot" | "--wan-iface" | "--usb0-gate"
-                    | "--socket" | "--interval-ms" | "--pppd" | "--host" | "--src" | "--dst" => {
+                    | "--socket" | "--interval-ms" | "--pppd" | "--host" | "--src" | "--dst"
+                    | "--probe-addr" => {
                         let name = flag.trim_start_matches('-').to_string();
                         if let Ok(val) = parser.take_value(flag.as_ref()) {
                             flags.insert(name, val);
