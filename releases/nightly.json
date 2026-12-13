@@ -2,6 +2,50 @@
   {
     "assets": [
       {
+        "name": "scootie-dbc-nightly-20261213T103829.img.zck",
+        "sha256": "1202dbcf7149b5d53d1ad135e6e066b40909d65490f96bc2a9668ea15e89c3e2",
+        "size": 57052489,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-dbc-nightly-20261213T103829.img.zck"
+      },
+      {
+        "name": "scootie-dbc-nightly-20261213T103829.sdimg.sparse",
+        "sha256": "421d198ec24f0b89f7ebc86a3c2d8b99f5d32e099a33629d0a39811b2dc2cbdd",
+        "size": 121680772,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-dbc-nightly-20261213T103829.sdimg.sparse"
+      },
+      {
+        "name": "scootie-dbc-nightly-20261213T103829.swu",
+        "sha256": "058ca017ab8a3a39d2e92614d64d4cd2009e57d8bb16e33a65df7c64c30bd97d",
+        "size": 115200,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-dbc-nightly-20261213T103829.swu"
+      },
+      {
+        "name": "scootie-mdb-nightly-20261213T103829.img.zck",
+        "sha256": "6d24623897db6f3dbb2d29666f184ff18afb79670c25b65320e951a00e45cb6d",
+        "size": 39686363,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-mdb-nightly-20261213T103829.img.zck"
+      },
+      {
+        "name": "scootie-mdb-nightly-20261213T103829.sdimg.sparse",
+        "sha256": "6ce7301bef16c50272451b758c2c1edbcdadd6a203c059de184e93aae54a884f",
+        "size": 85902076,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-mdb-nightly-20261213T103829.sdimg.sparse"
+      },
+      {
+        "name": "scootie-mdb-nightly-20261213T103829.swu",
+        "sha256": "8337affadefa89155de1fb9cc9000c8546b1aed8f05420e93d082caef7687feb",
+        "size": 90112,
+        "url": "https://github.com/scootie-org/scootie/releases/download/nightly-20261213T103829/scootie-mdb-nightly-20261213T103829.swu"
+      }
+    ],
+    "name": "Scootie nightly-20261213T103829 (nightly)",
+    "prerelease": true,
+    "published_at": "2026-12-13T10:54:08Z",
+    "tag_name": "nightly-20261213T103829"
+  },
+  {
+    "assets": [
+      {
         "name": "scootie-dbc-nightly-20261213T091703.img.zck",
         "sha256": "106bcf2eace2bc99f3a360aa29e37d0447e2d6dd4380e5635cd242ff27707f7e",
         "size": 57047706,
