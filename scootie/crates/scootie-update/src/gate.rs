@@ -588,7 +588,13 @@ impl Service {
             return;
         }
 
-        let _ = self.gate_store.add_quarantine(&marker.artifact);
+        if let Err(e) = self.gate_store.add_quarantine(&marker.artifact) {
+            log::error!(
+                "OTA {} commit-gate quarantine failed for {}: {e}",
+                self.cfg.component.wire(),
+                marker.artifact
+            );
+        }
         crate::sourceindex::clear_pending_at(&self.cfg.index_path());
         if let Err(e) = dev.rollback() {
             log::error!(
@@ -627,12 +633,16 @@ impl Service {
         marker: Marker,
     ) {
         self.release_hold(bus, "commit-gate");
-        let _ = self.gate_store.add_quarantine(&marker.artifact);
-        if let Err(e) = dev.finalize_rollback() {
-            log::error!(
-                "OTA {} commit-gate finalize_rollback failed: {e}",
-                self.cfg.component.wire()
+        if let Err(e) = self.gate_store.add_quarantine(&marker.artifact) {
+            let _ = self.recovery_failed(
+                bus,
+                &format!("quarantine reverted artifact {}: {e}", marker.artifact),
             );
+            return;
+        }
+        if let Err(e) = dev.finalize_rollback() {
+            let _ = self.recovery_failed(bus, &format!("finalize reverted gate rollback: {e}"));
+            return;
         }
         // The running slot is the previous image again, so the cached source
         // index (the header of the image that was installed) no longer
@@ -686,7 +696,13 @@ impl Service {
     ) {
         self.release_hold(bus, "commit-gate");
         if let Some(marker) = marker.as_ref() {
-            let _ = self.gate_store.add_quarantine(&marker.artifact);
+            if let Err(e) = self.gate_store.add_quarantine(&marker.artifact) {
+                log::error!(
+                    "OTA {} commit-gate hold quarantine failed for {}: {e}",
+                    self.cfg.component.wire(),
+                    marker.artifact
+                );
+            }
         }
         crate::sourceindex::clear_pending_at(&self.cfg.index_path());
         if let Err(e) = dev.finalize_rollback() {

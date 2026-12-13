@@ -238,9 +238,17 @@ impl Service {
                             }
                         }
                         Err(e) => {
+                            let was_ok = last_error.is_none();
                             if last_error.as_deref() != Some(e.as_str()) {
                                 crate::ui_log!("failed to read illuminance: {e}");
                                 last_error = Some(e);
+                            }
+                            if was_ok {
+                                *slot.lock() = None;
+                                last_notified = None;
+                                if let Some(ref cb) = wake {
+                                    cb();
+                                }
                             }
                         }
                     }

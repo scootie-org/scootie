@@ -235,16 +235,31 @@ impl Service {
             state.running_version
         );
         if !state.observation.pending_artifact.is_empty() {
-            let _ = self
-                .gate_store
-                .add_quarantine(&state.observation.pending_artifact);
+            self.gate_store
+                .add_quarantine(&state.observation.pending_artifact)
+                .map_err(|e| {
+                    self.recovery_failed(
+                        bus,
+                        &format!(
+                            "quarantine rolled-back MDB artifact {}: {e}",
+                            state.observation.pending_artifact
+                        ),
+                    )
+                })?;
         }
-        let _ = dev.finalize_rollback();
+        dev.finalize_rollback().map_err(|e| {
+            self.recovery_failed(bus, &format!("finalize rolled-back MDB activation: {e}"))
+        })?;
         let index = self.cfg.index_path();
         crate::sourceindex::clear_at(&index);
         crate::sourceindex::clear_pending_at(&index);
         self.index_running_slot();
-        let _ = crate::dbcstate::clear(&self.activation_attempt_path);
+        crate::dbcstate::clear(&self.activation_attempt_path).map_err(|e| {
+            self.recovery_failed(
+                bus,
+                &format!("clear MDB activation attempt after rollback: {e}"),
+            )
+        })?;
         self.reporter.set_idle(bus).map_err(|e| {
             self.recovery_failed(bus, &format!("publish rolled-back MDB activation: {e}"))
         })?;
@@ -324,18 +339,30 @@ impl Service {
     }
 
     /// Finalize an activation that was attempted in an earlier boot when the
-    /// committed rootfs came back. Roll the install record back **best-effort**
-    /// (the slot may already be settled), clear the record, publish idle —
-    /// and do not reboot.
+    /// committed rootfs came back. Quarantine the artifact, settle the rollback,
+    /// clear the attempt record, publish idle — and do not reboot.
     fn finalize_rolled_back_activation(
         &mut self,
         bus: &mut dyn Bus,
         dev: &mut dyn UpdateTransport,
-        _state: &UpdateState,
+        state: &UpdateState,
     ) -> Result<(), String> {
-        // An already-settled standalone state is not an error here: the boot-ID
-        // comparison is the decision, not the CLI's exit status.
-        let _ = dev.finalize_rollback();
+        if !state.observation.pending_artifact.is_empty() {
+            self.gate_store
+                .add_quarantine(&state.observation.pending_artifact)
+                .map_err(|e| {
+                    self.recovery_failed(
+                        bus,
+                        &format!(
+                            "quarantine rolled-back DBC artifact {}: {e}",
+                            state.observation.pending_artifact
+                        ),
+                    )
+                })?;
+        }
+        dev.finalize_rollback().map_err(|e| {
+            self.recovery_failed(bus, &format!("finalize rolled-back DBC activation: {e}"))
+        })?;
         let index = self.cfg.index_path();
         crate::sourceindex::clear_at(&index);
         crate::sourceindex::clear_pending_at(&index);

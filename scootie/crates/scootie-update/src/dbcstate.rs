@@ -1,10 +1,9 @@
-//! The DBC activation-attempt store.
+//! Per-component activation-attempt store (shared by MDB and DBC).
 //!
-//! The dashboard computer (DBC) is updated by an MDB-driven install and then
-//! activated by a reboot. Between "artifact installed" and "commit verified" the
-//! MDB must remember **which** artifact it asked the DBC to boot into and
-//! **which boot** the request belonged to, so the next boot can tell "the reboot
-//! never happened" (same boot ID) from "we came back on the committed rootfs"
+//! Between "artifact installed" and "commit verified", each component records
+//! **which** artifact it asked the bootloader to boot into and **which boot**
+//! the request belonged to, so the next boot can tell "the reboot never
+//! happened" (same boot ID) from "we came back on the committed rootfs"
 //! (different boot ID). That record is a single JSON file:
 //!
 //! ```json
@@ -28,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The activation attempt for one DBC artifact (`artifact`, `boot_id`).
+/// The activation attempt for one component artifact (`artifact`, `boot_id`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ActivationAttempt {
@@ -64,9 +63,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(e) => write!(f, "DBC activation attempt I/O: {e}"),
-            Error::Decode(e) => write!(f, "decode DBC activation attempt: {e}"),
-            Error::Incomplete => write!(f, "incomplete DBC activation attempt"),
+            Error::Io(e) => write!(f, "activation attempt I/O: {e}"),
+            Error::Decode(e) => write!(f, "decode activation attempt: {e}"),
+            Error::Incomplete => write!(f, "incomplete activation attempt"),
             Error::RefusedIncomplete => {
                 write!(f, "refusing to save an incomplete activation attempt")
             }
@@ -90,8 +89,7 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Where the record lives. The store is DBC-only; the component parameter keeps
-/// that explicit at every call site instead of hiding a constant.
+/// Per-component path under `/data/ota` (used by both MDB and DBC).
 pub fn default_path(component: &str) -> PathBuf {
     PathBuf::from(format!("/data/ota/{component}-activation-attempt"))
 }

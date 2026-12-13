@@ -348,23 +348,6 @@ impl Pn7150 {
     pub fn detect_tags(&mut self) -> Result<Vec<Tag>, Error> {
         let resp = self.transfer(None, READ_TIMEOUT)?;
 
-        // A single-tag RF_DISCOVER_NTF is auto-activated by the PN7150, which
-        // follows immediately with RF_INTF_ACTIVATED_NTF — read it now so no
-        // stale notification is left pending.
-        let mut activation = Vec::new();
-        if resp.len() >= 7 {
-            let mt = (resp[0] >> codec::MSG_TYPE_BIT) & 0x03;
-            let gid = resp[0] & 0x0F;
-            let oid = resp[1] & 0x3F;
-            if mt == codec::MSG_TYPE_NOTIFICATION
-                && gid == codec::GROUP_RF
-                && oid == codec::RF_DISCOVER
-                && resp[resp.len() - 1] != 0x02
-            {
-                activation = self.transfer(None, READ_TIMEOUT).unwrap_or_default();
-            }
-        }
-
         if resp.is_empty() {
             return Ok(self.cached_tags());
         }
@@ -407,7 +390,9 @@ impl Pn7150 {
                     self.tag_selected = false;
                     return Err(Error::MultipleTags);
                 }
-                // Single tag: prefer the auto-activation notification.
+                // Single-tag RF_DISCOVER_NTF is auto-activated by the PN7150;
+                // read the following RF_INTF_ACTIVATED_NTF only for a single tag.
+                let activation = self.transfer(None, READ_TIMEOUT).unwrap_or_default();
                 if activation.len() >= 3 {
                     let amt = (activation[0] >> codec::MSG_TYPE_BIT) & 0x03;
                     let agid = activation[0] & 0x0F;
@@ -837,27 +822,32 @@ impl Pn7150 {
     }
 
     fn write_packet(&mut self, tx: &[u8]) -> Result<(), Error> {
-        let mut last_err: Option<Error> = None;
-        for i in 0..=I2C_MAX_RETRIES {
-            let n = unsafe { libc::write(self.fd, tx.as_ptr() as *const libc::c_void, tx.len()) };
-            if n == tx.len() as isize {
-                return Ok(());
+        let mut written = 0usize;
+        let mut retries = 0usize;
+        while written < tx.len() {
+            let slice = &tx[written..];
+            let n =
+                unsafe { libc::write(self.fd, slice.as_ptr() as *const libc::c_void, slice.len()) };
+            if n > 0 {
+                written += n as usize;
+                continue;
             }
-            if n < 0 {
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if (errno == libc::ENXIO || errno == libc::EAGAIN) && i < I2C_MAX_RETRIES {
-                    sleep_us(I2C_RETRY_TIME_US);
-                    continue;
-                }
+            if n == 0 {
                 return Err(Error::Hal);
             }
-            // Incomplete write.
-            last_err = Some(Error::Hal);
-            if i < I2C_MAX_RETRIES {
-                sleep_us(I2C_RETRY_TIME_US);
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
             }
+            let retryable = errno == libc::EAGAIN || (written == 0 && errno == libc::ENXIO);
+            if retryable && retries < I2C_MAX_RETRIES {
+                retries += 1;
+                sleep_us(I2C_RETRY_TIME_US);
+                continue;
+            }
+            return Err(Error::Hal);
         }
-        Err(last_err.unwrap_or(Error::Hal))
+        Ok(())
     }
 
     /// Read and discard anything pending on the descriptor.

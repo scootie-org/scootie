@@ -77,9 +77,7 @@ fn activation_attempt_corrupt_is_error() {
     fs::write(&path, b"not json").unwrap();
     let err = load(&path).unwrap_err();
     assert!(matches!(err, Error::Decode(_)));
-    assert!(err
-        .to_string()
-        .starts_with("decode DBC activation attempt:"));
+    assert!(err.to_string().starts_with("decode activation attempt:"));
     assert!(err.source().is_some());
 
     // Valid JSON, wrong shape or missing/empty fields: never an empty record.
@@ -93,7 +91,7 @@ fn activation_attempt_corrupt_is_error() {
         fs::write(&path, body).unwrap();
         let err = load(&path).unwrap_err();
         assert!(matches!(err, Error::Incomplete), "{body:?}");
-        assert_eq!(err.to_string(), "incomplete DBC activation attempt");
+        assert_eq!(err.to_string(), "incomplete activation attempt");
         assert!(err.source().is_none());
     }
 
@@ -102,7 +100,7 @@ fn activation_attempt_corrupt_is_error() {
     fs::create_dir(&path).unwrap();
     let err = load(&path).unwrap_err();
     assert!(matches!(err, Error::Io(_)));
-    assert!(err.to_string().starts_with("DBC activation attempt I/O:"));
+    assert!(err.to_string().starts_with("activation attempt I/O:"));
     assert!(err.source().is_some());
 }
 

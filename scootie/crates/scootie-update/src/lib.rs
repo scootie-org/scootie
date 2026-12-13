@@ -732,10 +732,24 @@ fn install_with(
         return Err(DeviceError::InstallFailed(e.to_string()));
     }
     if let Err(e) = install.complete() {
-        if let Some(target) = outcome.target {
-            let _ = boot::revert_to(env, target.other());
+        let reverted = match outcome.target {
+            Some(target) => boot::revert_to(env, target.other()),
+            None => Ok(()),
+        };
+        match reverted {
+            Ok(()) => {
+                // U-Boot is back on the committed slot; disarm install-state so the
+                // next startup does not treat it as inconsistent.
+                let _ = install.abort();
+                return Err(DeviceError::InstallFailed(e.to_string()));
+            }
+            Err(revert_err) => {
+                // Keep install-state armed (inconsistent) because U-Boot remains flipped.
+                return Err(DeviceError::InstallFailed(format!(
+                    "{e}; U-Boot revert also failed: {revert_err}"
+                )));
+            }
         }
-        return Err(DeviceError::InstallFailed(e.to_string()));
     }
     Ok(())
 }

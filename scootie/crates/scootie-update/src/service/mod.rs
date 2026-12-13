@@ -154,9 +154,8 @@ pub struct Service {
     /// U-Boot's boot-counter reset (`fw_setenv bootcount 0`) while a window
     /// is open or resumed. Injected so tests can observe the call.
     pub boot_count_hold: crate::gate::BootCountHold,
-    /// The DBC activation-attempt record. [`crate::dbcstate`] owns the file,
-    /// its schema and its atomic write; this is only the path the service
-    /// clears through (the operation store's record, the install record's caller). Public so tests and the
+    /// Per-component activation-attempt record path (MDB or DBC). [`crate::dbcstate`]
+    /// owns the file, its schema, and its atomic write. Public so tests and the
     /// harness can point it at scratch space instead of `/data/ota`.
     pub activation_attempt_path: std::path::PathBuf,
     /// The boot-region attempt marker. It ties a write to a boot ID, the

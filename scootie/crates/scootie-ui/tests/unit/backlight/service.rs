@@ -498,3 +498,57 @@ fn next_deadline_is_none_when_settled_manual_or_converged_auto() {
     }
     assert_eq!(auto_svc.next_deadline(1_000), None);
 }
+
+#[test]
+fn sampler_clears_cache_and_wakes_on_sensor_error_then_recovers_at_same_lux() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-backlight-err-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sensor = dir.join("in_illuminance_raw");
+    std::fs::write(&sensor, "120\n").unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut svc = service(Some(sensor.clone()));
+    svc.start_sensor_sampler_with_wake(Some(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    // Wait for initial sample wake.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Break sensor (remove file): sampler must clear cache and wake once.
+    std::fs::remove_file(&sensor).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    // Repeated errors must not spam wakes.
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    // Restore sensor with the exact same lux value: must wake again.
+    std::fs::write(&sensor, "120\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+
+    svc.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

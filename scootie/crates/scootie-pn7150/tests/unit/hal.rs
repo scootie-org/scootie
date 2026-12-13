@@ -1056,3 +1056,66 @@ fn start_discovery_caches_total_duration() {
         ]
     );
 }
+
+#[test]
+fn detect_tags_multi_tag_returns_immediately_without_activation_timeout() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut dev = device_with(dev_fd, State::Discovering, false);
+    // Two NFC-A RF_DISCOVER_NTF frames: first with more=0x02, second with last=0x00.
+    // Payload: [id, proto=T2T(2), tech=NFC-A(0), param_len=9, sens_res(2), uid_len=4, uid(4), sel_res_len=1, sel_res=0, ntf_type]
+    let ntf1 = [
+        0x61,
+        codec::RF_DISCOVER,
+        14,
+        0x01,
+        0x02,
+        codec::RF_TECH_NFCA_PASSIVE_POLL,
+        9,
+        0x44,
+        0x00,
+        4,
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        1,
+        0x00,
+        0x02,
+    ];
+    let ntf2 = [
+        0x61,
+        codec::RF_DISCOVER,
+        14,
+        0x02,
+        0x02,
+        codec::RF_TECH_NFCA_PASSIVE_POLL,
+        9,
+        0x44,
+        0x00,
+        4,
+        0x55,
+        0x66,
+        0x77,
+        0x88,
+        1,
+        0x00,
+        0x00,
+    ];
+    write_bytes(ctl, &ntf1);
+    assert_eq!(dev.detect_tags(), Ok(Vec::new()));
+
+    write_bytes(ctl, &ntf2);
+    let started = Instant::now();
+    assert_eq!(dev.detect_tags(), Err(Error::MultipleTags));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "multi-tag detect_tags must not block waiting for RF_INTF_ACTIVATED_NTF (took {:?})",
+        started.elapsed()
+    );
+
+    std::mem::forget(dev);
+    unsafe {
+        libc::close(dev_fd);
+        libc::close(ctl);
+    }
+}
