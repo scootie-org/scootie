@@ -190,6 +190,8 @@ pub const INIT_PARAMS: &[ConfigParam] = &[
     }, // TAG_DETECTOR_CFG
 ];
 
+/// Parameter ID `TAG_DETECTOR_CFG` (LPCD).
+pub const PARAM_TAG_DETECTOR_CFG: u16 = 0xA040;
 /// Parameter ID `TOTAL_DURATION` (the discovery poll period).
 const PARAM_TOTAL_DURATION: u16 = 0x0000;
 /// Parameter ID `RF_TRANSITION_CFG`.
@@ -274,7 +276,7 @@ pub fn parse_header(data: &[u8]) -> Result<Header, Error> {
     })
 }
 
-/// `CORE_RESET_CMD` with the "keep configuration" reset type (`0x01`).
+/// `CORE_RESET_CMD` with Reset Configuration (`0x01`).
 pub fn build_core_reset() -> Vec<u8> {
     let header = build_header(MSG_TYPE_COMMAND, GROUP_CORE, CORE_RESET, 1);
     build_packet(header, &[0x01])
@@ -359,13 +361,19 @@ pub fn build_set_config_cmd(param_id: u16, value: &[u8]) -> Vec<u8> {
 
 /// `CORE_SET_CONFIG_CMD` uploading the whole RF transition table.
 pub fn build_rf_transitions_cmd() -> Vec<u8> {
+    let all: Vec<&RfTransition> = RF_TRANSITIONS.iter().collect();
+    build_rf_transitions_cmd_for(&all)
+}
+
+/// `CORE_SET_CONFIG_CMD` uploading a subset of RF transition entries.
+pub fn build_rf_transitions_cmd_for(transitions: &[&RfTransition]) -> Vec<u8> {
     let mut cmd = vec![
         0x20, // CMD | CORE
         CORE_SET_CONFIG,
         0x00, // length placeholder
-        RF_TRANSITIONS.len() as u8,
+        transitions.len() as u8,
     ];
-    for t in RF_TRANSITIONS {
+    for t in transitions {
         cmd.push((PARAM_RF_TRANSITION >> 8) as u8);
         cmd.push((PARAM_RF_TRANSITION & 0xFF) as u8);
         cmd.push(2 + t.value.len() as u8); // Transition ID + offset + value

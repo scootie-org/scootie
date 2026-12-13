@@ -89,6 +89,7 @@ struct Pn7150Reader {
     dev: Option<Reader>,
     tag: Option<NfcTag>,
     last_probe: Instant,
+    param_writes_used: u32,
 }
 
 impl Pn7150Reader {
@@ -97,6 +98,7 @@ impl Pn7150Reader {
             dev: None,
             tag: None,
             last_probe: Instant::now(),
+            param_writes_used: 0,
         }
     }
 
@@ -121,7 +123,14 @@ fn tag_protocol(protocol: scootie_pn7150::codec::Protocol) -> TagProtocol {
 impl NfcDevice for Pn7150Reader {
     fn initialize(&mut self) -> Result<(), NfcError> {
         let mut dev = Reader::open(NFC_DEVICE).map_err(|_| NfcError::Hal)?;
-        dev.initialize().map_err(|_| NfcError::Hal)?;
+        let remaining =
+            scootie_pn7150::hal::DEFAULT_PARAM_WRITE_TRIES.saturating_sub(self.param_writes_used);
+        dev.set_param_write_tries(remaining);
+        let init_res = dev.initialize();
+        self.param_writes_used = self
+            .param_writes_used
+            .saturating_add(dev.param_writes_used());
+        init_res.map_err(|_| NfcError::Hal)?;
         dev.start_discovery(DISCOVERY_POLL_MS)
             .map_err(|_| NfcError::Hal)?;
         self.dev = Some(dev);

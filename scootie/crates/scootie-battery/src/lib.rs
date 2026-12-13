@@ -138,14 +138,17 @@ fn map_err(e: PnError) -> NfcError {
     }
 }
 
-/// The on-target PN7150 backend for the two pack readers.
 struct Pn7150 {
     devs: [Option<ReaderDev>; 2],
+    param_writes_used: [u32; 2],
 }
 
 impl Pn7150 {
     fn new() -> Pn7150 {
-        Pn7150 { devs: [None, None] }
+        Pn7150 {
+            devs: [None, None],
+            param_writes_used: [0, 0],
+        }
     }
 
     fn slot(&mut self, dev: usize) -> Result<&mut ReaderDev, NfcError> {
@@ -160,15 +163,20 @@ impl NfcDevice for Pn7150 {
     fn initialize(&mut self, dev: usize) -> Result<(), NfcError> {
         let path = *DEVICE_PATHS.get(dev).ok_or(NfcError::Hal)?;
         if self.devs[dev].is_none() {
-            self.devs[dev] = Some(ReaderDev::open(path).map_err(map_err)?);
+            let mut reader = ReaderDev::open(path).map_err(map_err)?;
+            reader.set_lpcd(false);
+            let remaining = scootie_pn7150::hal::DEFAULT_PARAM_WRITE_TRIES
+                .saturating_sub(self.param_writes_used[dev]);
+            reader.set_param_write_tries(remaining);
+            self.devs[dev] = Some(reader);
         }
         self.slot(dev)?.initialize().map_err(map_err)
     }
 
     fn deinitialize(&mut self, dev: usize) -> Result<(), NfcError> {
-        // Drop a failed descriptor as well as resetting the controller. A
-        // module/device rebind must be recoverable on the next initialize.
         if let Some(mut reader) = self.devs.get_mut(dev).and_then(Option::take) {
+            self.param_writes_used[dev] =
+                self.param_writes_used[dev].saturating_add(reader.param_writes_used());
             reader.deinitialize();
         }
         Ok(())

@@ -37,7 +37,11 @@ fn fake_device(fd: c_int) -> Pn7150 {
         state: State::Idle,
         tags: Vec::new(),
         tag_selected: false,
-        transition_table_sent: false,
+        lpcd_enabled: true,
+        param_write_tries: DEFAULT_PARAM_WRITE_TRIES,
+        param_writes_used: 0,
+        last_total_duration_ms: None,
+        skip_power_ioctl: true,
     }
 }
 
@@ -141,7 +145,11 @@ fn device_with_tag(fd: c_int, state: State, tag_selected: bool, tag: Tag) -> Pn7
         state,
         tags: vec![tag],
         tag_selected,
-        transition_table_sent: false,
+        lpcd_enabled: true,
+        param_write_tries: DEFAULT_PARAM_WRITE_TRIES,
+        param_writes_used: 0,
+        last_total_duration_ms: None,
+        skip_power_ioctl: true,
     }
 }
 
@@ -769,4 +777,282 @@ fn read_binary_bounds_core_conn_credits_flood() {
         libc::close(dev_fd);
         libc::close(ctl);
     }
+}
+
+struct FakeChip {
+    params: std::collections::BTreeMap<u16, Vec<u8>>,
+    transitions: std::collections::BTreeMap<(u8, u8), Vec<u8>>,
+    persist_writes: bool,
+    fail_get_param: Option<u16>,
+    fail_get_transition: Option<(u8, u8)>,
+    drop_transition_reply: bool,
+}
+
+impl FakeChip {
+    fn matching(lpcd: bool) -> Self {
+        let mut params = std::collections::BTreeMap::new();
+        for p in codec::INIT_PARAMS {
+            let v = if p.id == codec::PARAM_TAG_DETECTOR_CFG {
+                vec![u8::from(lpcd)]
+            } else {
+                p.value.to_vec()
+            };
+            params.insert(p.id, v);
+        }
+        let mut transitions = std::collections::BTreeMap::new();
+        for t in codec::RF_TRANSITIONS {
+            transitions.insert((t.id, t.offset), t.value.to_vec());
+        }
+        FakeChip {
+            params,
+            transitions,
+            persist_writes: true,
+            fail_get_param: None,
+            fail_get_transition: None,
+            drop_transition_reply: false,
+        }
+    }
+}
+
+fn spawn_fake_chip(ctl: c_int, mut chip: FakeChip) -> std::thread::JoinHandle<Vec<Vec<u8>>> {
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = unsafe { UnixStream::from_raw_fd(ctl) };
+        let mut set_config_cmds: Vec<Vec<u8>> = Vec::new();
+        let mut hdr = [0u8; 3];
+        while stream.read_exact(&mut hdr).is_ok() {
+            let mut payload = vec![0u8; hdr[2] as usize];
+            if !payload.is_empty() && stream.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let mut cmd = Vec::with_capacity(3 + payload.len());
+            cmd.extend_from_slice(&hdr);
+            cmd.extend_from_slice(&payload);
+
+            let resp: Option<Vec<u8>> = match (hdr[0], hdr[1]) {
+                (0x20, codec::CORE_RESET) => {
+                    Some(vec![0x40, codec::CORE_RESET, 0x03, 0x00, 0x10, 0x01])
+                }
+                (0x20, codec::CORE_INIT) => Some(vec![0x40, codec::CORE_INIT, 0x01, 0x00]),
+                (0x2F, codec::PROP_ACT) => Some(vec![0x4F, codec::PROP_ACT, 0x01, 0x00]),
+                (0x2F, codec::PROP_SET_POWER_MODE) => {
+                    Some(vec![0x4F, codec::PROP_SET_POWER_MODE, 0x01, 0x00])
+                }
+                (0x21, 0x00) => Some(vec![0x41, 0x00, 0x01, 0x00]),
+                (0x21, codec::RF_DEACTIVATE) => Some(vec![
+                    0x41,
+                    codec::RF_DEACTIVATE,
+                    0x01,
+                    codec::STATUS_SEMANTIC_ERROR,
+                ]),
+                (0x21, codec::RF_DISCOVER) => Some(vec![0x41, codec::RF_DISCOVER, 0x01, 0x00]),
+                (0x20, codec::CORE_GET_CONFIG) => {
+                    let id = u16::from_be_bytes([payload[1], payload[2]]);
+                    if chip.fail_get_param == Some(id) {
+                        Some(vec![0x40, codec::CORE_GET_CONFIG, 0x02, 0x03, 0x00])
+                    } else if let Some(val) = chip.params.get(&id) {
+                        let mut r = vec![
+                            0x40,
+                            codec::CORE_GET_CONFIG,
+                            (5 + val.len()) as u8,
+                            0x00,
+                            0x01,
+                            (id >> 8) as u8,
+                            (id & 0xFF) as u8,
+                            val.len() as u8,
+                        ];
+                        r.extend_from_slice(val);
+                        Some(r)
+                    } else {
+                        Some(vec![0x40, codec::CORE_GET_CONFIG, 0x02, 0x03, 0x00])
+                    }
+                }
+                (0x2F, codec::PROP_RF_GET_TRANSITION) => {
+                    if chip.drop_transition_reply {
+                        None
+                    } else {
+                        let key = (payload[0], payload[1]);
+                        if chip.fail_get_transition == Some(key) {
+                            Some(vec![0x4F, codec::PROP_RF_GET_TRANSITION, 0x01, 0x03])
+                        } else if let Some(val) = chip.transitions.get(&key) {
+                            let mut r = vec![
+                                0x4F,
+                                codec::PROP_RF_GET_TRANSITION,
+                                (2 + val.len()) as u8,
+                                0x00,
+                                val.len() as u8,
+                            ];
+                            r.extend_from_slice(val);
+                            Some(r)
+                        } else {
+                            Some(vec![0x4F, codec::PROP_RF_GET_TRANSITION, 0x01, 0x03])
+                        }
+                    }
+                }
+                (0x20, codec::CORE_SET_CONFIG) => {
+                    set_config_cmds.push(cmd.clone());
+                    if chip.persist_writes && !payload.is_empty() {
+                        let count = payload[0] as usize;
+                        let mut i = 1usize;
+                        for _ in 0..count {
+                            if i >= payload.len() {
+                                break;
+                            }
+                            if payload[i] == 0xA0 && i + 2 < payload.len() {
+                                let id = u16::from_be_bytes([payload[i], payload[i + 1]]);
+                                let len = payload[i + 2] as usize;
+                                let val = &payload[i + 3..i + 3 + len];
+                                if id == 0xA00D && len >= 2 {
+                                    chip.transitions.insert((val[0], val[1]), val[2..].to_vec());
+                                } else {
+                                    chip.params.insert(id, val.to_vec());
+                                }
+                                i += 3 + len;
+                            } else if i + 1 < payload.len() {
+                                let len = payload[i + 1] as usize;
+                                i += 2 + len;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Some(vec![0x40, codec::CORE_SET_CONFIG, 0x02, 0x00, 0x00])
+                }
+                _ => Some(vec![hdr[0] | 0x40, hdr[1], 0x01, 0x00]),
+            };
+
+            if let Some(r) = resp {
+                if stream.write_all(&r).is_err() {
+                    break;
+                }
+            }
+        }
+        set_config_cmds
+    })
+}
+
+fn test_pn7150(dev_fd: c_int) -> Pn7150 {
+    let owned = unsafe { OwnedFd::from_raw_fd(dev_fd) };
+    let mut dev = Pn7150::from_owned_fd(owned);
+    dev.skip_power_ioctl = true;
+    dev
+}
+
+#[test]
+fn initialize_sends_zero_set_config_when_chip_matches() {
+    let (dev_fd, ctl) = socket_pair();
+    let chip = spawn_fake_chip(ctl, FakeChip::matching(false));
+    let mut dev = test_pn7150(dev_fd);
+    dev.set_lpcd(false);
+
+    assert_eq!(dev.initialize(), Ok(()));
+    assert_eq!(dev.param_writes_used(), 0);
+    drop(dev);
+
+    let writes = chip.join().unwrap();
+    assert!(writes.is_empty(), "unexpected EEPROM writes: {writes:?}");
+}
+
+#[test]
+fn initialize_never_writes_eeprom_on_read_error_or_timeout() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut c = FakeChip::matching(true);
+    c.fail_get_param = Some(0xA003);
+    let chip = spawn_fake_chip(ctl, c);
+    let mut dev = test_pn7150(dev_fd);
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(dev.param_writes_used(), 0);
+    drop(dev);
+    assert!(chip.join().unwrap().is_empty());
+
+    let (dev_fd, ctl) = socket_pair();
+    let mut c = FakeChip::matching(true);
+    let t0 = &codec::RF_TRANSITIONS[0];
+    c.fail_get_transition = Some((t0.id, t0.offset));
+    let chip = spawn_fake_chip(ctl, c);
+    let mut dev = test_pn7150(dev_fd);
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(dev.param_writes_used(), 0);
+    drop(dev);
+    assert!(chip.join().unwrap().is_empty());
+
+    let (dev_fd, ctl) = socket_pair();
+    let mut c = FakeChip::matching(true);
+    c.drop_transition_reply = true;
+    let chip = spawn_fake_chip(ctl, c);
+    let mut dev = test_pn7150(dev_fd);
+    assert_eq!(dev.initialize(), Err(Error::Timeout));
+    assert_eq!(dev.param_writes_used(), 0);
+    drop(dev);
+    assert!(chip.join().unwrap().is_empty());
+}
+
+#[test]
+fn initialize_writes_only_mismatched_entries_and_rechecks_after_reset() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut c = FakeChip::matching(true);
+    c.params.insert(0xA040, vec![0x00]);
+    let target = &codec::RF_TRANSITIONS[3];
+    c.transitions
+        .insert((target.id, target.offset), vec![0x00; target.value.len()]);
+    let chip = spawn_fake_chip(ctl, c);
+
+    let mut dev = test_pn7150(dev_fd);
+    assert_eq!(dev.initialize(), Ok(()));
+    assert_eq!(dev.param_writes_used(), 1);
+    drop(dev);
+
+    let writes = chip.join().unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0], codec::build_set_config_cmd(0xA040, &[0x01]));
+    assert_eq!(writes[1], codec::build_rf_transitions_cmd_for(&[target]));
+}
+
+#[test]
+fn initialize_caps_eeprom_writes_on_persistent_mismatch() {
+    let (dev_fd, ctl) = socket_pair();
+    let mut c = FakeChip::matching(true);
+    c.params.insert(0xA003, vec![0xFF]);
+    c.persist_writes = false;
+    let chip = spawn_fake_chip(ctl, c);
+
+    let mut dev = test_pn7150(dev_fd);
+    dev.set_param_write_tries(2);
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(dev.param_writes_used(), 2);
+
+    dev.deinitialize();
+    assert_eq!(dev.initialize(), Err(Error::Hal));
+    assert_eq!(dev.param_writes_used(), 2);
+    drop(dev);
+
+    let writes = chip.join().unwrap();
+    assert_eq!(writes.len(), 2);
+}
+
+#[test]
+fn start_discovery_caches_total_duration() {
+    let (dev_fd, ctl) = socket_pair();
+    let chip = spawn_fake_chip(ctl, FakeChip::matching(false));
+    let mut dev = test_pn7150(dev_fd);
+    dev.set_lpcd(false);
+
+    assert_eq!(dev.initialize(), Ok(()));
+    assert_eq!(dev.start_discovery(100), Ok(()));
+    assert_eq!(dev.start_discovery(100), Ok(()));
+    assert_eq!(dev.start_discovery(100), Ok(()));
+    assert_eq!(dev.start_discovery(2500), Ok(()));
+    assert_eq!(dev.start_discovery(2500), Ok(()));
+    drop(dev);
+
+    let writes = chip.join().unwrap();
+    assert_eq!(
+        writes,
+        vec![
+            codec::build_set_total_duration_cmd(100),
+            codec::build_set_total_duration_cmd(2500),
+        ]
+    );
 }

@@ -32,6 +32,7 @@ const I2C_MAX_RETRIES: usize = 10;
 const I2C_RETRY_TIME_US: u64 = 1000; // microseconds
 const MAX_CREDIT_NOTIFICATIONS: usize = 8;
 const PARAM_CHECK_RETRIES: usize = 3;
+pub const DEFAULT_PARAM_WRITE_TRIES: u32 = 2;
 const MAX_TOTAL_DURATION: u16 = 2750; // ms
 
 /// PN5XX power-control ioctl (`_IO(0xE9, 0x01)` as the vendor driver numbers
@@ -61,7 +62,12 @@ pub struct Pn7150 {
     state: State,
     tags: Vec<Tag>,
     tag_selected: bool,
-    transition_table_sent: bool,
+    lpcd_enabled: bool,
+    param_write_tries: u32,
+    param_writes_used: u32,
+    last_total_duration_ms: Option<u16>,
+    #[cfg(test)]
+    skip_power_ioctl: bool,
 }
 
 impl Pn7150 {
@@ -97,8 +103,25 @@ impl Pn7150 {
             state: State::Uninitialized,
             tags: Vec::with_capacity(MAX_TAGS),
             tag_selected: false,
-            transition_table_sent: false,
+            lpcd_enabled: true,
+            param_write_tries: DEFAULT_PARAM_WRITE_TRIES,
+            param_writes_used: 0,
+            last_total_duration_ms: None,
+            #[cfg(test)]
+            skip_power_ioctl: false,
         }
+    }
+
+    pub fn set_lpcd(&mut self, enabled: bool) {
+        self.lpcd_enabled = enabled;
+    }
+
+    pub fn set_param_write_tries(&mut self, tries: u32) {
+        self.param_write_tries = tries;
+    }
+
+    pub fn param_writes_used(&self) -> u32 {
+        self.param_writes_used
     }
 
     /// Underlying NCI character-device descriptor, for external `poll(2)` loops.
@@ -106,8 +129,11 @@ impl Pn7150 {
         self.fd
     }
 
-    /// Power the controller through the vendor ioctl. Keeps the fd open.
     fn set_power(&mut self, on: bool) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.skip_power_ioctl {
+            return Ok(());
+        }
         if self.fd < 0 {
             return Ok(());
         }
@@ -143,70 +169,77 @@ impl Pn7150 {
     fn initialize_inner(&mut self) -> Result<(), Error> {
         self.set_power(true)?;
 
-        let mut last_err: Option<Error> = None;
-        for _ in 0..MAX_RETRIES {
-            if let Err(e) = self.transfer(Some(&codec::build_core_reset()), READ_TIMEOUT) {
-                last_err = Some(e);
-                continue;
-            }
-            match self.transfer(Some(&codec::build_core_init()), READ_TIMEOUT) {
-                Ok(_) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
+        let lpcd_byte = [u8::from(self.lpcd_enabled)];
+        loop {
+            self.last_total_duration_ms = None;
+            let mut last_err: Option<Error> = None;
+            for _ in 0..MAX_RETRIES {
+                if let Err(e) = self.transfer(Some(&codec::build_core_reset()), READ_TIMEOUT) {
                     last_err = Some(e);
+                    continue;
+                }
+                match self.transfer(Some(&codec::build_core_init()), READ_TIMEOUT) {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
-        }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
 
-        // Proprietary activation (PN7150 boot sequence).
-        let prop_act = [0x2F, codec::PROP_ACT, 0x00];
-        self.transfer(Some(&prop_act), READ_TIMEOUT)?;
+            let prop_act = [0x2F, codec::PROP_ACT, 0x00];
+            self.transfer(Some(&prop_act), READ_TIMEOUT)?;
 
-        // Enable standby power mode (0x01); both keycard and battery services
-        // always run with standby enabled.
-        let prop_power = [0x2F, codec::PROP_SET_POWER_MODE, 0x01, 0x01];
-        self.transfer(Some(&prop_power), READ_TIMEOUT)?;
+            let prop_power = [0x2F, codec::PROP_SET_POWER_MODE, 0x01, 0x01];
+            self.transfer(Some(&prop_power), READ_TIMEOUT)?;
 
-        // Verify the parameter set; write it only when something is off.
-        let needs_param_write = codec::INIT_PARAMS
-            .iter()
-            .any(|p| self.check_param(p.id, p.value).is_err());
-        if needs_param_write {
+            let mut bad_params: Vec<(u16, &[u8])> = Vec::new();
             for param in codec::INIT_PARAMS {
-                let cmd = codec::build_set_config_cmd(param.id, param.value);
+                let expected = if param.id == codec::PARAM_TAG_DETECTOR_CFG {
+                    &lpcd_byte[..]
+                } else {
+                    param.value
+                };
+                if !self.check_param(param.id, expected)? {
+                    bad_params.push((param.id, expected));
+                }
+            }
+
+            let mut bad_transitions: Vec<&codec::RfTransition> = Vec::new();
+            for t in codec::RF_TRANSITIONS {
+                if !self.check_rf_transition(t.id, t.offset, t.value)? {
+                    bad_transitions.push(t);
+                }
+            }
+
+            if bad_params.is_empty() && bad_transitions.is_empty() {
+                break;
+            }
+            if self.param_writes_used >= self.param_write_tries {
+                return Err(Error::Hal);
+            }
+            self.param_writes_used += 1;
+
+            for (id, value) in bad_params {
+                let cmd = codec::build_set_config_cmd(id, value);
                 let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
                 let parsed = codec::parse_response(&resp)?;
                 if !codec::is_success(&parsed) {
                     return Err(Error::Hal);
                 }
             }
-            for param in codec::INIT_PARAMS {
-                self.check_param(param.id, param.value)?;
-            }
-        }
-
-        if !self.transition_table_sent {
-            let all_correct = codec::RF_TRANSITIONS
-                .iter()
-                .all(|t| self.check_rf_transition(t.id, t.offset, t.value).is_ok());
-            if all_correct {
-                self.transition_table_sent = true;
-            } else {
-                let cmd = codec::build_rf_transitions_cmd();
+            if !bad_transitions.is_empty() {
+                let cmd = codec::build_rf_transitions_cmd_for(&bad_transitions);
                 let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
                 let parsed = codec::parse_response(&resp)?;
                 if !codec::is_success(&parsed) {
                     return Err(Error::Hal);
                 }
-                for t in codec::RF_TRANSITIONS {
-                    self.check_rf_transition(t.id, t.offset, t.value)?;
-                }
-                self.transition_table_sent = true;
             }
         }
 
@@ -220,14 +253,12 @@ impl Pn7150 {
         Ok(())
     }
 
-    /// `Deinitialize`: power the controller off, reset the cached state, keep
-    /// the descriptor open so [`Pn7150::initialize`] can run again.
     pub fn deinitialize(&mut self) {
         let _ = self.set_power(false);
         self.state = State::Uninitialized;
         self.tags.clear();
         self.tag_selected = false;
-        self.transition_table_sent = false;
+        self.last_total_duration_ms = None;
     }
 
     /// `StartDiscovery`.
@@ -256,31 +287,31 @@ impl Pn7150 {
             let _ = self.transfer(None, READ_TIMEOUT);
         }
 
-        // TOTAL_DURATION (0x0000), retried: the PN7150 rejects it on a cold
-        // boot.
-        let mut td_err: Option<Error> = None;
-        for retry in 0..MAX_RETRIES {
-            if retry > 0 {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let cmd = codec::build_set_total_duration_cmd(poll_period_ms);
-            match self.transfer(Some(&cmd), READ_TIMEOUT) {
-                Ok(resp) => match codec::parse_response(&resp) {
-                    Ok(parsed) if codec::is_success(&parsed) => {
-                        td_err = None;
-                        break;
-                    }
-                    Ok(_) => {
-                        // Non-success status is an NCI HAL error.
-                        td_err = Some(Error::Hal);
-                    }
+        if self.last_total_duration_ms != Some(poll_period_ms) {
+            let mut td_err: Option<Error> = None;
+            for retry in 0..MAX_RETRIES {
+                if retry > 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let cmd = codec::build_set_total_duration_cmd(poll_period_ms);
+                match self.transfer(Some(&cmd), READ_TIMEOUT) {
+                    Ok(resp) => match codec::parse_response(&resp) {
+                        Ok(parsed) if codec::is_success(&parsed) => {
+                            td_err = None;
+                            break;
+                        }
+                        Ok(_) => {
+                            td_err = Some(Error::Hal);
+                        }
+                        Err(e) => td_err = Some(e),
+                    },
                     Err(e) => td_err = Some(e),
-                },
-                Err(e) => td_err = Some(e),
+                }
             }
-        }
-        if let Some(e) = td_err {
-            return Err(e);
+            if let Some(e) = td_err {
+                return Err(e);
+            }
+            self.last_total_duration_ms = Some(poll_period_ms);
         }
 
         let cmd = codec::build_rf_discover_cmd();
@@ -862,48 +893,49 @@ impl Pn7150 {
         }
     }
 
-    /// Verify a configuration parameter through `CORE_GET_CONFIG`.
-    ///
-    /// A format or value mismatch reports [`Error::Transient`] rather than a
-    /// HAL failure.
-    fn check_param(&mut self, param_id: u16, expected: &[u8]) -> Result<(), Error> {
+    /// Returns `Ok(true)` on match, `Ok(false)` on confirmed value mismatch,
+    /// and `Err` on transport/protocol errors (never treated as mismatch).
+    fn check_param(&mut self, param_id: u16, expected: &[u8]) -> Result<bool, Error> {
         for _ in 0..PARAM_CHECK_RETRIES {
             let cmd = codec::build_core_get_config_cmd(param_id);
             let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
-            if resp.len() < 8 + expected.len() {
-                return Err(Error::Transient);
-            }
-            if resp[4] != 1
+            if resp.len() != 8 + expected.len()
+                || resp[0] != 0x40
+                || resp[1] != codec::CORE_GET_CONFIG
+                || resp[3] != codec::STATUS_OK
+                || resp[4] != 1
                 || resp[5] != (param_id >> 8) as u8
                 || resp[6] != (param_id & 0xFF) as u8
                 || resp[7] != expected.len() as u8
             {
-                return Err(Error::Transient);
+                return Err(Error::Hal);
             }
             if &resp[8..8 + expected.len()] == expected {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(Error::Transient)
+        Ok(false)
     }
 
-    /// Verify one RF transition entry through the proprietary
-    /// `RF_GET_TRANSITION`.
-    fn check_rf_transition(&mut self, id: u8, offset: u8, expected: &[u8]) -> Result<(), Error> {
+    /// Returns `Ok(true)` on match, `Ok(false)` on confirmed value mismatch,
+    /// and `Err` on transport/protocol errors (never treated as mismatch).
+    fn check_rf_transition(&mut self, id: u8, offset: u8, expected: &[u8]) -> Result<bool, Error> {
         for _ in 0..PARAM_CHECK_RETRIES {
             let cmd = codec::build_rf_get_transition_cmd(id, offset);
             let resp = self.transfer(Some(&cmd), READ_TIMEOUT)?;
-            if resp.len() < 5 + expected.len() {
-                return Err(Error::Transient);
-            }
-            if resp[4] != expected.len() as u8 {
-                return Err(Error::Transient);
+            if resp.len() != 5 + expected.len()
+                || resp[0] != 0x4F
+                || resp[1] != codec::PROP_RF_GET_TRANSITION
+                || resp[3] != codec::STATUS_OK
+                || resp[4] != expected.len() as u8
+            {
+                return Err(Error::Hal);
             }
             if &resp[5..5 + expected.len()] == expected {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(Error::Transient)
+        Ok(false)
     }
 }
 
