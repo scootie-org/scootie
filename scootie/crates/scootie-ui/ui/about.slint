@@ -65,8 +65,7 @@ component LicenseRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width - 28px;
         height: 1px;
-        background: T.divider;
-        opacity: 0.7;
+        background: T.divider.with-alpha(0.7);
     }
 }
 
@@ -261,8 +260,7 @@ export component AboutScreen inherits Rectangle {
                         y: parent.height - 1px;
                         width: parent.width - 28px;
                         height: 1px;
-                        background: T.divider;
-                        opacity: 0.7;
+                        background: T.divider.with-alpha(0.7);
                     }
                 }
             }

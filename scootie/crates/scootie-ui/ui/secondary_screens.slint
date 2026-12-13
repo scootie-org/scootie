@@ -456,12 +456,12 @@ export component AddressSelectionScreen inherits Rectangle {
                         private property <int> idx: mod(SecondaryScreens.addr-char-index + offset + root.char-count * 4, root.char-count);
                         private property <bool> active: offset == 0;
                         private property <bool> show: SecondaryScreens.addr-chars.length > 0 && (offset == 0 || SecondaryScreens.addr-chars.length > 1);
+                        private property <float> tile-alpha: !show ? 0 : active ? 1 : (offset == -1 || offset == 1) ? 0.72 : 0.35;
                         width: active ? 68px : 52px;
                         height: active ? 76px : 58px;
                         y: (parent.height - self.height) / 2;
                         border-radius: active ? 14px : 10px;
-                        background: active ? T.accent : T.panel;
-                        opacity: !show ? 0 : active ? 1 : (offset == -1 || offset == 1) ? 0.72 : 0.35;
+                        background: (active ? T.accent : T.panel).with-alpha(tile-alpha);
 
                         BodyText {
                             width: parent.width;
@@ -471,7 +471,7 @@ export component AddressSelectionScreen inherits Rectangle {
                             text: SecondaryScreens.addr-chars.length > 0 ? SecondaryScreens.addr-chars[parent.idx] : "";
                             font-family: active ? "Roboto Bold" : "Roboto Medium";
                             font-size: active ? 28px : 20px;
-                            color: active ? #FFFFFF : T.text-primary;
+                            color: (active ? #FFFFFF : T.text-primary).with-alpha(parent.tile-alpha);
                         }
                     }
                 }

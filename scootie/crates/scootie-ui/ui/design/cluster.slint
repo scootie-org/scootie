@@ -232,8 +232,7 @@ component BatteryText inherits Text {
     in property <int> weight: 400;
     width: 160px;
     height: 60px;
-    opacity: op;
-    color: ink;
+    color: ink.with-alpha(op);
     font-family: "Roboto";
     font-weight: weight;
     font-size: size;
@@ -374,12 +373,9 @@ export component DesignHeader inherits Rectangle {
 
     }
 
-    // Cloud outline, using pre-tinted dark/light SVGs (no runtime `colorize:`
-    // offscreen FBO on GC880/etnaviv).
     Image {
-        visible: DesignState.cloud-visible;
         x: 415px + Status.cloud-dx; y: 8px; width: 24px; height: 24px;
-        opacity: DesignState.cloud-connected ? 1 : 0.35;
+        opacity: !DesignState.cloud-visible ? 0 : DesignState.cloud-connected ? 1 : 0.35;
         image-fit: contain;
         source: T.dark
             ? @image-url("../../assets/icons/scootie-internet-cloud-connected-dark.svg")
@@ -572,11 +568,11 @@ export component DesignChrome inherits Rectangle {
             width: root.band; height: root.band; border-radius: root.band / 2; background: root.accent-color;
         }
         Rectangle {
-            visible: root.accent-sweep > 0.001;
-            opacity: 1 - root.cluster-amount;
+            visible: root.accent-sweep > 0.001 && root.cluster-amount < 0.999;
             x: (root.cx + root.radius * root.start.cos()) * 1px - self.width / 2;
             y: (root.cy + root.radius * root.start.sin()) * 1px - self.height / 2;
-            width: root.band; height: root.band; border-radius: root.band / 2; background: root.accent-color;
+            width: root.band; height: root.band; border-radius: root.band / 2;
+            background: root.accent-color.with-alpha(1 - root.cluster-amount);
         }
         // The cluster's measured 0% capsule remains exact at its endpoint.
         Rectangle {
@@ -816,13 +812,7 @@ export component DesignCluster inherits Rectangle {
         fill: T.background;
         commands: "M 0 0 H 302 V 302 H 0 Z M 151 1 A 150 150 0 0 0 1 151 A 150 150 0 0 0 151 301 A 150 150 0 0 0 301 151 A 150 150 0 0 0 151 1 Z";
     }
-    // Pre-tinted halo PNGs avoid Slint's runtime `colorize:` offscreen FBO
-    // (`GL_STENCIL_INDEX8`), which corrupts `GL_STENCIL_TEST` on Vivante GC880
-    // (etnaviv) for every subsequent path/stroke/large-glyph draw on FBO 0.
-    // Drawn above the map and its square-corner cover so the glow stays
-    // continuous across the navigation dial instead of stopping at x391.
     Image {
-        visible: root.left-indicator-level > 0.001;
         width: T.canvas; height: T.canvas;
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-left-hazard.png")
@@ -830,7 +820,6 @@ export component DesignCluster inherits Rectangle {
         opacity: root.left-indicator-level;
     }
     Image {
-        visible: root.right-indicator-level > 0.001;
         width: T.canvas; height: T.canvas;
         source: DesignState.indicator-mode == "hazard"
             ? @image-url("halo-right-hazard.png")

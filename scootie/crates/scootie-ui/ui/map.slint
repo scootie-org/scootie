@@ -117,8 +117,7 @@ component VehicleChevron inherits Rectangle {
             border-radius: self.width / 2;
             background: transparent;
             border-width: 2px;
-            border-color: rgba(128, 128, 128, 0.6);
-            opacity: 0.6 * (1 - root.shown-phase);
+            border-color: rgba(128, 128, 128, 0.36 * (1 - root.shown-phase));
         }
         Rectangle {
             visible: !Map.has-recent-fix && Map.map-ready && !Map.route-overview;
@@ -132,8 +131,7 @@ component VehicleChevron inherits Rectangle {
             border-radius: self.width / 2;
             background: transparent;
             border-width: 2px;
-            border-color: rgba(128, 128, 128, 0.6);
-            opacity: 0.6 * (1 - phase2);
+            border-color: rgba(128, 128, 128, 0.36 * (1 - phase2));
         }
 
         Rectangle {
@@ -173,7 +171,6 @@ export component MapScreen inherits Rectangle {
             width: T.nav-map-size; height: T.nav-map-size;
             source: Map.map-image;
             image-fit: fill;
-            visible: Map.map-ready;
             opacity: Map.map-ready ? 1 : 0;
             animate opacity { duration: Map.animate ? 180ms : 0ms; easing: ease-out; }
         }
