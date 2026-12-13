@@ -6,7 +6,7 @@ fn ctx() -> GuardCtx {
         kickstand_down: false,
         seatbox_closed: true,
         brakes_both: false,
-        dashboard_ready: true,
+        hardware_ready: true,
         handlebar_unlocked: true,
         can_abort_shutdown: true,
         brake_hibernation_enabled: true,
@@ -23,7 +23,7 @@ fn parked_unlock_needs_all_three_conditions() {
     // …and there is no fallback: `parked` defines its own `unlock`, so the
     // at-rest parent's `unlock → parked` is not consulted.
     let mut c = ctx();
-    c.dashboard_ready = false;
+    c.hardware_ready = false;
     assert!(lookup(VehicleState::Parked, Event::Unlock, &c).is_none());
 }
 
@@ -51,8 +51,6 @@ fn hop_on_blocks_physical_inputs_but_not_commands() {
         Event::BrakesReleased,
         Event::SeatboxButton,
         Event::SeatboxClosed,
-        Event::DashboardReady,
-        Event::DashboardNotReady,
     ] {
         assert!(
             lookup(VehicleState::HopOn, ev, &c).is_none(),
@@ -191,7 +189,7 @@ fn hibernation_parent_cancels_from_every_substate() {
         assert_eq!(
             lookup(s, Event::KickstandUp, &ctx()).map(|r| r.to),
             Some(VehicleState::ReadyToDrive),
-            "kickstand up with a ready dashboard skips the parked hop from {s:?}"
+            "kickstand up with ready hardware skips the parked hop from {s:?}"
         );
     }
 }

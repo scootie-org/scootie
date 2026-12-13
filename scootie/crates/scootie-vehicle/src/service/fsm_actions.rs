@@ -36,7 +36,7 @@ impl Service {
             kickstand_down,
             seatbox_closed,
             brakes_both: brake_left && brake_right,
-            dashboard_ready: self.dashboard_ready && dev.ready(),
+            hardware_ready: dev.ready(),
             handlebar_unlocked: self.steering.unlocked,
             can_abort_shutdown: !self.dbc_ota.poweroff_sent,
             brake_hibernation_enabled: self.settings.brake_hibernation_enabled,
@@ -86,7 +86,15 @@ impl Service {
         }
         let Some(rule) = fsm::lookup(self.state, ev, &ctx) else {
             let state_wire = self.state.wire();
-            log::debug!("event {} in {state_wire}: no transition", ev.wire());
+            if ev == Event::KickstandUp && self.state == VehicleState::Parked {
+                log::info!(
+                    "kickstand-up in parked refused: hardware_ready={}, handlebar_unlocked={}",
+                    ctx.hardware_ready,
+                    ctx.handlebar_unlocked
+                );
+            } else {
+                log::debug!("event {} in {state_wire}: no transition", ev.wire());
+            }
             self.record_journal_fmt(|| format!("fsm:drop {} in {state_wire}", ev.wire()));
             return false;
         };
@@ -447,8 +455,8 @@ impl Service {
             // A failed dashboard rail must not leave the controller powered
             // with the brake following the levers.
             self.set_power(bus, dev, OUT_ENGINE_POWER, false);
-            self.record_journal("fsm:recover dashboard-not-ready");
-            self.dispatch(Event::DashboardNotReady, bus, dev);
+            self.record_journal("fsm:recover dashboard-power-failed");
+            self.force_state(VehicleState::Parked, bus, dev);
             return;
         }
         let (l, r) = self.brake_states(dev);

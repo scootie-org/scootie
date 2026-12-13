@@ -166,6 +166,9 @@ pub struct Service {
     /// Set when the DBC's `dbc:command poweroff` was consumed (the vehicle's
     /// clean-halt request; the harness asserts the consumer exists).
     dbc_poweroff_seen: bool,
+    /// Monotonic timestamp when `dbc:command poweroff` was latched; cleared if
+    /// the rail cut never arrives within `DBC_POWEROFF_GRACE_MS`.
+    dbc_poweroff_at: Option<u64>,
     /// A DBC activation reboot was already retried in this boot. A second
     /// same-boot observation must report the pending reboot, not loop.
     dbc_activation_retried: bool,
@@ -245,6 +248,7 @@ impl Service {
             boot_dbc_started: false,
             busy: false,
             dbc_poweroff_seen: false,
+            dbc_poweroff_at: None,
             dbc_activation_retried: false,
             range: None,
             zck_url: String::new(),
@@ -362,6 +366,17 @@ impl Service {
         }
         self.busy = self.phase == Phase::Downloading;
         self.boot_pending = self.cfg.boot_update;
+        // Drain stale `dbc:command` messages left in the MDB queue from a prior
+        // shutdown/power-cut so they cannot permanently wedge OTA on this boot.
+        if self.cfg.component == Component::Dbc {
+            let mut drained = 0usize;
+            while let Ok(Some(_)) = bus.queue_receive(Q_DBC_COMMAND, NONBLOCKING_MS) {
+                drained += 1;
+            }
+            if drained > 0 {
+                log::info!("OTA dbc: drained {drained} stale dbc:command message(s) on startup");
+            }
+        }
     }
 
     /// Drain this instance's command queue and diff watched bus state.
@@ -399,6 +414,7 @@ impl Service {
             return;
         }
         self.dbc_poweroff_seen = true;
+        self.dbc_poweroff_at = Some(self.now);
         // Nothing new may start in the seconds before the rail goes away.
         self.check_due_ms = u64::MAX;
         self.busy = true;
@@ -407,11 +423,13 @@ impl Service {
         }
         match std::process::Command::new("sync").status() {
             Ok(status) if status.success() => {
-                eprintln!("scootie-update: dbc:command poweroff — store synced before the rail cut")
+                log::info!("OTA dbc: dbc:command poweroff — store synced before the rail cut");
             }
-            _ => eprintln!(
-                "scootie-update: dbc:command poweroff — `sync` failed; the rail cut follows anyway"
-            ),
+            _ => {
+                log::warn!(
+                    "OTA dbc: dbc:command poweroff — `sync` failed; the rail cut follows anyway"
+                );
+            }
         }
     }
 
@@ -488,6 +506,25 @@ impl Service {
 
     /// The work the state machine performs for the current instant.
     pub fn advance_work(&mut self, bus: &mut dyn Bus, dev: &mut dyn UpdateTransport) {
+        // If `dbc:command poweroff` arrived (e.g. an aborted shutdown or late
+        // stale queue entry) and the rail was never cut within 30 s, release
+        // the latch so OTA commands and scheduled checks recover.
+        const DBC_POWEROFF_GRACE_MS: u64 = 30_000;
+        if let Some(at) = self.dbc_poweroff_at {
+            if self.now.saturating_sub(at) >= DBC_POWEROFF_GRACE_MS {
+                log::warn!(
+                    "OTA dbc: rail cut did not follow dbc:command poweroff after {}s; clearing latch",
+                    DBC_POWEROFF_GRACE_MS / 1000
+                );
+                self.dbc_poweroff_seen = false;
+                self.dbc_poweroff_at = None;
+                self.busy = self.phase != Phase::Idle;
+                let interval = effective_check_interval(&self.live, &self.cfg);
+                if interval > 0 && self.check_due_ms == u64::MAX {
+                    self.check_due_ms = self.now.saturating_add(interval);
+                }
+            }
+        }
         if let Some(artifact) = self.pending_finish.clone() {
             if self.finish_verified_update(bus, &artifact).is_ok() {
                 self.pending_finish = None;

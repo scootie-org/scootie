@@ -103,6 +103,7 @@ sq_line() {
     awk -v p="squashfs-root$1" '$0 ~ (" " p "( -> .*)?$")' "$facts/sq.ll"
 }
 sq_has()       { [ -n "$(sq_line "$1")" ]; }
+sq_dir()       { sq_line "$1" | grep -q '^d'; }
 sq_exec()      { sq_line "$1" | grep -q '^-rwx'; }
 sq_symlink_to(){ sq_line "$1" | grep -q -- "-> $2\$"; }
 
@@ -526,6 +527,17 @@ check_applets() {
 # 3. Boot-contract files.
 # --------------------------------------------------------------------------
 check_boot_contract() {
+    # Mountpoints required by ramdisk /init on the read-only squashfs root.
+    missing_mp=
+    for mp in /proc /sys /dev /tmp /run /data /var/volatile; do
+        sq_dir "$mp" || missing_mp="$missing_mp $mp"
+    done
+    if [ -n "$missing_mp" ]; then
+        fail "boot: required read-only rootfs mountpoints missing:$missing_mp"
+    else
+        pass "boot: all ramdisk mountpoint directories exist in /os.squashfs"
+    fi
+
     if sq_symlink_to /etc/resolv.conf /run/resolv.conf; then
         pass "boot: /etc/resolv.conf -> /run/resolv.conf"
     else
@@ -852,6 +864,9 @@ fixture_good() {
         echo "-rwxr-xr-x root/root 1 2020-01-01 00:00 squashfs-root/etc/s6-rc/compiled/servicedirs/$i/run" >> "$facts/sq.ll"
     done
 
+    for mp in proc sys dev tmp run data var/volatile; do
+        echo "drwxr-xr-x root/root 0 2020-01-01 00:00 squashfs-root/$mp" >> "$facts/sq.ll"
+    done
     echo "lrwxrwxrwx root/root 16 2020-01-01 00:00 squashfs-root/etc/resolv.conf -> /run/resolv.conf" >> "$facts/sq.ll"
     echo "lrwxrwxrwx root/root 21 2020-01-01 00:00 squashfs-root/etc/os-release -> ../usr/lib/os-release" >> "$facts/sq.ll"
     echo "lrwxrwxrwx root/root 26 2020-01-01 00:00 squashfs-root/etc/fw_env.config -> /data/u-boot/fw_env.config" >> "$facts/sq.ll"
@@ -928,6 +943,7 @@ fixture_bad() {
     printf 'SUBSYSTEM=="usb", RUN+="/usr/bin/scootie-broker --usb0"\n' \
         > "$facts/tree/etc/udev/rules.d/99-broken.rules"
     echo "-rw-r--r-- root/root 1 2020-01-01 00:00 squashfs-root/etc/udev/rules.d/99-broken.rules" >> "$facts/sq.ll"
+    sed -i '/squashfs-root\/tmp$/d' "$facts/sq.ll"
     sed -i 's|^lrwxrwxrwx\(.*\)squashfs-root/etc/resolv.conf -> /run/resolv.conf$|-rw-r--r--\1squashfs-root/etc/resolv.conf|' "$facts/sq.ll"
     printf '#!/bin/sh\n' > "$facts/tree/etc/s6-rc/source/scootie-bus-ready/up"     # not execline
     sed -i '/ramdisk.cpio/d' "$facts/boot.ls"
@@ -990,6 +1006,7 @@ FAIL applets: the symlink set differs from the mdb preset
 FAIL applets: mdb carries a scootie-ui symlink
 FAIL applets: referenced applets without a symlink
 FAIL applets: the dispatch table lacks literal scootie-<name>
+FAIL boot: required read-only rootfs mountpoints missing
 FAIL boot: /etc/resolv.conf is not a symlink
 FAIL boot: scootie-bus-ready/up is not execline
 FAIL boot: /boot/ramdisk.cpio is missing

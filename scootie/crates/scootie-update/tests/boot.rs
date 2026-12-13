@@ -1047,6 +1047,48 @@ fn dbc_poweroff_cancels_an_armed_boot_update() {
 }
 
 #[test]
+fn stale_dbc_poweroff_before_start_is_drained_and_does_not_wedge() {
+    let mut rig = Rig::new();
+    let model = Rc::new(RefCell::new(Model::settled()));
+    rig.client.queue_send("dbc:command", b"poweroff").unwrap();
+
+    let mut svc = rig.service_for(Component::Dbc);
+    let mut dev = Scripted::new(&model);
+    svc.start(&mut rig.client, &mut dev);
+    svc.advance_to(100, &mut rig.client, &mut dev);
+
+    assert!(
+        !svc.dbc_poweroff_seen(),
+        "stale dbc:command poweroff from a prior boot must be drained on startup"
+    );
+    assert_ne!(svc.check_due_ms(), u64::MAX);
+}
+
+#[test]
+fn unfulfilled_dbc_poweroff_clears_latch_after_grace_period() {
+    let mut rig = Rig::new();
+    let model = Rc::new(RefCell::new(Model::settled()));
+    let mut svc = rig.service_for(Component::Dbc);
+    let mut dev = Scripted::new(&model);
+    svc.start(&mut rig.client, &mut dev);
+    svc.advance_to(100, &mut rig.client, &mut dev);
+
+    rig.client.queue_send("dbc:command", b"poweroff").unwrap();
+    svc.advance_to(200, &mut rig.client, &mut dev);
+    assert!(svc.dbc_poweroff_seen());
+    assert_eq!(svc.check_due_ms(), u64::MAX);
+
+    // Still latched before the 30s grace period elapses.
+    svc.advance_to(30_199, &mut rig.client, &mut dev);
+    assert!(svc.dbc_poweroff_seen());
+
+    // Self-heals once 30s pass without a rail cut.
+    svc.advance_to(30_200, &mut rig.client, &mut dev);
+    assert!(!svc.dbc_poweroff_seen());
+    assert_ne!(svc.check_due_ms(), u64::MAX);
+}
+
+#[test]
 fn dbc_boot_loses_power_protection_before_write() {
     let mut rig = Rig::new();
     let model = Rc::new(RefCell::new(Model::settled()));

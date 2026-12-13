@@ -140,24 +140,10 @@ impl Service {
         let should_check = |key: StateKey| dirty.as_ref().is_none_or(|keys| keys.contains(&key));
 
         if should_check(StateKey::Dashboard) {
-            // `dashboard.ready`
+            // `dashboard.ready` (tracked for observability; does not gate ReadyToDrive)
             if let Ok(h) = bus.state_get(StateKey::Dashboard) {
-                let ready = field_text(&h, "ready").map(|v| v == "true");
-                if let Some(ready) = ready {
-                    if self.seen.get("dashboard:ready") != Some(&ready.to_string()) {
-                        self.seen
-                            .insert("dashboard:ready".into(), ready.to_string());
-                        self.dashboard_ready = ready;
-                        self.dispatch(
-                            if ready {
-                                Event::DashboardReady
-                            } else {
-                                Event::DashboardNotReady
-                            },
-                            bus,
-                            dev,
-                        );
-                    }
+                if let Some(ready) = field_text(&h, "ready").map(|v| v == "true") {
+                    self.dashboard_ready = ready;
                 }
                 // `dashboard.menu-open`: brake taps navigate the menu, so the parked
                 // on-cue is suppressed while it is open; closing replays it when a

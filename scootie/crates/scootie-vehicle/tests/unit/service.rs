@@ -3025,3 +3025,29 @@ fn live_bus_queue_subscription_wakes_and_drains_burst_without_idle_polling() {
     );
     live_bus.stop();
 }
+
+#[test]
+fn kickstand_up_enters_ready_to_drive_without_dashboard_ready() {
+    let mut r = Rig::new();
+    r.input(IN_HANDLEBAR_LOCK_SENSOR, true);
+    r.input(IN_KICKSTAND, true);
+    r.send(Q_STATE, "unlock");
+    assert_eq!(r.state(), "parked");
+    assert!(!r.svc.dashboard_ready());
+
+    // Raising the kickstand must enter ready-to-drive even when dashboard.ready is false.
+    r.input(IN_KICKSTAND, false);
+    assert_eq!(r.state(), "ready-to-drive");
+
+    // Dashboard reporting ready=false while riding must not kick back to parked.
+    r.peer
+        .state_push(StateKey::Dashboard, &[("ready".into(), Val::Bool(false))])
+        .unwrap();
+    r.advance(100);
+    assert_eq!(r.state(), "ready-to-drive");
+
+    // Putting the kickstand down returns to parked once park debounce completes.
+    r.input(IN_KICKSTAND, true);
+    r.advance(1_000);
+    assert_eq!(r.state(), "parked");
+}

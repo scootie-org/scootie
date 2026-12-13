@@ -28,8 +28,6 @@ pub enum Event {
     /// changing the FSM state.
     DbcUpdateComplete,
     // physical input / bus-observed
-    DashboardReady,
-    DashboardNotReady,
     KickstandDown,
     KickstandUp,
     BrakesPressed,
@@ -63,8 +61,6 @@ impl Event {
             Event::ForceLock => "force-lock",
             Event::KeycardAuth => "keycard-auth",
             Event::DbcUpdateComplete => "dbc-update-complete",
-            Event::DashboardReady => "dashboard-ready",
-            Event::DashboardNotReady => "dashboard-not-ready",
             Event::KickstandDown => "kickstand-down",
             Event::KickstandUp => "kickstand-up",
             Event::BrakesPressed => "brakes-pressed",
@@ -93,9 +89,9 @@ pub enum Guard {
     KickstandDown,
     SeatboxClosed,
     BrakesBoth,
-    DashboardReady,
+    HardwareReady,
     HandlebarUnlocked,
-    /// Kickstand up AND dashboard ready AND handlebar unlocked.
+    /// Kickstand up AND mandatory hardware ready AND handlebar unlocked.
     CanEnterReadyToDrive,
     /// False once the DBC has been told to halt.
     CanAbortShutdown,
@@ -183,12 +179,7 @@ static PARKED_RULES: &[Rule] = &[
     rg(
         Event::KickstandUp,
         VehicleState::ReadyToDrive,
-        &[Guard::DashboardReady, Guard::HandlebarUnlocked],
-    ),
-    rg(
-        Event::DashboardReady,
-        VehicleState::ReadyToDrive,
-        &[Guard::KickstandUp, Guard::HandlebarUnlocked],
+        &[Guard::HardwareReady, Guard::HandlebarUnlocked],
     ),
     rg(
         Event::SeatboxButton,
@@ -222,7 +213,6 @@ static PARKED_RULES: &[Rule] = &[
 
 static READY_TO_DRIVE_RULES: &[Rule] = &[
     r(Event::KickstandDown, VehicleState::Parked),
-    r(Event::DashboardNotReady, VehicleState::Parked),
     ra(
         Event::ForceLock,
         VehicleState::ShuttingDown,
@@ -324,7 +314,7 @@ static HIBERNATION_RULES: &[Rule] = &[
     rg(
         Event::KickstandUp,
         VehicleState::ReadyToDrive,
-        &[Guard::DashboardReady, Guard::HandlebarUnlocked],
+        &[Guard::HardwareReady, Guard::HandlebarUnlocked],
     ),
     r(Event::KickstandUp, VehicleState::Parked),
 ];
@@ -396,8 +386,6 @@ fn blocked(state: VehicleState, event: Event) -> bool {
             | Event::BrakesReleased
             | Event::SeatboxButton
             | Event::SeatboxClosed
-            | Event::DashboardReady
-            | Event::DashboardNotReady
     )
 }
 
@@ -410,7 +398,7 @@ pub struct GuardCtx {
     pub kickstand_down: bool,
     pub seatbox_closed: bool,
     pub brakes_both: bool,
-    pub dashboard_ready: bool,
+    pub hardware_ready: bool,
     pub handlebar_unlocked: bool,
     pub can_abort_shutdown: bool,
     /// `scooter.brake-hibernation` (default enabled).
@@ -428,10 +416,10 @@ impl GuardCtx {
             Guard::KickstandDown => self.kickstand_down,
             Guard::SeatboxClosed => self.seatbox_closed,
             Guard::BrakesBoth => self.brakes_both,
-            Guard::DashboardReady => self.dashboard_ready,
+            Guard::HardwareReady => self.hardware_ready,
             Guard::HandlebarUnlocked => self.handlebar_unlocked,
             Guard::CanEnterReadyToDrive => {
-                self.kickstand_up && self.dashboard_ready && self.handlebar_unlocked
+                self.kickstand_up && self.hardware_ready && self.handlebar_unlocked
             }
             Guard::CanAbortShutdown => self.can_abort_shutdown,
             Guard::BrakeHibernationEnabled => self.brake_hibernation_enabled,

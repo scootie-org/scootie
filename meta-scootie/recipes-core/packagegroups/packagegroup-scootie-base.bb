@@ -17,11 +17,13 @@ PACKAGE_ARCH = "${TUNE_PKGARCH}"
 
 inherit packagegroup
 
+# `base-files` provides standard rootfs mountpoints (/tmp, /proc, /sys, /dev, /home/root).
 # `base-passwd` provides /etc/passwd and /etc/group (needed by chronyd, dropbear, login).
 # `os-release` provides /etc/os-release for scootie-link version publishing;
 # `zchunk-bin` provides `zck` for idle slot indexing; `swupdate` is the OTA updater.
 # `bash` is omitted from base: MDB pulls it via wireguard-tools; DBC has no bash scripts.
 RDEPENDS:${PN} = " \
+    base-files \
     base-passwd \
     busybox \
     s6 \

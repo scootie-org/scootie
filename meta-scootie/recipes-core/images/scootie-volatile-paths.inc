@@ -4,9 +4,16 @@
 
 ROOTFS_POSTPROCESS_COMMAND:append = " scootie_volatile_paths;"
 scootie_volatile_paths() {
-    install -d ${IMAGE_ROOTFS}/run
-    install -d ${IMAGE_ROOTFS}/var/volatile/log
-    install -d ${IMAGE_ROOTFS}/var/volatile/tmp
+    # Ensure every mountpoint ramdisk /init mounts onto the read-only squashfs exists.
+    install -d \
+        ${IMAGE_ROOTFS}/proc \
+        ${IMAGE_ROOTFS}/sys \
+        ${IMAGE_ROOTFS}/dev \
+        ${IMAGE_ROOTFS}/data \
+        ${IMAGE_ROOTFS}/run \
+        ${IMAGE_ROOTFS}/var/volatile/log \
+        ${IMAGE_ROOTFS}/var/volatile/tmp
+    install -d -m 1777 ${IMAGE_ROOTFS}/tmp
     rm -rf ${IMAGE_ROOTFS}/var/log
     ln -s /var/volatile/log ${IMAGE_ROOTFS}/var/log
 
