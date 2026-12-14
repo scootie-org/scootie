@@ -1078,7 +1078,7 @@ mod tests {
 
         // Initial startup probes once and marks peer up.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !health.is_up() {
+        while !health.is_up() || accepts.load(Ordering::SeqCst) < 1 {
             assert!(Instant::now() < deadline, "monitor never marked peer up");
             thread::sleep(Duration::from_millis(10));
         }
@@ -1095,7 +1095,7 @@ mod tests {
         // Marking down wakes monitor for one recovery probe, then parks again.
         assert!(health.mark_down());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !health.is_up() {
+        while !health.is_up() || accepts.load(Ordering::SeqCst) < 2 {
             assert!(
                 Instant::now() < deadline,
                 "monitor never re-probed after mark_down"
