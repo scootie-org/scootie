@@ -29,6 +29,14 @@ impl Service {
             // clock is dropped, not resumed after it.
             self.check_retry_at = None;
             self.clock_wait_until = None;
+            // While MDB is waiting to reboot (on a settled boot), a check-now
+            // can still preflight and wake the DBC without touching MDB's phase.
+            if self.cfg.component == crate::config::Component::Mdb
+                && self.phase == Phase::PendingReboot
+                && !self.gate_window_open()
+            {
+                self.check_dbc_only(bus, dev);
+            }
             return;
         }
         self.check_for_updates_decision(bus, dev);
@@ -87,6 +95,7 @@ impl Service {
         self.clock_wait_until = None;
         self.check_retry_at = None;
         self.stamp_last_check(bus);
+        self.orchestrate_dbc(bus, &index);
         let Some(release) = index.latest_for(channel.wire()).cloned() else {
             // No release carried for the channel is not an update.
             let _ = self.reporter.set_idle(bus);

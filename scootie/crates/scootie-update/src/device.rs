@@ -48,6 +48,11 @@ fn checksum_ref(hex: &str) -> Option<String> {
 pub struct ReleaseIndex {
     pub latest: Vec<Release>,
     pub per_channel: std::collections::BTreeMap<String, Vec<Release>>,
+    /// Peer-board releases carried in the same index (e.g. DBC entries read by
+    /// the MDB for preflight).
+    pub peer_latest: Vec<Release>,
+    /// All channel names present in `latest.json`.
+    pub channels: std::collections::BTreeSet<String>,
 }
 
 impl ReleaseIndex {
@@ -57,6 +62,27 @@ impl ReleaseIndex {
             .iter()
             .find(|r| r.channel == channel)
             .or_else(|| self.per_channel.get(channel).and_then(|v| v.first()))
+    }
+
+    /// The newest DBC release carried for `channel` (from `peer_latest`,
+    /// falling back to a DBC entry in `latest`).
+    pub fn dbc_latest_for(&self, channel: &str) -> Option<&Release> {
+        self.peer_latest
+            .iter()
+            .find(|r| r.channel == channel)
+            .or_else(|| {
+                self.latest.iter().find(|r| {
+                    r.channel == channel && crate::http::variant_matches(&r.variant, "dbc")
+                })
+            })
+    }
+
+    /// Whether `channel` is carried in the index at all.
+    pub fn has_channel(&self, channel: &str) -> bool {
+        self.channels.contains(channel)
+            || self.latest.iter().any(|r| r.channel == channel)
+            || self.peer_latest.iter().any(|r| r.channel == channel)
+            || self.per_channel.contains_key(channel)
     }
 }
 

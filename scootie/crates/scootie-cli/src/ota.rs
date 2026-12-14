@@ -31,7 +31,8 @@ use crate::{table, CliError};
 
 pub const HELP: &str = "ota check [--component mdb|dbc|all]\n\
 ota install <source> [--component mdb|dbc] [--swu PATH]\n\
-check    Trigger an immediate update check (default: both mdb and dbc).\n\
+check    Trigger an immediate update check (default: mdb orchestrates dbc).\n\
+         --component dbc queues the DBC directly (the DBC must be powered on).\n\
 install  Install one release. <source> is a local path, a file:// URL or an http(s):// URL:\n\
   .zck         served in place through the update service's loopback range server;\n\
                the delta .swu beside it (or --swu PATH) is installed\n\
@@ -52,23 +53,34 @@ struct Request {
     summary: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckTarget {
+    All,
+    Mdb,
+    Dbc,
+}
+
 pub fn check(c: &mut Client, args: &[String], style: Style) -> Result<String, CliError> {
-    let components = parse_check(args)?;
-    for &component in &components {
-        c.queue_send(&format!("scooter:update:{component}"), b"check-now")?;
-    }
+    let target = parse_check(args)?;
+    let (queue, label) = match target {
+        CheckTarget::All => ("scooter:update:mdb", "mdb, dbc (orchestrated by mdb)"),
+        CheckTarget::Mdb => ("scooter:update:mdb", "mdb"),
+        CheckTarget::Dbc => ("scooter:update:dbc", "dbc"),
+    };
+    c.queue_send(queue, b"check-now")?;
     Ok(table::section(
         style,
         "OTA Check Queued",
         None,
         &[
-            ("Components", style.bold(&components.join(", "))),
+            ("Components", style.bold(label)),
+            ("Queue", queue.to_string()),
             ("Command", "check-now".to_string()),
         ],
     ))
 }
 
-fn parse_check(args: &[String]) -> Result<Vec<&'static str>, CliError> {
+fn parse_check(args: &[String]) -> Result<CheckTarget, CliError> {
     let mut component: Option<String> = None;
     let mut parser = Parser::new(args);
     while let Some(arg) = parser
@@ -99,9 +111,9 @@ fn parse_check(args: &[String]) -> Result<Vec<&'static str>, CliError> {
         }
     }
     match component.as_deref() {
-        None | Some("all") => Ok(vec!["mdb", "dbc"]),
-        Some("mdb") => Ok(vec!["mdb"]),
-        Some("dbc") => Ok(vec!["dbc"]),
+        None | Some("all") => Ok(CheckTarget::All),
+        Some("mdb") => Ok(CheckTarget::Mdb),
+        Some("dbc") => Ok(CheckTarget::Dbc),
         Some(_) => Err(CliError::Usage(format!(
             "{CHECK_USAGE}\n--component must be mdb, dbc or all"
         ))),

@@ -139,6 +139,9 @@ pub struct ServiceConfig {
     /// Where the active slot's zchunk header (`source.zhr`) lives. Empty = the
     /// device path under `download_dir`. Tests can point it at scratch space.
     pub index_path: std::path::PathBuf,
+    /// MDB only: preflight the DBC on check-now / periodic checks and wake the
+    /// dashboard when a DBC update is available or unknown.
+    pub orchestrate_dbc: bool,
 }
 
 /// Settling floors before the commit gate evaluates probes; the two boards boot
@@ -177,6 +180,7 @@ impl Default for ServiceConfig {
             download_stall_window_ms: DOWNLOAD_STALL_WINDOW_MS,
             download_stall_min_bytes: DOWNLOAD_STALL_MIN_BYTES,
             index_path: std::path::PathBuf::new(),
+            orchestrate_dbc: true,
         }
     }
 }
@@ -190,6 +194,7 @@ impl ServiceConfig {
                 Component::Mdb => COMMIT_GATE_FLOOR_MDB_MS,
             },
             download_dir: format!("/data/ota/{}", component.wire()),
+            orchestrate_dbc: component == Component::Mdb,
             ..ServiceConfig::default()
         }
     }
@@ -220,6 +225,9 @@ pub struct LiveSettings {
     pub dry_run: Option<bool>,
     pub releases_url: Option<String>,
     pub check_interval_ms: Option<u64>,
+    /// DBC channel override (`updates.dbc.channel`), read by the MDB for DBC
+    /// preflight.
+    pub dbc_channel: Option<Channel>,
 }
 
 impl LiveSettings {
@@ -229,15 +237,16 @@ impl LiveSettings {
         fields: &std::collections::BTreeMap<String, scootie_bus::broker::Val>,
     ) -> LiveSettings {
         use scootie_bus::broker::Val;
-        let p = format!("updates.{}.", component.wire());
-        let text = |name: &str| -> Option<String> {
-            match fields.get(&format!("{p}{name}")) {
+        let field_text = |full: &str| -> Option<String> {
+            match fields.get(full) {
                 Some(Val::Text(t)) => Some(t.clone()),
                 Some(Val::Int(i)) => Some(i.to_string()),
                 Some(Val::Bool(b)) => Some(b.to_string()),
                 _ => None,
             }
         };
+        let p = format!("updates.{}.", component.wire());
+        let text = |name: &str| -> Option<String> { field_text(&format!("{p}{name}")) };
         let dry_run = text("dry-run")
             .as_deref()
             .and_then(|v| v.parse::<bool>().ok());
@@ -252,11 +261,16 @@ impl LiveSettings {
             .filter(|v| v != "None" && !v.is_empty())
             .as_deref()
             .and_then(Channel::parse);
+        let dbc_channel = field_text("updates.dbc.channel")
+            .filter(|v| v != "None" && !v.is_empty())
+            .as_deref()
+            .and_then(Channel::parse);
         LiveSettings {
             channel,
             dry_run,
             releases_url,
             check_interval_ms,
+            dbc_channel,
         }
     }
 }

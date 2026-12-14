@@ -398,8 +398,9 @@ fn usage_errors_do_not_dispatch() {
     rejected(&mut rig, &["ota"], "usage");
 }
 
-/// `ota check` queues `check-now` to both MDB and DBC by default, or only the
-/// named component when `--component` is passed.
+/// `ota check` (default and `--component all`) queues `check-now` to MDB only
+/// because the MDB orchestrates the DBC check; `--component dbc` queues the
+/// DBC directly.
 #[test]
 fn ota_check_dispatches_check_now_to_selected_components() {
     let mut rig = Rig::new();
@@ -411,8 +412,13 @@ fn ota_check_dispatches_check_now_to_selected_components() {
         "{}",
         stdout(&out)
     );
+    assert!(
+        stdout(&out).contains("orchestrated by mdb"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
-    assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
+    assert!(rig.queued("scooter:update:dbc").is_empty());
 
     let out = rig.cli(&["ota", "check", "--component", "mdb"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -427,5 +433,5 @@ fn ota_check_dispatches_check_now_to_selected_components() {
     let out = rig.cli(&["ota", "check", "--component", "all"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(rig.queued("scooter:update:mdb"), vec!["check-now"]);
-    assert_eq!(rig.queued("scooter:update:dbc"), vec!["check-now"]);
+    assert!(rig.queued("scooter:update:dbc").is_empty());
 }

@@ -135,9 +135,22 @@ impl HttpTransport {
         let mut names: Vec<String> = obj.keys().cloned().collect();
         names.sort();
         let mut index = ReleaseIndex::default();
+        let collect_dbc_peer = variant_matches(&self.variant, "mdb");
         for channel in names {
+            if obj[&channel]
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                index.channels.insert(channel.clone());
+            }
             if let Some(release) = self.release_from(&channel, &obj[&channel]) {
                 index.latest.push(release);
+            }
+            if collect_dbc_peer {
+                if let Some(dbc_rel) = self.release_from_variant(&channel, &obj[&channel], "dbc") {
+                    index.peer_latest.push(dbc_rel);
+                }
             }
             // The per-channel list is what a channel switch is resolved from. A
             // channel with no document (pruned, or a manifest-only index)
@@ -172,13 +185,22 @@ impl HttpTransport {
     ) -> Result<ReleaseIndex, DeviceError> {
         let mut index = ReleaseIndex::default();
         let mut seen_channels = std::collections::BTreeSet::new();
+        let collect_dbc_peer = variant_matches(&self.variant, "mdb");
         for channel in ["stable", "testing", "nightly"] {
             match self.fetch_json(&format!("{channel}.json")) {
                 Ok(value) => {
+                    index.channels.insert(channel.to_string());
                     if let Some(release) = self.publisher_release_from(channel, &value) {
                         seen_channels.insert(channel.to_string());
                         index.latest.push(release.clone());
                         index.per_channel.insert(channel.to_string(), vec![release]);
+                    }
+                    if collect_dbc_peer {
+                        if let Some(dbc_rel) =
+                            self.publisher_release_for_variant(channel, &value, "dbc")
+                        {
+                            index.peer_latest.push(dbc_rel);
+                        }
                     }
                 }
                 Err(DeviceError::Missing(_)) => {}
@@ -189,9 +211,15 @@ impl HttpTransport {
             let channel = crate::config::infer_channel_from_version(version)
                 .map(|c| c.wire())
                 .unwrap_or("stable");
+            index.channels.insert(channel.to_string());
             if !seen_channels.contains(channel) {
                 if let Some(release) = self.publisher_release_from(channel, latest) {
                     index.latest.push(release);
+                }
+            }
+            if collect_dbc_peer && !index.peer_latest.iter().any(|r| r.channel == channel) {
+                if let Some(dbc_rel) = self.publisher_release_for_variant(channel, latest, "dbc") {
+                    index.peer_latest.push(dbc_rel);
                 }
             }
         }
@@ -201,12 +229,21 @@ impl HttpTransport {
     /// Decode one `tools/release-publish.py` release document:
     /// `{"version": "...", "board": "mdb"|"dbc", "assets": {"swu": {...}, "zck": {...}}}`.
     fn publisher_release_from(&self, channel: &str, value: &serde_json::Value) -> Option<Release> {
+        self.publisher_release_for_variant(channel, value, &self.variant)
+    }
+
+    fn publisher_release_for_variant(
+        &self,
+        channel: &str,
+        value: &serde_json::Value,
+        variant: &str,
+    ) -> Option<Release> {
         let tag = value.get("version")?.as_str()?.trim().to_string();
         if tag.is_empty() {
             return None;
         }
         let board = value.get("board")?.as_str()?.trim();
-        if !variant_matches(board, &self.variant) {
+        if !variant_matches(board, variant) {
             return None;
         }
         let swu = value.get("assets")?.as_object()?.get("swu")?.as_object()?;
@@ -427,16 +464,24 @@ impl HttpTransport {
     }
 
     fn release_from(&self, channel: &str, value: &serde_json::Value) -> Option<Release> {
+        self.release_from_variant(channel, value, &self.variant)
+    }
+
+    fn release_from_variant(
+        &self,
+        channel: &str,
+        value: &serde_json::Value,
+        variant: &str,
+    ) -> Option<Release> {
         let tag = value.get("tag_name")?.as_str()?.to_string();
         let assets = value.get("assets")?.as_array()?;
         // The release's own SWU carries the detached zchunk header.
-        let (asset_name, raw_url, size, sha256) =
-            select_asset(assets, &self.variant, &tag, ".swu")?;
+        let (asset_name, raw_url, size, sha256) = select_asset(assets, variant, &tag, ".swu")?;
         let asset_url = resolve_url(&self.base_url, raw_url);
         Some(Release {
             channel: channel.to_string(),
             tag,
-            variant: self.variant.clone(),
+            variant: variant.to_string(),
             asset_name: asset_name.to_string(),
             asset_url,
             size,

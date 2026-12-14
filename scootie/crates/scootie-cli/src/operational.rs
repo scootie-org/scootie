@@ -395,12 +395,38 @@ pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String
             })
         };
         let ota_json = |comp: &str| {
-            json!({
-                "status": raw_value(&ota, &format!("status:{comp}")),
-                "update_version": raw_value(&ota, &format!("update-version:{comp}")),
-                "error": raw_value(&ota, &format!("error:{comp}")),
-                "error_message": raw_value(&ota, &format!("error-message:{comp}")),
-            })
+            let mut obj = Map::new();
+            obj.insert(
+                "status".into(),
+                json!(raw_value(&ota, &format!("status:{comp}"))),
+            );
+            obj.insert(
+                "update_version".into(),
+                json!(raw_value(&ota, &format!("update-version:{comp}"))),
+            );
+            obj.insert(
+                "error".into(),
+                json!(raw_value(&ota, &format!("error:{comp}"))),
+            );
+            obj.insert(
+                "error_message".into(),
+                json!(raw_value(&ota, &format!("error-message:{comp}"))),
+            );
+            if comp == "dbc" {
+                if let Some(origin) = raw_value(&ota, "state-origin:dbc") {
+                    obj.insert("state_origin".into(), json!(origin));
+                }
+                if let Some(res) = raw_value(&ota, "preflight-result:dbc") {
+                    obj.insert("preflight_result".into(), json!(res));
+                }
+                if let Some(ver) = raw_value(&ota, "preflight-version:dbc") {
+                    obj.insert("preflight_version".into(), json!(ver));
+                }
+                if let Some(ts) = raw_value(&ota, "preflight-time:dbc") {
+                    obj.insert("preflight_time".into(), json!(ts));
+                }
+            }
+            Value::Object(obj)
         };
         return pretty_json(&json!({
             "mdb": board_json(&mdb),
@@ -418,11 +444,18 @@ pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String
 
     let style = ctx.style;
     let mut comp_rows: Vec<(&str, String)> = Vec::new();
+    let dbc_cached = raw_value(&ota, "state-origin:dbc").as_deref() == Some("cached");
     for (label, h) in [("MDB", &mdb), ("DBC", &dbc)] {
         comp_rows.push((
             label,
             board_ver(h)
-                .map(|v| style.bold(&v))
+                .map(|v| {
+                    if label == "DBC" && dbc_cached {
+                        format!("{} {}", style.bold(&v), style.dim("(cached)"))
+                    } else {
+                        style.bold(&v)
+                    }
+                })
                 .unwrap_or_else(|| style.missing()),
         ));
         if let Some(rel) = raw_value(h, "kernel_release") {
@@ -472,6 +505,15 @@ pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String
         }
         if let Some(msg) = raw_value(&ota, &format!("error-message:{comp}")) {
             ota_rows.push(("  Error detail", msg));
+        }
+        if comp == "dbc" {
+            if let Some(res) = raw_value(&ota, "preflight-result:dbc") {
+                let text = match raw_value(&ota, "preflight-version:dbc") {
+                    Some(ver) if !ver.is_empty() => format!("{res} {ver}"),
+                    _ => res,
+                };
+                ota_rows.push(("  MDB preflight", text));
+            }
         }
     }
 

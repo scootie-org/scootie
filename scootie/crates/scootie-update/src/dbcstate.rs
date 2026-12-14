@@ -135,6 +135,53 @@ pub fn clear(path: &Path) -> Result<(), Error> {
     }
 }
 
+/// Persisted DBC version and stable OTA state cached on the MDB so preflight
+/// still knows the DBC's version after an MDB reboot while the DBC is off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbcSnapshot {
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_version: String,
+    pub status: String,
+}
+
+/// Default path for the MDB's cached DBC state snapshot.
+pub fn default_cache_path() -> PathBuf {
+    PathBuf::from("/data/ota/dbc-state.json")
+}
+
+/// Read the cached DBC snapshot. Missing file is `Ok(None)`; empty
+/// `running_version` or invalid JSON is an error.
+pub fn load_snapshot(path: &Path) -> Result<Option<DbcSnapshot>, Error> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&data).map_err(Error::Decode)?;
+    if !value.is_object() {
+        return Err(Error::Incomplete);
+    }
+    let snapshot: DbcSnapshot = serde_json::from_value(value).map_err(|_| Error::Incomplete)?;
+    if snapshot.running_version.trim().is_empty() {
+        return Err(Error::Incomplete);
+    }
+    Ok(Some(snapshot))
+}
+
+/// Atomically persist the DBC snapshot. Refuses an empty `running_version`.
+pub fn save_snapshot(path: &Path, snapshot: &DbcSnapshot) -> Result<(), Error> {
+    if snapshot.running_version.trim().is_empty() {
+        return Err(Error::RefusedIncomplete);
+    }
+    let data = serde_json::to_vec(snapshot).map_err(Error::Decode)?;
+    crate::atomic_file::write(path, &data)?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/dbcstate.rs"]
 mod tests;

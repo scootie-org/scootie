@@ -7,11 +7,13 @@
 
 mod boot_guard;
 mod check;
+mod dbc_orchestrate;
 mod download;
 mod helpers;
 mod install;
 mod recovery;
 
+pub use dbc_orchestrate::DBC_ACTIVITY_TIMEOUT_MS;
 pub use helpers::{filename, is_version_newer, parse_update_source, validate_release_tag};
 
 use std::collections::BTreeMap;
@@ -139,8 +141,17 @@ pub struct Service {
     vehicle_state: String,
     standby_since: Option<u64>,
     dbc_updating: bool,
+    dashboard_power: Option<bool>,
     reboot_manual: Option<bool>,
     pub(crate) reboot_pushed: bool,
+    last_reboot_defer_reason: Option<&'static str>,
+    /// Active MDB-side watch over a woken DBC check in `stand-by`.
+    dbc_watch: Option<dbc_orchestrate::DbcWatch>,
+    /// Persistent DBC state cache path (MDB only).
+    pub dbc_state_cache_path: std::path::PathBuf,
+    last_persisted_dbc: Option<crate::dbcstate::DbcSnapshot>,
+    dbc_cache_restore_checked: bool,
+    last_preflight_stamp: u64,
     /// Boot maintenance is pending; arm when the vehicle is stationary.
     boot_pending: bool,
     check_due_ms: u64,
@@ -220,6 +231,7 @@ impl Service {
     pub fn new(cfg: ServiceConfig) -> Service {
         let reporter = Reporter::new(cfg.component);
         let activation_attempt_path = crate::dbcstate::default_path(cfg.component.wire());
+        let dbc_state_cache_path = crate::dbcstate::default_cache_path();
         let gate_store = crate::commitgate::Store::new(cfg.component.wire());
         let boot_store = crate::boot::Store::new(cfg.component.wire());
         Service {
@@ -246,8 +258,15 @@ impl Service {
             vehicle_state: String::new(),
             standby_since: None,
             dbc_updating: false,
+            dashboard_power: None,
             reboot_manual: None,
             reboot_pushed: false,
+            last_reboot_defer_reason: None,
+            dbc_watch: None,
+            dbc_state_cache_path,
+            last_persisted_dbc: None,
+            dbc_cache_restore_checked: false,
+            last_preflight_stamp: 0,
             boot_pending: false,
             check_due_ms: 0,
             error: None,
@@ -318,7 +337,14 @@ impl Service {
         // Clear any crash-orphaned suspend/power inhibitors owned by this
         // component so a previous crash mid-download/install/boot-write cannot
         // permanently block suspend/hibernate.
-        for phase in ["download", "preparing", "install", "boot", "commit-gate"] {
+        for phase in [
+            "download",
+            "dbc-orchestrate",
+            "preparing",
+            "install",
+            "boot",
+            "commit-gate",
+        ] {
             let member = inhibit_member(self.cfg.component, phase);
             let _ = bus.set_remove(SET_POWER_INHIBITS, &member);
         }
@@ -343,6 +369,7 @@ impl Service {
         }
         self.refresh_installed(bus, dev);
         self.refresh_vehicle(bus);
+        self.sync_dbc_state_cache(bus);
         self.sync_dbc_peer_server();
         // Seed the reported method with the delta default; the first real plan
         // overwrites `update-method` when it starts downloading.
@@ -404,6 +431,7 @@ impl Service {
         self.refresh_settings(bus);
         dev.set_releases_url(&effective_releases_url(&self.live, &self.cfg));
         self.refresh_vehicle(bus);
+        self.sync_dbc_state_cache(bus);
         self.sync_dbc_peer_server();
         let queue = update_queue(self.cfg.component);
         while let Ok(Some(payload)) = bus.queue_receive(&queue, NONBLOCKING_MS) {
@@ -489,6 +517,7 @@ impl Service {
         self.check_due_ms = u64::MAX;
         self.check_retry_at = None;
         self.clock_wait_until = None;
+        self.dbc_watch = None;
         self.stop_dbc_peer_server();
         self.complete_boot_dbc(bus);
         for (_, member) in std::mem::take(&mut self.held) {
@@ -561,6 +590,7 @@ impl Service {
             }
             self.busy = self.phase != Phase::Idle;
         }
+        self.advance_dbc_watch(bus);
         match self.phase {
             Phase::Downloading => self.download_step(bus, dev),
             Phase::BootInstalling => self.boot_write_step(bus, dev),
@@ -721,6 +751,17 @@ impl Service {
             Some(Val::Bool(b)) => *b,
             _ => false,
         };
+        let next_power = match h.get("dashboard:power") {
+            Some(Val::Text(t)) if t == "on" => Some(true),
+            Some(Val::Text(t)) if t == "off" => Some(false),
+            Some(Val::Bool(b)) => Some(*b),
+            _ => self.dashboard_power,
+        };
+        let powered_off = next_power == Some(false) && self.dashboard_power != Some(false);
+        self.dashboard_power = next_power;
+        if powered_off {
+            self.on_dashboard_power_off(bus);
+        }
     }
 
     // -------------------------------------------------------------- inhibitors

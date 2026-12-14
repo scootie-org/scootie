@@ -307,6 +307,37 @@ fn http_index_parses_channel_json() {
 }
 
 #[test]
+fn http_index_mdb_collects_dbc_peer_releases_from_shared_manifest() {
+    let mut routes = BTreeMap::new();
+    let nightly = r#"{
+        "tag_name": "nightly-20261214-bbb",
+        "assets": [
+            {"name": "scootie-mdb-nightly-20261214-bbb.swu", "size": 100, "url": "http://fixture.invalid/mdb.swu", "sha256": "aaa"},
+            {"name": "scootie-dbc-nightly-20261214-bbb.swu", "size": 200, "url": "http://fixture.invalid/dbc.swu", "sha256": "bbb"}
+        ]
+    }"#;
+    routes.insert(
+        "/latest.json".to_string(),
+        format!(r#"{{"nightly":{nightly}}}"#).into_bytes(),
+    );
+    let server = TestServer::start(routes);
+    let mut transport = HttpTransport::new(server.base(), "mdb");
+
+    let index = transport.release_index().expect("index");
+    assert_eq!(index.latest.len(), 1);
+    assert_eq!(
+        index.latest_for("nightly").map(|r| r.variant.as_str()),
+        Some("mdb")
+    );
+    let dbc = index.dbc_latest_for("nightly").expect("dbc peer release");
+    assert_eq!(dbc.tag, "nightly-20261214-bbb");
+    assert_eq!(dbc.variant, "dbc");
+    assert_eq!(dbc.asset_name, "scootie-dbc-nightly-20261214-bbb.swu");
+    assert!(index.has_channel("nightly"));
+    assert!(!index.has_channel("stable"));
+}
+
+#[test]
 fn http_download_resumes_and_verifies() {
     let body = b"0123456789".to_vec();
     let mut routes = BTreeMap::new();

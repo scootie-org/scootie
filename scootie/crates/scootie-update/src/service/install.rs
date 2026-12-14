@@ -765,6 +765,14 @@ impl Service {
         if !dwell_ok {
             return;
         }
+        if let Some(reason) = self.mdb_reboot_defer_reason(bus) {
+            if self.last_reboot_defer_reason != Some(reason) {
+                log::info!("OTA mdb deferring activation reboot: {reason}");
+                self.last_reboot_defer_reason = Some(reason);
+            }
+            return;
+        }
+        self.last_reboot_defer_reason = None;
         if effective_dry_run(&self.live, &self.cfg) {
             // Dry run: log only; the update is otherwise complete.
             let _ = self.reporter.set_idle(bus);

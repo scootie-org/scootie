@@ -34,6 +34,10 @@ pub const Q_UPDATE: &str = "scooter:update";
 pub const Q_POWER: &str = "scooter:power";
 /// The reboot command payload.
 pub const CMD_REBOOT: &str = "reboot";
+/// `scooter:hardware` — hardware control queue (`dashboard:on` / `dashboard:off`).
+pub const Q_HARDWARE: &str = "scooter:hardware";
+pub const CMD_DASHBOARD_ON: &str = "dashboard:on";
+pub const CMD_DASHBOARD_OFF: &str = "dashboard:off";
 
 /// `scooter:update:<component>` — the per-component command queue.
 pub fn update_queue(component: Component) -> String {
@@ -60,6 +64,7 @@ pub fn inhibit_member(component: Component, phase: &str) -> String {
     let c = component.wire();
     match phase {
         "download" => format!("download-transfer:{c}:suspend-only"),
+        "dbc-orchestrate" => format!("dbc-orchestrate:{c}:suspend-only"),
         "preparing" => format!("preparing:{c}:delay"),
         // A DBC rootfs write is an untimed block; an MDB install uses a delay.
         "install" if component == Component::Dbc => "install:dbc".to_string(),
@@ -106,6 +111,12 @@ pub const F_REUSED: &str = "reused";
 pub const F_FETCHED: &str = "fetched";
 pub const F_TOTAL: &str = "total";
 pub const F_SOURCE: &str = "source";
+/// MDB-side DBC preflight assessment fields (`preflight-*:dbc`).
+pub const F_PREFLIGHT_RESULT: &str = "preflight-result";
+pub const F_PREFLIGHT_VERSION: &str = "preflight-version";
+pub const F_PREFLIGHT_TIME: &str = "preflight-time";
+/// Provenance of the published DBC OTA/version state (`"live"` or `"cached"`).
+pub const F_STATE_ORIGIN: &str = "state-origin";
 
 /// Namespace an `ota` field for a component (`status` → `status:mdb`).
 pub fn field(name: &str, component: Component) -> String {

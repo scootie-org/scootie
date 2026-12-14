@@ -95,6 +95,16 @@ pub const PREVIEW_READY: &str = "ready";
 pub const PREVIEW_UNAVAILABLE: &str = "unavailable";
 pub const PREVIEW_ERROR: &str = "error";
 
+/// MDB-side DBC preflight assessment values (`preflight-result:dbc`).
+pub const DBC_PREFLIGHT_AVAILABLE: &str = "available";
+pub const DBC_PREFLIGHT_UP_TO_DATE: &str = "up-to-date";
+pub const DBC_PREFLIGHT_NO_RELEASE: &str = "no-release";
+pub const DBC_PREFLIGHT_UNKNOWN: &str = "unknown";
+
+/// Provenance markers for `state-origin:dbc`.
+pub const STATE_ORIGIN_LIVE: &str = "live";
+pub const STATE_ORIGIN_CACHED: &str = "cached";
+
 /// What one transfer moved, and how. This is the only transfer
 /// accounting the status carries: the zchunk model reports reused bytes,
 /// fetched bytes and the plan's total — nothing else is tracked.
@@ -172,6 +182,12 @@ impl Reporter {
         log::info!("OTA {} terminal phase={}", self.component.wire(), st.wire());
         let mut fields = self.cleared_fields();
         fields[0] = (self.field(F_STATUS), Val::Text(st.wire().to_string()));
+        if self.component == Component::Dbc {
+            fields.push((
+                self.field(F_STATE_ORIGIN),
+                Val::Text(STATE_ORIGIN_LIVE.to_string()),
+            ));
+        }
         let ops = [
             Op::Push(StateKey::Ota, fields),
             Op::TopicPublish(
@@ -213,6 +229,12 @@ impl Reporter {
             Val::Text(Status::Idle.wire().to_string()),
         );
         fields[2] = (self.field(F_UPDATE_METHOD), Val::Text(method.to_string()));
+        if self.component == Component::Dbc {
+            fields.push((
+                self.field(F_STATE_ORIGIN),
+                Val::Text(STATE_ORIGIN_LIVE.to_string()),
+            ));
+        }
         self.push(bus, fields)
     }
 
@@ -232,48 +254,51 @@ impl Reporter {
         method: &str,
     ) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
-        self.push(
-            bus,
-            vec![
-                (self.field(F_STATUS), t(Status::Downloading.wire())),
-                (self.field(F_UPDATE_VERSION), t(version)),
-                (self.field(F_UPDATE_METHOD), t(method)),
-                (self.field(F_DOWNLOAD_PROGRESS), t("0")),
-                (self.field(F_DOWNLOAD_BYTES), t("0")),
-                (self.field(F_DOWNLOAD_TOTAL), t("0")),
-                (self.field(F_INSTALL_PROGRESS), t("0")),
-                (self.field(F_ERROR), t("")),
-                (self.field(F_ERROR_MESSAGE), t("")),
-            ],
-        )
+        let mut fields = vec![
+            (self.field(F_STATUS), t(Status::Downloading.wire())),
+            (self.field(F_UPDATE_VERSION), t(version)),
+            (self.field(F_UPDATE_METHOD), t(method)),
+            (self.field(F_DOWNLOAD_PROGRESS), t("0")),
+            (self.field(F_DOWNLOAD_BYTES), t("0")),
+            (self.field(F_DOWNLOAD_TOTAL), t("0")),
+            (self.field(F_INSTALL_PROGRESS), t("0")),
+            (self.field(F_ERROR), t("")),
+            (self.field(F_ERROR_MESSAGE), t("")),
+        ];
+        if self.component == Component::Dbc {
+            fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
+        }
+        self.push(bus, fields)
     }
 
     pub fn set_preparing(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
-        self.push(
-            bus,
-            vec![
-                (self.field(F_STATUS), t(Status::Preparing.wire())),
-                (self.field(F_DOWNLOAD_PROGRESS), t("")),
-                (self.field(F_DOWNLOAD_BYTES), t("")),
-                (self.field(F_DOWNLOAD_TOTAL), t("")),
-                (self.field(F_INSTALL_PROGRESS), t("0")),
-            ],
-        )
+        let mut fields = vec![
+            (self.field(F_STATUS), t(Status::Preparing.wire())),
+            (self.field(F_DOWNLOAD_PROGRESS), t("")),
+            (self.field(F_DOWNLOAD_BYTES), t("")),
+            (self.field(F_DOWNLOAD_TOTAL), t("")),
+            (self.field(F_INSTALL_PROGRESS), t("0")),
+        ];
+        if self.component == Component::Dbc {
+            fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
+        }
+        self.push(bus, fields)
     }
 
     pub fn set_installing(&self, bus: &mut dyn Bus) -> Result<(), StatusError> {
         let t = |s: &str| Val::Text(s.to_string());
-        self.push(
-            bus,
-            vec![
-                (self.field(F_STATUS), t(Status::Installing.wire())),
-                (self.field(F_DOWNLOAD_PROGRESS), t("")),
-                (self.field(F_DOWNLOAD_BYTES), t("")),
-                (self.field(F_DOWNLOAD_TOTAL), t("")),
-                (self.field(F_INSTALL_PROGRESS), t("0")),
-            ],
-        )
+        let mut fields = vec![
+            (self.field(F_STATUS), t(Status::Installing.wire())),
+            (self.field(F_DOWNLOAD_PROGRESS), t("")),
+            (self.field(F_DOWNLOAD_BYTES), t("")),
+            (self.field(F_DOWNLOAD_TOTAL), t("")),
+            (self.field(F_INSTALL_PROGRESS), t("0")),
+        ];
+        if self.component == Component::Dbc {
+            fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
+        }
+        self.push(bus, fields)
     }
 
     /// `SetPendingReboot` / `SetPendingRebootForVersion`.
@@ -293,7 +318,29 @@ impl Reporter {
         if let Some(v) = target {
             fields.push((self.field(F_UPDATE_VERSION), t(v)));
         }
+        if self.component == Component::Dbc {
+            fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
+        }
         self.push(bus, fields)
+    }
+
+    /// Publish MDB-side DBC preflight assessment fields atomically.
+    pub fn set_dbc_preflight(
+        &self,
+        bus: &mut dyn Bus,
+        result: &str,
+        version: &str,
+        checked_at: &str,
+    ) -> Result<(), StatusError> {
+        let t = |s: &str| Val::Text(s.to_string());
+        self.push(
+            bus,
+            vec![
+                (self.field(F_PREFLIGHT_RESULT), t(result)),
+                (self.field(F_PREFLIGHT_VERSION), t(version)),
+                (self.field(F_PREFLIGHT_TIME), t(checked_at)),
+            ],
+        )
     }
 
     /// `SetCommitGate`: what the commit gate is doing, as its own `ota` fields
@@ -412,7 +459,7 @@ impl Reporter {
             log::error!("OTA {} installer said: {message}", self.component.wire());
         }
         let t = |s: &str| Val::Text(s.to_string());
-        let fields = vec![
+        let mut fields = vec![
             (self.field(F_STATUS), t(Status::Error.wire())),
             (self.field(F_ERROR), t(code)),
             (self.field(F_ERROR_MESSAGE), t(message)),
@@ -421,6 +468,9 @@ impl Reporter {
             (self.field(F_DOWNLOAD_TOTAL), t("")),
             (self.field(F_INSTALL_PROGRESS), t("")),
         ];
+        if self.component == Component::Dbc {
+            fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
+        }
         let ops = [
             Op::Push(StateKey::Ota, fields),
             Op::TopicPublish(
