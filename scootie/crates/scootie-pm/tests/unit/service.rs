@@ -47,6 +47,7 @@ fn base_ms() -> i64 {
 }
 
 fn scheduled(svc: &mut Service, base: i64) {
+    svc.sched = Scheduler::new_in(svc.cfg.wake_timer_max_seconds, crate::cron::TimeZone::Utc);
     svc.set_wall(base);
     svc.sched.start(base, 0);
     svc.sched.set_cron("0 22 * * *", base);

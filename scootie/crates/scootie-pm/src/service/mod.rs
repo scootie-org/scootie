@@ -28,6 +28,7 @@ use scootie_bus::state_keys_capnp::StateKey;
 
 use crate::bus::*;
 use crate::clock::{ClockGuard, ClockSources};
+use crate::cron::TimeZone;
 use crate::device::PmDevice;
 #[cfg(test)]
 use crate::device::PowerCmd;
@@ -61,6 +62,8 @@ pub struct ServiceConfig {
     /// Overrides the plausibility floor (epoch ms) for deterministic runs;
     /// `None` loads it from `clock_root` at `start`.
     pub clock_floor_ms: Option<i64>,
+    /// Timezone used to interpret `pm.scheduled-hibernate-cron` (local time in production).
+    pub cron_tz: TimeZone,
 }
 
 impl Default for ServiceConfig {
@@ -78,6 +81,7 @@ impl Default for ServiceConfig {
             hibernation_timer_ms: DEFAULT_HIBERNATION_TIMER_MS,
             clock_root: PathBuf::from("/"),
             clock_floor_ms: None,
+            cron_tz: TimeZone::Local,
         }
     }
 }
@@ -307,7 +311,7 @@ pub struct Service {
 impl Service {
     pub fn new(cfg: ServiceConfig) -> Service {
         let timer = Timer::new(cfg.hibernation_timer_ms);
-        let sched = Scheduler::new(cfg.wake_timer_max_seconds);
+        let sched = Scheduler::new_in(cfg.wake_timer_max_seconds, cfg.cron_tz);
         let clock_sources = ClockSources::production(cfg.clock_root.clone());
         let target = cfg.default_state.clone();
         Service {
@@ -578,9 +582,15 @@ impl Service {
     /// inhibitors and the `remote-access` snapshot are polled by the bin's
     /// idle cap; scheduled hibernation fires minutes away are cap-bounded.
     pub fn next_deadline(&self) -> Option<u64> {
+        let sched_due = (self.wall_ms > 0)
+            .then(|| self.sched.next_fire_wall_ms())
+            .flatten()
+            .and_then(|fire_wall_ms| u64::try_from(fire_wall_ms.checked_sub(self.wall_ms)?).ok())
+            .map(|rem_ms| self.now_ms.saturating_add(rem_ms));
         [
             self.timeout.map(|(due, _)| due),
             self.timer.due(),
+            sched_due,
             self.battery_guard.last_ditch_recheck_at,
             (!self.remote_access.suspend_when_online)
                 .then_some(self.remote_access.grace_recheck_at)

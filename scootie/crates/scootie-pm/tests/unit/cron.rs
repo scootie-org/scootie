@@ -157,3 +157,37 @@ fn civil_reports_known_utc_fields() {
     assert_eq!(civil(253_402_300_799_000), (59, 23, 31, 12, 5)); // 9999-12-31
     assert_eq!(civil(-86_400_000), (0, 0, 31, 12, 3)); // 1969-12-31
 }
+
+#[test]
+fn fixed_offset_timezones_shift_fire_and_lookback_instants() {
+    let c = Cron::parse("30 10 * * *").unwrap();
+    // CET (UTC+1): 10:30 CET == 09:30 UTC.
+    let cet = TimeZone::FixedOffsetSecs(3_600);
+    let at_0929z = JAN1 + 9 * 3_600_000 + 29 * 60_000;
+    let at_0930z = JAN1 + 9 * 3_600_000 + 30 * 60_000;
+    assert_eq!(c.next_after_in(at_0929z, cet), Some(at_0930z));
+    assert_eq!(
+        c.previous_before_in(at_0930z + 5 * 60_000, 3_600_000, cet),
+        Some(at_0930z)
+    );
+
+    // EST (UTC-5): 22:30 EST on Jan 1 == 03:30 UTC on Jan 2.
+    let est = TimeZone::FixedOffsetSecs(-18_000);
+    let late = Cron::parse("30 22 * * 4").unwrap(); // Thursday 22:30 EST
+    let at_jan2_0329z = JAN1 + 86_400_000 + 3 * 3_600_000 + 29 * 60_000;
+    let at_jan2_0330z = JAN1 + 86_400_000 + 3 * 3_600_000 + 30 * 60_000;
+    assert_eq!(late.next_after_in(at_jan2_0329z, est), Some(at_jan2_0330z));
+}
+
+#[test]
+fn local_timezone_matches_libc_localtime_fields() {
+    let c = Cron::parse("30 10 * * *").unwrap();
+    let next = c.next_after_in(JAN1, TimeZone::Local).unwrap();
+    assert!(next > JAN1);
+    let (_, _, _, hour, minute, _) = local_civil_ymd(next);
+    assert_eq!((hour, minute), (10, 30));
+    assert_eq!(
+        c.previous_before_in(next + 60_000, 3_600_000, TimeZone::Local),
+        Some(next)
+    );
+}

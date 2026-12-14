@@ -577,11 +577,25 @@ impl Service {
                     }
                 }
             }
-            S_SCHEDULED_ENABLED => self.sched.set_enabled(value == "true", self.wall_ms),
+            S_SCHEDULED_ENABLED => {
+                self.sched.set_enabled(value == "true", self.wall_ms);
+                if runtime {
+                    self.log_info(format!(
+                        "scheduled-hibernate enabled={} next_fire_wall_ms={:?}",
+                        value == "true",
+                        self.sched.next_fire_wall_ms()
+                    ));
+                }
+            }
             S_SCHEDULED_CRON => {
                 if let Err(why) = self.sched.try_set_cron(value, self.wall_ms) {
                     self.log_warn(format!(
                         "scheduled-hibernate cron rejected ({value:?}): {why}"
+                    ));
+                } else if runtime {
+                    self.log_info(format!(
+                        "scheduled-hibernate cron={value:?} next_fire_wall_ms={:?}",
+                        self.sched.next_fire_wall_ms()
                     ));
                 }
             }

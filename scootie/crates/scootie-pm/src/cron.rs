@@ -2,9 +2,20 @@
 //! `pm.scheduled-hibernate-cron`, supporting wildcards, steps (`*/5`), ranges,
 //! and comma-separated lists.
 //!
-//! `next_after` jumps directly across matching months, days, hours, and minutes
-//! (bounded to an 8-year leap-year cycle) on **wall** milliseconds interpreted
-//! as UTC.
+//! `next_after_in` jumps directly across matching months, days, hours, and
+//! minutes (bounded to an 8-year leap-year cycle) in the requested [`TimeZone`]
+//! (local time on the board, or UTC / fixed offset in deterministic tests).
+
+/// Timezone used to interpret cron fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeZone {
+    /// System local timezone (`localtime_r` / `mktime`, honoring `/etc/localtime` and `TZ`).
+    Local,
+    /// Coordinated Universal Time.
+    Utc,
+    /// Fixed offset east of UTC in seconds (e.g. `+3600` for CET).
+    FixedOffsetSecs(i32),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cron {
@@ -153,11 +164,16 @@ impl Cron {
             && day_matches
     }
 
-    /// The first matching minute strictly after `after_ms`, jumping directly
-    /// across fields within an 8-year leap-year cycle.
+    /// The first matching minute strictly after `after_ms` in UTC.
     pub fn next_after(&self, after_ms: i64) -> Option<i64> {
+        self.next_after_in(after_ms, TimeZone::Utc)
+    }
+
+    /// The first matching minute strictly after `after_ms` in `tz`, jumping
+    /// directly across fields within an 8-year leap-year cycle.
+    pub fn next_after_in(&self, after_ms: i64, tz: TimeZone) -> Option<i64> {
         let start = floor_minute(after_ms).checked_add(60_000)?;
-        let (mut year, mut month, mut day, mut hour, mut minute, _) = civil_ymd(start);
+        let (mut year, mut month, mut day, mut hour, mut minute, _) = civil_ymd_in(start, tz);
         let max_year = year.saturating_add(8);
 
         while year <= max_year {
@@ -223,7 +239,30 @@ impl Cron {
             }
 
             match self.minutes.next_ge(minute) {
-                Some(m) => return utc_ms(year, month, day, hour, m),
+                Some(m) => {
+                    if let Some(ts) = civil_to_epoch_ms(year, month, day, hour, m, tz, start) {
+                        if ts >= start {
+                            return Some(ts);
+                        }
+                    }
+                    minute = m + 1;
+                    if minute > 59 {
+                        hour += 1;
+                        minute = self.minutes.first();
+                        if hour > 23 {
+                            hour = self.hours.first();
+                            day += 1;
+                            if day > dim {
+                                month += 1;
+                                day = 1;
+                                if month > 12 {
+                                    year = year.checked_add(1)?;
+                                    month = self.month.first();
+                                }
+                            }
+                        }
+                    }
+                }
                 None => {
                     hour += 1;
                     minute = self.minutes.first();
@@ -245,13 +284,19 @@ impl Cron {
         None
     }
 
-    /// The latest matching minute at or before `at_ms`, no older than
-    /// `at_ms - lookback_ms`. Returns `None` when nothing matches in the window.
+    /// The latest matching minute at or before `at_ms` in UTC, no older than
+    /// `at_ms - lookback_ms`.
     pub fn previous_before(&self, at_ms: i64, lookback_ms: i64) -> Option<i64> {
+        self.previous_before_in(at_ms, lookback_ms, TimeZone::Utc)
+    }
+
+    /// The latest matching minute at or before `at_ms` in `tz`, no older than
+    /// `at_ms - lookback_ms`. Returns `None` when nothing matches in the window.
+    pub fn previous_before_in(&self, at_ms: i64, lookback_ms: i64, tz: TimeZone) -> Option<i64> {
         let mut t = floor_minute(at_ms);
         let floor = at_ms - lookback_ms;
         while t >= floor {
-            let (min, hour, dom, month, dow) = civil(t);
+            let (_, month, dom, hour, min, dow) = civil_ymd_in(t, tz);
             if self.matches_parts(min, hour, dom, month, dow) {
                 return Some(t);
             }
@@ -333,9 +378,105 @@ fn floor_minute(ms: i64) -> i64 {
     ms - ms.rem_euclid(60_000)
 }
 
+fn civil_ymd_in(ms: i64, tz: TimeZone) -> (i64, u32, u32, u32, u32, u32) {
+    match tz {
+        TimeZone::Utc => civil_ymd(ms),
+        TimeZone::FixedOffsetSecs(offset) => {
+            let shifted = ms.saturating_add(i64::from(offset) * 1_000);
+            civil_ymd(shifted)
+        }
+        TimeZone::Local => local_civil_ymd(ms),
+    }
+}
+
+fn local_civil_ymd(ms: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = ms.div_euclid(1_000);
+    #[allow(clippy::unnecessary_cast)]
+    let representable = (libc::time_t::MIN as i64..=libc::time_t::MAX as i64).contains(&secs);
+    if representable {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let secs = secs as libc::time_t;
+        if !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return (
+                i64::from(tm.tm_year) + 1900,
+                (tm.tm_mon + 1) as u32,
+                tm.tm_mday as u32,
+                tm.tm_hour as u32,
+                tm.tm_min as u32,
+                tm.tm_wday as u32,
+            );
+        }
+    }
+    civil_ymd(ms)
+}
+
+fn mktime_candidate(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    isdst: libc::c_int,
+) -> Option<i64> {
+    let tm_year = i32::try_from(year.checked_sub(1900)?).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = tm_year;
+    tm.tm_mon = (month as i32) - 1;
+    tm.tm_mday = day as i32;
+    tm.tm_hour = hour as i32;
+    tm.tm_min = minute as i32;
+    tm.tm_sec = 0;
+    tm.tm_isdst = isdst;
+    let secs = unsafe { libc::mktime(&mut tm) };
+    if secs == -1 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    (secs as i64).checked_mul(1_000)
+}
+
+fn civil_to_epoch_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    tz: TimeZone,
+    min_ms: i64,
+) -> Option<i64> {
+    match tz {
+        TimeZone::Utc => utc_ms(year, month, day, hour, minute),
+        TimeZone::FixedOffsetSecs(offset) => {
+            utc_ms(year, month, day, hour, minute)?.checked_sub(i64::from(offset) * 1_000)
+        }
+        TimeZone::Local => {
+            // Check DST-on and standard-time interpretations so fall-back
+            // repeated hours resolve cleanly to the earliest instant >= min_ms.
+            let mut best: Option<i64> = None;
+            for isdst in [1, 0] {
+                if let Some(ms) = mktime_candidate(year, month, day, hour, minute, isdst) {
+                    let (y, mo, d, h, mi, _) = local_civil_ymd(ms);
+                    if (y, mo, d, h, mi) == (year, month, day, hour, minute) && ms >= min_ms {
+                        best = Some(best.map_or(ms, |b| b.min(ms)));
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            // Spring-forward gap (non-existent local time): let mktime normalize.
+            if let Some(ms) = mktime_candidate(year, month, day, hour, minute, -1) {
+                return Some(ms);
+            }
+            utc_ms(year, month, day, hour, minute)
+        }
+    }
+}
+
 /// Civil time from epoch milliseconds interpreted as UTC: (minute, hour, dom,
 /// month, dow) with dow 0=Sunday. `gmtime_r` is UTC by definition and reads no
 /// timezone database, so the result cannot depend on the host's `TZ`.
+#[cfg(test)]
 fn civil(ms: i64) -> (u32, u32, u32, u32, u32) {
     let secs = ms.div_euclid(1_000);
     // `time_t`'s own range: a 64-bit target covers every `i64` second, while
@@ -414,6 +555,7 @@ fn utc_ms(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> Option<i64
 
 /// Howard Hinnant's civil_from_days over the full `i64` epoch-millisecond
 /// range: the fallback for instants a 32-bit `time_t` cannot carry.
+#[cfg(test)]
 fn civil_arith(ms: i64) -> (u32, u32, u32, u32, u32) {
     let (_, m, d, hour, minute, dow) = civil_ymd(ms);
     (minute, hour, d, m, dow)

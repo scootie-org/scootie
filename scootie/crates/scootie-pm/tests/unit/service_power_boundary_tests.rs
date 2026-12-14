@@ -825,6 +825,7 @@ fn c5_suspend_programs_earliest_rtc_wakealarm_from_idle_timer_and_cron() {
     bus.safe();
     let mut dev = Device::default();
     let mut svc = issuing(T_SUSPEND);
+    svc.sched = Scheduler::new_in(svc.cfg.wake_timer_max_seconds, TimeZone::Utc);
     let wall_base = 1_767_225_600_000i64 + 21 * 3_600_000; // 21:00:00Z
     svc.set_wall(wall_base);
     svc.timer.set_value(7_200, 0); // 2h idle timer -> 23:00:00Z
@@ -1325,7 +1326,10 @@ fn scheduled_hibernate_fires_when_standby_was_seeded_before_start() {
 
     let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let boot_ref = Arc::clone(&boot_ms);
-    let mut svc = Service::new(ServiceConfig::default());
+    let mut svc = Service::new(ServiceConfig {
+        cron_tz: TimeZone::Utc,
+        ..ServiceConfig::default()
+    });
     svc.set_wall(wall_base);
     svc.set_clock_sources(ClockSources::injected(
         PathBuf::from("/nonexistent"),
@@ -1408,7 +1412,10 @@ fn clock_guard_reanchors_on_new_trusted_clock_sync() {
 
     let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let boot_ref = Arc::clone(&boot_ms);
-    let mut svc = Service::new(ServiceConfig::default());
+    let mut svc = Service::new(ServiceConfig {
+        cron_tz: TimeZone::Utc,
+        ..ServiceConfig::default()
+    });
     svc.set_wall(wall_base + 300_000);
     svc.set_clock_sources(ClockSources::injected(
         PathBuf::from("/nonexistent"),
@@ -1597,4 +1604,59 @@ fn stop_skips_modem_reenable_during_poweroff_and_reboot() {
         bus.client.queue_receive(Q_MODEM, 1).unwrap(),
         Some(b"enable".to_vec())
     );
+}
+
+#[test]
+fn scheduled_hibernate_evaluates_cron_in_configured_local_timezone_and_sets_next_deadline() {
+    let mut bus = Bus::new();
+    bus.state(StateKey::Vehicle, &[(F_STATE, VEHICLE_STANDBY)]);
+    bus.state(
+        StateKey::Battery0,
+        &[
+            (F_STATE, "active"),
+            (F_PRESENT, "true"),
+            ("power-confirmed-off", "false"),
+        ],
+    );
+    bus.state(
+        StateKey::Settings,
+        &[
+            ("alarm.enabled", "false"),
+            (S_SCHEDULED_ENABLED, "true"),
+            (S_SCHEDULED_CRON, "30 10 * * *"),
+            (S_SCHEDULED_DURATION, "2h"),
+        ],
+    );
+    // 2026-01-01T09:29:00Z == 10:29:00 CET (UTC+1).
+    let wall_base = 1_767_225_600_000i64 + 9 * 3_600_000 + 29 * 60_000;
+    bus.state(
+        StateKey::Clock,
+        &[(F_SOURCE, "ntp"), (F_SYNCED_AT, "2026-01-01T09:29:00Z")],
+    );
+
+    let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let boot_ref = Arc::clone(&boot_ms);
+    let mut svc = Service::new(ServiceConfig {
+        cron_tz: TimeZone::FixedOffsetSecs(3_600),
+        ..ServiceConfig::default()
+    });
+    svc.set_wall(wall_base);
+    svc.set_clock_sources(ClockSources::injected(
+        PathBuf::from("/nonexistent"),
+        move || Some(boot_ref.load(std::sync::atomic::Ordering::SeqCst)),
+        || None,
+    ));
+
+    let mut dev = Device::default();
+    svc.start(&mut bus.client, &mut dev).unwrap();
+    svc.pump(&mut bus.client, &mut dev);
+    assert_eq!(svc.state(), S_RUNNING);
+    // Exact 60 s deadline exposed so the event loop wakes on the minute boundary.
+    assert_eq!(svc.next_deadline(), Some(60_000));
+
+    // At 09:30:00Z == 10:30:00 CET, scheduled hibernation fires immediately.
+    boot_ms.store(60_000, std::sync::atomic::Ordering::SeqCst);
+    svc.advance_to_wall(60_000, wall_base + 60_000, &mut bus.client, &mut dev);
+    assert_eq!(svc.transition.target, T_HIBERNATE_FOR);
+    assert_eq!(svc.wake_timer.hibernate_for_wake_seconds, 7_200);
 }

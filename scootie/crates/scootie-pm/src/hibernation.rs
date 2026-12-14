@@ -4,7 +4,7 @@
 //! caller-supplied clock, so timers, fire deferral, time-sync gating and
 //! clock-jump handling can be exercised deterministically without sleeping.
 
-use crate::cron::Cron;
+use crate::cron::{Cron, TimeZone};
 
 /// Floor enforced on any non-zero hibernation timer value: a stray 30 s cannot
 /// hibernate the scooter the moment it parks. Setting 0 still disables the
@@ -143,6 +143,7 @@ pub const CATCHUP_WINDOW_MS: i64 = 48 * 3_600_000;
 pub struct Scheduler {
     cron_expr: String,
     cron: Option<Cron>,
+    tz: TimeZone,
     duration_ms: i64,
     enabled: bool,
     time_synced: bool,
@@ -163,9 +164,14 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(max_seconds: u32) -> Scheduler {
+        Self::new_in(max_seconds, TimeZone::Local)
+    }
+
+    pub fn new_in(max_seconds: u32, tz: TimeZone) -> Scheduler {
         Scheduler {
             cron_expr: String::new(),
             cron: None,
+            tz,
             duration_ms: 0,
             enabled: false,
             time_synced: false,
@@ -318,7 +324,10 @@ impl Scheduler {
             return false;
         }
         // Recompute the next occurrence so a re-tick does not re-fire.
-        self.next_fire = self.cron.as_ref().and_then(|c| c.next_after(nf));
+        self.next_fire = self
+            .cron
+            .as_ref()
+            .and_then(|c| c.next_after_in(nf, self.tz));
         true
     }
 
@@ -393,7 +402,7 @@ impl Scheduler {
             }
         }
         let cron = self.cron.as_ref()?;
-        let prev = cron.previous_before(now_wall, CATCHUP_WINDOW_MS)?;
+        let prev = cron.previous_before_in(now_wall, CATCHUP_WINDOW_MS, self.tz)?;
         if prev <= self.started_wall {
             return None;
         }
@@ -422,7 +431,9 @@ impl Scheduler {
 
     fn rebuild(&mut self, now_wall: i64) {
         self.next_fire = if self.enabled {
-            self.cron.as_ref().and_then(|c| c.next_after(now_wall))
+            self.cron
+                .as_ref()
+                .and_then(|c| c.next_after_in(now_wall, self.tz))
         } else {
             None
         };

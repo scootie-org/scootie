@@ -20,7 +20,7 @@ fn timer_fires_once_while_active() {
 
 #[test]
 fn scheduler_defers_then_dispatches_on_standby() {
-    let mut s = Scheduler::new(604_800);
+    let mut s = Scheduler::new_in(604_800, TimeZone::Utc);
     s.start(0, 0);
     s.set_clock_valid(true);
     s.set_cron("0 22 * * *", 0);
@@ -39,7 +39,7 @@ fn scheduler_defers_then_dispatches_on_standby() {
 
 #[test]
 fn gate_suppresses_until_time_synced() {
-    let mut s = Scheduler::new(604_800);
+    let mut s = Scheduler::new_in(604_800, TimeZone::Utc);
     s.start(0, 0);
     s.set_clock_valid(true);
     s.set_cron("0 22 * * *", 0);
@@ -56,7 +56,7 @@ fn gate_suppresses_until_time_synced() {
 
 #[test]
 fn rejects_frequent_schedule() {
-    let mut s = Scheduler::new(604_800);
+    let mut s = Scheduler::new_in(604_800, TimeZone::Utc);
     s.start(0, 0);
     s.set_cron("*/5 * * * *", 0);
     // Rejected: cron stays unset.
@@ -65,7 +65,7 @@ fn rejects_frequent_schedule() {
 
 #[test]
 fn fire_is_suppressed_when_clock_guard_is_invalid() {
-    let mut s = Scheduler::new(604_800);
+    let mut s = Scheduler::new_in(604_800, TimeZone::Utc);
     s.start(0, 0);
     s.set_cron("0 22 * * *", 0);
     s.set_duration_ms(8 * 3_600_000);
@@ -92,7 +92,7 @@ fn fire_is_suppressed_when_clock_guard_is_invalid() {
 
 #[test]
 fn scheduler_starts_clock_invalid() {
-    let mut s = Scheduler::new(604_800);
+    let mut s = Scheduler::new_in(604_800, TimeZone::Utc);
     let fire_at = 1_767_225_600_000 + 22 * 3_600_000;
     // Start 30 s before the occurrence so the tick is not classified as a
     // wall-clock jump (which would rebind the next occurrence).
