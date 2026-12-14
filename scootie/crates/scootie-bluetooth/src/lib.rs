@@ -314,21 +314,40 @@ impl NrfLink for Ttymxc1 {
             .open_fd(DFU_BAUD)
             .map_err(|e| format!("opening the DFU probe port: {e}"))?;
         let result = (|| {
-            let mut writer = FdWriter(fd);
-            usock::write_all_bounded(
-                &mut writer,
-                &dfu::slip_encode(&[
-                    dfu::NRF_DFU_OP_FIRMWARE_VERSION,
-                    dfu::NRF_DFU_IMAGE_IDX_BOOTLOADER,
-                ]),
-            )
-            .map_err(|e| format!("writing the bootloader probe: {e}"))?;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let mut reader = DeadlineReader { fd, deadline };
-            let packet = dfu::slip_read_packet(&mut reader, 64)
-                .map_err(|e| format!("reading the bootloader probe: {e}"))?;
-            let info = dfu::parse_firmware_version_response(&packet).map_err(|e| e.to_string())?;
-            Ok(info.version)
+            let overall_deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+            let mut request = vec![dfu::SLIP_END];
+            request.extend_from_slice(&dfu::slip_encode(&[
+                dfu::NRF_DFU_OP_FIRMWARE_VERSION,
+                dfu::NRF_DFU_IMAGE_IDX_BOOTLOADER,
+            ]));
+            let mut last_err = String::from("no response from bootloader");
+            for attempt in 0..3 {
+                let now = Instant::now();
+                if now >= overall_deadline {
+                    break;
+                }
+                let remaining = overall_deadline.saturating_duration_since(now);
+                let slice = remaining / (3 - attempt);
+                let attempt_deadline = now + slice.max(Duration::from_millis(150)).min(remaining);
+                unsafe { libc::tcflush(fd, libc::TCIOFLUSH) };
+                let mut writer = FdWriter(fd);
+                if let Err(e) = usock::write_all_bounded(&mut writer, &request) {
+                    last_err = format!("writing the bootloader probe: {e}");
+                    continue;
+                }
+                let mut reader = DeadlineReader {
+                    fd,
+                    deadline: attempt_deadline,
+                };
+                match dfu::slip_read_packet(&mut reader, 64) {
+                    Ok(packet) => match dfu::parse_firmware_version_response(&packet) {
+                        Ok(info) => return Ok(info.version),
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Err(e) => last_err = format!("reading the bootloader probe: {e}"),
+                }
+            }
+            Err(last_err)
         })();
         unsafe { libc::close(fd) };
         result

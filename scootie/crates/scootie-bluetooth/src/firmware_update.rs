@@ -608,11 +608,21 @@ impl FirmwareUpdater {
             ));
         }
 
-        // Probe failure is not fatal: flash the bootloader anyway (the Nordic
-        // tool soft-fails if it is already current) and continue with the app.
-        let current_bl = link
-            .probe_bootloader_version(self.config.probe_timeout_ms)
-            .unwrap_or_default();
+        // Probe failure is not fatal: queue the bootloader stage and treat
+        // Nordic Extended Error 0x05 (already current) as a clean skip.
+        let current_bl = match link.probe_bootloader_version(self.config.probe_timeout_ms) {
+            Ok(v) => {
+                log::info!(
+                    "nRF52 bootloader version probed: {v} (target BL={})",
+                    bl_target.fw_version
+                );
+                v
+            }
+            Err(e) => {
+                log::warn!("nRF52 bootloader version probe failed ({e}); queuing bootloader stage");
+                0
+            }
+        };
 
         let plan = dfu::build_dfu_plan(
             pair,
@@ -620,6 +630,7 @@ impl FirmwareUpdater {
             bl_target.fw_version,
             app_target.fw_version,
         );
+        log::info!("nRF52 DFU plan: {}", plan.summary());
         for (idx, stage) in plan.stages.iter().enumerate() {
             if let Err(failure) = self.run_stage_with_retry(stage, idx, runner) {
                 let status = match failure.phase {
@@ -726,6 +737,12 @@ impl FirmwareUpdater {
             match self.run_nordic_dfu(&stage.path, runner) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    if stage.label == "bootloader+softdevice" && is_version_too_low_error(&err) {
+                        log::info!(
+                            "nRF52 bootloader already current (Extended Error 0x05); continuing with application"
+                        );
+                        return Ok(());
+                    }
                     last = StageFailure {
                         phase: StagePhase::Flash,
                         message: err.to_string(),
@@ -920,6 +937,16 @@ fn split_pair_name(name: &str) -> Option<(String, String)> {
 struct StageFailure {
     phase: StagePhase,
     message: String,
+}
+
+fn is_version_too_low_error(err: &FirmwareUpdateError) -> bool {
+    match err {
+        FirmwareUpdateError::ToolFailed { output, .. } => {
+            output.contains("Extended Error 0x05")
+                || output.contains("The firmware version is too low")
+        }
+        _ => false,
+    }
 }
 
 fn map_run(

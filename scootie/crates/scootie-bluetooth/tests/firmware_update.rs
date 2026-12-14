@@ -559,6 +559,68 @@ fn bootloader_probe_failure_flashes_the_bootloader_anyway() {
 }
 
 #[test]
+fn bootloader_extended_error_0x05_skips_stage_and_flashes_application() {
+    let dir = TempDir::new("bl-ext-05");
+    let _pair = write_pair(dir.path(), "v1.0.6-sct", 4, 3);
+    let updater = FirmwareUpdater::new(config(dir.path()));
+    let mut runner = FakeRunner::scripted(vec![
+        ok(), // initial enter_dfu
+        RunOutcome::Failed {
+            code: Some(1),
+            output: "NordicSemiException: Extended Error 0x05: The firmware version is too low."
+                .into(),
+        }, // bootloader+softdevice rejected because BL is already v4
+        ok(), // re-enter DFU for application stage
+        ok(), // application flash succeeds
+    ]);
+    let mut clock = FakeClock::new();
+    let mut link = FakeLink::new(Err("probe timeout".to_string()));
+    let mut bus = FakeBus::new();
+
+    updater
+        .force_update(&mut runner, &mut clock, &mut link, &mut bus)
+        .unwrap();
+
+    assert_eq!(
+        call_sequence(&runner),
+        vec![
+            "enter",
+            "flash:nrf-fw-bl-v1.0.6-sct.zip",
+            "enter",
+            "flash:nrf-fw-app-v1.0.6-sct.zip",
+        ]
+    );
+    assert_eq!(bus.statuses, vec![STATUS_UPDATING, STATUS_SUCCESS]);
+    assert!(bus.faults.is_empty());
+}
+
+#[test]
+fn application_extended_error_0x05_still_fails() {
+    let dir = TempDir::new("app-ext-05");
+    let _pair = write_pair(dir.path(), "v1.0.6-sct", 4, 3);
+    let mut cfg = config(dir.path());
+    cfg.max_stage_attempts = 1;
+    let updater = FirmwareUpdater::new(cfg);
+    let mut runner = FakeRunner::scripted(vec![
+        ok(), // initial enter_dfu
+        RunOutcome::Failed {
+            code: Some(1),
+            output: "NordicSemiException: Extended Error 0x05: The firmware version is too low."
+                .into(),
+        }, // application rejected — must NOT be skipped
+    ]);
+    let mut clock = FakeClock::new();
+    let mut link = FakeLink::new(Ok(4));
+    let mut bus = FakeBus::new();
+
+    let err = updater
+        .force_update(&mut runner, &mut clock, &mut link, &mut bus)
+        .unwrap_err();
+    assert_eq!(err.status, STATUS_FAILED_DFU);
+    assert_eq!(bus.statuses, vec![STATUS_UPDATING, STATUS_FAILED_DFU]);
+}
+
+#[test]
 fn stage_skips_bootloader_when_installed_version_is_current() {
     let dir = TempDir::new("skip-bl");
     let pair = write_pair(dir.path(), "v2.1.0", 4, 2);
