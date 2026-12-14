@@ -46,16 +46,19 @@ const DEFAULT_MAP_DIR: &str = "/run/maps";
 const DEFAULT_MBTILES: &str = "/run/maps/map.mbtiles";
 const FALLBACK_MBTILES: &str = "/data/maps/map.mbtiles";
 
-const BLINKER_INTERVAL: Duration = Duration::from_millis(40);
+const BLINKER_INTERVAL: Duration = Duration::from_millis(20);
 const MAP_LOADING_INTERVAL: Duration = Duration::from_millis(80);
+/// Plausibility bound for a wall-clock blinker anchor (a blinker cannot be
+/// older than a day in practice; anything older is stale or clock skew).
+const MAX_BLINKER_ANCHOR_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Operating mode of the UI-thread animation timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IndicatorTimerMode {
     /// Stopped (0 Hz): neither turn indicators nor the map loading pulse is active.
     Stopped,
-    /// 40 ms (25 Hz): turn/hazard indicator envelope active (and ticks map
-    /// loading pulse every other tick when also loading).
+    /// 20 ms (50 Hz): turn/hazard indicator envelope active (and ticks map
+    /// loading pulse every fourth tick when also loading).
     Blinker,
     /// 80 ms (12.5 Hz): map loading pulse only (`blinker == Blinker::Off`).
     MapLoading,
@@ -76,12 +79,71 @@ fn desired_indicator_mode(
     }
 }
 
+/// Whether the kernel considers the clock synchronised (`STA_UNSYNC` clear).
+///
+/// Mirrors `scootie-update`'s check: chronyd clears `STA_UNSYNC` once synced
+/// with `rtcsync` enabled. Before that, DBC wall time can be far from the MDB
+/// wall time carried in `blinker:start_nanos`.
+#[cfg(target_os = "linux")]
+fn kernel_clock_synced() -> bool {
+    // SAFETY: `modes == 0` makes adjtimex a pure read of the kernel's NTP
+    // state into the zeroed struct we own.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::adjtimex(&mut tx) };
+    rc >= 0 && tx.status & libc::STA_UNSYNC == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_clock_synced() -> bool {
+    true
+}
+
+/// Resolve the current phase inside the blinker cycle from MDB's wall-clock
+/// anchor, or `None` when the anchor cannot be trusted.
+fn resolve_blinker_phase_ms(
+    wall_ms: u64,
+    clock_synced: bool,
+    anchor_nanos: Option<u64>,
+) -> Option<u64> {
+    if !clock_synced {
+        return None;
+    }
+    let anchor_nanos = anchor_nanos.filter(|&n| n > 0)?;
+    let anchor_ms = anchor_nanos / 1_000_000;
+    let elapsed_ms = wall_ms.checked_sub(anchor_ms)?;
+    if elapsed_ms > MAX_BLINKER_ANCHOR_AGE_MS {
+        return None;
+    }
+    Some(elapsed_ms % scootie_led::BLINK_CYCLE_MS)
+}
+
+/// Convert the trusted wall-clock anchor into a local monotonic origin.
+///
+/// Reducing to the cycle phase before subtracting avoids `Instant` underflow
+/// after a short uptime; an untrusted or missing anchor falls back to `now`.
+fn resolve_blinker_origin(
+    now: Instant,
+    wall_ms: u64,
+    clock_synced: bool,
+    anchor_nanos: Option<u64>,
+) -> Instant {
+    match resolve_blinker_phase_ms(wall_ms, clock_synced, anchor_nanos) {
+        Some(phase_ms) => now
+            .checked_sub(Duration::from_millis(phase_ms))
+            .unwrap_or(now),
+        None => now,
+    }
+}
+
 struct IndicatorState {
     mode: IndicatorTimerMode,
     blinker: Blinker,
     screen: Screen,
-    blinker_since: Instant,
-    loading_tick: bool,
+    /// Cached anchor last adopted while the blinker was active.
+    anchor_nanos: Option<u64>,
+    /// Monotonic origin of phase 0 in the current cycle.
+    phase_origin: Instant,
+    loading_ticks: u8,
 }
 
 impl IndicatorState {
@@ -90,9 +152,38 @@ impl IndicatorState {
             mode: IndicatorTimerMode::Stopped,
             blinker: Blinker::Off,
             screen: Screen::Cluster,
-            blinker_since: now,
-            loading_tick: false,
+            anchor_nanos: None,
+            phase_origin: now,
+            loading_ticks: 0,
         }
+    }
+
+    /// Adopt a new blinker state/anchor while active; ignore anchors while
+    /// off and clear the cached one on the transition to off.
+    fn update_blinker(
+        &mut self,
+        now: Instant,
+        wall_ms: u64,
+        clock_synced: bool,
+        blinker: Blinker,
+        anchor_nanos: Option<u64>,
+    ) -> bool {
+        if blinker == Blinker::Off {
+            if self.blinker != Blinker::Off || self.anchor_nanos.is_some() {
+                self.blinker = Blinker::Off;
+                self.anchor_nanos = None;
+                self.phase_origin = now;
+                return true;
+            }
+            return false;
+        }
+        if blinker != self.blinker || anchor_nanos != self.anchor_nanos {
+            self.blinker = blinker;
+            self.anchor_nanos = anchor_nanos;
+            self.phase_origin = resolve_blinker_origin(now, wall_ms, clock_synced, anchor_nanos);
+            return true;
+        }
+        false
     }
 }
 
@@ -102,6 +193,7 @@ fn sync_indicator_timer(
     state: &Rc<RefCell<IndicatorState>>,
     started: Instant,
     blinker: Blinker,
+    blinker_start_nanos: Option<u64>,
     screen: Screen,
 ) {
     let map = ui.global::<Map>();
@@ -111,24 +203,38 @@ fn sync_indicator_timer(
         map.get_map_ready(),
         map.get_load_error().is_empty(),
     );
+    let now = Instant::now();
+    let wall_ms = wall_time_ms();
 
-    let mode_changed = {
+    let (mode_changed, timing_changed) = {
         let mut s = state.borrow_mut();
-        if blinker != s.blinker {
-            s.blinker_since = Instant::now();
-            s.blinker = blinker;
-        }
+        let timing_changed = s.update_blinker(
+            now,
+            wall_ms,
+            kernel_clock_synced(),
+            blinker,
+            blinker_start_nanos,
+        );
         s.screen = screen;
         if s.mode == next_mode {
-            false
+            (false, timing_changed)
         } else {
             s.mode = next_mode;
-            s.loading_tick = false;
-            true
+            s.loading_ticks = 0;
+            (true, timing_changed)
         }
     };
 
+    let current_level = |state: &Rc<RefCell<IndicatorState>>| {
+        let s = state.borrow();
+        crate::design_arc::blink_level(s.phase_origin.elapsed().as_millis() as u64)
+    };
+
     if !mode_changed {
+        if timing_changed && next_mode == IndicatorTimerMode::Blinker {
+            ui.global::<DesignState>()
+                .set_indicator_level(current_level(state));
+        }
         return;
     }
 
@@ -140,7 +246,7 @@ fn sync_indicator_timer(
         IndicatorTimerMode::Blinker | IndicatorTimerMode::MapLoading => {
             let interval = if next_mode == IndicatorTimerMode::Blinker {
                 ui.global::<DesignState>()
-                    .set_indicator_level(crate::design_arc::blink_level(0));
+                    .set_indicator_level(current_level(state));
                 BLINKER_INTERVAL
             } else {
                 ui.global::<DesignState>().set_indicator_level(0.0);
@@ -158,24 +264,33 @@ fn sync_indicator_timer(
                 let map_ready = map.get_map_ready();
                 let load_error_empty = map.get_load_error().is_empty();
 
-                let (blinker, screen, blinker_since, stop_now, tick_loading) = {
+                let (blinker, screen, phase_origin, stop_now, tick_loading) = {
                     let mut s = state_cb.borrow_mut();
                     let want =
                         desired_indicator_mode(s.blinker, s.screen, map_ready, load_error_empty);
                     if want == IndicatorTimerMode::Stopped {
                         s.mode = IndicatorTimerMode::Stopped;
-                        (s.blinker, s.screen, s.blinker_since, true, false)
+                        (s.blinker, s.screen, s.phase_origin, true, false)
                     } else {
                         let map_loading = s.screen == Screen::Map && !map_ready && load_error_empty;
                         let tick_loading = match s.mode {
                             IndicatorTimerMode::MapLoading => map_loading,
                             IndicatorTimerMode::Blinker if map_loading => {
-                                s.loading_tick = !s.loading_tick;
-                                s.loading_tick
+                                s.loading_ticks = s.loading_ticks.wrapping_add(1);
+                                if s.loading_ticks >= 4 {
+                                    s.loading_ticks = 0;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IndicatorTimerMode::Blinker => {
+                                s.loading_ticks = 0;
+                                false
                             }
                             _ => false,
                         };
-                        (s.blinker, s.screen, s.blinker_since, false, tick_loading)
+                        (s.blinker, s.screen, s.phase_origin, false, tick_loading)
                     }
                 };
 
@@ -192,7 +307,7 @@ fn sync_indicator_timer(
                 if blinker != Blinker::Off {
                     ui.global::<DesignState>()
                         .set_indicator_level(crate::design_arc::blink_level(
-                            blinker_since.elapsed().as_millis() as u64,
+                            phase_origin.elapsed().as_millis() as u64,
                         ));
                 }
             });
@@ -466,6 +581,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
                 &indicator_state,
                 started,
                 snap.cluster.vehicle.blinker,
+                snap.cluster.vehicle.blinker_start_nanos,
                 snap.screen,
             );
             if !shown_first_frame.replace(true) {
@@ -529,6 +645,62 @@ pub fn applet_main(args: Vec<String>) -> i32 {
 mod applet_idle_tests {
     use super::*;
     use crate::applet::worker::{next_minute_delay_ms, plan_next_wakeup};
+
+    #[test]
+    fn blinker_origin_helper_guards_sync_skew_and_modulo() {
+        let wall = 1_700_000_100_000u64;
+        let anchor = (wall - 30_000) * 1_000_000;
+        assert_eq!(
+            resolve_blinker_phase_ms(wall, true, Some(anchor)),
+            Some(400)
+        );
+        assert_eq!(resolve_blinker_phase_ms(wall, false, Some(anchor)), None);
+        assert_eq!(resolve_blinker_phase_ms(wall, true, None), None);
+        assert_eq!(resolve_blinker_phase_ms(wall, true, Some(0)), None);
+        // DBC behind MDB: negative elapsed.
+        let future = (wall + 1) * 1_000_000;
+        assert_eq!(resolve_blinker_phase_ms(wall, true, Some(future)), None);
+        // DBC far ahead / stale anchor: beyond the 24 h compatibility cap.
+        let too_old = (wall - (MAX_BLINKER_ANCHOR_AGE_MS + 1)) * 1_000_000;
+        assert_eq!(resolve_blinker_phase_ms(wall, true, Some(too_old)), None);
+        let edge = (wall - MAX_BLINKER_ANCHOR_AGE_MS) * 1_000_000;
+        assert_eq!(
+            resolve_blinker_phase_ms(wall, true, Some(edge)),
+            Some(MAX_BLINKER_ANCHOR_AGE_MS % scootie_led::BLINK_CYCLE_MS)
+        );
+        // A long-running hazard anchor reduces to its cycle phase.
+        let old = (wall - (30_801 + 20 * 800)) * 1_000_000;
+        assert_eq!(resolve_blinker_phase_ms(wall, true, Some(old)), Some(401));
+
+        let now = Instant::now();
+        assert_eq!(
+            resolve_blinker_origin(now, wall, true, Some(anchor)),
+            now.checked_sub(Duration::from_millis(400)).unwrap()
+        );
+        assert_eq!(resolve_blinker_origin(now, wall, false, Some(anchor)), now);
+        assert_eq!(resolve_blinker_origin(now, wall, true, None), now);
+    }
+
+    #[test]
+    fn indicator_state_ignores_anchor_changes_while_off_and_clears_on_off() {
+        let t0 = Instant::now();
+        let wall = 1_700_000_100_000u64;
+        let anchor = (wall - 2_000) * 1_000_000;
+        let mut state = IndicatorState::new(t0);
+        assert!(state.update_blinker(t0, wall, true, Blinker::Left, Some(anchor)));
+        assert_eq!(state.anchor_nanos, Some(anchor));
+        assert_eq!(
+            state.phase_origin,
+            t0.checked_sub(Duration::from_millis(2_000 % 800)).unwrap()
+        );
+        // Off clears the cached anchor even if the stale one is still supplied.
+        assert!(state.update_blinker(t0, wall, true, Blinker::Off, Some(anchor)));
+        assert_eq!(state.blinker, Blinker::Off);
+        assert_eq!(state.anchor_nanos, None);
+        // Further Off/old-anchor snapshots do nothing.
+        assert!(!state.update_blinker(t0, wall, true, Blinker::Off, Some(anchor)));
+        assert_eq!(state.anchor_nanos, None);
+    }
 
     #[test]
     fn indicator_timer_mode_is_stopped_when_idle_and_gated_by_blinker_or_map_loading() {

@@ -1,0 +1,13 @@
+[package]
+name = "scootie-led"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-led — shared blinker LED curve data and sampling for the vehicle and dashboard"
+
+[lib]
+name = "scootie_led"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

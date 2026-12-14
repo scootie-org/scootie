@@ -104,16 +104,10 @@ pub fn sweep_pct(ms: f32) -> f32 {
     pct(boot_angle(ms))
 }
 
-/// Turn indicator 1 s envelope: 440 ms fade in, 120 ms hold, 440 ms fade out.
+/// Turn indicator envelope from the shared blinker curve: `fade10-blink`
+/// sampled over the 800 ms cycle (dark after 504 ms).
 pub fn blink_level(ms: u64) -> f32 {
-    let t = (ms % 1000) as f32;
-    if t < 440.0 {
-        t / 440.0
-    } else if t < 560.0 {
-        1.0
-    } else {
-        (1000.0 - t) / 440.0
-    }
+    scootie_led::blink_duty(ms)
 }
 
 #[cfg(test)]

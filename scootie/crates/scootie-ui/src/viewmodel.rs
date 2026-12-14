@@ -36,6 +36,8 @@ pub struct VehicleState {
     /// `vehicle.state` — the raw wire value.
     pub state: String,
     pub blinker: Blinker,
+    /// `vehicle.blinker:start_nanos` — MDB's absolute Unix-ns phase anchor.
+    pub blinker_start_nanos: Option<u64>,
     /// `vehicle.main-power` — 1 means the 48 V bus is cut.
     pub main_power_off: bool,
     /// `vehicle.unable-to-drive` — `on` means the ECU reports the scooter
@@ -437,6 +439,9 @@ impl Cluster {
                 }
                 if let Some(v) = field_text(fields, "blinker:state") {
                     self.vehicle.blinker = Blinker::parse(&v);
+                }
+                if let Some(v) = field_text(fields, "blinker:start_nanos") {
+                    self.vehicle.blinker_start_nanos = v.trim().parse::<u64>().ok();
                 }
                 // Engine fault inputs: the `unable-to-drive` toggle here; the
                 // `<source>:fault` sets arrive through `set_faults`.

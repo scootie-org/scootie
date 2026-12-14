@@ -164,8 +164,8 @@ pub const T_HIBERNATION_FORCE: u64 = 15_000;
 pub const T_HIBERNATION_FINAL: u64 = 3_000;
 /// Seatbox solenoid pulse duration.
 pub const T_SEATBOX_PULSE: u64 = 200;
-/// Blinker cycle duration.
-pub const T_BLINKER_CYCLE: u64 = 800;
+/// Blinker cycle duration (shared with the dashboard indicator animation).
+pub const T_BLINKER_CYCLE: u64 = scootie_led::BLINK_CYCLE_MS;
 /// DBC LED mirror sampling period (30 Hz).
 pub const T_DBC_LED_SAMPLE: u64 = 33;
 /// Boot-ready green LED hold before turning off.

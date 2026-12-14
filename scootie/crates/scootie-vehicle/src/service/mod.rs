@@ -32,7 +32,7 @@ use crate::fsm::Event;
 use crate::led_curves;
 use crate::trip::Trip;
 
-use blinker::{Blinker, RingOverride};
+use blinker::{next_blinker_replay_ms, Blinker, RingOverride};
 use input::Gesture;
 pub use usb0::Usb0Gate;
 
@@ -1085,9 +1085,14 @@ impl Service {
                     Blinker::Both => CUE_BLINK_BOTH,
                     Blinker::Off => CUE_BLINK_NONE,
                 };
-                self.blinker.start_ms = self.now;
+                // Keep replays on the original phase grid so the DBC mirror
+                // and the dashboard anchor stay aligned with the hardware.
                 self.cue(dev, cue);
-                self.blinker.tick_at = Some(self.now + self.cfg.blinker_cycle_ms);
+                self.blinker.tick_at = Some(next_blinker_replay_ms(
+                    due,
+                    self.now,
+                    self.cfg.blinker_cycle_ms,
+                ));
             }
         }
         if self.blinker.dbc_led_at == Some(due) {

@@ -200,9 +200,17 @@ fn the_cluster_maps_the_bus_fields() {
     let mut v = Hash::new();
     v.insert("state".into(), Val::Text("ready-to-drive".into()));
     v.insert("blinker:state".into(), Val::Text("left".into()));
+    v.insert(
+        "blinker:start_nanos".into(),
+        Val::Text("1700000100000000000".into()),
+    );
     assert!(c.apply(StateKey::Vehicle, &v));
     assert_eq!(c.vehicle.state, "ready-to-drive");
     assert_eq!(c.vehicle.blinker, Blinker::Left);
+    assert_eq!(
+        c.vehicle.blinker_start_nanos,
+        Some(1_700_000_100_000_000_000)
+    );
 
     // Wheel-corrected speed wins over raw speed.
     let mut e = Hash::new();

@@ -16,6 +16,7 @@ path = "src/bin/scootie-vehicle.rs"
 [dependencies]
 scootie-bus = { workspace = true }
 scootie-access = { workspace = true }
+scootie-led = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
 scootie-log = { workspace = true }

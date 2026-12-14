@@ -23,6 +23,22 @@ pub(super) enum Blinker {
     Both,
 }
 
+/// Next hardware replay deadline on the fixed phase grid anchored at the
+/// original blinker start.
+///
+/// The replay that just fired was scheduled for `due`. Advance one cycle; if
+/// the scheduler is already at or past that next deadline, skip whole cycles
+/// so the next replay is strictly in the future without replaying a burst.
+pub(super) fn next_blinker_replay_ms(due: u64, now: u64, cycle_ms: u64) -> u64 {
+    let cycle = cycle_ms.max(1);
+    let next = due.saturating_add(cycle);
+    if next > now {
+        return next;
+    }
+    let behind = now - next;
+    next.saturating_add((behind / cycle + 1).saturating_mul(cycle))
+}
+
 impl Blinker {
     pub(super) fn wire(self) -> &'static str {
         match self {

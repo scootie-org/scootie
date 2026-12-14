@@ -4358,6 +4358,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "scootie-led"
+version = "0.1.0"
+
+[[package]]
 name = "scootie-link"
 version = "0.1.0"
 dependencies = [
@@ -4428,6 +4432,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "scootie-bus",
+ "scootie-led",
  "scootie-log",
  "scootie-map",
  "scootie-ui",
@@ -4482,6 +4487,7 @@ dependencies = [
  "scootie-access",
  "scootie-bus",
  "scootie-harness",
+ "scootie-led",
  "scootie-log",
  "serde",
  "serde_json",

@@ -4,7 +4,7 @@ resolver = "2"
 # keeps its own upstream manifest and is only compiled through
 # `[patch.crates-io]` below.
 exclude = ["vendor/i-slint-backend-linuxkms", "vendor/femtovg"]
-members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
+members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-led", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 scootie-access = { path = "crates/scootie-access" }
 scootie-bus = { path = "crates/scootie-bus" }
+scootie-led = { path = "crates/scootie-led" }
 scootie-log = { path = "crates/scootie-log" }
 
 # Vendored patch: Slint's linuxkms backend is patched to adopt an

@@ -458,6 +458,30 @@ fn realtime_scheduler_coalesces_overdue_blinkers_instead_of_replaying() {
 }
 
 #[test]
+fn blinker_replay_deadlines_stay_on_the_fixed_phase_grid() {
+    let due = 10_000;
+    let cycle = T_BLINKER_CYCLE;
+    assert_eq!(
+        super::blinker::next_blinker_replay_ms(due, due, cycle),
+        due + cycle
+    );
+    assert_eq!(
+        super::blinker::next_blinker_replay_ms(due, due + 250, cycle),
+        due + cycle
+    );
+    // One full cycle late skips the missed replay rather than firing twice.
+    assert_eq!(
+        super::blinker::next_blinker_replay_ms(due, due + cycle, cycle),
+        due + 2 * cycle
+    );
+    let now = due + 10_000;
+    let next = super::blinker::next_blinker_replay_ms(due, now, cycle);
+    assert!(next > now);
+    assert_eq!((next - due) % cycle, 0);
+    assert_eq!(next, due + 13 * cycle);
+}
+
+#[test]
 fn physical_dwell_is_armed_after_a_slow_gpio_write_completes() {
     struct Slow<'a>(Hw<'a>);
     impl VehicleHardware for Slow<'_> {
@@ -2617,8 +2641,8 @@ fn dbc_mirror_square_sequence_and_single_stop_zero() {
         &r.dbc_writes()[base..],
         ["blinker_green:255", "blinker_green:0"]
     );
-    // The rest of the cycle is dark; the 800 ms replay re-anchors, and the
-    // sample at 825 is bright again.
+    // The rest of the cycle is dark; the 800 ms replay stays on the original
+    // phase grid, and the sample at 825 is bright again.
     r.advance(404 + 33);
     assert_eq!(
         &r.dbc_writes()[base..],
