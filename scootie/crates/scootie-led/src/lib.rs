@@ -73,8 +73,10 @@ mod tests {
         };
         assert_eq!(bytes.len(), BLINK_FADE10.len() * 2);
         let samples: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert_eq!(samples.as_slice(), &BLINK_FADE10);
     }
