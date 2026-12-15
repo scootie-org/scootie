@@ -103,6 +103,9 @@ impl Reader {
             log::info!("battery {}: pack departed", self.index);
         }
         self.logged_admission = None;
+        self.closed_cmd_ok = false;
+        self.closed_cmd_retries = 0;
+        self.closed_wake_followup = false;
         self.sync_now();
         self.admission.lock().absent(self.index, self.now);
         self.current_tag_uid = None;

@@ -76,11 +76,13 @@ impl Bus {
 
 // ------------------------------------------------------------- scripted NFC
 
+const S_ASLEEP: u32 = 0xA498_3474;
 const S_IDLE: u32 = 0xB916_4828;
 const S_ACTIVE: u32 = 0xC658_3518;
 
 const CMD_ON: &str = "cmd:50505050";
 const CMD_OPENED: &str = "cmd:48525259";
+const CMD_CLOSED: &str = "cmd:4d4b4d4b";
 
 /// Build the three 16-byte status blocks (the harness's encoder, verbatim).
 fn blocks(
@@ -137,6 +139,10 @@ struct Dev {
     select_err: Option<NfcError>,
     stop_err: Option<NfcError>,
     write_err: Option<NfcError>,
+    /// Fail this many `SeatboxClosed` (`0x4D4B4D4B`) writes with `Transient`.
+    fail_closed_writes: usize,
+    /// Transition the scripted pack to `S_ACTIVE` once `On` (`0x50505050`) is written.
+    activate_on_on: bool,
     read_binaries: u64,
     /// Discover the tag as something other than a Type 2 Tag (a phone/card).
     foreign: bool,
@@ -240,6 +246,14 @@ impl NfcDevice for Dev {
         }
         if address == 0x0330 && data.len() == 4 {
             let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            if word == 0x4D4B_4D4B && self.fail_closed_writes > 0 {
+                self.fail_closed_writes -= 1;
+                self.log.push("wfail:closed".into());
+                return Err(NfcError::Transient);
+            }
+            if word == 0x5050_5050 && self.activate_on_on && self.blocks[1].len() >= 4 {
+                self.blocks[1][0..4].copy_from_slice(&S_ACTIVE.to_le_bytes());
+            }
             self.log.push(format!("cmd:{word:08x}"));
         }
         Ok(())
@@ -1022,5 +1036,146 @@ fn a_foreign_tag_on_the_reader_is_not_a_pack() {
         r.field(StateKey::Battery0, "present").as_deref(),
         Some("false"),
         "the foreign tag must not be reported as the pack"
+    );
+}
+
+/// Waking an `Asleep` pack with the seatbox closed schedules a single 3 s
+/// follow-up `SeatboxClosed` heartbeat (giving the battery LED ring MCU time
+/// to finish booting), then returns to the normal 40 s stand-by beat (or 30 min
+/// beat on an inactive slot).
+#[test]
+fn waking_asleep_pack_closed_sends_one_shot_followup_seatbox_closed() {
+    // Active slot: Asleep -> Active on first ON (which cancels `Tk::Confirm`),
+    // yet a one-shot 3 s follow-up `SeatboxClosed` is still sent before the
+    // 40 s stand-by beat takes over.
+    let mut r = rig(40_000, 1_800_000);
+    r.svc.readers.truncate(1);
+    r.push_vehicle("stand-by", "closed");
+    r.dev.inject(&frame(58_000, 90, S_ASLEEP), true);
+    r.dev.activate_on_on = true;
+    r.start();
+
+    let first_closed = r
+        .step_until_cmd(CMD_CLOSED, 2_000, 100)
+        .expect("initial SeatboxClosed was not written");
+    r.advance(1_000);
+    assert_eq!(
+        r.svc.reader(0).state(),
+        St::WaitUpdate,
+        "reader should settle in WaitUpdate after activation; log={:?}",
+        r.dev.log
+    );
+
+    let followup_closed = r
+        .step_until_cmd(CMD_CLOSED, 5_000, 100)
+        .expect("3 s follow-up SeatboxClosed was not sent after waking an Asleep pack");
+    assert!(
+        followup_closed - first_closed <= 5_000,
+        "follow-up SeatboxClosed arrived too late: {} ms",
+        followup_closed - first_closed
+    );
+
+    r.advance(1_500);
+    let closed_before = r.dev.count(CMD_CLOSED);
+    r.advance(15_000);
+    assert_eq!(
+        r.dev.count(CMD_CLOSED),
+        closed_before,
+        "follow-up must be one-shot, not repeating every 3 s; log={:?}",
+        r.dev.log
+    );
+
+    // Inactive slot (30 min off-update): an `Asleep` pack still gets one 3 s
+    // follow-up `SeatboxClosed` and then settles onto the 30 min beat (no 3 s loop).
+    let mut r_off = rig(40_000, 1_800_000);
+    r_off.svc.readers.remove(0);
+    r_off.push_vehicle("stand-by", "closed");
+    r_off.dev.inject(&frame(58_000, 90, S_ASLEEP), true);
+    r_off.start();
+
+    let off_first = r_off
+        .step_until_cmd(CMD_CLOSED, 2_000, 100)
+        .expect("inactive slot did not send initial SeatboxClosed");
+    // Pack wakes to Idle on the first command (canceling `Tk::Confirm`).
+    r_off.dev.inject(&frame(58_000, 90, S_IDLE), true);
+    r_off.advance(1_000);
+    assert_eq!(r_off.svc.reader(0).state(), St::WaitUpdate);
+
+    let off_followup = r_off
+        .step_until_cmd(CMD_CLOSED, 5_000, 100)
+        .expect("inactive slot did not send 3 s follow-up SeatboxClosed");
+    assert!(
+        off_followup - off_first <= 5_000,
+        "inactive follow-up SeatboxClosed arrived too late: {} ms",
+        off_followup - off_first
+    );
+
+    r_off.advance(1_500);
+    let off_closed_before = r_off.dev.count(CMD_CLOSED);
+    r_off.advance(60_000);
+    assert_eq!(
+        r_off.dev.count(CMD_CLOSED),
+        off_closed_before,
+        "inactive slot must return to 30 min beat after one-shot follow-up; log={:?}",
+        r_off.dev.log
+    );
+}
+
+/// A transient `SeatboxClosed` write failure is retried before entering
+/// `WaitUpdate` (rather than sleeping 40 s or 30 min without delivering it),
+/// and bounded retries still release the suspend inhibitor on persistent failure.
+#[test]
+fn failed_seatbox_closed_write_retries_before_wait_update() {
+    let mut r = rig(40_000, 1_800_000);
+    r.svc.readers.truncate(1);
+    r.push_vehicle("stand-by", "closed");
+    r.dev.inject(&frame(58_000, 90, S_ACTIVE), true);
+    // `write_command` breaks immediately on `NfcError::Transient`, so failing
+    // one `SeatboxClosed` write makes the first `SendClosed` return Err, and
+    // the retry succeeds immediately.
+    r.dev.fail_closed_writes = 1;
+    r.start();
+
+    let closed_at = r
+        .step_until_cmd(CMD_CLOSED, 3_000, 100)
+        .expect("SeatboxClosed was not retried after a transient write failure");
+    assert!(
+        closed_at < 3_000,
+        "SeatboxClosed retry waited for heartbeat instead of retrying immediately: {closed_at} ms"
+    );
+    assert_eq!(
+        r.dev.count("wfail:closed"),
+        1,
+        "precondition: first SendClosed did not fail; log={:?}",
+        r.dev.log
+    );
+    r.advance(1_000);
+    assert_eq!(r.svc.reader(0).state(), St::WaitUpdate);
+    assert!(
+        !r.client
+            .set_has("power:inhibits", "scootie-battery:0")
+            .unwrap(),
+        "inhibitor must be released once SendClosed succeeds"
+    );
+
+    // Persistent failure must be bounded so the suspend inhibitor is released.
+    let mut r2 = rig(40_000, 1_800_000);
+    r2.svc.readers.truncate(1);
+    r2.push_vehicle("stand-by", "closed");
+    r2.dev.inject(&frame(58_000, 90, S_ACTIVE), true);
+    r2.dev.fail_closed_writes = 100;
+    r2.start();
+    r2.advance(5_000);
+    assert_eq!(
+        r2.svc.reader(0).state(),
+        St::WaitUpdate,
+        "persistent SendClosed failure must still reach WaitUpdate; log={:?}",
+        r2.dev.log
+    );
+    assert!(
+        !r2.client
+            .set_has("power:inhibits", "scootie-battery:0")
+            .unwrap(),
+        "persistent SendClosed failure must not wedge the suspend inhibitor"
     );
 }

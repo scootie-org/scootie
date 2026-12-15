@@ -135,6 +135,14 @@ pub const T_DEFAULT_HEARTBEAT: u64 = 40_000;
 /// [`T_DEFAULT_HEARTBEAT`] instead.
 pub const T_UPDATE_ON: u64 = 10_000;
 pub const T_DEFAULT_OFF_UPDATE: u64 = 30 * 60 * 1_000;
+/// One-shot follow-up heartbeat delay after waking an asleep or unknown pack
+/// with the seatbox closed, giving the pack's LED ring MCU time to finish its
+/// boot sequence before receiving `SeatboxClosed`.
+pub const T_CLOSED_WAKE_FOLLOWUP: u64 = 3_000;
+/// Maximum consecutive `SendClosed` write retries within one heartbeat cycle
+/// before falling through to `WaitUpdate` so a broken write path cannot wedge
+/// the suspend inhibitor.
+pub const MAX_CLOSED_CMD_RETRIES: u32 = 3;
 /// How long an empty slot waits on the reader descriptor before re-checking
 /// the reader itself. A tag arrival wakes the wait immediately.
 pub const ABSENT_WAIT_MS: u64 = 2_500;

@@ -159,6 +159,13 @@ pub struct Reader {
     presence_backoff: u64,
     /// Last fault-32 criteria value reported from `CondStateOk`.
     last_cond_state_fault: Option<bool>,
+    /// Whether `SendClosed` succeeded in the current `HeartbeatActions` cycle.
+    closed_cmd_ok: bool,
+    /// Consecutive `SendClosed` write retries in the current cycle.
+    closed_cmd_retries: u32,
+    /// One-shot follow-up heartbeat pending after waking an asleep/unknown pack
+    /// with the seatbox closed.
+    closed_wake_followup: bool,
     published_power_off: Option<bool>,
     published_generation: u64,
 }
@@ -214,6 +221,9 @@ impl Reader {
             next_seq: 0,
             presence_backoff: T_CHECK_PRESENCE_POLL_MIN,
             last_cond_state_fault: None,
+            closed_cmd_ok: false,
+            closed_cmd_retries: 0,
+            closed_wake_followup: false,
             published_power_off: None,
             published_generation: 0,
         }

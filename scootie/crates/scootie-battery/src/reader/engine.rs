@@ -2,7 +2,10 @@
 
 use super::fsm::{default_child, parent, state_timeout, table, Ev, St, TrAct};
 use super::{Env, Reader, Tk};
-use crate::consts::{BmsCommand, T_CHECK_PRESENCE_POLL_MIN, T_CMD};
+use crate::consts::{
+    BmsCommand, BmsState, MAX_CLOSED_CMD_RETRIES, T_CHECK_PRESENCE_POLL_MIN,
+    T_CLOSED_WAKE_FOLLOWUP, T_CMD,
+};
 
 impl Reader {
     pub(super) fn in_state(&self, s: St) -> bool {
@@ -182,9 +185,15 @@ impl Reader {
             }
             St::CondSeatboxLock => {
                 if self.latched_seatbox_closed {
+                    if self.just_inserted
+                        && matches!(self.data.state, BmsState::Asleep | BmsState::Unknown)
+                    {
+                        self.closed_wake_followup = true;
+                    }
                     self.just_inserted = false;
                     Some(St::Heartbeat)
                 } else {
+                    self.closed_wake_followup = false;
                     Some(St::CondJustInserted)
                 }
             }
@@ -194,7 +203,12 @@ impl Reader {
                 // carried no data.
                 let correct = self.check_state_correct_with_fault(env);
                 if correct {
-                    Some(St::WaitUpdate)
+                    if !self.closed_cmd_ok && self.closed_cmd_retries < MAX_CLOSED_CMD_RETRIES {
+                        self.closed_cmd_retries += 1;
+                        Some(St::SendClosed)
+                    } else {
+                        Some(St::WaitUpdate)
+                    }
                 } else {
                     Some(St::SendInsertedClosed)
                 }
@@ -267,6 +281,7 @@ impl Reader {
                 self.take_inhibitor(env);
             }
             St::CheckPresence => {
+                self.closed_wake_followup = true;
                 let _ = self.write_command(BmsCommand::InsertedInScooter, env);
                 self.presence_backoff = T_CHECK_PRESENCE_POLL_MIN;
                 self.set_timer(Tk::PresencePoll, self.now + self.presence_backoff, None);
@@ -292,9 +307,16 @@ impl Reader {
             }
             St::HeartbeatActions => {
                 self.take_inhibitor(env);
+                self.closed_cmd_ok = false;
+                self.closed_cmd_retries = 0;
             }
             St::SendClosed => {
-                let _ = self.write_command(BmsCommand::SeatboxClosed, env);
+                if self.write_command(BmsCommand::SeatboxClosed, env).is_ok() {
+                    self.closed_cmd_ok = true;
+                    self.closed_cmd_retries = 0;
+                } else {
+                    self.closed_cmd_ok = false;
+                }
             }
             St::SendOnOff => {
                 let cmd = if self.should_send_on() {
@@ -313,6 +335,15 @@ impl Reader {
                 }
             }
             St::WaitUpdate => {
+                if self.closed_wake_followup {
+                    self.closed_wake_followup = false;
+                    let interval = self.get_heartbeat_interval(env).min(T_CLOSED_WAKE_FOLLOWUP);
+                    self.set_timer(
+                        Tk::Heartbeat,
+                        self.now + interval,
+                        Some(Ev::HeartbeatTimeout),
+                    );
+                }
                 self.stop_timer_if_battery_empty(env);
                 self.release_inhibitor(env);
             }
@@ -331,6 +362,7 @@ impl Reader {
                 }
             }
             St::SendOpened => {
+                self.closed_wake_followup = false;
                 let _ = self.write_command(BmsCommand::SeatboxOpened, env);
                 let t = self.get_opened_time();
                 self.set_timer(Tk::Opened, self.now + t, Some(Ev::OpenedTimeout));
