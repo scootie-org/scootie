@@ -15,10 +15,10 @@
 //!   token grammar, idle-timeout, full-sequence match, and injected clock.
 //! * [`settings`] — the dashboard settings surface (`dashboard.*` keys).
 //!
-//! The Slint views under `ui/` are compiled by `build.rs`; they cannot be
-//! measured off-hardware (no GPU here), so the observable assertions live in
-//! the view-model, the state machine and the bus/device interactions — see
-//! `tests/unit.rs`.
+//! The Slint views under `ui/` are compiled by `scootie-ui-components`'s
+//! `build.rs`; they cannot be measured off-hardware (no GPU here), so the
+//! observable assertions live in the view-model, the state machine and the
+//! bus/device interactions — see `tests/unit.rs`.
 
 pub mod address_search;
 pub mod backlight;

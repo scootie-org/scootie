@@ -4,7 +4,7 @@ resolver = "2"
 # keeps its own upstream manifest and is only compiled through
 # `[patch.crates-io]` below.
 exclude = ["vendor/i-slint-backend-linuxkms", "vendor/femtovg"]
-members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-led", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
+members = ["crates/scootie", "crates/scootie-access", "crates/scootie-bus", "crates/scootie-map", "crates/scootie-cli", "crates/scootie-harness", "crates/scootie-link", "crates/scootie-battery", "crates/scootie-motion", "crates/scootie-ecu", "crates/scootie-keycard", "crates/scootie-pn7150", "crates/scootie-led", "crates/scootie-vehicle", "crates/scootie-modem", "crates/scootie-ui", "crates/scootie-ui-components", "crates/scootie-uplink", "crates/scootie-pm", "crates/scootie-alarm", "crates/scootie-update", "crates/scootie-bluetooth", "crates/scootie-log"]
 
 [workspace.package]
 version = "0.1.0"
@@ -36,14 +36,18 @@ scootie-log = { path = "crates/scootie-log" }
 i-slint-backend-linuxkms = { path = "vendor/i-slint-backend-linuxkms" }
 femtovg = { path = "vendor/femtovg" }
 
-# Shipped release profile. `lto`/`codegen-units=1` and `opt-level="z"` trade
-# build time for flash footprint; `panic="abort"` is safe because no service
-# unwinds across FFI and tests run on the dev/test profile.
+# Shipped release profile. `opt-level="z"` and `codegen-units=1` trade build
+# time for flash footprint; `panic="abort"` is safe because no service unwinds
+# across FFI and tests run on the dev/test profile.
 [profile.release]
 # No `strip` here: Yocto's package step strips target binaries (and splits
-# debug info), and a pre-stripped file fails oe's [already-stripped] QA. The
-# host-side size win comes from lto/opt-level; the image win from OE's strip.
-lto = "thin"
+# debug info), and a pre-stripped file fails oe's [already-stripped] QA.
+#
+# LTO stays off: the multicall linker layout in scootie-applets.inc slices the
+# ELF into a stable dependency prefix and a trailing applet region, which needs
+# one native object per crate. Thin LTO merges the graph back together and
+# re-lays every crate when one applet changes, making zchunk deltas ~6x larger.
+lto = false
 codegen-units = 1
 panic = "abort"
 opt-level = "z"

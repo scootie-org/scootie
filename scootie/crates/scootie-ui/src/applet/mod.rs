@@ -34,7 +34,7 @@ use self::render::apply_snapshot;
 use self::snapshot::{UiBridge, UiCache, UiSnapshot};
 use self::worker::{bus_worker_loop, reader_loop, WorkerEvent};
 
-slint::include_modules!();
+use scootie_ui_components::*;
 
 #[cfg(all(feature = "desktop", not(feature = "map")))]
 #[path = "../navigation_preview.rs"]

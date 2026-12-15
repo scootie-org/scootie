@@ -94,8 +94,22 @@ DEPENDS:append = "${@' scootie-map-lib fontconfig libdrm virtual/egl virtual/lib
 SCOOTIE_MAP_LIB_DIR = "${@d.getVar('STAGING_LIBDIR') if scootie_has_ui(d) else ''}"
 export SCOOTIE_MAP_LIB_DIR
 
+# Delta-friendly ELF layout: stable crate sections first, applet and generated
+# Slint component sections in separate trailing output sections. -z separate-code
+# keeps the trailing sections in their own segments; see
+# files/scootie-delta-layout.py and files/scootie-delta-layout.ld.
+SCOOTIE_DELTA_LAYOUT_ORDER = "${B}/scootie-delta-layout.order"
+RUSTFLAGS:append = " -C link-arg=-Wl,-z,separate-code -C link-arg=-Wl,-T,${THISDIR}/files/scootie-delta-layout.ld -C link-arg=-Wl,--section-ordering-file=${SCOOTIE_DELTA_LAYOUT_ORDER}"
 # Non-PIE link for DBC (`ui` selected) eliminates R_ARM_RELATIVE startup relocations.
 RUSTFLAGS:append = "${@' -C relocation-model=static -C link-arg=-no-pie' if scootie_has_ui(d) else ''}"
+
+do_configure:append() {
+    install -d "${B}"
+    python3 "${THISDIR}/files/scootie-delta-layout.py" \
+        --manifest "${SCOOTIE_WS}/applets.toml" \
+        --tail-crate scootie_ui_components \
+        --out "${SCOOTIE_DELTA_LAYOUT_ORDER}"
+}
 
 RDEPENDS:${PN}:append = "${@' ' + d.getVar('SCOOTIE_UI_RUNTIME_RDEPS') if scootie_has_ui(d) else ''}"
 RDEPENDS:${PN}:append = "${@' dbus-lib' if 'modem' in scootie_selected_applets(d) else ''}"

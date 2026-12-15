@@ -1,0 +1,32 @@
+[package]
+name = "scootie-ui-components"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generated Slint dashboard components for scootie-ui"
+
+[lib]
+name = "scootie_ui_components"
+path = "src/lib.rs"
+
+[dependencies]
+# Keep this crate's Slint feature set identical to scootie-ui's base so a
+# device build unifies the renderer/backend features exactly as before.
+slint = { version = "1.18", default-features = false, features = [
+    "std",
+    "compat-1-18",
+] }
+i-slint-core = { version = "=1.18.1", default-features = false, features = [
+    "image-decoders",
+    "image-default-formats",
+    "svg",
+] }
+
+[dev-dependencies]
+ttf-parser = "0.25"
+
+[build-dependencies]
+slint-build = "1.18"
+
+[lints]
+workspace = true

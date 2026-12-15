@@ -185,6 +185,30 @@ class ManifestTests(unittest.TestCase):
                     f"{applet}: s6={meta['s6']} is not under "
                     f"{package}/files/s6-rc/ (found {sorted(houses)})")
 
+    def test_delta_layout_script_covers_every_applet_crate(self):
+        import importlib.util
+        script = RECIPE / "files" / "scootie-delta-layout.py"
+        spec = importlib.util.spec_from_file_location("scootie_delta_layout", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        rendered = module.render(self.text, ["scootie_ui_components"])
+        self.assertIn(".text : {", rendered)
+        self.assertIn(".text.applet : {", rendered)
+        tail = rendered.split(".text.applet : {", 1)[1].split("}", 1)[0]
+        excludes = next(
+            line for line in rendered.splitlines()
+            if line.lstrip().startswith("*(EXCLUDE_FILE(")
+        )
+        for meta in self.applets.values():
+            lib = meta["crate"].replace("-", "_")
+            self.assertIn(f"*{lib}-*.rcgu.o(.text*)", tail)
+            self.assertIn(f"*{lib}-*.rcgu.o", excludes)
+        self.assertIn("*scootie_ui_components-*.rcgu.o(.text*)", tail)
+        self.assertLess(
+            tail.index("*scootie_ui_components-*.rcgu.o(.text*)"),
+            tail.index("*scootie_ui-*.rcgu.o(.text*)"),
+        )
+
     def test_board_exclusions(self):
         self.assertNotIn("ui", self.presets["mdb"], "MDB must not select ui")
         for name in DBC_ONLY_EXCLUSIONS:

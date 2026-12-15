@@ -4436,11 +4436,22 @@ dependencies = [
  "scootie-log",
  "scootie-map",
  "scootie-ui",
+ "scootie-ui-components",
  "serde_json",
  "slint",
  "slint-build",
  "ttf-parser",
  "ureq",
+]
+
+[[package]]
+name = "scootie-ui-components"
+version = "0.1.0"
+dependencies = [
+ "i-slint-core",
+ "slint",
+ "slint-build",
+ "ttf-parser",
 ]
 
 [[package]]

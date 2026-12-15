@@ -26,6 +26,7 @@ required-features = ["desktop"]
 scootie-bus = { workspace = true }
 scootie-led = { workspace = true }
 scootie-log = { workspace = true }
+scootie-ui-components = { path = "../scootie-ui-components" }
 # The MapLibre Native C++ backend FFI. Optional: it needs the built
 # maplibre-native tree, so it is pulled in by the `map` feature
 # explicitly; the desktop launcher enables it for the live navigation map.
