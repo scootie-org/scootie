@@ -82,6 +82,11 @@ fn command_mapping_routes_to_expected_queues() {
         Some(("scooter:hardware", "handlebar:lock"))
     );
     assert_eq!(
+        command_target("find_scooter"),
+        Some(("scooter:blinker", "both"))
+    );
+    assert_eq!(command_target("wakeup"), Some(("scooter:power", "run")));
+    assert_eq!(
         command_target("hibernate_manual"),
         Some(("scooter:power", "hibernate-manual"))
     );
@@ -103,6 +108,10 @@ fn command_mapping_routes_to_expected_queues() {
 #[test]
 fn priorities_match_expected_buckets() {
     assert_eq!(priority_for("vehicle", "state"), Priority::Immediate);
+    assert_eq!(
+        priority_for("settings", "alarm.enabled"),
+        Priority::Immediate
+    );
     assert_eq!(priority_for("gps", "speed"), Priority::Quick);
     assert_eq!(priority_for("battery:0", "voltage"), Priority::Quick);
     assert_eq!(priority_for("scooter", "temperature"), Priority::Slow);

@@ -168,6 +168,7 @@ pub fn command_target(command: &str) -> Option<(&'static str, &'static str)> {
         "lock_hibernate" => ("scooter:state", "lock-hibernate"),
         "force_lock" => ("scooter:state", "force-lock"),
         "open_seatbox" => ("scooter:seatbox", "open"),
+        "find_scooter" => ("scooter:blinker", "both"),
         "blinker_left" => ("scooter:blinker", "left"),
         "blinker_right" => ("scooter:blinker", "right"),
         "blinker_both" => ("scooter:blinker", "both"),
@@ -181,10 +182,8 @@ pub fn command_target(command: &str) -> Option<(&'static str, &'static str)> {
         "reboot" => ("scooter:power", "reboot"),
         "hibernate" => ("scooter:power", "hibernate"),
         "hibernate_manual" => ("scooter:power", "hibernate-manual"),
-        "alarm_arm" => ("scooter:alarm", "arm"),
+        "wakeup" => ("scooter:power", "run"),
         "alarm_disarm" => ("scooter:alarm", "disarm"),
-        "alarm_enable" => ("scooter:alarm", "enable"),
-        "alarm_disable" => ("scooter:alarm", "disable"),
         "alarm_stop" => ("scooter:alarm", "stop"),
         // MDB orchestrates the DBC check itself, so one push to the MDB queue.
         "update_check" => ("scooter:update:mdb", "check-now"),
@@ -230,7 +229,8 @@ pub fn priority_for(wire: &str, field: &str) -> Priority {
         | "power-manager[state]"
         | "ota[status]"
         | "alarm[status]"
-        | "alarm[alarm-active]" => return Priority::Immediate,
+        | "alarm[alarm-active]"
+        | "settings[alarm.enabled]" => return Priority::Immediate,
         "aux-battery[voltage]"
         | "cb-battery[cell-voltage]"
         | "cb-battery[current]"

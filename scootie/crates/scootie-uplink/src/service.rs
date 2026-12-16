@@ -1297,6 +1297,18 @@ impl Service {
                 }
                 self.respond(bus, link, request_id, "success", None);
             }
+            "alarm_enable" | "alarm_disable" => {
+                let value = if command == "alarm_enable" {
+                    "true"
+                } else {
+                    "false"
+                };
+                let fields = [("alarm.enabled".to_string(), Val::Text(value.to_string()))];
+                match bus.state_push(StateKey::Settings, &fields) {
+                    Ok(_) => self.respond(bus, link, request_id, "success", None),
+                    Err(e) => self.respond(bus, link, request_id, "failed", Some(&e.to_string())),
+                }
+            }
             other => match bus::command_target(other) {
                 Some((queue, payload)) => match bus.queue_send(queue, payload.as_bytes()) {
                     Ok(()) => self.respond(bus, link, request_id, "success", None),

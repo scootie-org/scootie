@@ -2162,3 +2162,48 @@ fn cloud_telemetry_never_exports_cloud_settings_or_token() {
     assert!(settings.get("cloud.enabled").is_none());
     assert!(settings.get("cloud.token").is_none());
 }
+
+#[test]
+fn alarm_enable_and_disable_write_the_alarm_setting() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    link.inbound.push_back(v0_auth_response());
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+
+    link.push_text(r#"{"type":"command","request_id":"alarm-on","command":"alarm_enable"}"#);
+    svc.pump(&mut bus, &mut link);
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    assert_eq!(
+        settings.get("alarm.enabled"),
+        Some(&Val::Text("true".into()))
+    );
+    assert!(link
+        .text_sent()
+        .iter()
+        .any(|frame| frame.contains("\"request_id\":\"alarm-on\"")
+            && frame.contains("\"status\":\"success\"")));
+
+    link.push_text(r#"{"type":"command","request_id":"alarm-off","command":"alarm_disable"}"#);
+    svc.pump(&mut bus, &mut link);
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    assert_eq!(
+        settings.get("alarm.enabled"),
+        Some(&Val::Text("false".into()))
+    );
+    assert!(link
+        .text_sent()
+        .iter()
+        .any(|frame| frame.contains("\"request_id\":\"alarm-off\"")
+            && frame.contains("\"status\":\"success\"")));
+}
