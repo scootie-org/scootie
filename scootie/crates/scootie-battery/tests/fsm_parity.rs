@@ -61,7 +61,10 @@ impl Bus {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match Client::connect(&self.socket) {
-                Ok(c) => return c,
+                Ok(mut c) => {
+                    c.set_io_timeout(Duration::from_secs(5));
+                    return c;
+                }
                 Err(e) => {
                     assert!(std::time::Instant::now() < deadline, "connect: {e}");
                     std::thread::sleep(Duration::from_millis(10));
