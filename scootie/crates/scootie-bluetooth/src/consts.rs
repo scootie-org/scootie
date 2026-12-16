@@ -438,6 +438,10 @@ pub const M_SYSTEM_LTC: u16 = 0x0806;
 pub const M_SYSTEM_DBC_POWER: u16 = 0x0807;
 pub const M_SYSTEM_FORGET_BOND: u16 = 0x0808;
 pub const M_SYSTEM_ROOT_PASSWORD_SET: u16 = 0x0809;
+pub const M_HISTORY_STATUS: u16 = 0x0900;
+pub const M_HISTORY_READ: u16 = 0x0901;
+pub const M_HISTORY_ACK: u16 = 0x0902;
+pub const M_HISTORY_FLUSH: u16 = 0x0903;
 
 /// The method table: `(id, name, minimum scope)` — the single source of truth
 /// is `scootie_access::METHOD_SCOPES`; this re-export keeps the crate's

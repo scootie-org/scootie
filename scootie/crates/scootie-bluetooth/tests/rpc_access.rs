@@ -1440,3 +1440,188 @@ fn wall_clock_rollback_cannot_resurrect_expiring_share_grant() {
         "rolled-back wall clock must not allow re-redeeming an expired grant: {re_redeem:?}"
     );
 }
+
+#[test]
+fn history_methods_are_manage_only_and_convert_telemetry_rpc() {
+    let (mut bus, mut svc, mut link) = start_service("history-rpc");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    // Without a telemetry handler the broker error must surface as e=6.
+    let unavailable = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_STATUS,
+        1,
+        ble_cbor::map([]),
+    );
+    assert_eq!(unavailable.bool_field("o"), Some(false));
+    assert_eq!(
+        unavailable.u64_field("e"),
+        Some(E_UNAVAILABLE as u64),
+        "{unavailable:?}"
+    );
+
+    let mut handler =
+        scootie_bus::client::Client::connect(&bus.dir.join("bus.sock")).expect("handler bus");
+    for method in [
+        "history.status",
+        "history.read",
+        "history.ack",
+        "history.flush",
+    ] {
+        handler.rpc_register(method).expect("register handler");
+    }
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let invoke = handler.next_invoke().expect("invoke");
+            match invoke.method.as_str() {
+                "history.status" => {
+                    assert!(invoke.payload.is_empty());
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&7u64.to_le_bytes());
+                    reply.extend_from_slice(&9u64.to_le_bytes());
+                    reply.extend_from_slice(&1u64.to_le_bytes());
+                    reply.extend_from_slice(&8u64.to_le_bytes());
+                    handler.rpc_reply(invoke.call_id, &reply, "").unwrap();
+                }
+                "history.read" => {
+                    assert_eq!(invoke.payload.len(), 10);
+                    let cursor = u64::from_le_bytes(invoke.payload[0..8].try_into().unwrap());
+                    let limit = u16::from_le_bytes(invoke.payload[8..10].try_into().unwrap());
+                    assert_eq!((cursor, limit), (5, 28));
+                    let mut reply = Vec::with_capacity(33 + 55);
+                    reply.push(1); // gap
+                    reply.extend_from_slice(&2u64.to_le_bytes());
+                    reply.extend_from_slice(&3u64.to_le_bytes());
+                    reply.extend_from_slice(&10u64.to_le_bytes());
+                    reply.extend_from_slice(&2u64.to_le_bytes());
+                    reply.extend_from_slice(&[0x5a; 55]);
+                    handler.rpc_reply(invoke.call_id, &reply, "").unwrap();
+                }
+                "history.ack" => {
+                    assert_eq!(invoke.payload, 3u64.to_le_bytes());
+                    handler.rpc_reply(invoke.call_id, &[], "").unwrap();
+                }
+                "history.flush" => {
+                    assert!(invoke.payload.is_empty());
+                    handler.rpc_reply(invoke.call_id, &[], "").unwrap();
+                }
+                other => panic!("unexpected method {other}"),
+            }
+            seen.push(invoke.method);
+        }
+        seen
+    });
+
+    let status = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_STATUS,
+        2,
+        ble_cbor::map([]),
+    );
+    assert_eq!(status.bool_field("o"), Some(true), "{status:?}");
+    let p = payload(&status);
+    assert_eq!(p.u64_field("oldest"), Some(7));
+    assert_eq!(p.u64_field("head"), Some(9));
+    assert_eq!(p.u64_field("cloud_ack"), Some(1));
+    assert_eq!(p.u64_field("phone_ack"), Some(8));
+
+    let read = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_READ,
+        3,
+        ble_cbor::map([("cursor", Value::U64(5)), ("limit", Value::U64(28))]),
+    );
+    assert_eq!(read.bool_field("o"), Some(true), "{read:?}");
+    let p = payload(&read);
+    assert_eq!(p.bool_field("gap"), Some(true));
+    assert_eq!(p.u64_field("cursor"), Some(2));
+    assert_eq!(p.u64_field("next"), Some(3));
+    assert_eq!(p.u64_field("head"), Some(10));
+    assert_eq!(p.u64_field("oldest"), Some(2));
+    assert_eq!(p.bytes_field("records"), Some(&[0x5a; 55][..]));
+
+    let ack = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_ACK,
+        4,
+        ble_cbor::map([("cursor", Value::U64(3))]),
+    );
+    assert_eq!(ack.bool_field("o"), Some(true), "{ack:?}");
+    assert_eq!(payload(&ack), &ble_cbor::map([]));
+
+    let flush = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_FLUSH,
+        5,
+        ble_cbor::map([]),
+    );
+    assert_eq!(flush.bool_field("o"), Some(true), "{flush:?}");
+    assert_eq!(payload(&flush), &ble_cbor::map([]));
+
+    let invalid = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_HISTORY_READ,
+        6,
+        ble_cbor::map([("cursor", Value::U64(0)), ("limit", Value::U64(29))]),
+    );
+    assert_eq!(invalid.u64_field("e"), Some(E_INVALID as u64));
+
+    let seen = handle.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            "history.status".to_string(),
+            "history.read".to_string(),
+            "history.ack".to_string(),
+            "history.flush".to_string()
+        ]
+    );
+
+    // A guest grant carries only RIDE/CONTROL; history is MANAGE-only.
+    let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 7);
+    let hello = share_session(&mut svc, &mut bus.client, &mut link, 247);
+    let redeemed = redeem(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        8,
+        &hello,
+        &id,
+        &secret,
+    );
+    assert_eq!(redeemed.bool_field("o"), Some(true), "{redeemed:?}");
+    let denied = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_SHARE,
+        M_HISTORY_READ,
+        9,
+        ble_cbor::map([("cursor", Value::U64(0)), ("limit", Value::U64(28))]),
+    );
+    assert_eq!(denied.bool_field("o"), Some(false));
+    assert_eq!(
+        denied.u64_field("e"),
+        Some(E_DENIED as u64),
+        "guest must not call history: {denied:?}"
+    );
+}

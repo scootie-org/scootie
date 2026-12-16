@@ -15,7 +15,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 
 # Board-specific services, by package name.
 board_services="scootie-vehicle scootie-battery scootie-motion scootie-ecu scootie-keycard \
-scootie-modem scootie-uplink scootie-bluetooth scootie-alarm scootie-pm scootie-ui"
+scootie-modem scootie-telemetry scootie-bluetooth scootie-alarm scootie-pm scootie-ui"
 
 # assert_has NAME FILE NEEDLE
 assert_has() {

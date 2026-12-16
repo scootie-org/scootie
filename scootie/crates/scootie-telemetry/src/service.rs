@@ -1,4 +1,4 @@
-//! The uplink service: connection ladder, telemetry collector/publisher,
+//! The telemetry service: connection ladder, offline history recorder, telemetry collector/publisher,
 //! acknowledged event queue, and remote-command handler.
 //!
 //! Runs as one explicit, virtual-clock-driven state machine:
@@ -23,6 +23,7 @@ use scootie_bus::broker::Val;
 use crate::bus::{self, Bus, Priority};
 use crate::codec;
 use crate::device::{CloudLink, Frame};
+use crate::history::{self, History, HistoryConfig, HistorySample};
 use crate::json::{Json, JsonObject};
 use crate::protocol::{self, Inbound};
 
@@ -33,7 +34,7 @@ const LIVENESS_TIMEOUT_MS: u64 = 120_000;
 /// A connection must stay authenticated this long before backoff resets.
 const STABLE_CONNECTION_MS: u64 = 60_000;
 
-/// Runtime configuration for the uplink service.
+/// Runtime configuration for the telemetry service.
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
     /// When false the service stays idle: no dial, no retry until reconfigured.
@@ -55,6 +56,8 @@ pub struct ServiceConfig {
     pub buffer_max: usize,
     /// A full snapshot every N flushes bounds server/client drift.
     pub full_resync_every: u32,
+    /// Local history ring configuration; `None` disables offline history.
+    pub history: Option<HistoryConfig>,
 }
 
 impl Default for ServiceConfig {
@@ -72,6 +75,7 @@ impl Default for ServiceConfig {
             transmit_ms: 5 * 60_000,
             buffer_max: 1000,
             full_resync_every: 20,
+            history: None,
         }
     }
 }
@@ -158,6 +162,11 @@ pub struct Service {
     /// Highest event id sent on the current connection; reset on reconnect so
     /// unacknowledged events are resent.
     event_sent_up_to: u64,
+    history: Option<History>,
+    /// Next history cursor to send over the current cloud connection; reset to
+    /// `cloud_ack` on every connect so unacked batches are resent.
+    history_sent_cursor: Option<u64>,
+    boottime_ms: u64,
 
     #[cfg(test)]
     journal: Vec<String>,
@@ -204,6 +213,9 @@ impl Service {
             event_buffer: Vec::new(),
             next_event_id: 1,
             event_sent_up_to: 0,
+            history: None,
+            history_sent_cursor: None,
+            boottime_ms: 0,
             #[cfg(test)]
             journal: Vec::new(),
             stats: Stats::default(),
@@ -229,6 +241,13 @@ impl Service {
         self.wall_ms = Some(wall_ms);
     }
 
+    /// Supply the suspend-inclusive boot clock (ms) recorded in history
+    /// samples. The applet updates it from `CLOCK_BOOTTIME`; tests may inject a
+    /// virtual value.
+    pub fn set_boottime_ms(&mut self, boottime_ms: u64) {
+        self.boottime_ms = boottime_ms;
+    }
+
     /// Seed event IDs with a per-boot nonce so a reboot cannot collide with
     /// events already recorded by the server, even when the wall clock is unset.
     pub fn set_boot_nonce(&mut self, nonce: u32) {
@@ -250,6 +269,17 @@ impl Service {
                 due = Some(due.map_or(v, |cur| cur.min(v)));
             }
         };
+        if let Some(history) = &self.history {
+            consider(history.next_deadline());
+            if self.conn == Conn::Connected && self.negotiated_version == 1 {
+                let sent = self
+                    .history_sent_cursor
+                    .unwrap_or_else(|| history.cloud_ack());
+                if sent < history.head() {
+                    consider(Some(self.now));
+                }
+            }
+        }
         match self.conn {
             Conn::Disconnected => {
                 if self.cfg.endpoint_ready() {
@@ -300,6 +330,19 @@ impl Service {
             !self.cfg.server_url.is_empty(),
             !self.cfg.token.is_empty()
         );
+        for method in history::RPC_METHODS {
+            if let Err(e) = bus.rpc_register(method) {
+                log::warn!("registering bus rpc {method} failed: {e}");
+            }
+        }
+        if self.history.is_none() {
+            if let Some(history_cfg) = self.cfg.history.clone() {
+                match History::open(history_cfg) {
+                    Ok(history) => self.history = Some(history),
+                    Err(e) => log::error!("history store unavailable: {e}"),
+                }
+            }
+        }
         self.now = 0;
         self.publish_status(bus, false);
         let _ = bus.take_dirty_states();
@@ -308,6 +351,7 @@ impl Service {
         self.baseline_events(&st);
         self.seen_flat = Some(flat_quantized(&st));
         self.last_polled_gen = (gen != 0).then_some(gen);
+        self.observe_history(bus, &st);
         let ready = self.cfg.endpoint_ready();
         self.next_attempt_at = if ready { 0 } else { u64::MAX };
         self.next_periodic_at = ready.then_some(self.now + self.cfg.transmit_ms);
@@ -352,6 +396,7 @@ impl Service {
         self.flushes_since_full = 0;
         self.pending = None;
         self.event_sent_up_to = 0;
+        self.history_sent_cursor = None;
         self.force_retry = false;
         self.retry_ms = self.cfg.reconnect_initial_ms;
         self.backoff_attempt = 0;
@@ -372,6 +417,12 @@ impl Service {
     /// connection down. No offline telemetry snapshots are buffered, so the
     /// stop path touches only the link and timers.
     pub fn stop(&mut self, link: &mut dyn CloudLink) {
+        if let Some(history) = self.history.as_mut() {
+            if let Err(e) = history.flush(self.now) {
+                log::warn!("history flush on shutdown failed: {e}");
+            }
+        }
+        self.history_sent_cursor = None;
         link.close();
         self.conn = Conn::Disconnected;
         self.negotiated_version = 0;
@@ -383,7 +434,7 @@ impl Service {
         note!(self, "service:stop (link closed)");
     }
 
-    /// Reflect cloud connectivity on `remote-access.uplink-service` and
+    /// Reflect cloud connectivity on `remote-access.telemetry-service` and
     /// `internet.unu-cloud`.
     fn publish_status(&mut self, bus: &mut impl Bus, connected: bool) {
         let status = if connected {
@@ -406,6 +457,7 @@ impl Service {
     /// Drain inbound frames, flush pending outbound writes, and poll bus state
     /// for telemetry changes and events (events stay queued while offline).
     pub fn pump(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
+        self.drain_bus_rpcs(bus);
         if self.conn == Conn::Connecting {
             self.poll_connecting(link);
         }
@@ -431,6 +483,9 @@ impl Service {
             }
         }
         self.poll(bus, link);
+        if self.conn == Conn::Connected {
+            self.send_pending_history(bus, link);
+        }
     }
 
     fn sync_flush_deadline(&mut self, link: &dyn CloudLink) {
@@ -549,6 +604,38 @@ impl Service {
                     self.ack_events(ack);
                 }
             }
+            Inbound::HistoryAck { end_cursor } => {
+                if self.conn == Conn::Connected && self.negotiated_version == 1 {
+                    let now = self.now;
+                    if let Some(history) = self.history.as_mut() {
+                        if let Err(e) = history.ack_cloud(end_cursor, now) {
+                            log::warn!("history cloud ack persist failed: {e}");
+                        }
+                    }
+                    let cloud_ack = self.history.as_ref().map(History::cloud_ack);
+                    if let Some(cloud_ack) = cloud_ack {
+                        if self
+                            .history_sent_cursor
+                            .is_some_and(|sent| sent < cloud_ack)
+                        {
+                            self.history_sent_cursor = Some(cloud_ack);
+                        }
+                    }
+                    self.send_pending_history(bus, link);
+                } else {
+                    note!(self, "history-ack-ignored:{end_cursor}");
+                }
+            }
+            Inbound::HistoryBatch {
+                start_cursor,
+                records,
+            } => {
+                note!(
+                    self,
+                    "history-batch-ignored:start={start_cursor} bytes={}",
+                    records.len()
+                );
+            }
             Inbound::ConfigUpdate { deltas, restart } => {
                 if self.conn == Conn::Connected {
                     // Provisioning credentials, endpoint and environment remain
@@ -565,7 +652,7 @@ impl Service {
                             link,
                             "config_update",
                             "error",
-                            Some("remote configuration is unsupported; provision the local uplink configuration file"),
+                            Some("remote configuration is unsupported; provision local cloud.* bus settings"),
                             None,
                         )
                         .is_err()
@@ -591,6 +678,7 @@ impl Service {
         self.stable_reset_done = false;
         self.liveness_deadline = Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
         self.event_sent_up_to = 0;
+        self.history_sent_cursor = self.history.as_ref().map(|history| history.cloud_ack());
         self.next_keepalive_at = Some(self.now + self.cfg.keepalive_ms);
         self.next_periodic_at = Some(self.now + self.cfg.transmit_ms);
         log::info!(
@@ -600,6 +688,7 @@ impl Service {
         note!(self, "connected");
         self.flush(bus, link, true);
         self.flush_events(bus, link);
+        self.send_pending_history(bus, link);
     }
 
     fn on_disconnect(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, why: &str) {
@@ -615,6 +704,7 @@ impl Service {
         self.next_keepalive_at = None;
         self.liveness_deadline = None;
         self.connected_since = None;
+        self.history_sent_cursor = None;
         self.backoff_link(link);
     }
 
@@ -716,6 +806,7 @@ impl Service {
     /// keepalive and the debounced flush.
     pub fn advance_to(&mut self, now: u64, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.now = now;
+        self.tick_history(now, bus);
         if self.conn == Conn::Connecting {
             self.poll_connecting(link);
         }
@@ -785,6 +876,7 @@ impl Service {
                 self.flush(bus, link, false);
             }
         }
+        self.send_pending_history(bus, link);
     }
 
     // ------------------------------------------------------------- collection
@@ -909,6 +1001,7 @@ impl Service {
         }
         self.last_polled_gen = connected_gen;
         self.seen_flat = Some(flat);
+        self.observe_history(bus, &st);
         self.detect_events(&st);
         if self.force_retry {
             self.force_retry = false;
@@ -1272,6 +1365,200 @@ impl Service {
             "event-ack:{ack} pruned={}",
             before - self.event_buffer.len()
         );
+    }
+
+    // ---------------------------------------------------------------- history
+
+    fn observe_history(&mut self, bus: &mut impl Bus, st: &Json) {
+        let Some(history) = self.history.as_ref() else {
+            return;
+        };
+        // `collect` cloudifies hop-on states for the wire, but the history
+        // record keeps the real vehicle state enum and raw transition string.
+        let raw_state = bus
+            .state_get(StateKey::Vehicle)
+            .ok()
+            .and_then(|hash| hash.get("state").map(ToString::to_string))
+            .unwrap_or_default();
+        if history.sample_due(self.now, &raw_state).is_none() {
+            return;
+        }
+        let clock_trusted = bus
+            .state_get(StateKey::Clock)
+            .ok()
+            .map(|hash| {
+                let source = hash.get("source").map(ToString::to_string);
+                let synced_at = hash.get("synced-at").map(ToString::to_string);
+                history::clock_trusted(source.as_deref(), synced_at.as_deref())
+            })
+            .unwrap_or(false)
+            || st
+                .get("gps")
+                .and_then(|gps| gps.get("active"))
+                .and_then(Json::as_str)
+                == Some("true");
+        let wall_ms = self.wall_ms.unwrap_or(self.now) as i64;
+        let boottime_ms = self.boottime_ms;
+        let sample = HistorySample::from_collected(st, clock_trusted, wall_ms, boottime_ms);
+        if let Some(history) = self.history.as_mut() {
+            if let Err(e) =
+                history.record_sample(self.now, &raw_state, sample, wall_ms, boottime_ms)
+            {
+                log::warn!("history record failed: {e}");
+            }
+        }
+    }
+
+    fn tick_history(&mut self, now: u64, bus: &mut impl Bus) {
+        let due = self
+            .history
+            .as_ref()
+            .and_then(History::next_deadline)
+            .is_some_and(|deadline| now >= deadline);
+        if !due {
+            return;
+        }
+        let st = self.collect(bus);
+        self.observe_history(bus, &st);
+        if let Some(history) = self.history.as_mut() {
+            if history.flush_due(now) {
+                if let Err(e) = history.flush(now) {
+                    log::warn!("history periodic flush failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn send_pending_history(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
+        if self.conn != Conn::Connected || self.negotiated_version != 1 {
+            return;
+        }
+        let Some(history) = self.history.as_ref() else {
+            return;
+        };
+        let head = history.head();
+        let mut cursor = self
+            .history_sent_cursor
+            .unwrap_or_else(|| history.cloud_ack());
+        let now = self.now;
+        while cursor < head {
+            if link.wants_flush() {
+                break;
+            }
+            let page = {
+                let Some(history) = self.history.as_mut() else {
+                    return;
+                };
+                match history.read_page(cursor, 128, now) {
+                    Ok(page) => page,
+                    Err(e) => {
+                        log::warn!("history cloud read failed: {e}");
+                        return;
+                    }
+                }
+            };
+            let start = page.cursor;
+            if page.records.is_empty() {
+                cursor = page.head.max(start);
+                break;
+            }
+            let count = page.records.len() / history::RECORD_LEN;
+            let ts = self.frame_timestamp_ms();
+            let frame = protocol::history_batch_binary(start, &page.records, ts);
+            match self.send(link, Frame::Binary(frame)) {
+                Ok(()) => {
+                    cursor = page.next;
+                    self.history_sent_cursor = Some(cursor);
+                    note!(self, "history-batch-sent:{count}");
+                }
+                Err(e) => {
+                    self.on_disconnect(bus, link, &e.to_string());
+                    return;
+                }
+            }
+        }
+        self.history_sent_cursor = Some(cursor);
+    }
+
+    // ------------------------------------------------------------ bus RPCs
+
+    fn drain_bus_rpcs(&mut self, bus: &mut impl Bus) {
+        loop {
+            match bus.try_next_invoke() {
+                Ok(Some(invoke)) => {
+                    let (payload, error) =
+                        match self.handle_bus_rpc(&invoke.method, &invoke.payload) {
+                            Ok(reply) => (reply, String::new()),
+                            Err(error) => (Vec::new(), error),
+                        };
+                    if let Err(e) = bus.rpc_reply(invoke.call_id, &payload, &error) {
+                        log::debug!("telemetry rpc reply for {} failed: {e}", invoke.method);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if !e.is_idle() {
+                        log::debug!("telemetry rpc poll stopped: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_bus_rpc(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let now = self.now;
+        match method {
+            history::RPC_STATUS => {
+                let history = self
+                    .history
+                    .as_mut()
+                    .ok_or_else(|| "history unavailable".to_string())?;
+                history
+                    .flush(now)
+                    .map_err(|e| format!("history flush failed: {e}"))?;
+                Ok(history::encode_status(&history.status()))
+            }
+            history::RPC_READ => {
+                let (cursor, limit) = history::decode_read_request(payload)?;
+                if limit > history::BLE_READ_LIMIT_MAX {
+                    return Err(format!(
+                        "history read limit {limit} exceeds {}",
+                        history::BLE_READ_LIMIT_MAX
+                    ));
+                }
+                let history = self
+                    .history
+                    .as_mut()
+                    .ok_or_else(|| "history unavailable".to_string())?;
+                let page = history
+                    .read_page(cursor, limit, now)
+                    .map_err(|e| format!("history read failed: {e}"))?;
+                Ok(history::encode_read_response(&page))
+            }
+            history::RPC_ACK => {
+                let cursor = history::decode_cursor(payload)?;
+                let history = self
+                    .history
+                    .as_mut()
+                    .ok_or_else(|| "history unavailable".to_string())?;
+                history
+                    .ack_phone(cursor, now)
+                    .map_err(|e| format!("history ack failed: {e}"))?;
+                Ok(Vec::new())
+            }
+            history::RPC_FLUSH => {
+                let history = self
+                    .history
+                    .as_mut()
+                    .ok_or_else(|| "history unavailable".to_string())?;
+                history
+                    .flush(now)
+                    .map_err(|e| format!("history flush failed: {e}"))?;
+                Ok(Vec::new())
+            }
+            _ => Err(format!("unknown method {method}")),
+        }
     }
 
     // --------------------------------------------------------------- commands

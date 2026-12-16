@@ -1,9 +1,9 @@
-//! Hand-rolled protobuf-wire-compatible codec for uplink protocol v1.
+//! Hand-rolled protobuf-wire-compatible codec for the uplink v1 cloud protocol.
 //!
 //! Only protobuf wire primitives are used: varint tags (wire type 0),
 //! length-delimited strings/bytes (wire type 2), and skipping of unknown
 //! fields using wire types 0, 1, 2 and 5. The wire layout is defined in
-//! `docs/protocol.md`; no generated protobuf runtime is involved.
+//! the shared uplink v1 protocol contract; no generated protobuf runtime is involved.
 
 use std::io::{Read, Write};
 
@@ -29,6 +29,8 @@ pub enum FrameType {
     CommandResponse = 5,
     Keepalive = 6,
     Ack = 7,
+    HistoryBatch = 8,
+    HistoryAck = 9,
 }
 
 impl FrameType {
@@ -41,6 +43,8 @@ impl FrameType {
             5 => FrameType::CommandResponse,
             6 => FrameType::Keepalive,
             7 => FrameType::Ack,
+            8 => FrameType::HistoryBatch,
+            9 => FrameType::HistoryAck,
             _ => return None,
         })
     }
@@ -111,6 +115,18 @@ pub struct CommandResponse {
     pub status: String,
     pub error: String,
     pub data_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryBatch {
+    pub start_cursor: u64,
+    /// Concatenated 55-byte little-endian history records.
+    pub records: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryAck {
+    pub end_cursor: u64,
 }
 
 // ---------------------------------------------------------------- wire writer
@@ -653,6 +669,53 @@ pub fn decode_command_response(bytes: &[u8]) -> Result<CommandResponse, String> 
         }
     }
     Ok(response)
+}
+
+/// HistoryBatch inner payload: `start_cursor u64 LE + count u16 LE +
+/// count * 55 record bytes` (shared contract, batches <= 128 records).
+pub fn encode_history_batch(batch: &HistoryBatch) -> Vec<u8> {
+    let count = (batch.records.len() / crate::history::RECORD_LEN).min(u16::MAX as usize) as u16;
+    let mut out = Vec::with_capacity(10 + count as usize * crate::history::RECORD_LEN);
+    out.extend_from_slice(&batch.start_cursor.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&batch.records[..count as usize * crate::history::RECORD_LEN]);
+    out
+}
+
+pub fn decode_history_batch(bytes: &[u8]) -> Result<HistoryBatch, String> {
+    if bytes.len() < 10 {
+        return Err("history batch payload too short".to_string());
+    }
+    let start_cursor = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let count = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
+    let expected = 10 + count * crate::history::RECORD_LEN;
+    if bytes.len() != expected {
+        return Err(format!(
+            "history batch length {} does not match count {count} (want {expected})",
+            bytes.len()
+        ));
+    }
+    Ok(HistoryBatch {
+        start_cursor,
+        records: bytes[10..].to_vec(),
+    })
+}
+
+/// HistoryAck payload: `end_cursor u64 LE`.
+pub fn encode_history_ack(ack: &HistoryAck) -> Vec<u8> {
+    ack.end_cursor.to_le_bytes().to_vec()
+}
+
+pub fn decode_history_ack(bytes: &[u8]) -> Result<HistoryAck, String> {
+    if bytes.len() != 8 {
+        return Err(format!(
+            "history ack payload must be 8 bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(HistoryAck {
+        end_cursor: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+    })
 }
 
 #[cfg(test)]

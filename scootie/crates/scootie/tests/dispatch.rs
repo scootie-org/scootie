@@ -23,7 +23,7 @@ const MDB_PRESET: &[&str] = &[
     "modem",
     "motion",
     "pm",
-    "uplink",
+    "telemetry",
     "vehicle",
 ];
 

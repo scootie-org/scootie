@@ -362,3 +362,33 @@ fn binary_frames_are_measurably_smaller_than_json_fixtures() {
         json_events.len()
     );
 }
+
+#[test]
+fn history_batch_and_ack_follow_the_contract_layout() {
+    assert_eq!(FrameType::from_u32(8), Some(FrameType::HistoryBatch));
+    assert_eq!(FrameType::from_u32(9), Some(FrameType::HistoryAck));
+    let records: Vec<u8> = (0..110).map(|i| i as u8).collect();
+    let batch = HistoryBatch {
+        start_cursor: 0x0102_0304_0506_0708,
+        records: records.clone(),
+    };
+    let inner = encode_history_batch(&batch);
+    assert_eq!(inner.len(), 10 + 2 * 55);
+    assert_eq!(&inner[0..8], &batch.start_cursor.to_le_bytes());
+    assert_eq!(&inner[8..10], &2u16.to_le_bytes());
+    assert_eq!(&inner[10..], records.as_slice());
+    assert_eq!(decode_history_batch(&inner).unwrap(), batch);
+    assert!(decode_history_batch(&inner[..9]).is_err());
+    assert!(decode_history_batch(&inner[..inner.len() - 1]).is_err());
+
+    let frame = encode_frame(FrameType::HistoryBatch, 0, 77, &inner);
+    let (env, decoded) = decode_frame(&frame).unwrap();
+    assert_eq!(env.frame_type, FrameType::HistoryBatch);
+    assert_eq!(env.ts_ms, 77);
+    assert_eq!(decode_history_batch(&decoded).unwrap(), batch);
+
+    let ack = HistoryAck { end_cursor: 9532 };
+    assert_eq!(encode_history_ack(&ack), 9532u64.to_le_bytes().to_vec());
+    assert_eq!(decode_history_ack(&encode_history_ack(&ack)).unwrap(), ack);
+    assert!(decode_history_ack(&[0; 7]).is_err());
+}

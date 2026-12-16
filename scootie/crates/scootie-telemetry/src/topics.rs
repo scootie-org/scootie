@@ -45,7 +45,7 @@ impl TopicReader {
         let stop_thread = stop.clone();
         let dropped_thread = dropped.clone();
         let worker = std::thread::Builder::new()
-            .name("uplink-topics".into())
+            .name("telemetry-topics".into())
             .spawn(move || {
                 let stop_fd = stop_thread.raw_fd();
                 while !stop_thread.is_stopped() {

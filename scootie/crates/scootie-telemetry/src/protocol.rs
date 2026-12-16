@@ -8,7 +8,7 @@
 use crate::codec::{self, Delta, EventBatch, Field, FrameType, Hash, Removed, State};
 use crate::json::{Json, JsonObject};
 
-const CLIENT: &str = "scootie-uplink";
+const CLIENT: &str = "scootie-telemetry";
 /// New firmware requests v1 first and falls back to v0 on rejection.
 pub const DEFAULT_PROTOCOL_VERSION: u32 = 1;
 
@@ -217,6 +217,21 @@ pub fn keepalive_binary(now_ms: u64) -> Vec<u8> {
     codec::encode_frame(FrameType::Keepalive, 0, now_ms, &[])
 }
 
+pub fn history_batch_binary(start_cursor: u64, records: &[u8], now_ms: u64) -> Vec<u8> {
+    let batch = codec::HistoryBatch {
+        start_cursor,
+        records: records.to_vec(),
+    };
+    let inner = codec::encode_history_batch(&batch);
+    codec::encode_frame(FrameType::HistoryBatch, 0, now_ms, &inner)
+}
+
+pub fn history_ack_binary(end_cursor: u64, now_ms: u64) -> Vec<u8> {
+    let ack = codec::HistoryAck { end_cursor };
+    let inner = codec::encode_history_ack(&ack);
+    codec::encode_frame(FrameType::HistoryAck, 0, now_ms, &inner)
+}
+
 /// Decode a server→client binary frame. Unknown field numbers and unknown
 /// wire types 0/1/2/5 are skipped by the codec.
 pub fn parse_binary(frame: &[u8]) -> Result<Inbound, String> {
@@ -245,6 +260,19 @@ pub fn parse_binary(frame: &[u8]) -> Result<Inbound, String> {
         }
         FrameType::Keepalive => Ok(Inbound::Keepalive),
         FrameType::Ack => Ok(Inbound::Ack { ack: envelope.ack }),
+        FrameType::HistoryBatch => {
+            let batch = codec::decode_history_batch(&inner)?;
+            Ok(Inbound::HistoryBatch {
+                start_cursor: batch.start_cursor,
+                records: batch.records,
+            })
+        }
+        FrameType::HistoryAck => {
+            let ack = codec::decode_history_ack(&inner)?;
+            Ok(Inbound::HistoryAck {
+                end_cursor: ack.end_cursor,
+            })
+        }
         other => Ok(Inbound::Unknown(format!("binary:{other:?}"))),
     }
 }
@@ -271,6 +299,13 @@ pub enum Inbound {
     Keepalive,
     Ack {
         ack: u64,
+    },
+    HistoryBatch {
+        start_cursor: u64,
+        records: Vec<u8>,
+    },
+    HistoryAck {
+        end_cursor: u64,
     },
     Unknown(String),
 }

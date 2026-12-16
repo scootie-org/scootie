@@ -1,4 +1,4 @@
-//! The shipped uplink binary against a real broker: SIGTERM reaches
+//! The shipped telemetry binary against a real broker: SIGTERM reaches
 //! `Service::stop` and exits 0. The link close itself is asserted in
 //! `tests/stop.rs`; this covers the process wiring.
 //!
@@ -17,7 +17,7 @@ fn the_binary_exits_zero_on_sigterm() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-cli-sigterm-{}-{nanos}",
+        "scootie-telemetry-cli-sigterm-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -34,7 +34,7 @@ fn the_binary_exits_zero_on_sigterm() {
         let _ = scootie_bus::broker::serve(broker, listener);
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scootie-uplink"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scootie-telemetry"))
         .arg("--socket")
         .arg(&socket)
         .args([
@@ -49,7 +49,7 @@ fn the_binary_exits_zero_on_sigterm() {
         ])
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn the scootie-uplink binary");
+        .expect("spawn the scootie-telemetry binary");
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -108,7 +108,7 @@ fn the_binary_exits_zero_on_sigterm() {
         !logs.iter().any(|line| line.contains("secret-")),
         "credentials leaked: {logs:?}"
     );
-    let silent = Command::new(env!("CARGO_BIN_EXE_scootie-uplink"))
+    let silent = Command::new(env!("CARGO_BIN_EXE_scootie-telemetry"))
         .arg("--socket")
         .arg(&socket)
         .args(["-log", "0", "--config"])

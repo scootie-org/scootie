@@ -5,7 +5,7 @@ fn auth_frame_carries_the_credentials_and_requested_protocol_version() {
     let f = auth("VEHICLE-1", "tok", "1.2.3", 1, 0);
     assert_eq!(
         f,
-        "{\"type\":\"auth\",\"client\":\"scootie-uplink\",\"version\":\"1.2.3\",\
+        "{\"type\":\"auth\",\"client\":\"scootie-telemetry\",\"version\":\"1.2.3\",\
              \"identifier\":\"VEHICLE-1\",\"token\":\"tok\",\"protocol_version\":1,\
              \"timestamp\":\"1970-01-01T00:00:00.000Z\"}"
     );
@@ -173,4 +173,35 @@ fn binary_keepalive_ack_and_errors_parse() {
         data: Vec::new(),
     });
     assert!(parse_binary(&wrong_version).is_err());
+}
+
+#[test]
+fn binary_history_batch_and_ack_parse() {
+    let records: Vec<u8> = (0..110).map(|i| (i * 3) as u8).collect();
+    let frame = history_batch_binary(42, &records, 1234);
+    let (env, inner) = crate::codec::decode_frame(&frame).unwrap();
+    assert_eq!(env.frame_type, crate::codec::FrameType::HistoryBatch);
+    assert_eq!(env.ts_ms, 1234);
+    let batch = crate::codec::decode_history_batch(&inner).unwrap();
+    assert_eq!(batch.start_cursor, 42);
+    assert_eq!(batch.records, records);
+    assert_eq!(
+        parse_binary(&frame).unwrap(),
+        Inbound::HistoryBatch {
+            start_cursor: 42,
+            records,
+        }
+    );
+
+    let ack = history_ack_binary(99, 4321);
+    let (env, inner) = crate::codec::decode_frame(&ack).unwrap();
+    assert_eq!(env.frame_type, crate::codec::FrameType::HistoryAck);
+    assert_eq!(
+        crate::codec::decode_history_ack(&inner).unwrap().end_cursor,
+        99
+    );
+    assert_eq!(
+        parse_binary(&ack).unwrap(),
+        Inbound::HistoryAck { end_cursor: 99 }
+    );
 }

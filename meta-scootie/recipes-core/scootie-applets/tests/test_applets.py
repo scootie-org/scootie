@@ -18,7 +18,7 @@ MANIFEST = REPO / "scootie" / "applets.toml"
 MULTICALL_BB = RECIPE / "scootie-applets.bb"
 
 DBC_ONLY_EXCLUSIONS = (
-    "modem", "uplink", "vehicle", "battery", "motion",
+    "modem", "telemetry", "vehicle", "battery", "motion",
     "ecu", "keycard", "alarm", "pm", "bluetooth",
 )
 

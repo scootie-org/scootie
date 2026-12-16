@@ -115,6 +115,9 @@ struct MemBus {
     pushes: Vec<(StateKey, Vec<(String, Val)>)>,
     rpc_calls: Vec<(String, Vec<u8>, u64)>,
     rpc_result: Result<Vec<u8>, scootie_bus::BusError>,
+    invokes: std::collections::VecDeque<scootie_bus::client::Invoke>,
+    replies: Vec<(u64, Vec<u8>, String)>,
+    registered: Vec<String>,
 }
 
 impl MemBus {
@@ -126,6 +129,9 @@ impl MemBus {
             pushes: Vec::new(),
             rpc_calls: Vec::new(),
             rpc_result: Ok(b"{}".to_vec()),
+            invokes: std::collections::VecDeque::new(),
+            replies: Vec::new(),
+            registered: Vec::new(),
         }
     }
     fn set(&mut self, key: StateKey, fields: &[(&str, &str)]) {
@@ -209,6 +215,25 @@ impl scootie_bus::RpcBus for MemBus {
         self.rpc_calls
             .push((method.to_string(), payload.to_vec(), deadline_ms));
         self.rpc_result.clone()
+    }
+    fn rpc_register(&mut self, method: &str) -> Result<(), scootie_bus::BusError> {
+        self.registered.push(method.to_string());
+        Ok(())
+    }
+    fn try_next_invoke(
+        &mut self,
+    ) -> Result<Option<scootie_bus::client::Invoke>, scootie_bus::BusError> {
+        Ok(self.invokes.pop_front())
+    }
+    fn rpc_reply(
+        &mut self,
+        call_id: u64,
+        payload: &[u8],
+        error: &str,
+    ) -> Result<(), scootie_bus::BusError> {
+        self.replies
+            .push((call_id, payload.to_vec(), error.to_string()));
+        Ok(())
     }
 }
 
@@ -605,7 +630,8 @@ fn rejected_config_update_never_journals_secret_values() {
         }
         fn close(&mut self) {}
     }
-    let dir = std::env::temp_dir().join(format!("scootie-uplink-unit-cfg-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("scootie-telemetry-unit-cfg-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let socket = dir.join("bus.sock");
     let broker = scootie_bus::broker::Broker::new(
@@ -726,7 +752,7 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-mirror-gen-{}-{nanos}",
+        "scootie-telemetry-mirror-gen-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -898,7 +924,7 @@ fn outbound_frames_use_wall_clock_utc_timestamps_while_timers_stay_monotonic() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-wall-ts-{}-{nanos}",
+        "scootie-telemetry-wall-ts-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1211,7 +1237,7 @@ fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-flush-err-{}-{nanos}",
+        "scootie-telemetry-flush-err-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1356,7 +1382,7 @@ fn send_errors_disconnect_on_keepalive_events_and_command_responses() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-send-errs-{}-{nanos}",
+        "scootie-telemetry-send-errs-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2966,4 +2992,281 @@ fn malformed_command_params_fail_without_panicking_and_config_update_stays_rejec
         rejected.contains("remote configuration is unsupported"),
         "{rejected}"
     );
+}
+
+fn history_test_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-telemetry-service-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn disabled_cloud_still_records_history_and_ticks_timers() {
+    let dir = history_test_dir("disabled");
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        enabled: false,
+        history: Some(HistoryConfig {
+            data_dir: dir.clone(),
+            boot_id: 0x1234_5678,
+        }),
+        ..ServiceConfig::default()
+    });
+    svc.set_wall_ms(1_700_000_000_000);
+    svc.set_boottime_ms(5_000);
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    assert!(bus.registered.iter().any(|m| m == history::RPC_READ));
+    assert!(bus.registered.iter().any(|m| m == history::RPC_STATUS));
+    assert!(bus.registered.iter().any(|m| m == history::RPC_ACK));
+    assert!(bus.registered.iter().any(|m| m == history::RPC_FLUSH));
+    assert_eq!(svc.history.as_ref().unwrap().head(), 1);
+    assert_eq!(svc.next_deadline(), Some(history::SAMPLE_PARKED_MS));
+
+    svc.advance_to(299_999, &mut bus, &mut link);
+    assert_eq!(svc.history.as_ref().unwrap().head(), 1);
+    svc.advance_to(300_000, &mut bus, &mut link);
+    assert_eq!(svc.history.as_ref().unwrap().head(), 2);
+    assert!(link.sent.is_empty(), "cloud is disabled");
+
+    bus.set(StateKey::Vehicle, &[("state", "ready-to-drive")]);
+    svc.advance_to(300_001, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(svc.history.as_ref().unwrap().head(), 3);
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        svc.history.as_ref().unwrap().head(),
+        3,
+        "the transition records once"
+    );
+
+    let page = svc
+        .history
+        .as_mut()
+        .unwrap()
+        .read_page(0, 28, 300_001)
+        .unwrap();
+    assert_eq!(page.count(), 3);
+    let first = HistorySample::decode(&page.records).unwrap();
+    assert_eq!(first.boot_id, 0x1234_5678);
+    assert_eq!(first.boot_seq, 0);
+    assert_eq!(first.wall_ms, 1_700_000_000_000);
+    assert_eq!(first.boottime_s, 5);
+    assert_eq!(first.state, history::STATE_PARKED);
+    let third = HistorySample::decode(&page.records[2 * history::RECORD_LEN..]).unwrap();
+    assert_eq!(third.boot_seq, 2);
+    assert_eq!(third.state, history::STATE_READY_TO_DRIVE);
+    assert!(svc.next_deadline().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_bus_rpcs_flush_read_ack_status_and_unavailable() {
+    let dir = history_test_dir("rpc");
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        enabled: false,
+        history: Some(HistoryConfig {
+            data_dir: dir.clone(),
+            boot_id: 0x0a0b_0c0d,
+        }),
+        ..ServiceConfig::default()
+    });
+    svc.set_wall_ms(1_700_000_000_000);
+    svc.set_boottime_ms(1_000);
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+
+    let invoke = |call_id: u64, method: &str, payload: Vec<u8>| scootie_bus::client::Invoke {
+        call_id,
+        method: method.to_string(),
+        payload,
+    };
+    bus.invokes
+        .push_back(invoke(1, history::RPC_STATUS, vec![]));
+    bus.invokes.push_back(invoke(
+        2,
+        history::RPC_READ,
+        history::encode_read_request(0, 28),
+    ));
+    bus.invokes.push_back(invoke(3, history::RPC_FLUSH, vec![]));
+    bus.invokes
+        .push_back(invoke(4, history::RPC_ACK, history::encode_cursor(1)));
+    bus.invokes
+        .push_back(invoke(5, history::RPC_STATUS, vec![]));
+    bus.invokes.push_back(invoke(
+        6,
+        history::RPC_READ,
+        history::encode_read_request(0, 29),
+    ));
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(bus.replies.len(), 6);
+    assert!(bus.replies[..5]
+        .iter()
+        .all(|(_, _, error)| error.is_empty()));
+
+    let status = history::decode_status(&bus.replies[0].1).unwrap();
+    assert_eq!(status.head, 1);
+    assert_eq!(status.oldest, 0);
+    assert_eq!(status.phone_ack, 0);
+    let page = history::decode_read_response(&bus.replies[1].1).unwrap();
+    assert!(!page.gap);
+    assert_eq!(page.cursor, 0);
+    assert_eq!(page.next, 1);
+    assert_eq!(page.count(), 1);
+    assert!(bus.replies[2].1.is_empty());
+    assert!(bus.replies[3].1.is_empty());
+    let after_ack = history::decode_status(&bus.replies[4].1).unwrap();
+    assert_eq!(after_ack.phone_ack, 1);
+    assert_eq!(after_ack.oldest, 1);
+    assert!(!bus.replies[5].2.is_empty(), "limit > 28 is rejected");
+
+    let mut empty_bus = MemBus::new();
+    let mut unavailable = Service::new(ServiceConfig {
+        enabled: false,
+        ..ServiceConfig::default()
+    });
+    unavailable.start(&mut empty_bus).unwrap();
+    empty_bus
+        .invokes
+        .push_back(invoke(7, history::RPC_STATUS, vec![]));
+    unavailable.pump(&mut empty_bus, &mut link);
+    assert_eq!(empty_bus.replies.len(), 1);
+    assert!(empty_bus.replies[0].2.contains("unavailable"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v1_cloud_sends_pending_history_and_resends_from_cloud_ack() {
+    let dir = history_test_dir("cloud");
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1/ws".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        history: Some(HistoryConfig {
+            data_dir: dir.clone(),
+            boot_id: 0x2222_3333,
+        }),
+        ..ServiceConfig::default()
+    });
+    svc.set_wall_ms(1_700_000_000_000);
+    svc.set_boottime_ms(1_000);
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    {
+        let history = svc.history.as_mut().unwrap();
+        for i in 0..2 {
+            history
+                .record_sample(
+                    0,
+                    "parked",
+                    HistorySample::default(),
+                    1_700_000_000_001 + i,
+                    1_000 + i as u64,
+                )
+                .unwrap();
+        }
+        assert_eq!(history.head(), 3);
+    }
+
+    svc.advance_to(0, &mut bus, &mut link);
+    assert_eq!(svc.conn, Conn::AwaitingAuth);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+
+    let decode_batches = |link: &TestLink| -> Vec<(u64, Vec<u8>)> {
+        link.binary_sent()
+            .iter()
+            .filter_map(|bytes| {
+                let (env, inner) = crate::codec::decode_frame(bytes).ok()?;
+                if env.frame_type != crate::codec::FrameType::HistoryBatch {
+                    return None;
+                }
+                let batch = crate::codec::decode_history_batch(&inner).ok()?;
+                Some((batch.start_cursor, batch.records))
+            })
+            .collect()
+    };
+    let batches = decode_batches(&link);
+    assert_eq!(batches.len(), 1, "one pending batch on connect");
+    assert_eq!(batches[0].0, 0);
+    assert_eq!(batches[0].1.len(), 3 * history::RECORD_LEN);
+
+    let first_record = HistorySample::decode(&batches[0].1).unwrap();
+    assert_eq!(first_record.boot_seq, 0);
+    let third_record = HistorySample::decode(&batches[0].1[2 * history::RECORD_LEN..]).unwrap();
+    assert_eq!(third_record.boot_seq, 2);
+
+    // Server ACK advances cloud_ack and persists metadata.
+    link.push_binary(crate::codec::encode_frame(
+        crate::codec::FrameType::HistoryAck,
+        0,
+        0,
+        &crate::codec::encode_history_ack(&crate::codec::HistoryAck { end_cursor: 3 }),
+    ));
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(svc.history.as_ref().unwrap().cloud_ack(), 3);
+
+    // New samples are sent from cloud_ack; a reconnect resends from the same
+    // unacknowledged cursor.
+    {
+        let history = svc.history.as_mut().unwrap();
+        for i in 0..2 {
+            history
+                .record_sample(
+                    0,
+                    "parked",
+                    HistorySample::default(),
+                    1_700_000_000_100 + i,
+                    2_000 + i as u64,
+                )
+                .unwrap();
+        }
+    }
+    svc.pump(&mut bus, &mut link);
+    let batches = decode_batches(&link);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[1].0, 3);
+    assert_eq!(batches[1].1.len(), 2 * history::RECORD_LEN);
+
+    svc.on_disconnect(&mut bus, &mut link, "test drop");
+    svc.next_attempt_at = svc.now;
+    svc.advance_to(svc.now, &mut bus, &mut link);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
+    svc.pump(&mut bus, &mut link);
+    let batches = decode_batches(&link);
+    let last = batches.last().unwrap();
+    assert_eq!(last.0, 3, "unacked tail is resent from cloud_ack");
+    assert_eq!(last.1.len(), 2 * history::RECORD_LEN);
+
+    link.push_binary(crate::codec::encode_frame(
+        crate::codec::FrameType::HistoryAck,
+        0,
+        0,
+        &crate::codec::encode_history_ack(&crate::codec::HistoryAck { end_cursor: 5 }),
+    ));
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(svc.history.as_ref().unwrap().cloud_ack(), 5);
+    let meta = std::fs::read_to_string(dir.join(history::META_FILE)).unwrap();
+    let json = crate::json::parse(&meta).unwrap();
+    assert_eq!(json.get("cloud_ack").and_then(Json::as_u64), Some(5));
+    assert_eq!(json.get("head").and_then(Json::as_u64), Some(5));
+    let _ = std::fs::remove_dir_all(&dir);
 }

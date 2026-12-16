@@ -1,4 +1,4 @@
-//! The uplink service's typed view of the bus: which state keys it collects,
+//! The telemetry service's typed view of the bus: which state keys it collects,
 //! what it may let off the vehicle, the command queues it fans remote commands
 //! into, and the telemetry priority policy.
 
@@ -141,8 +141,8 @@ pub const COLLECTED: &[Src] = &[
 ];
 
 /// Connectivity fields reflected by the cloud bridge:
-/// `remote-access.uplink-service` and the `internet.unu-cloud` mirror.
-pub const F_UPLINK: &str = "uplink-service";
+/// `remote-access.telemetry-service` and the `internet.unu-cloud` mirror.
+pub const F_UPLINK: &str = "telemetry-service";
 pub const F_UNU_CLOUD: &str = "unu-cloud";
 
 /// Settings that may leave the vehicle. Anything not matching stays on the

@@ -1,13 +1,26 @@
-//! Reader for the `/data/uplink-service/uplink.yaml` configuration subset.
+//! Cloud configuration and one-time legacy YAML migration.
 //!
-//! Only the cloud endpoint and credentials are consumed here; unknown keys are
-//! ignored so richer deployment configs still parse. This is a small
-//! indentation-aware reader rather than a full YAML dependency:
-//! `uplink.server_url`, `scooter.identifier`, `scooter.token` and the top-level
-//! `environment` are plain scalars, and none of them is a block/multiline value.
+//! On device, cloud credentials live only in the broker `settings` hash:
+//! `cloud.enabled`, `cloud.identifier`, `cloud.server-url` and `cloud.token`.
+//! The old `/data/uplink-service/uplink.yaml` file is read once only when
+//! `cloud.enabled` is absent from settings; its values are seeded into the
+//! settings hash and the file is renamed to `uplink.yaml.migrated`. No new
+//! configuration file is created.
 //!
-//! Keys read: `uplink.server_url`, `scooter.identifier`, `scooter.token`,
-//! `environment`. Unknown keys are ignored. CLI flags override these values.
+//! The legacy YAML parser remains for that migration and for an explicit
+//! development `--config` file. It reads `uplink.server_url`,
+//! `scooter.identifier`, `scooter.token` and top-level `environment`; unknown
+//! keys are ignored.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use scootie_bus::broker::Val;
+use scootie_bus::state_keys_capnp::StateKey;
+use scootie_bus::StateBus;
+
+/// Legacy configuration file migrated into bus settings on first start.
+pub const LEGACY_PATH: &str = "/data/uplink-service/uplink.yaml";
 
 /// The subset of the YAML config file the service consumes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,14 +32,78 @@ pub struct FileConfig {
     pub environment: String,
 }
 
-/// Default configuration file path on `/data`.
-pub const DEFAULT_PATH: &str = "/data/uplink-service/uplink.yaml";
-
 /// Bus settings key that makes the `cloud.*` credentials authoritative.
 pub const KEY_CLOUD_ENABLED: &str = "cloud.enabled";
 pub const KEY_CLOUD_IDENTIFIER: &str = "cloud.identifier";
 pub const KEY_CLOUD_SERVER_URL: &str = "cloud.server-url";
 pub const KEY_CLOUD_TOKEN: &str = "cloud.token";
+
+/// The path a legacy file is renamed to after a successful seed.
+pub fn migrated_path(legacy_path: &Path) -> PathBuf {
+    let mut name = legacy_path.as_os_str().to_os_string();
+    name.push(".migrated");
+    PathBuf::from(name)
+}
+
+/// Seed legacy YAML credentials into the broker settings hash once.
+///
+/// Returns `Ok(true)` when a file was migrated and renamed, `Ok(false)` when
+/// there was nothing to do (settings already have `cloud.enabled`, or the file
+/// does not exist), and `Err` when reading or seeding failed. The file is
+/// renamed only after the settings push succeeds, so a failed migration keeps
+/// the legacy file intact.
+pub fn migrate_legacy_config(bus: &mut impl StateBus, legacy_path: &Path) -> Result<bool, String> {
+    let existing = bus
+        .state_get_fresh(StateKey::Settings)
+        .map_err(|e| format!("read settings: {e}"))?;
+    if existing.contains_key(KEY_CLOUD_ENABLED) {
+        return Ok(false);
+    }
+    let text = match fs::read_to_string(legacy_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "read legacy config {}: {error}",
+                legacy_path.display()
+            ))
+        }
+    };
+    let file = parse(&text);
+    let has_values =
+        !file.server_url.is_empty() || !file.identifier.is_empty() || !file.token.is_empty();
+    let fields = [
+        (
+            KEY_CLOUD_ENABLED.to_string(),
+            Val::Text(if has_values { "true" } else { "false" }.to_string()),
+        ),
+        (
+            KEY_CLOUD_IDENTIFIER.to_string(),
+            Val::Text(file.identifier.clone()),
+        ),
+        (
+            KEY_CLOUD_SERVER_URL.to_string(),
+            Val::Text(file.server_url.clone()),
+        ),
+        (KEY_CLOUD_TOKEN.to_string(), Val::Text(file.token.clone())),
+    ];
+    bus.state_push(StateKey::Settings, &fields)
+        .map_err(|e| format!("seed cloud settings: {e}"))?;
+    let migrated = migrated_path(legacy_path);
+    fs::rename(legacy_path, &migrated).map_err(|e| {
+        format!(
+            "rename legacy config {} to {}: {e}",
+            legacy_path.display(),
+            migrated.display()
+        )
+    })?;
+    log::info!(
+        "migrated legacy config {} into cloud.* bus settings; renamed to {}",
+        legacy_path.display(),
+        migrated.display()
+    );
+    Ok(true)
+}
 
 /// The `cloud.*` fields read from bus settings. `present` is true when
 /// `cloud.enabled` exists; only then are settings authoritative over YAML.
@@ -122,7 +199,7 @@ pub fn resolve_endpoint(
     endpoint
 }
 
-/// Parse the uplink YAML configuration. Lenient by design: malformed or
+/// Parse the legacy YAML configuration. Lenient by design: malformed or
 /// unknown lines are skipped so deployment configs with extra keys still load.
 pub fn parse(text: &str) -> FileConfig {
     let mut out = FileConfig::default();

@@ -32,7 +32,7 @@ enum StateKey {
   trip               @19;  # hash  — scootie-vehicle (trip counter folded into scootie-vehicle)
   tripCounter        @20;  # hash  — scootie-vehicle
   modem              @21;  # hash  — modem-service
-  remoteAccess       @22;  # hash  — uplink-service
+  remoteAccess       @22;  # hash  — telemetry-service
   alarm              @23;  # hash  — alarm-service
   versionDbc         @24;  # hash  — version-service (cross-board)
   versionMdb         @25;  # hash  — version-service
@@ -88,7 +88,7 @@ const registry :List(StateKeyDef) = [
   (key = trip,             wire = "trip",                          mechanism = hash, owner = "scootie-vehicle"),
   (key = tripCounter,      wire = "trip:counter",                  mechanism = hash, owner = "scootie-vehicle"),
   (key = modem,            wire = "modem",                         mechanism = hash, owner = "modem-service"),
-  (key = remoteAccess,     wire = "remote-access",                 mechanism = hash, owner = "uplink-service"),
+  (key = remoteAccess,     wire = "remote-access",                 mechanism = hash, owner = "telemetry-service"),
   (key = alarm,            wire = "alarm",                         mechanism = hash, owner = "alarm-service"),
   (key = versionDbc,       wire = "version:dbc",                   mechanism = hash, owner = "version-service"),
   (key = versionMdb,       wire = "version:mdb",                   mechanism = hash, owner = "version-service"),

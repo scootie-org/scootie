@@ -30,7 +30,7 @@ scootie-keycard = { path = "../scootie-keycard", optional = true }
 scootie-modem = { path = "../scootie-modem", optional = true }
 scootie-motion = { path = "../scootie-motion", optional = true }
 scootie-pm = { path = "../scootie-pm", optional = true }
-scootie-uplink = { path = "../scootie-uplink", optional = true }
+scootie-telemetry = { path = "../scootie-telemetry", optional = true }
 scootie-vehicle = { path = "../scootie-vehicle", optional = true }
 # DBC only. `default-features = false` keeps the host `software` renderer out;
 # `applet-ui` selects the device backend (linuxkms + map) below.
@@ -59,7 +59,7 @@ applet-keycard = ["dep:scootie-keycard"]
 applet-modem = ["dep:scootie-modem"]
 applet-motion = ["dep:scootie-motion"]
 applet-pm = ["dep:scootie-pm"]
-applet-uplink = ["dep:scootie-uplink"]
+applet-telemetry = ["dep:scootie-telemetry"]
 applet-vehicle = ["dep:scootie-vehicle"]
 applet-ui = ["dep:scootie-ui", "scootie-ui/linuxkms", "scootie-ui/map"]
 
@@ -78,7 +78,7 @@ mdb = [
     "applet-modem",
     "applet-motion",
     "applet-pm",
-    "applet-uplink",
+    "applet-telemetry",
     "applet-vehicle",
 ]
 dbc = [

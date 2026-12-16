@@ -1,17 +1,17 @@
 [package]
-name = "scootie-uplink"
+name = "scootie-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "scootie-uplink — cloud bridge (WebSocket to uplink-server) on the bus"
+description = "scootie-telemetry — cloud bridge (WebSocket to uplink-server) on the bus"
 
 [lib]
-name = "scootie_uplink"
+name = "scootie_telemetry"
 path = "src/lib.rs"
 
 [[bin]]
-name = "scootie-uplink"
-path = "src/bin/scootie-uplink.rs"
+name = "scootie-telemetry"
+path = "src/bin/scootie-telemetry.rs"
 
 [dependencies]
 libc.workspace = true

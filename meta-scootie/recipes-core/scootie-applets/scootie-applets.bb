@@ -18,7 +18,7 @@ LIC_FILES_CHKSUM = "file://${SCOOTIE_LAYERDIR}/files/common-licenses/CC-BY-NC-SA
 #
 # Selected via board-role override (`mdb`/`dbc` in MACHINEOVERRIDES).
 # Empty default fails validation rather than building an empty binary.
-SCOOTIE_APPLETS:mdb ?= "broker cli link update alarm battery bluetooth ecu keycard modem motion pm uplink vehicle"
+SCOOTIE_APPLETS:mdb ?= "broker cli link update alarm battery bluetooth ecu keycard modem motion pm telemetry vehicle"
 SCOOTIE_APPLETS:dbc ?= "broker cli link update ui"
 SCOOTIE_APPLETS ?= ""
 

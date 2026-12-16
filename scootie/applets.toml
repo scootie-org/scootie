@@ -18,7 +18,7 @@
 # is its s6 fragment.
 
 [presets]
-mdb = ["broker", "cli", "link", "update", "alarm", "battery", "bluetooth", "ecu", "keycard", "modem", "motion", "pm", "uplink", "vehicle"]
+mdb = ["broker", "cli", "link", "update", "alarm", "battery", "bluetooth", "ecu", "keycard", "modem", "motion", "pm", "telemetry", "vehicle"]
 dbc = ["broker", "cli", "link", "update", "ui"]
 
 [applets.broker]
@@ -95,11 +95,11 @@ crate = "scootie-pm"
 package = "scootie-pm"
 s6 = "scootie-pm"
 
-[applets.uplink]
-feature = "applet-uplink"
-crate = "scootie-uplink"
-package = "scootie-uplink"
-s6 = "scootie-uplink"
+[applets.telemetry]
+feature = "applet-telemetry"
+crate = "scootie-telemetry"
+package = "scootie-telemetry"
+s6 = "scootie-telemetry"
 
 [applets.vehicle]
 feature = "applet-vehicle"

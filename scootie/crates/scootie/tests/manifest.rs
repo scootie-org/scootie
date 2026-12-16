@@ -171,7 +171,7 @@ fn manifest_matches_cargo_features_and_presets() {
     assert!(!mdb.contains(&"ui"), "MDB preset must not contain ui");
     for applet in [
         "modem",
-        "uplink",
+        "telemetry",
         "vehicle",
         "battery",
         "motion",

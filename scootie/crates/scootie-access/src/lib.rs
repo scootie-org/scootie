@@ -179,6 +179,10 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
     (0x0807, "system.dbc_power", SCOPE_CONTROL),
     (0x0808, "system.forget_bond", SCOPE_MANAGE),
     (0x0809, "system.root_password_set", SCOPE_MANAGE),
+    (0x0900, "history.status", SCOPE_MANAGE),
+    (0x0901, "history.read", SCOPE_MANAGE),
+    (0x0902, "history.ack", SCOPE_MANAGE),
+    (0x0903, "history.flush", SCOPE_MANAGE),
 ];
 
 /// Minimum BLE scope required to read a settings key via `settings.get`.

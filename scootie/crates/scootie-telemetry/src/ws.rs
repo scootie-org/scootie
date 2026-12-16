@@ -373,7 +373,7 @@ impl CloudLink for WsCloud {
         let wake = self.wake.clone();
         let tls_config = self.cached_tls_config();
         match std::thread::Builder::new()
-            .name("uplink-dial".into())
+            .name("telemetry-dial".into())
             .spawn(move || {
                 let res = Self::establish_socket(&url_owned, timeout, tls_config);
                 {

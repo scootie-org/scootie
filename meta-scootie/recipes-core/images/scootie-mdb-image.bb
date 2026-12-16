@@ -20,7 +20,7 @@ IMAGE_INSTALL:append = " \
     scootie-ecu \
     scootie-keycard \
     scootie-modem \
-    scootie-uplink \
+    scootie-telemetry \
     scootie-alarm \
     scootie-pm \
     scootie-bluetooth \

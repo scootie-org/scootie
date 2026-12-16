@@ -95,7 +95,7 @@ if [ "$MODE" = dbc ]; then
     REQUIRED_SERVICES="scootie-bus-ready scootie-netcfg scootie-update scootie-link"
 else
     REQUIRED_SERVICES="scootie-bus-ready scootie-battery scootie-vehicle scootie-ecu scootie-motion
-        scootie-keycard scootie-modem scootie-uplink scootie-alarm scootie-pm
+        scootie-keycard scootie-modem scootie-telemetry scootie-alarm scootie-pm
         scootie-bluetooth scootie-update scootie-link"
 fi
 

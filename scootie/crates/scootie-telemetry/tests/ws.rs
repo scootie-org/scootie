@@ -7,8 +7,8 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use scootie_uplink::device::{CloudLink, Frame};
-use scootie_uplink::ws::WsCloud;
+use scootie_telemetry::device::{CloudLink, Frame};
+use scootie_telemetry::ws::WsCloud;
 use tungstenite::Message;
 
 #[test]

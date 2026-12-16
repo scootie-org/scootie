@@ -1,4 +1,4 @@
-//! SIGTERM cleanup for the uplink bridge: `Service::stop` closes the cloud link
+//! SIGTERM cleanup for the telemetry service: `Service::stop` closes the cloud link
 //! (a connected session is dropped, not left half-open) and marks the
 //! connection down. The offline buffer is in-memory by design, so there is no
 //! durable file to persist — the test pins that the stop path touches only the
@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scootie_bus::broker::{bind, serve, Broker};
 use scootie_bus::settings::Schema;
-use scootie_uplink::device::{CloudLink, Frame, LinkError};
-use scootie_uplink::{Service, ServiceConfig};
+use scootie_telemetry::device::{CloudLink, Frame, LinkError};
+use scootie_telemetry::{Service, ServiceConfig};
 
 fn frame_text(frame: Frame) -> String {
     match frame {
@@ -66,7 +66,7 @@ impl Rig {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "scootie-uplink-stop-{}-{nanos}",
+            "scootie-telemetry-stop-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

@@ -173,3 +173,151 @@ fn cloud_enabled_is_true_only_for_the_exact_lowercase_value() {
     let cloud = settings(&[("cloud.enabled", "true")]);
     assert!(cloud.enabled);
 }
+
+#[derive(Default)]
+struct MockBus {
+    settings: std::collections::BTreeMap<String, scootie_bus::broker::Val>,
+    fail_push: bool,
+}
+
+impl scootie_bus::StateBus for MockBus {
+    fn state_get(
+        &mut self,
+        key: scootie_bus::state_keys_capnp::StateKey,
+    ) -> Result<std::collections::BTreeMap<String, scootie_bus::broker::Val>, scootie_bus::BusError>
+    {
+        if key == scootie_bus::state_keys_capnp::StateKey::Settings {
+            Ok(self.settings.clone())
+        } else {
+            Ok(Default::default())
+        }
+    }
+
+    fn state_push(
+        &mut self,
+        key: scootie_bus::state_keys_capnp::StateKey,
+        fields: &[(String, scootie_bus::broker::Val)],
+    ) -> Result<Vec<String>, scootie_bus::BusError> {
+        if self.fail_push {
+            return Err(scootie_bus::BusError::Broker("push failed".into()));
+        }
+        if key == scootie_bus::state_keys_capnp::StateKey::Settings {
+            for (name, value) in fields {
+                self.settings.insert(name.clone(), value.clone());
+            }
+        }
+        Ok(fields.iter().map(|(name, _)| name.clone()).collect())
+    }
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-telemetry-config-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn legacy(&self) -> std::path::PathBuf {
+        self.0.join("uplink.yaml")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn legacy_config_is_seeded_into_bus_settings_and_renamed() {
+    let dir = TempDir::new("migrate");
+    let legacy = dir.legacy();
+    let original = "environment: production\nuplink:\n  server_url: wss://legacy.example/ws\nscooter:\n  identifier: LEGACY-1\n  token: legacy-token\n";
+    std::fs::write(&legacy, original).unwrap();
+    let mut bus = MockBus::default();
+
+    assert!(migrate_legacy_config(&mut bus, &legacy).unwrap());
+    assert_eq!(
+        bus.settings.get("cloud.enabled").map(ToString::to_string),
+        Some("true".to_string())
+    );
+    assert_eq!(
+        bus.settings
+            .get("cloud.identifier")
+            .map(ToString::to_string),
+        Some("LEGACY-1".to_string())
+    );
+    assert_eq!(
+        bus.settings
+            .get("cloud.server-url")
+            .map(ToString::to_string),
+        Some("wss://legacy.example/ws".to_string())
+    );
+    assert_eq!(
+        bus.settings.get("cloud.token").map(ToString::to_string),
+        Some("legacy-token".to_string())
+    );
+    assert!(
+        !legacy.exists(),
+        "legacy file must be renamed after seeding"
+    );
+    let migrated = migrated_path(&legacy);
+    assert_eq!(migrated.file_name().unwrap(), "uplink.yaml.migrated");
+    assert_eq!(std::fs::read_to_string(migrated).unwrap(), original);
+
+    // The settings now carry cloud.enabled, so a second run is a no-op even if
+    // the old file were put back.
+    std::fs::write(&legacy, original).unwrap();
+    assert!(!migrate_legacy_config(&mut bus, &legacy).unwrap());
+    assert!(legacy.exists(), "legacy file is ignored when settings win");
+}
+
+#[test]
+fn existing_cloud_enabled_ignores_legacy_file() {
+    let dir = TempDir::new("existing");
+    let legacy = dir.legacy();
+    std::fs::write(&legacy, "uplink:\n  server_url: wss://old/ws\n").unwrap();
+    let mut bus = MockBus::default();
+    bus.settings.insert(
+        "cloud.enabled".into(),
+        scootie_bus::broker::Val::Text("false".into()),
+    );
+    assert!(!migrate_legacy_config(&mut bus, &legacy).unwrap());
+    assert!(legacy.exists());
+    assert!(!migrated_path(&legacy).exists());
+    assert_eq!(
+        bus.settings.get("cloud.enabled").map(ToString::to_string),
+        Some("false".to_string())
+    );
+    assert!(!bus.settings.contains_key("cloud.server-url"));
+}
+
+#[test]
+fn missing_legacy_file_is_a_noop_and_failed_seed_keeps_it() {
+    let dir = TempDir::new("missing");
+    let mut bus = MockBus::default();
+    assert!(!migrate_legacy_config(&mut bus, &dir.legacy()).unwrap());
+    assert!(bus.settings.is_empty());
+
+    let legacy = dir.legacy();
+    std::fs::write(&legacy, "uplink:\n  server_url: ws://keep/ws\n").unwrap();
+    let mut failing = MockBus {
+        fail_push: true,
+        ..MockBus::default()
+    };
+    assert!(migrate_legacy_config(&mut failing, &legacy).is_err());
+    assert!(
+        legacy.exists(),
+        "a failed settings seed must not remove the legacy file"
+    );
+    assert!(!migrated_path(&legacy).exists());
+}

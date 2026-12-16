@@ -136,7 +136,7 @@ ctrl-request  = { "m": method-id, "i": u32, "p": any }
 ctrl-response = { "i": u32, "o": bool, "e": error-code, "p": any }
 ctrl-event    = { "ev": text, "p": any }
 
-method-id  = 0x0001..0x0809
+method-id  = 0x0001..0x0903
 error-code = 1..14
 scope      = 0x0001 / 0x0002 / 0x0004 / 0x0008 / 0x0010
 
@@ -365,6 +365,37 @@ keycard-phone-list-response = { "phones": [ * text ], ? "next": u32 }
 keycard-phone-remove-request = { "fingerprint": text }
 
 ; ---------------------------------------------------------------------------
+; history (offline telemetry ring)
+; ---------------------------------------------------------------------------
+;
+; 0x0900 history.status — empty request.
+history-status-response = {
+  "oldest": u64,
+  "head": u64,
+  "cloud_ack": u64,
+  "phone_ack": u64,
+}
+
+; 0x0901 history.read — pages of at most 28 records (28 * 55 bytes).
+history-read-request = {
+  "cursor": u64,
+  "limit": u16,
+}
+history-read-response = {
+  "gap": bool,
+  "cursor": u64,
+  "next": u64,
+  "head": u64,
+  "oldest": u64,
+  "records": bytes,
+}
+
+; 0x0902 history.ack — empty response.
+history-ack-request = { "cursor": u64 }
+
+; 0x0903 history.flush — empty request and response.
+
+; ---------------------------------------------------------------------------
 ; files
 ; ---------------------------------------------------------------------------
 ;
@@ -524,6 +555,10 @@ system-root-password-set-request = { "password": text }
 ; 0x0807 | system.dbc_power           | CONTROL | system-dbc-power-request | system-dbc-power-response
 ; 0x0808 | system.forget_bond         | MANAGE  | empty                  | empty
 ; 0x0809 | system.root_password_set   | MANAGE  | system-root-password-set-request | empty
+; 0x0900 | history.status             | MANAGE  | empty                  | history-status-response
+; 0x0901 | history.read               | MANAGE  | history-read-request   | history-read-response
+; 0x0902 | history.ack                | MANAGE  | history-ack-request    | empty
+; 0x0903 | history.flush              | MANAGE  | empty                  | empty
 ;
 ; Unknown ids return e=2; a method outside the session's scopes returns e=3.
 ; The order is fixed: the id is resolved against this table before any

@@ -4242,9 +4242,9 @@ dependencies = [
  "scootie-modem",
  "scootie-motion",
  "scootie-pm",
+ "scootie-telemetry",
  "scootie-ui",
  "scootie-update",
- "scootie-uplink",
  "scootie-vehicle",
  "toml 0.5.11",
 ]
@@ -4424,6 +4424,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "scootie-telemetry"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "log",
+ "rustls",
+ "scootie-bus",
+ "scootie-log",
+ "serde_json",
+ "tungstenite",
+ "url",
+ "webpki-roots 1.0.10",
+]
+
+[[package]]
 name = "scootie-ui"
 version = "0.1.0"
 dependencies = [
@@ -4469,22 +4485,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
- "webpki-roots 1.0.10",
-]
-
-[[package]]
-name = "scootie-uplink"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "libc",
- "log",
- "rustls",
- "scootie-bus",
- "scootie-log",
- "serde_json",
- "tungstenite",
- "url",
  "webpki-roots 1.0.10",
 ]
 

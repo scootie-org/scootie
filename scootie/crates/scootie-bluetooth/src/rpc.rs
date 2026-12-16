@@ -210,6 +210,10 @@ pub fn dispatch(ctx: &mut RpcCtx, method: u16, p: &Value) -> Result<Value, u16> 
         M_SYSTEM_SERVICE_MODE => service_mode(ctx, p),
         M_SYSTEM_FORGET_BOND => queue(ctx, Q_BLUETOOTH, "delete-bond"),
         M_SYSTEM_ROOT_PASSWORD_SET => root_password_set(ctx, p),
+        M_HISTORY_STATUS => history_status(ctx),
+        M_HISTORY_READ => history_read(ctx, p),
+        M_HISTORY_ACK => history_ack(ctx, p),
+        M_HISTORY_FLUSH => history_flush(ctx),
         _ => Err(E_UNKNOWN_METHOD),
     }
 }
@@ -649,6 +653,107 @@ fn keycard_phone_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         out.push((Value::Text("next".into()), Value::U64(next as u64)));
     }
     Ok(Value::Map(out))
+}
+
+const RPC_HISTORY_STATUS: &str = "history.status";
+const RPC_HISTORY_READ: &str = "history.read";
+const RPC_HISTORY_ACK: &str = "history.ack";
+const RPC_HISTORY_FLUSH: &str = "history.flush";
+const HISTORY_RPC_TIMEOUT_MS: u64 = 2_000;
+const HISTORY_READ_LIMIT_MAX: u16 = 28;
+const HISTORY_RECORD_LEN: usize = 55;
+
+fn history_call(ctx: &mut RpcCtx, method: &str, payload: &[u8]) -> Result<Vec<u8>, u16> {
+    ctx.bus
+        .rpc_call(method, payload, HISTORY_RPC_TIMEOUT_MS)
+        .map_err(|e| {
+            log::debug!("{method} unavailable: {e}");
+            E_UNAVAILABLE
+        })
+}
+
+fn read_u64_le(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+fn history_status(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    let reply = history_call(ctx, RPC_HISTORY_STATUS, &[])?;
+    if reply.len() != 32 {
+        return Err(E_INTERNAL);
+    }
+    Ok(crate::ble_cbor::map([
+        (
+            "oldest",
+            Value::U64(read_u64_le(&reply, 0).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "head",
+            Value::U64(read_u64_le(&reply, 8).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "cloud_ack",
+            Value::U64(read_u64_le(&reply, 16).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "phone_ack",
+            Value::U64(read_u64_le(&reply, 24).ok_or(E_INTERNAL)?),
+        ),
+    ]))
+}
+
+fn history_read(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let cursor = p.u64_field("cursor").ok_or(E_INVALID)?;
+    let limit = p.u16_field("limit").ok_or(E_INVALID)?;
+    if limit > HISTORY_READ_LIMIT_MAX {
+        return Err(E_INVALID);
+    }
+    let mut request = Vec::with_capacity(10);
+    request.extend_from_slice(&cursor.to_le_bytes());
+    request.extend_from_slice(&limit.to_le_bytes());
+    let reply = history_call(ctx, RPC_HISTORY_READ, &request)?;
+    if reply.len() < 33 {
+        return Err(E_INTERNAL);
+    }
+    let gap = match reply[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(E_INTERNAL),
+    };
+    let records = &reply[33..];
+    if records.len() % HISTORY_RECORD_LEN != 0 {
+        return Err(E_INTERNAL);
+    }
+    Ok(crate::ble_cbor::map([
+        ("gap", Value::Bool(gap)),
+        (
+            "cursor",
+            Value::U64(read_u64_le(&reply, 1).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "next",
+            Value::U64(read_u64_le(&reply, 9).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "head",
+            Value::U64(read_u64_le(&reply, 17).ok_or(E_INTERNAL)?),
+        ),
+        (
+            "oldest",
+            Value::U64(read_u64_le(&reply, 25).ok_or(E_INTERNAL)?),
+        ),
+        ("records", Value::Bytes(records.to_vec())),
+    ]))
+}
+
+fn history_ack(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
+    let cursor = p.u64_field("cursor").ok_or(E_INVALID)?;
+    history_call(ctx, RPC_HISTORY_ACK, &cursor.to_le_bytes())?;
+    Ok(crate::ble_cbor::map([]))
+}
+
+fn history_flush(ctx: &mut RpcCtx) -> Result<Value, u16> {
+    history_call(ctx, RPC_HISTORY_FLUSH, &[])?;
+    Ok(crate::ble_cbor::map([]))
 }
 
 fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
