@@ -18,7 +18,7 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error as WsError, Message, WebSocket};
 use url::Url;
 
-use crate::device::{CloudLink, ConnectPoll, LinkError};
+use crate::device::{CloudLink, ConnectPoll, Frame, LinkError};
 
 /// Bound the TCP dial + TLS/websocket handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +26,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// peer cannot exhaust the service cgroup (tungstenite defaults to 64 MiB).
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
+/// Linux TCP_USER_TIMEOUT: drop a connection whose unacknowledged data stalls.
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: libc::c_uint = 30_000;
 
 /// Subject markers for compromised eMudhra / emSign root CAs explicitly
 /// excluded from the trust store (matched ASCII case-insensitively on raw DER
@@ -117,6 +120,11 @@ pub struct WsCloud {
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     dial_gen: u64,
     pending_dial: Option<PendingDial>,
+    /// One rustls config for the process lifetime so TLS session resumption
+    /// works across reconnects.
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    last_inbound: Option<Instant>,
+    inbound_activity: bool,
 }
 
 impl Default for WsCloud {
@@ -135,6 +143,9 @@ impl WsCloud {
             wake: None,
             dial_gen: 0,
             pending_dial: None,
+            tls_config: None,
+            last_inbound: None,
+            inbound_activity: false,
         }
     }
 
@@ -190,20 +201,61 @@ impl WsCloud {
             .set_write_timeout(Some(connect_timeout))
             .map_err(|e| LinkError::Offline(format!("write timeout: {e}")))?;
         let _ = stream.set_nodelay(true);
+        Self::apply_tcp_user_timeout(&stream);
         Ok(stream)
     }
 
-    fn tls_stream(stream: TcpStream, host: &str) -> Result<WsStream, LinkError> {
+    #[cfg(target_os = "linux")]
+    fn apply_tcp_user_timeout(stream: &TcpStream) {
+        let value = TCP_USER_TIMEOUT_MS;
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &value as *const libc::c_uint as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            log::warn!(
+                "cannot set TCP_USER_TIMEOUT: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply_tcp_user_timeout(_stream: &TcpStream) {}
+
+    fn build_tls_config() -> Arc<rustls::ClientConfig> {
         // Multiple crates in the workspace may build rustls with different
         // providers; installing the ring provider here is idempotent.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let roots = filtered_root_cert_store();
-        let config = rustls::ClientConfig::builder()
+        let mut config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        Arc::new(config)
+    }
+
+    /// Return the cached TLS client config, building it on first use. The same
+    /// `Arc` is reused across reconnects for session resumption.
+    fn cached_tls_config(&mut self) -> Arc<rustls::ClientConfig> {
+        self.tls_config
+            .get_or_insert_with(Self::build_tls_config)
+            .clone()
+    }
+
+    fn tls_stream(
+        stream: TcpStream,
+        host: &str,
+        config: Arc<rustls::ClientConfig>,
+    ) -> Result<WsStream, LinkError> {
         let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| LinkError::Offline(format!("invalid TLS server name {host:?}: {e}")))?;
-        let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+        let conn = rustls::ClientConnection::new(config, server_name)
             .map_err(|e| LinkError::Offline(format!("TLS client: {e}")))?;
         Ok(WsStream::Tls(Box::new(rustls::StreamOwned::new(
             conn, stream,
@@ -213,6 +265,7 @@ impl WsCloud {
     fn establish_socket(
         server_url: &str,
         connect_timeout: Duration,
+        tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<WebSocket<WsStream>, LinkError> {
         if server_url.trim().is_empty() {
             return Err(LinkError::Offline("cloud URL is empty".to_string()));
@@ -229,7 +282,7 @@ impl WsCloud {
             .try_clone()
             .map_err(|e| LinkError::Offline(format!("socket handle: {e}")))?;
         let stream = if url.scheme() == "wss" {
-            Self::tls_stream(stream, &host)?
+            Self::tls_stream(stream, &host, tls_config)?
         } else {
             WsStream::Plain(stream)
         };
@@ -279,10 +332,13 @@ fn flush_once<S: Read + Write>(
 impl CloudLink for WsCloud {
     fn connect(&mut self, server_url: &str) -> Result<(), LinkError> {
         self.close();
-        let socket = Self::establish_socket(server_url, self.connect_timeout)?;
+        let tls_config = self.cached_tls_config();
+        let socket = Self::establish_socket(server_url, self.connect_timeout, tls_config)?;
         self.socket = Some(socket);
         self.wants_flush = false;
         self.flush_since = None;
+        self.last_inbound = Some(Instant::now());
+        self.inbound_activity = false;
         Ok(())
     }
 
@@ -315,10 +371,11 @@ impl CloudLink for WsCloud {
         let url_owned = server_url.to_string();
         let timeout = self.connect_timeout;
         let wake = self.wake.clone();
+        let tls_config = self.cached_tls_config();
         match std::thread::Builder::new()
             .name("uplink-dial".into())
             .spawn(move || {
-                let res = Self::establish_socket(&url_owned, timeout);
+                let res = Self::establish_socket(&url_owned, timeout, tls_config);
                 {
                     let mut guard = worker_slot.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some((gen, res));
@@ -355,19 +412,25 @@ impl CloudLink for WsCloud {
                 self.socket = Some(socket);
                 self.wants_flush = false;
                 self.flush_since = None;
+                self.last_inbound = Some(Instant::now());
+                self.inbound_activity = false;
                 ConnectPoll::Ready
             }
             Err(e) => ConnectPoll::Failed(e),
         }
     }
 
-    fn send(&mut self, frame: &str) -> Result<(), LinkError> {
+    fn send(&mut self, frame: Frame) -> Result<(), LinkError> {
         let timeout = self.connect_timeout;
+        let message = match frame {
+            Frame::Text(text) => Message::Text(text.into()),
+            Frame::Binary(bytes) => Message::Binary(bytes.into()),
+        };
         let socket = self
             .socket
             .as_mut()
             .ok_or_else(|| LinkError::Offline("no cloud connection".to_string()))?;
-        match socket.write(Message::Text(frame.to_string().into())) {
+        match socket.write(message) {
             Ok(()) => {}
             Err(WsError::Io(ref e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
@@ -402,41 +465,51 @@ impl CloudLink for WsCloud {
         )
     }
 
-    fn recv(&mut self) -> Result<Option<String>, LinkError> {
+    fn recv(&mut self) -> Result<Option<Frame>, LinkError> {
         let Some(mut socket) = self.socket.take() else {
             return Ok(None);
         };
         let timeout = self.connect_timeout;
         let mut wants_flush = self.wants_flush;
         let mut flush_since = self.flush_since;
+        let mut activity = false;
         let result = loop {
             match socket.read() {
-                Ok(Message::Text(text)) => break Ok(Some(text.as_str().to_string())),
-                // The protocol is text-only; decode a binary frame for
-                // tolerance rather than dropping a server reply.
-                Ok(Message::Binary(bytes)) => {
-                    break Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-                }
-                Ok(Message::Ping(_)) => {
-                    // tungstenite auto-queues the Pong in `read()`; attempt one
-                    // non-blocking flush and leave remainder for POLLOUT.
-                    if let Err(e) = flush_once(
-                        &mut socket,
-                        &mut wants_flush,
-                        &mut flush_since,
-                        timeout,
-                        "pong",
-                    ) {
-                        break Err(e);
+                Ok(message) => {
+                    // Any decoded WebSocket message, including control frames,
+                    // proves the peer is alive.
+                    self.last_inbound = Some(Instant::now());
+                    activity = true;
+                    match message {
+                        Message::Text(text) => {
+                            break Ok(Some(Frame::Text(text.as_str().to_string())))
+                        }
+                        Message::Binary(bytes) => {
+                            break Ok(Some(Frame::Binary(bytes.to_vec())))
+                        }
+                        Message::Ping(_) => {
+                            // tungstenite auto-queues the Pong in `read()`; attempt one
+                            // non-blocking flush and leave remainder for POLLOUT.
+                            if let Err(e) = flush_once(
+                                &mut socket,
+                                &mut wants_flush,
+                                &mut flush_since,
+                                timeout,
+                                "pong",
+                            ) {
+                                break Err(e);
+                            }
+                            continue;
+                        }
+                        Message::Pong(_) => continue,
+                        Message::Close(_) => {
+                            break Err(LinkError::Offline(
+                                "server closed the websocket".to_string(),
+                            ))
+                        }
+                        Message::Frame(_) => continue,
                     }
                 }
-                Ok(Message::Pong(_)) => continue,
-                Ok(Message::Close(_)) => {
-                    break Err(LinkError::Offline(
-                        "server closed the websocket".to_string(),
-                    ))
-                }
-                Ok(Message::Frame(_)) => continue,
                 Err(WsError::Io(e))
                     if matches!(
                         e.kind(),
@@ -453,16 +526,28 @@ impl CloudLink for WsCloud {
         };
         self.wants_flush = wants_flush;
         self.flush_since = flush_since;
+        self.inbound_activity |= activity;
         if result.is_ok() {
             self.socket = Some(socket);
         }
         result
     }
 
+    fn take_inbound_activity(&mut self) -> bool {
+        std::mem::take(&mut self.inbound_activity)
+    }
+
+    fn stale(&self, timeout: Duration) -> bool {
+        self.last_inbound
+            .is_none_or(|at| at.elapsed() >= timeout)
+    }
+
     fn close(&mut self) {
         self.pending_dial = None;
         self.wants_flush = false;
         self.flush_since = None;
+        self.last_inbound = None;
+        self.inbound_activity = false;
         if let Some(mut socket) = self.socket.take() {
             let _ = socket.close(None);
             let _ = socket.flush();
@@ -591,5 +676,67 @@ mod tests {
         );
         assert_eq!(written[0], 0x8A);
         assert_eq!(written[1], 0x82);
+    }
+
+    #[test]
+    fn tls_client_config_is_cached_across_calls() {
+        let mut cloud = WsCloud::new();
+        let first = cloud.cached_tls_config();
+        let second = cloud.cached_tls_config();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "TLS resumption requires reusing one ClientConfig Arc"
+        );
+        assert!(cloud.tls_config.is_some());
+    }
+
+    #[test]
+    fn stale_tracks_inbound_liveness() {
+        let mut cloud = WsCloud::new();
+        assert!(cloud.stale(Duration::from_millis(1)));
+        cloud.last_inbound = Some(Instant::now());
+        assert!(!cloud.stale(Duration::from_secs(30)));
+        cloud.inbound_activity = true;
+        assert!(cloud.take_inbound_activity());
+        assert!(!cloud.take_inbound_activity());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_socket_gets_tcp_user_timeout_and_nodelay() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || listener.accept().unwrap().0);
+        let stream = TcpStream::connect(addr).unwrap();
+        let _peer = handle.join().unwrap();
+        let _ = stream.set_nodelay(true);
+        WsCloud::apply_tcp_user_timeout(&stream);
+
+        let mut value: libc::c_uint = 0;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &mut value as *mut libc::c_uint as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(value, TCP_USER_TIMEOUT_MS);
+        let mut nodelay: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&nodelay) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &mut nodelay as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(nodelay, 0);
     }
 }

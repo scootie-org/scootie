@@ -27,6 +27,9 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 url = "2"
+# Pure-Rust zlib for the v1 binary envelope (already in Cargo.lock and the Yocto
+# crate list); no C zlib dependency on the target.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

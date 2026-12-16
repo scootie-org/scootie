@@ -4,10 +4,11 @@
 //! supply a scripted implementation, while production uses the `ws://`/`wss://`
 //! client in [`crate::ws`].
 //!
-//! The transport is text frames; framing, auth and the protocol live in
-//! [`crate::protocol`] and [`crate::service`], so this trait stays this small.
+//! The transport carries WebSocket text and binary frames; the protocol
+//! version chosen during auth decides which kind the service sends.
 
 use std::fmt;
+use std::time::Duration;
 
 /// A transport failure. Never a panic; the service carries it into its reconnect
 /// ladder.
@@ -24,6 +25,30 @@ impl fmt::Display for LinkError {
         match self {
             LinkError::Offline(s) => write!(f, "offline: {s}"),
             LinkError::Io(s) => write!(f, "io: {s}"),
+        }
+    }
+}
+
+/// One WebSocket application frame. Authentication always uses text; after
+/// v1 negotiation all application frames use binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Frame {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Frame::Text(text) => Some(text),
+            Frame::Binary(_) => None,
+        }
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Frame::Text(_) => None,
+            Frame::Binary(bytes) => Some(bytes),
         }
     }
 }
@@ -52,8 +77,8 @@ pub trait CloudLink {
     fn poll_connect(&mut self) -> ConnectPoll {
         ConnectPoll::Pending
     }
-    /// Send one text frame.
-    fn send(&mut self, frame: &str) -> Result<(), LinkError>;
+    /// Send one text or binary frame.
+    fn send(&mut self, frame: Frame) -> Result<(), LinkError>;
     /// True when buffered outbound bytes still await socket writability (`POLLOUT`).
     fn wants_flush(&self) -> bool {
         false
@@ -63,7 +88,16 @@ pub trait CloudLink {
         Ok(())
     }
     /// The next pending server frame, or `None` if none arrived.
-    fn recv(&mut self) -> Result<Option<String>, LinkError>;
+    fn recv(&mut self) -> Result<Option<Frame>, LinkError>;
+    /// True when any inbound activity (including ping/pong) happened since the
+    /// previous call. The service uses this to refresh its liveness deadline.
+    fn take_inbound_activity(&mut self) -> bool {
+        false
+    }
+    /// True when no inbound frame or WebSocket ping/pong arrived for `timeout`.
+    fn stale(&self, _timeout: Duration) -> bool {
+        false
+    }
     /// Drop the connection (idempotent).
     fn close(&mut self);
 }

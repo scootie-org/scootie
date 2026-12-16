@@ -2,12 +2,15 @@
 //!
 //! Client→server frames are built from the service's virtual clock so a run is
 //! deterministic; server→client frames are parsed and turned into [`Inbound`].
-//! Serialization uses serde_json through [`crate::json`].
+//! Version 0 is JSON text through [`crate::json`]; version 1 is the binary
+//! envelope from [`crate::codec`].
 
+use crate::codec::{self, Delta, EventBatch, Field, FrameType, Hash, Removed, State};
 use crate::json::{Json, JsonObject};
 
 const CLIENT: &str = "scootie-uplink";
-const PROTOCOL_VERSION: i64 = 0;
+/// New firmware requests v1 first and falls back to v0 on rejection.
+pub const DEFAULT_PROTOCOL_VERSION: u32 = 1;
 
 /// RFC3339 UTC for `now_ms` milliseconds since the epoch. The service's clock is
 /// virtual, so the same run always produces the same frames.
@@ -35,15 +38,21 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// The `auth` frame: identifier + token, protocol version 0.
-pub fn auth(identifier: &str, token: &str, version: &str, now_ms: u64) -> String {
+/// The `auth` frame: identifier + token and the requested protocol version.
+pub fn auth(
+    identifier: &str,
+    token: &str,
+    version: &str,
+    protocol_version: u32,
+    now_ms: u64,
+) -> String {
     Json::obj()
         .set("type", Json::str("auth"))
         .set("client", Json::str(CLIENT))
         .set("version", Json::str(version))
         .set("identifier", Json::str(identifier))
         .set("token", Json::str(token))
-        .set("protocol_version", Json::from(PROTOCOL_VERSION))
+        .set("protocol_version", Json::from(protocol_version))
         .set("timestamp", Json::str(timestamp(now_ms)))
         .to_string()
 }
@@ -73,24 +82,6 @@ pub fn telemetry_delta(changes: Json, removed: &[String], now_ms: u64) -> String
         .to_string()
 }
 
-/// `telemetry_batch` for the buffered snapshots drained after a reconnect. Each
-/// snapshot keeps its own collection timestamp.
-pub fn telemetry_batch(snapshots: &[(Json, String)], now_ms: u64) -> String {
-    let snaps = snapshots
-        .iter()
-        .map(|(data, ts)| {
-            Json::obj()
-                .set("data", data.clone())
-                .set("timestamp", Json::str(ts.clone()))
-        })
-        .collect();
-    Json::obj()
-        .set("type", Json::str("telemetry_batch"))
-        .set("snapshots", Json::Array(snaps))
-        .set("timestamp", Json::str(timestamp(now_ms)))
-        .to_string()
-}
-
 pub fn event(event: &str, data: Json, now_ms: u64) -> String {
     Json::obj()
         .set("type", Json::str("event"))
@@ -116,12 +107,147 @@ pub fn command_response(
     m.set("timestamp", Json::str(timestamp(now_ms))).to_string()
 }
 
+// --------------------------------------------------------------- v1 binary
+
+fn json_value_string(value: &Json) -> String {
+    match value {
+        Json::String(s) => s.clone(),
+        Json::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Flatten a JSON object into repeated `Field` entries. Scalars keep their
+/// string form; nested values serialize as JSON text.
+pub fn json_to_fields(value: &Json) -> Vec<Field> {
+    match value {
+        Json::Object(map) => map
+            .iter()
+            .map(|(key, value)| Field {
+                key: key.clone(),
+                value: json_value_string(value),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn hashes_from_json(data: &Json) -> Vec<Hash> {
+    match data {
+        Json::Object(map) => map
+            .iter()
+            .filter_map(|(name, value)| match value {
+                Json::Object(_) => Some(Hash {
+                    name: name.clone(),
+                    fields: json_to_fields(value),
+                }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn state_message(data: &Json) -> State {
+    State {
+        hashes: hashes_from_json(data),
+    }
+}
+
+pub fn state_binary(data: &Json, now_ms: u64) -> Vec<u8> {
+    let inner = codec::encode_state(&state_message(data));
+    codec::encode_frame(FrameType::State, 0, now_ms, &inner)
+}
+
+pub fn telemetry_delta_binary(changes: &Json, removed: &[String], now_ms: u64) -> Vec<u8> {
+    let delta = Delta {
+        changes: hashes_from_json(changes),
+        removed: removed
+            .iter()
+            .map(|path| match path.split_once('.') {
+                Some((hash, field)) => Removed {
+                    hash: hash.to_string(),
+                    field: field.to_string(),
+                },
+                None => Removed {
+                    hash: path.clone(),
+                    field: String::new(),
+                },
+            })
+            .collect(),
+    };
+    let inner = codec::encode_delta(&delta);
+    codec::encode_frame(FrameType::Delta, 0, now_ms, &inner)
+}
+
+pub fn event_batch_binary(events: &[codec::Event], now_ms: u64) -> Vec<u8> {
+    let batch = EventBatch {
+        events: events.to_vec(),
+    };
+    let inner = codec::encode_event_batch(&batch);
+    codec::encode_frame(FrameType::EventBatch, 0, now_ms, &inner)
+}
+
+pub fn command_response_binary(
+    request_id: &str,
+    status: &str,
+    error: Option<&str>,
+    now_ms: u64,
+) -> Vec<u8> {
+    let response = codec::CommandResponse {
+        request_id: request_id.to_string(),
+        status: status.to_string(),
+        error: error.unwrap_or("").to_string(),
+    };
+    let inner = codec::encode_command_response(&response);
+    codec::encode_frame(FrameType::CommandResponse, 0, now_ms, &inner)
+}
+
+pub fn keepalive_binary(now_ms: u64) -> Vec<u8> {
+    codec::encode_frame(FrameType::Keepalive, 0, now_ms, &[])
+}
+
+/// Decode a server→client binary frame. Unknown field numbers and unknown
+/// wire types 0/1/2/5 are skipped by the codec.
+pub fn parse_binary(frame: &[u8]) -> Result<Inbound, String> {
+    let (envelope, inner) = codec::decode_frame(frame)?;
+    if envelope.version != codec::ENVELOPE_VERSION {
+        return Err(format!(
+            "unsupported binary envelope version {}",
+            envelope.version
+        ));
+    }
+    match envelope.frame_type {
+        FrameType::Command => {
+            let command = codec::decode_command(&inner)?;
+            let params = if command.params_json.is_empty() {
+                Json::obj()
+            } else {
+                let text = std::str::from_utf8(&command.params_json)
+                    .map_err(|e| format!("command params_json is not utf-8: {e}"))?;
+                crate::json::parse(text)?
+            };
+            Ok(Inbound::Command {
+                request_id: command.request_id,
+                command: command.command,
+                params,
+            })
+        }
+        FrameType::Keepalive => Ok(Inbound::Keepalive),
+        FrameType::Ack => Ok(Inbound::Ack { ack: envelope.ack }),
+        other => Ok(Inbound::Unknown(format!("binary:{other:?}"))),
+    }
+}
+
+// --------------------------------------------------------------- v0 inbound
+
 /// A parsed server→client frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inbound {
     AuthResponse {
         status: String,
         error: String,
+        protocol_version: u32,
     },
     Command {
         request_id: String,
@@ -133,10 +259,13 @@ pub enum Inbound {
         restart: bool,
     },
     Keepalive,
+    Ack {
+        ack: u64,
+    },
     Unknown(String),
 }
 
-/// Parse a server frame. Malformed JSON is a protocol error, not a panic.
+/// Parse a JSON server frame. Malformed JSON is a protocol error, not a panic.
 pub fn parse_inbound(frame: &str) -> Result<Inbound, String> {
     let v = crate::json::parse(frame)?;
     let ty = v
@@ -155,6 +284,10 @@ pub fn parse_inbound(frame: &str) -> Result<Inbound, String> {
                 .and_then(Json::as_str)
                 .unwrap_or("")
                 .to_string(),
+            protocol_version: v
+                .get("protocol_version")
+                .and_then(Json::as_u64)
+                .unwrap_or(0) as u32,
         },
         "command" => Inbound::Command {
             request_id: v
@@ -183,6 +316,9 @@ pub fn parse_inbound(frame: &str) -> Result<Inbound, String> {
             }
         }
         "keepalive" => Inbound::Keepalive,
+        "ack" => Inbound::Ack {
+            ack: v.get("ack").and_then(Json::as_u64).unwrap_or(0),
+        },
         other => Inbound::Unknown(other.to_string()),
     })
 }

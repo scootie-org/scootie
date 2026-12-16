@@ -1,11 +1,12 @@
 //! The uplink service: connection ladder, telemetry collector/publisher,
-//! offline buffers, and remote-command handler.
+//! acknowledged event queue, and remote-command handler.
 //!
 //! Runs as one explicit, virtual-clock-driven state machine:
 //!
 //! * [`Service::pump`] drains the transport and polls the bus non-blockingly;
 //! * [`Service::advance_to`] fires the timers: the reconnect ladder, the
-//!   keepalive, the debounced telemetry flush, and the periodic snapshot.
+//!   liveness watchdog, the keepalive, the debounced telemetry flush, and the
+//!   periodic snapshot.
 //!
 //! Event detectors diff the collected state in `pump`: battery
 //! charge/present/temperature for both slots, cb-battery, power-manager
@@ -15,16 +16,22 @@
 
 use scootie_bus::state_keys_capnp::StateKey;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use scootie_bus::broker::Val;
 
 use crate::bus::{self, Bus, Priority};
-use crate::device::CloudLink;
+use crate::codec;
+use crate::device::{CloudLink, Frame};
 use crate::json::{Json, JsonObject};
 use crate::protocol::{self, Inbound};
 
 /// Bound a silent authentication peer without adding a user tuning knob.
 const AUTH_TIMEOUT_MS: u64 = 10_000;
+/// Disconnect when no inbound frame or ping/pong arrives for this long.
+const LIVENESS_TIMEOUT_MS: u64 = 120_000;
+/// A connection must stay authenticated this long before backoff resets.
+const STABLE_CONNECTION_MS: u64 = 60_000;
 
 /// Runtime configuration for the uplink service.
 #[derive(Clone, Debug)]
@@ -38,11 +45,11 @@ pub struct ServiceConfig {
     pub keepalive_ms: u64,
     /// First reconnect delay.
     pub reconnect_initial_ms: u64,
-    /// Reconnect cap (default 5 min).
+    /// Reconnect backoff cap (default 60 s).
     pub reconnect_max_ms: u64,
-    /// Periodic snapshot/buffer-drain period (`telemetry.transmit-period`).
+    /// Periodic drift-guard snapshot period (`telemetry.transmit-period`).
     pub transmit_ms: u64,
-    /// Bounded offline telemetry buffer (`telemetry.buffer.max-size`).
+    /// Bounded event queue kept until server ACK (`telemetry.buffer.max-size`).
     pub buffer_max: usize,
     /// A full snapshot every N flushes bounds server/client drift.
     pub full_resync_every: u32,
@@ -58,7 +65,7 @@ impl Default for ServiceConfig {
             environment: "production".to_string(),
             keepalive_ms: 5 * 60_000,
             reconnect_initial_ms: 1_000,
-            reconnect_max_ms: 5 * 60_000,
+            reconnect_max_ms: 60_000,
             transmit_ms: 5 * 60_000,
             buffer_max: 1000,
             full_resync_every: 20,
@@ -74,8 +81,10 @@ pub struct Stats {
 
 const CONNECT_DEADLINE_MS: u64 = 15_000;
 const FLUSH_DEADLINE_MS: u64 = 10_000;
-const MAX_BATCH_SNAPSHOTS: usize = 50;
-const MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Keep offline event bursts inside one WebSocket frame and well below the
+/// 1 MiB server read limit.
+const MAX_EVENT_BATCH_EVENTS: usize = 64;
+const MAX_EVENT_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Conn {
@@ -85,10 +94,13 @@ enum Conn {
     Connected,
 }
 
-/// One buffered offline snapshot, keeping its collection timestamp for replay.
-struct Buffered {
+/// One event retained until the server acknowledges its id.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingEvent {
+    id: u64,
+    name: String,
     data: Json,
-    ts: String,
+    ts_ms: u64,
 }
 
 pub struct Service {
@@ -96,11 +108,22 @@ pub struct Service {
     now: u64,
     wall_ms: Option<u64>,
     conn: Conn,
+    /// Protocol version requested in the next/auth frame: 1 by default, 0 after
+    /// the server rejected v1 with `unsupported_protocol_version`.
+    protocol_version: u32,
+    /// Version negotiated for the current connection: 1 switches app frames
+    /// to binary, 0 keeps legacy JSON.
+    negotiated_version: u32,
     retry_ms: u64,
+    backoff_attempt: u32,
     next_attempt_at: u64,
     connect_deadline: Option<u64>,
     auth_deadline: Option<u64>,
     flush_deadline: Option<u64>,
+    liveness_deadline: Option<u64>,
+    connected_since: Option<u64>,
+    stable_reset_done: bool,
+    force_retry: bool,
 
     /// Last observed bus state, for change detection (the monitor's baseline).
     seen_flat: Option<BTreeMap<String, String>>,
@@ -108,9 +131,7 @@ pub struct Service {
     last_polled_gen: Option<u64>,
     /// Last state the cloud acknowledged, for delta computation.
     sent_flat: Option<BTreeMap<String, String>>,
-    last_vehicle_state: String,
     flushes_since_full: u32,
-    buffer: Vec<Buffered>,
     /// The armed telemetry flush: the highest-priority pending change and its
     /// deadline. Later changes join it; it is never reset forward except by a
     /// higher-priority change arriving first.
@@ -119,7 +140,11 @@ pub struct Service {
     next_keepalive_at: Option<u64>,
 
     event_baseline: BTreeMap<String, String>,
-    event_buffer: Vec<String>,
+    event_buffer: Vec<PendingEvent>,
+    next_event_id: u64,
+    /// Highest event id sent on the current connection; reset on reconnect so
+    /// unacknowledged events are resent.
+    event_sent_up_to: u64,
 
     #[cfg(test)]
     journal: Vec<String>,
@@ -143,22 +168,29 @@ impl Service {
             now: 0,
             wall_ms: None,
             conn: Conn::Disconnected,
+            protocol_version: protocol::DEFAULT_PROTOCOL_VERSION,
+            negotiated_version: 0,
             retry_ms,
+            backoff_attempt: 0,
             next_attempt_at: 0,
             connect_deadline: None,
             auth_deadline: None,
             flush_deadline: None,
+            liveness_deadline: None,
+            connected_since: None,
+            stable_reset_done: false,
+            force_retry: false,
             seen_flat: None,
             last_polled_gen: None,
             sent_flat: None,
-            last_vehicle_state: String::new(),
             flushes_since_full: 0,
-            buffer: Vec::new(),
             pending: None,
             next_periodic_at: None,
             next_keepalive_at: None,
             event_baseline: BTreeMap::new(),
             event_buffer: Vec::new(),
+            next_event_id: 1,
+            event_sent_up_to: 0,
             #[cfg(test)]
             journal: Vec::new(),
             stats: Stats::default(),
@@ -184,6 +216,15 @@ impl Service {
         self.wall_ms = Some(wall_ms);
     }
 
+    /// Seed event IDs with a per-boot nonce so a reboot cannot collide with
+    /// events already recorded by the server, even when the wall clock is unset.
+    pub fn set_boot_nonce(&mut self, nonce: u32) {
+        let first = (((nonce & 0x7fff_ffff) as u64) << 32) | 1;
+        if first > self.next_event_id {
+            self.next_event_id = first;
+        }
+    }
+
     fn frame_timestamp_ms(&self) -> u64 {
         self.wall_ms.unwrap_or(self.now)
     }
@@ -207,6 +248,13 @@ impl Service {
                 consider(self.next_keepalive_at);
                 consider(self.pending.map(|(_, d)| d));
                 consider(self.flush_deadline);
+                consider(self.liveness_deadline);
+                if !self.stable_reset_done {
+                    consider(
+                        self.connected_since
+                            .map(|t| t.saturating_add(STABLE_CONNECTION_MS)),
+                    );
+                }
             }
         }
         due
@@ -250,18 +298,17 @@ impl Service {
     }
 
     /// Graceful stop (SIGTERM/SIGINT): close the cloud link and mark the
-    /// connection down.
-    ///
-    /// The offline telemetry buffer is **in-memory** (`buffer: Vec<Buffered>`),
-    /// so there is nothing durable to persist; anything collected while offline
-    /// is discarded on shutdown. Flushing it here would turn a signal into an
-    /// unbounded network operation.
+    /// connection down. No offline telemetry snapshots are buffered, so the
+    /// stop path touches only the link and timers.
     pub fn stop(&mut self, link: &mut dyn CloudLink) {
         link.close();
         self.conn = Conn::Disconnected;
+        self.negotiated_version = 0;
         self.connect_deadline = None;
         self.auth_deadline = None;
         self.flush_deadline = None;
+        self.liveness_deadline = None;
+        self.connected_since = None;
         note!(self, "service:stop (link closed)");
     }
 
@@ -286,7 +333,7 @@ impl Service {
     // -------------------------------------------------------------------- pump
 
     /// Drain inbound frames, flush pending outbound writes, and poll bus state
-    /// for telemetry changes and events (including offline event buffering).
+    /// for telemetry changes and events (events stay queued while offline).
     pub fn pump(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         if self.conn == Conn::Connecting {
             self.poll_connecting(link);
@@ -301,6 +348,17 @@ impl Service {
         if matches!(self.conn, Conn::AwaitingAuth | Conn::Connected) {
             self.drain_inbound(bus, link);
             self.sync_flush_deadline(link);
+            if self.conn == Conn::Connected && link.take_inbound_activity() {
+                self.liveness_deadline =
+                    Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
+            }
+            if self.conn == Conn::Connected
+                && (self.liveness_deadline.is_some_and(|d| self.now >= d)
+                    || link.stale(Duration::from_millis(LIVENESS_TIMEOUT_MS)))
+            {
+                log::warn!("cloud inbound liveness timeout");
+                self.on_disconnect(bus, link, "liveness timeout");
+            }
         }
         self.poll(bus, link);
     }
@@ -319,7 +377,11 @@ impl Service {
         loop {
             match link.recv() {
                 Ok(Some(frame)) => {
-                    self.on_frame(bus, link, &frame);
+                    if self.conn == Conn::Connected {
+                        self.liveness_deadline =
+                            Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
+                    }
+                    self.on_frame(bus, link, frame);
                     if self.conn == Conn::Disconnected {
                         break;
                     }
@@ -333,19 +395,69 @@ impl Service {
         }
     }
 
-    fn on_frame(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, frame: &str) {
-        match protocol::parse_inbound(frame) {
-            Err(e) => {
-                log::warn!("invalid cloud protocol frame");
-                note!(self, "bad-frame:{e}");
+    fn on_frame(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, frame: Frame) {
+        let inbound = match frame {
+            Frame::Text(text) => {
+                if self.negotiated_version == 1 && self.conn == Conn::Connected {
+                    log::warn!("unexpected text cloud frame on binary-v1 connection");
+                    note!(self, "bad-frame:text-on-binary");
+                    return;
+                }
+                match protocol::parse_inbound(&text) {
+                    Ok(inbound) => inbound,
+                    Err(e) => {
+                        log::warn!("invalid cloud protocol frame");
+                        note!(self, "bad-frame:{e}");
+                        return;
+                    }
+                }
             }
-            Ok(Inbound::AuthResponse { status, error }) => {
+            Frame::Binary(bytes) => {
+                if self.negotiated_version != 1 {
+                    log::warn!("unexpected binary cloud frame on legacy connection");
+                    note!(self, "bad-frame:binary-on-json");
+                    return;
+                }
+                match protocol::parse_binary(&bytes) {
+                    Ok(inbound) => inbound,
+                    Err(e) => {
+                        log::warn!("invalid binary cloud protocol frame");
+                        note!(self, "bad-frame:{e}");
+                        return;
+                    }
+                }
+            }
+        };
+        self.handle_inbound(bus, link, inbound);
+    }
+
+    fn handle_inbound(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, inbound: Inbound) {
+        match inbound {
+            Inbound::AuthResponse {
+                status,
+                error,
+                protocol_version,
+            } => {
                 if self.conn != Conn::AwaitingAuth {
                     return;
                 }
                 if status == "success" {
+                    self.negotiated_version = if self.protocol_version == 1
+                        && protocol_version == 1
+                    {
+                        1
+                    } else {
+                        0
+                    };
                     self.on_connected(bus, link);
                 } else {
+                    if error == "unsupported_protocol_version" && self.protocol_version != 0 {
+                        self.protocol_version = 0;
+                        note!(self, "protocol-fallback:v0");
+                        log::warn!(
+                            "cloud rejected protocol v1; falling back to legacy JSON v0 for this process"
+                        );
+                    }
                     log::warn!(
                         "cloud authentication rejected; retry in {} ms",
                         self.retry_ms
@@ -354,17 +466,22 @@ impl Service {
                     self.on_disconnect(bus, link, "authentication rejected");
                 }
             }
-            Ok(Inbound::Command {
+            Inbound::Command {
                 request_id,
                 command,
-                ..
-            }) => {
+                params: _,
+            } => {
                 if self.conn == Conn::Connected {
                     self.dispatch(bus, link, &request_id, &command);
                 }
             }
-            Ok(Inbound::Keepalive) => note!(self, "keepalive-recv"),
-            Ok(Inbound::ConfigUpdate { deltas, restart }) => {
+            Inbound::Keepalive => note!(self, "keepalive-recv"),
+            Inbound::Ack { ack } => {
+                if self.conn == Conn::Connected {
+                    self.ack_events(ack);
+                }
+            }
+            Inbound::ConfigUpdate { deltas, restart } => {
                 if self.conn == Conn::Connected {
                     // Provisioning credentials, endpoint and environment remain
                     // local. Never imply that an ignored update was applied or
@@ -375,39 +492,44 @@ impl Service {
                         "config-update:rejected deltas={} restart={restart}",
                         deltas.len()
                     );
-                    let ts = self.frame_timestamp_ms();
-                    if let Err(e) = self.send(
-                        link,
-                        &protocol::command_response(
+                    if self
+                        .send_command_response(
+                            link,
                             "config_update",
                             "error",
                             Some("remote configuration is unsupported; provision the local uplink configuration file"),
-                            ts,
-                        ),
-                    ) {
-                        self.on_disconnect(bus, link, &e.to_string());
+                        )
+                        .is_err()
+                    {
+                        self.on_disconnect(bus, link, "command response send failed");
                     }
                 }
             }
-            Ok(Inbound::Unknown(t)) => note!(self, "unknown-frame:{t}"),
+            Inbound::Unknown(t) => note!(self, "unknown-frame:{t}"),
         }
     }
 
     fn on_connected(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.conn = Conn::Connected;
         self.auth_deadline = None;
-        self.retry_ms = self.cfg.reconnect_initial_ms;
+        // Backoff resets only after a connection has been stable for 60 s.
         self.publish_status(bus, true);
         // A fresh connection has no acknowledged baseline: the next flush is a
         // full state snapshot.
         self.sent_flat = None;
         self.flushes_since_full = 0;
+        self.connected_since = Some(self.now);
+        self.stable_reset_done = false;
+        self.liveness_deadline = Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
+        self.event_sent_up_to = 0;
         self.next_keepalive_at = Some(self.now + self.cfg.keepalive_ms);
         self.next_periodic_at = Some(self.now + self.cfg.transmit_ms);
-        log::info!("cloud connected and authenticated");
+        log::info!(
+            "cloud connected and authenticated (protocol v{})",
+            self.negotiated_version
+        );
         note!(self, "connected");
         self.flush(bus, link, true);
-        self.flush_buffered(bus, link);
         self.flush_events(bus, link);
     }
 
@@ -418,21 +540,45 @@ impl Service {
             log::warn!("cloud connection lost; retry in {} ms", self.retry_ms);
             note!(self, "disconnected:{why}");
         }
+        self.reset_backoff_if_stable();
         self.sent_flat = None;
         self.pending = None;
         self.next_keepalive_at = None;
+        self.liveness_deadline = None;
+        self.connected_since = None;
         self.backoff_link(link);
     }
 
-    /// Schedule the next dial with capped binary backoff.
+    fn reset_backoff_if_stable(&mut self) {
+        if !self.stable_reset_done
+            && self
+                .connected_since
+                .is_some_and(|t| self.now.saturating_sub(t) >= STABLE_CONNECTION_MS)
+        {
+            self.retry_ms = self.cfg.reconnect_initial_ms;
+            self.backoff_attempt = 0;
+            self.stable_reset_done = true;
+            note!(self, "stable-reset");
+        }
+    }
+
+    /// Schedule the next dial with capped exponential backoff plus deterministic
+    /// +/-25% jitter.
     fn backoff_link(&mut self, link: &mut dyn CloudLink) {
         link.close();
         self.conn = Conn::Disconnected;
+        self.negotiated_version = 0;
         self.connect_deadline = None;
         self.auth_deadline = None;
         self.flush_deadline = None;
-        self.next_attempt_at = self.now + self.retry_ms;
-        self.retry_ms = (self.retry_ms * 2).min(self.cfg.reconnect_max_ms);
+        self.liveness_deadline = None;
+        let delay = jittered_delay(self.retry_ms, self.backoff_attempt);
+        self.next_attempt_at = self.now.saturating_add(delay);
+        self.retry_ms = self
+            .retry_ms
+            .saturating_mul(2)
+            .min(self.cfg.reconnect_max_ms);
+        self.backoff_attempt = self.backoff_attempt.saturating_add(1);
     }
 
     fn send_auth(&mut self, link: &mut dyn CloudLink) {
@@ -440,9 +586,10 @@ impl Service {
             &self.cfg.identifier,
             &self.cfg.token,
             &self.cfg.client_version,
+            self.protocol_version,
             self.frame_timestamp_ms(),
         );
-        match link.send(&auth) {
+        match link.send(Frame::Text(auth)) {
             Ok(()) => {
                 self.conn = Conn::AwaitingAuth;
                 self.connect_deadline = None;
@@ -491,8 +638,8 @@ impl Service {
     // ------------------------------------------------------------------ timers
 
     /// Advance the service to `now` and fire the time-driven work: the reconnect
-    /// ladder, the periodic snapshot (which buffers while offline), the keepalive
-    /// and the debounced flush.
+    /// ladder, the liveness watchdog, the periodic drift-guard snapshot, the
+    /// keepalive and the debounced flush.
     pub fn advance_to(&mut self, now: u64, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         self.now = now;
         if self.conn == Conn::Connecting {
@@ -518,21 +665,32 @@ impl Service {
         if self.conn == Conn::Disconnected && now >= self.next_attempt_at {
             self.try_connect(link);
         }
-        // The periodic snapshot runs regardless of the connection: while offline
-        // it is what fills the offline buffer.
+        // Liveness is evaluated in `pump` after draining readable frames so a
+        // ping already waiting on the socket can refresh the deadline first.
+        // Offline periodic snapshots are discarded; only a connected service
+        // sends the periodic drift-guard flush.
         if let Some(t) = self.next_periodic_at {
             if now >= t {
                 self.next_periodic_at = Some(now + self.cfg.transmit_ms);
-                self.flush(bus, link, false);
+                if self.conn == Conn::Connected {
+                    self.flush(bus, link, false);
+                }
             }
         }
         if self.conn != Conn::Connected {
             return;
         }
+        self.reset_backoff_if_stable();
         if let Some(t) = self.next_keepalive_at {
             if now >= t {
-                let ts = self.frame_timestamp_ms();
-                match self.send(link, &protocol::keepalive(ts)) {
+                let sent = if self.negotiated_version == 1 {
+                    let frame = protocol::keepalive_binary(self.frame_timestamp_ms());
+                    self.send(link, Frame::Binary(frame))
+                } else {
+                    let frame = protocol::keepalive(self.frame_timestamp_ms());
+                    self.send(link, Frame::Text(frame))
+                };
+                match sent {
                     Ok(()) => {
                         self.next_keepalive_at = Some(now + self.cfg.keepalive_ms);
                         note!(self, "keepalive-sent");
@@ -590,36 +748,27 @@ impl Service {
 
     // -------------------------------------------------------------- telemetry
 
-    /// One telemetry flush. While offline the full
-    /// snapshot is buffered (bounded); connected, a full snapshot is sent when
-    /// forced, on a baseline reset, on a vehicle-state change or every
-    /// `full_resync_every` flushes, otherwise a delta.
+    /// One telemetry flush. Offline flushes discard the snapshot: a fresh
+    /// snapshot after authentication is authoritative. Connected, a full
+    /// snapshot is sent when forced, on a baseline reset, or every
+    /// `full_resync_every` flushes, otherwise a delta. A `vehicle.state` change
+    /// is an ordinary delta field.
     fn flush(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink, force_full: bool) {
-        let st = self.collect(bus);
         if self.conn != Conn::Connected {
-            self.buffer_snapshot(st);
             self.sent_flat = None;
             return;
         }
+        let st = self.collect(bus);
         let flat = flat_quantized(&st);
-        let vehicle_state = st
-            .get("vehicle")
-            .and_then(|v| v.get("state"))
-            .and_then(Json::as_str)
-            .unwrap_or("")
-            .to_string();
         let full = force_full
             || self.sent_flat.is_none()
-            || vehicle_state != self.last_vehicle_state
             || self.flushes_since_full >= self.cfg.full_resync_every;
         if full {
-            let ts = self.frame_timestamp_ms();
-            if let Err(e) = self.send(link, &protocol::state(st, ts)) {
+            if let Err(e) = self.send_state(link, &st) {
                 self.on_disconnect(bus, link, &e.to_string());
                 return;
             }
             self.sent_flat = Some(flat);
-            self.last_vehicle_state = vehicle_state;
             self.flushes_since_full = 0;
             note!(self, "state-sent");
             return;
@@ -631,59 +780,17 @@ impl Service {
         if changed.is_empty() && removed.is_empty() {
             return;
         }
-        let frame = protocol::telemetry_delta(nest(&changed), &removed, self.frame_timestamp_ms());
-        if let Err(e) = self.send(link, &frame) {
+        if let Err(e) = self.send_delta(link, &nest(&changed), &removed) {
             self.on_disconnect(bus, link, &e.to_string());
             return;
         }
         self.sent_flat = Some(flat);
-        self.last_vehicle_state = vehicle_state;
         self.flushes_since_full += 1;
         note!(self, "delta-sent:{}", changed.len() + removed.len());
     }
 
-    fn buffer_snapshot(&mut self, data: Json) {
-        // Deliberately RAM-only. Bound memory even if a caller supplies zero;
-        // historical telemetry durability is not part of the retained product.
-        self.buffer.push(Buffered {
-            data,
-            ts: protocol::timestamp(self.frame_timestamp_ms()),
-        });
-        let cap = self.cfg.buffer_max.clamp(1, 1000);
-        if self.buffer.len() > cap {
-            self.buffer = subsample(std::mem::take(&mut self.buffer));
-            if self.buffer.len() > cap {
-                self.buffer.drain(..self.buffer.len() - cap);
-            }
-        }
-    }
-
-    /// Drain the offline buffer in bounded `telemetry_batch` chunks.
-    fn flush_buffered(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
-        while !self.buffer.is_empty() && self.conn == Conn::Connected {
-            let mut snaps: Vec<(Json, String)> = Vec::new();
-            let mut est_bytes = 128usize;
-            for b in self.buffer.iter().take(MAX_BATCH_SNAPSHOTS) {
-                let item_bytes = b.data.to_string().len() + b.ts.len() + 32;
-                if !snaps.is_empty() && est_bytes + item_bytes > MAX_BATCH_BYTES {
-                    break;
-                }
-                est_bytes += item_bytes;
-                snaps.push((b.data.clone(), b.ts.clone()));
-            }
-            let count = snaps.len();
-            let frame = protocol::telemetry_batch(&snaps, self.frame_timestamp_ms());
-            if let Err(e) = self.send(link, &frame) {
-                self.on_disconnect(bus, link, &e.to_string());
-                return;
-            }
-            note!(self, "batch-sent:{count}");
-            self.buffer.drain(..count);
-        }
-    }
-
     /// Poll the bus: arm a priority flush for a changed field when connected,
-    /// and detect/buffer state-derived events regardless of connection state.
+    /// and detect/queue state-derived events regardless of connection state.
     fn poll(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         let dirty = bus.take_dirty_states();
         let gen = bus.mirror_generation();
@@ -726,8 +833,15 @@ impl Service {
         self.last_polled_gen = connected_gen;
         self.seen_flat = Some(flat);
         self.detect_events(&st);
-        // Events flow as soon as they are detected; the queue only holds them
-        // across an offline gap.
+        if self.force_retry {
+            self.force_retry = false;
+            if self.conn != Conn::Connected {
+                self.next_attempt_at = self.now;
+                self.try_connect(link);
+            }
+        }
+        // Events flow as soon as they are detected; the queue holds them until
+        // the server acknowledges their ids.
         self.flush_events(bus, link);
     }
 
@@ -736,7 +850,11 @@ impl Service {
     /// no event.
     fn detect_events(&mut self, st: &Json) {
         if let Some((_, v)) = self.change(st, "internet", "status") {
-            let name = if v == "connected" {
+            let is_connected = v == "connected";
+            if is_connected && self.conn != Conn::Connected {
+                self.force_retry = true;
+            }
+            let name = if is_connected {
                 "connectivity_regained"
             } else {
                 "connectivity_lost"
@@ -953,15 +1071,26 @@ impl Service {
         }
     }
 
+    fn allocate_event_id(&mut self) -> u64 {
+        let id = self.next_event_id.max(1);
+        self.next_event_id = id.saturating_add(1).min(i64::MAX as u64);
+        id
+    }
+
     fn emit(&mut self, name: &str, data: Json) {
+        let id = self.allocate_event_id();
         note!(self, "event:{name}");
-        // A disconnected server cannot cause unbounded memory growth.
+        // Keep the newest events when the bounded queue overflows.
         let cap = self.cfg.buffer_max.clamp(1, 1000);
         if self.event_buffer.len() >= cap {
             self.event_buffer.remove(0);
         }
-        self.event_buffer
-            .push(protocol::event(name, data, self.frame_timestamp_ms()));
+        self.event_buffer.push(PendingEvent {
+            id,
+            name: name.to_string(),
+            data,
+            ts_ms: self.frame_timestamp_ms(),
+        });
     }
 
     /// Seed every collected string field into the event baseline so a cold
@@ -981,22 +1110,91 @@ impl Service {
         }
     }
 
-    /// Send every queued event frame (live send and offline replay).
+    /// Send queued events. Version 1 batches unacknowledged events into one
+    /// binary frame and keeps them until the server ACKs; version 0 keeps the
+    /// legacy fire-and-forget JSON event frames.
     fn flush_events(&mut self, bus: &mut impl Bus, link: &mut dyn CloudLink) {
         if self.conn != Conn::Connected {
             return;
         }
-        // Retain the first failed event and everything after it for retry.
-        while let Some(frame) = self.event_buffer.first() {
-            if let Err(e) = link.send(frame) {
-                log::warn!("cloud event send failed; retaining buffered events");
+        if self.negotiated_version != 1 {
+            while let Some(event) = self.event_buffer.first().cloned() {
+                let frame = protocol::event(&event.name, event.data, event.ts_ms);
+                if let Err(e) = self.send(link, Frame::Text(frame)) {
+                    log::warn!("cloud event send failed; retaining buffered events");
+                    note!(self, "event-send-failed:{e}");
+                    self.on_disconnect(bus, link, &e.to_string());
+                    return;
+                }
+                self.event_buffer.remove(0);
+                self.stats.events_sent = self.stats.events_sent.saturating_add(1);
+            }
+            return;
+        }
+        loop {
+            let mut pending: Vec<codec::Event> = Vec::new();
+            let mut est_bytes = 64usize;
+            for event in self
+                .event_buffer
+                .iter()
+                .filter(|event| event.id > self.event_sent_up_to)
+            {
+                let fields = protocol::json_to_fields(&event.data);
+                let item_bytes = event.name.len()
+                    + 32
+                    + fields
+                        .iter()
+                        .map(|field| field.key.len() + field.value.len() + 8)
+                        .sum::<usize>();
+                if !pending.is_empty()
+                    && (pending.len() >= MAX_EVENT_BATCH_EVENTS
+                        || est_bytes.saturating_add(item_bytes) > MAX_EVENT_BATCH_BYTES)
+                {
+                    break;
+                }
+                est_bytes = est_bytes.saturating_add(item_bytes);
+                pending.push(codec::Event {
+                    id: event.id,
+                    name: event.name.clone(),
+                    data: fields,
+                    ts_ms: event.ts_ms,
+                });
+                if pending.len() >= MAX_EVENT_BATCH_EVENTS {
+                    break;
+                }
+            }
+            let Some(last) = pending.last() else {
+                return;
+            };
+            let last_id = last.id;
+            let count = pending.len();
+            let frame = protocol::event_batch_binary(&pending, self.frame_timestamp_ms());
+            if let Err(e) = self.send(link, Frame::Binary(frame)) {
+                log::warn!("cloud event batch send failed; retaining unacknowledged events");
                 note!(self, "event-send-failed:{e}");
                 self.on_disconnect(bus, link, &e.to_string());
                 return;
             }
-            self.event_buffer.remove(0);
-            self.stats.events_sent += 1;
+            self.event_sent_up_to = last_id;
+            self.stats.events_sent = self.stats.events_sent.saturating_add(count as u32);
+            note!(self, "event-batch-sent:{count}");
+            if link.wants_flush() {
+                return;
+            }
         }
+    }
+
+    /// Prune acknowledged events; events above a partial ACK stay queued and
+    /// become eligible to resend so a gap can never be pruned unprocessed.
+    fn ack_events(&mut self, ack: u64) {
+        let before = self.event_buffer.len();
+        self.event_buffer.retain(|event| event.id > ack);
+        self.event_sent_up_to = self.event_sent_up_to.min(ack);
+        note!(
+            self,
+            "event-ack:{ack} pruned={}",
+            before - self.event_buffer.len()
+        );
     }
 
     // --------------------------------------------------------------- commands
@@ -1017,8 +1215,7 @@ impl Service {
             }
             "get_state" => {
                 let st = self.collect(bus);
-                let ts = self.frame_timestamp_ms();
-                if let Err(e) = self.send(link, &protocol::state(st, ts)) {
+                if let Err(e) = self.send_state(link, &st) {
                     self.on_disconnect(bus, link, &e.to_string());
                     return;
                 }
@@ -1048,10 +1245,56 @@ impl Service {
         status: &str,
         error: Option<&str>,
     ) {
-        let frame =
-            protocol::command_response(request_id, status, error, self.frame_timestamp_ms());
-        if let Err(e) = self.send(link, &frame) {
+        if let Err(e) = self.send_command_response(link, request_id, status, error) {
             self.on_disconnect(bus, link, &e.to_string());
+        }
+    }
+
+    fn send_command_response(
+        &mut self,
+        link: &mut dyn CloudLink,
+        request_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), crate::device::LinkError> {
+        let ts = self.frame_timestamp_ms();
+        if self.negotiated_version == 1 {
+            let frame = protocol::command_response_binary(request_id, status, error, ts);
+            self.send(link, Frame::Binary(frame))
+        } else {
+            let frame = protocol::command_response(request_id, status, error, ts);
+            self.send(link, Frame::Text(frame))
+        }
+    }
+
+    fn send_state(
+        &mut self,
+        link: &mut dyn CloudLink,
+        data: &Json,
+    ) -> Result<(), crate::device::LinkError> {
+        let ts = self.frame_timestamp_ms();
+        if self.negotiated_version == 1 {
+            let frame = protocol::state_binary(data, ts);
+            self.send(link, Frame::Binary(frame))
+        } else {
+            let frame = protocol::state(data.clone(), ts);
+            self.send(link, Frame::Text(frame))
+        }
+    }
+
+    fn send_delta(
+        &mut self,
+        link: &mut dyn CloudLink,
+        changes: &Json,
+        removed: &[String],
+    ) -> Result<(), crate::device::LinkError> {
+        let ts = self.frame_timestamp_ms();
+        if self.negotiated_version == 1 {
+            let frame = protocol::telemetry_delta_binary(changes, removed, ts);
+            self.send(link, Frame::Binary(frame))
+        } else {
+            let frame = protocol::telemetry_delta(changes.clone(), removed, ts);
+            self.send(link, Frame::Text(frame))
         }
     }
 
@@ -1060,7 +1303,7 @@ impl Service {
     fn send(
         &mut self,
         link: &mut dyn CloudLink,
-        frame: &str,
+        frame: Frame,
     ) -> Result<(), crate::device::LinkError> {
         if let Err(e) = link.send(frame) {
             log::warn!("cloud frame send failed");
@@ -1070,6 +1313,26 @@ impl Service {
         self.sync_flush_deadline(link);
         Ok(())
     }
+}
+
+/// Deterministic reconnect jitter within +/-25% of `base`, varying with the
+/// attempt number so repeated failures do not synchronize across vehicles.
+fn jittered_delay(base: u64, attempt: u32) -> u64 {
+    if base == 0 {
+        return 0;
+    }
+    let mut x = base ^ (attempt as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let span = base / 4;
+    if span == 0 {
+        return base;
+    }
+    let offset = x % (span.saturating_mul(2).saturating_add(1));
+    base.saturating_sub(span).saturating_add(offset)
 }
 
 /// Log an operation category, never URL/userinfo/token or a remote error body.
@@ -1153,33 +1416,6 @@ fn nest(flat: &BTreeMap<String, String>) -> Json {
             _ => Json::obj(),
         };
         out = out.set(wire, inner.set(field, Json::str(val.clone())));
-    }
-    out
-}
-
-/// Keep both endpoints when the offline buffer overflows, so the extent of the
-/// gap survives (`subsample`).
-fn subsample(items: Vec<Buffered>) -> Vec<Buffered> {
-    if items.len() < 3 {
-        return items;
-    }
-    let n = items.len();
-    let mut out = Vec::with_capacity(n / 2 + 2);
-    let mut i = 0;
-    while i < n {
-        out.push(Buffered {
-            data: items[i].data.clone(),
-            ts: items[i].ts.clone(),
-        });
-        i += 2;
-    }
-    if n.is_multiple_of(2) {
-        if let Some(last) = items.last() {
-            out.push(Buffered {
-                data: last.data.clone(),
-                ts: last.ts.clone(),
-            });
-        }
     }
     out
 }

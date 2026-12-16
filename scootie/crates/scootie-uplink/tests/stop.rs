@@ -9,8 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scootie_bus::broker::{bind, serve, Broker};
 use scootie_bus::settings::Schema;
-use scootie_uplink::device::{CloudLink, LinkError};
+use scootie_uplink::device::{CloudLink, Frame, LinkError};
 use scootie_uplink::{Service, ServiceConfig};
+
+fn frame_text(frame: Frame) -> String {
+    match frame {
+        Frame::Text(text) => text,
+        Frame::Binary(bytes) => format!("<binary:{}>", bytes.len()),
+    }
+}
 
 #[derive(Default)]
 struct FakeLink {
@@ -24,15 +31,15 @@ impl CloudLink for FakeLink {
     fn connect(&mut self, _server_url: &str) -> Result<(), LinkError> {
         Ok(())
     }
-    fn send(&mut self, frame: &str) -> Result<(), LinkError> {
-        self.frames.push(frame.to_string());
+    fn send(&mut self, frame: Frame) -> Result<(), LinkError> {
+        self.frames.push(frame_text(frame));
         Ok(())
     }
-    fn recv(&mut self) -> Result<Option<String>, LinkError> {
+    fn recv(&mut self) -> Result<Option<Frame>, LinkError> {
         Ok(if self.inbound.is_empty() {
             None
         } else {
-            Some(self.inbound.remove(0))
+            Some(Frame::Text(self.inbound.remove(0)))
         })
     }
     fn close(&mut self) {
@@ -183,9 +190,9 @@ fn rejected_authentication_closes_then_retries_and_can_recover() {
     assert!(!rig.svc.connected());
     assert_eq!(link.closes, 1);
     let frames = link.frames.len();
-    rig.svc.advance_to(999, &mut rig.bus, &mut link);
+    rig.svc.advance_to(700, &mut rig.bus, &mut link);
     assert_eq!(link.frames.len(), frames);
-    rig.svc.advance_to(1000, &mut rig.bus, &mut link);
+    rig.svc.advance_to(2_000, &mut rig.bus, &mut link);
     assert_eq!(link.frames.len(), frames + 1);
     link.inbound
         .push(r#"{"type":"auth_response","status":"success"}"#.into());
@@ -207,7 +214,9 @@ fn silent_authentication_has_a_deadline_and_late_replies_do_not_authenticate() {
     rig.svc.pump(&mut rig.bus, &mut link);
     assert!(!rig.svc.connected());
     let frames = link.frames.len();
-    rig.svc.advance_to(11_000, &mut rig.bus, &mut link);
+    rig.svc.advance_to(10_700, &mut rig.bus, &mut link);
+    assert_eq!(link.frames.len(), frames);
+    rig.svc.advance_to(12_500, &mut rig.bus, &mut link);
     assert_eq!(link.frames.len(), frames + 1);
     link.inbound
         .push(r#"{"type":"auth_response","status":"success"}"#.into());

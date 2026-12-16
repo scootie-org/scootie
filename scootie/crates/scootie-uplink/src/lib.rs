@@ -1,8 +1,8 @@
 //! `scootie-uplink` — the cloud bridge.
 //!
 //! A WebSocket client to `uplink-server`. It consumes vehicle, modem, and
-//! settings state from the bus, publishes uplink status, buffers telemetry and
-//! events across an offline gap, and fans remote commands into the `scooter:*`
+//! settings state from the bus, publishes uplink status, retains events until
+//! the server acknowledges them, and fans remote commands into the `scooter:*`
 //! queues. It runs as an explicit, virtual-clock-driven state machine; the
 //! socket abstraction is [`device::CloudLink`] ([`ws::WsCloud`] on target for
 //! `ws://`/`wss://`, or a scripted implementation in tests).
@@ -15,6 +15,7 @@
 //! ```
 
 pub mod bus;
+pub mod codec;
 pub mod config;
 pub mod device;
 pub mod json;
@@ -44,6 +45,7 @@ use crate::ws::WsCloud;
 use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
 use scootie_bus::{sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
 use std::fs;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +83,36 @@ fn system_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// A 31-bit per-boot nonce seeds event IDs so a reboot cannot reuse IDs the
+/// cloud has already stored for this scooter. Prefer kernel entropy and fall
+/// back to host boot id plus the process id and wall clock.
+fn boot_event_nonce() -> u32 {
+    let mut random = [0u8; 4];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut random).is_ok() {
+            let nonce = u32::from_le_bytes(random) & 0x7fff_ffff;
+            if nonce != 0 {
+                return nonce;
+            }
+        }
+    }
+    let mut boot = [0u8; 36];
+    let boot_len = fs::File::open("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .and_then(|mut file| file.read(&mut boot).ok())
+        .unwrap_or(0);
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in &boot[..boot_len] {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash ^= std::process::id();
+    let wall = system_time_ms();
+    hash ^= wall as u32 ^ (wall >> 32) as u32;
+    let nonce = hash & 0x7fff_ffff;
+    if nonce == 0 { 1 } else { nonce }
 }
 
 /// Read the YAML config file. An explicitly requested file must exist and be
@@ -209,6 +241,7 @@ pub fn applet_main(args: Vec<String>) -> i32 {
         ..ServiceConfig::default()
     };
     let mut service = Service::new(cfg);
+    service.set_boot_nonce(boot_event_nonce());
     let mut link = WsCloud::with_wake(wake.wake_callback());
 
     let start = Instant::now();

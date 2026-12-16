@@ -1,6 +1,218 @@
 use super::*;
 use scootie_bus::client::Client;
 
+fn frame_text(frame: Frame) -> String {
+    match frame {
+        Frame::Text(text) => text,
+        Frame::Binary(bytes) => format!("<binary:{}>", bytes.len()),
+    }
+}
+
+fn text_frame(text: impl Into<String>) -> Frame {
+    Frame::Text(text.into())
+}
+
+#[derive(Default)]
+struct TestLink {
+    sent: Vec<Frame>,
+    inbound: std::collections::VecDeque<Frame>,
+    online: bool,
+    fail_send: bool,
+    connects: usize,
+    starts: usize,
+    defer_start: bool,
+    activate_on_recv: bool,
+    closes: usize,
+    stale: bool,
+    inbound_activity: bool,
+}
+
+impl TestLink {
+    fn new() -> TestLink {
+        TestLink {
+            online: true,
+            ..TestLink::default()
+        }
+    }
+    fn push_text(&mut self, text: impl Into<String>) {
+        self.inbound.push_back(Frame::Text(text.into()));
+    }
+    fn push_binary(&mut self, bytes: Vec<u8>) {
+        self.inbound.push_back(Frame::Binary(bytes));
+    }
+    fn binary_sent(&self) -> Vec<&[u8]> {
+        self.sent
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Binary(bytes) => Some(bytes.as_slice()),
+                Frame::Text(_) => None,
+            })
+            .collect()
+    }
+    fn text_sent(&self) -> Vec<&str> {
+        self.sent
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Text(text) => Some(text.as_str()),
+                Frame::Binary(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl CloudLink for TestLink {
+    fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
+        self.connects += 1;
+        if self.online {
+            Ok(())
+        } else {
+            Err(crate::device::LinkError::Offline("offline".into()))
+        }
+    }
+    fn start_connect(&mut self, _: &str) -> crate::device::ConnectPoll {
+        self.starts += 1;
+        if self.defer_start {
+            return crate::device::ConnectPoll::Pending;
+        }
+        match self.connect("") {
+            Ok(()) => crate::device::ConnectPoll::Ready,
+            Err(e) => crate::device::ConnectPoll::Failed(e),
+        }
+    }
+    fn send(&mut self, frame: Frame) -> Result<(), crate::device::LinkError> {
+        if self.fail_send {
+            return Err(crate::device::LinkError::Io("send failed".into()));
+        }
+        self.sent.push(frame);
+        Ok(())
+    }
+    fn recv(&mut self) -> Result<Option<Frame>, crate::device::LinkError> {
+        if self.activate_on_recv {
+            self.activate_on_recv = false;
+            self.inbound_activity = true;
+        }
+        Ok(self.inbound.pop_front())
+    }
+    fn take_inbound_activity(&mut self) -> bool {
+        std::mem::take(&mut self.inbound_activity)
+    }
+    fn stale(&self, _timeout: std::time::Duration) -> bool {
+        self.stale
+    }
+    fn close(&mut self) {
+        self.closes += 1;
+    }
+}
+
+struct MemBus {
+    states: Vec<(StateKey, std::collections::BTreeMap<String, Val>)>,
+    queued: Vec<(String, Vec<u8>)>,
+    dirty: Option<std::collections::BTreeSet<StateKey>>,
+}
+
+impl MemBus {
+    fn new() -> MemBus {
+        MemBus {
+            states: Vec::new(),
+            queued: Vec::new(),
+            dirty: None,
+        }
+    }
+    fn set(&mut self, key: StateKey, fields: &[(&str, &str)]) {
+        let entry = match self.states.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, map)) => map,
+            None => {
+                self.states.push((key, std::collections::BTreeMap::new()));
+                &mut self.states.last_mut().unwrap().1
+            }
+        };
+        for (field, value) in fields {
+            entry.insert((*field).to_string(), Val::Text((*value).to_string()));
+        }
+    }
+}
+
+impl scootie_bus::StatusBus for MemBus {
+    fn status(&mut self) -> Result<(bool, u32), scootie_bus::BusError> {
+        Ok((true, 0))
+    }
+}
+
+impl scootie_bus::StateBus for MemBus {
+    fn state_get(
+        &mut self,
+        key: StateKey,
+    ) -> Result<std::collections::BTreeMap<String, Val>, scootie_bus::BusError> {
+        Ok(self
+            .states
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, map)| map.clone())
+            .unwrap_or_default())
+    }
+    fn state_push(
+        &mut self,
+        key: StateKey,
+        fields: &[(String, Val)],
+    ) -> Result<Vec<String>, scootie_bus::BusError> {
+        let entry = match self.states.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, map)) => map,
+            None => {
+                self.states.push((key, std::collections::BTreeMap::new()));
+                &mut self.states.last_mut().unwrap().1
+            }
+        };
+        for (field, value) in fields {
+            entry.insert(field.clone(), value.clone());
+        }
+        Ok(Vec::new())
+    }
+}
+
+impl scootie_bus::QueueBus for MemBus {
+    fn queue_send(&mut self, queue: &str, payload: &[u8]) -> Result<(), scootie_bus::BusError> {
+        self.queued.push((queue.to_string(), payload.to_vec()));
+        Ok(())
+    }
+    fn queue_receive(
+        &mut self,
+        _: &str,
+        _: u64,
+    ) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
+        Ok(None)
+    }
+    fn queue_try_receive(&mut self, _: &str) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
+        Ok(None)
+    }
+}
+
+impl scootie_bus::MirrorMeta for MemBus {
+    fn take_dirty_states(&mut self) -> Option<std::collections::BTreeSet<StateKey>> {
+        self.dirty.take()
+    }
+}
+
+fn v1_auth_response() -> Frame {
+    Frame::Text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#
+            .into(),
+    )
+}
+
+fn v0_auth_response() -> Frame {
+    Frame::Text(r#"{"type":"auth_response","status":"success"}"#.into())
+}
+
+fn connect_service(svc: &mut Service, bus: &mut MemBus, link: &mut TestLink) {
+    svc.start(bus).unwrap();
+    svc.advance_to(0, bus, link);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
+    svc.pump(bus, link);
+    assert!(svc.connected());
+}
+
 fn state(fields: &[(&str, &str, &str)]) -> Json {
     let mut root = Json::obj();
     for (wire, field, value) in fields {
@@ -19,6 +231,14 @@ fn events(initial: &Json, next: &Json) -> Vec<String> {
     svc.baseline_events(initial);
     svc.detect_events(next);
     svc.event_buffer
+        .iter()
+        .map(|event| {
+            format!(
+                "{{\"event\":\"{}\",\"data\":{}}}",
+                event.name, event.data
+            )
+        })
+        .collect()
 }
 
 fn only(initial: &Json, next: &Json) -> String {
@@ -81,7 +301,7 @@ fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
         fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
             Ok(())
         }
-        fn send(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
+        fn send(&mut self, _: Frame) -> Result<(), crate::device::LinkError> {
             if self.fail {
                 Err(crate::device::LinkError::Io("offline".into()))
             } else {
@@ -89,7 +309,7 @@ fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
                 Ok(())
             }
         }
-        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, crate::device::LinkError> {
             Ok(None)
         }
         fn close(&mut self) {
@@ -118,16 +338,21 @@ fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
 }
 
 #[test]
-fn tiny_or_zero_offline_limits_still_have_a_finite_hard_cap() {
+fn tiny_or_zero_event_queue_limits_still_have_a_finite_hard_cap() {
     for requested in [0, 1, 2, 1001] {
         let mut svc = Service::new(ServiceConfig {
             buffer_max: requested,
             ..ServiceConfig::default()
         });
-        for _ in 0..2100 {
-            svc.buffer_snapshot(Json::obj());
+        for code in 0..2100 {
+            svc.topic_event("events:faults", format!("+\t{code}\tengine").as_bytes());
         }
-        assert!(svc.buffer.len() <= requested.clamp(1, 1000));
+        assert!(svc.event_buffer.len() <= requested.clamp(1, 1000));
+        assert!(svc.event_buffer.iter().all(|event| event.id != 0));
+        assert!(svc
+            .event_buffer
+            .windows(2)
+            .all(|pair| pair[0].id < pair[1].id));
     }
 }
 
@@ -141,7 +366,16 @@ fn topic_backlog_is_bounded_and_invalid_events_do_not_enter_it() {
         svc.topic_event("events:faults", format!("+\t{code}\tengine").as_bytes());
     }
     assert_eq!(svc.event_buffer.len(), 2);
-    assert!(svc.event_buffer[0].contains("\"code\":8"));
+    assert_eq!(
+        svc.event_buffer[0].data.get("code").and_then(Json::as_i64),
+        Some(8)
+    );
+    assert_eq!(
+        svc.event_buffer[1].data.get("code").and_then(Json::as_i64),
+        Some(9)
+    );
+    assert_eq!(svc.event_buffer[0].id, 9);
+    assert_eq!(svc.event_buffer[1].id, 10);
     svc.topic_event("events:faults", b"garbage");
     svc.topic_event("ota:errors", br#"{"event":"reset"}"#);
     assert_eq!(svc.event_buffer.len(), 2);
@@ -342,11 +576,11 @@ fn rejected_config_update_never_journals_secret_values() {
         fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
             Ok(())
         }
-        fn send(&mut self, frame: &str) -> Result<(), crate::device::LinkError> {
-            self.0.push(frame.to_string());
+        fn send(&mut self, frame: Frame) -> Result<(), crate::device::LinkError> {
+            self.0.push(frame_text(frame));
             Ok(())
         }
-        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, crate::device::LinkError> {
             Ok(None)
         }
         fn close(&mut self) {}
@@ -369,7 +603,7 @@ fn rejected_config_update_never_journals_secret_values() {
     svc.conn = Conn::Connected;
     let mut link = Capture(Vec::new());
     let update = r#"{"type":"config_update","deltas":{"environment":"development","scooter.token":"secret"},"restart":true}"#;
-    svc.on_frame(&mut bus, &mut link, update);
+    svc.on_frame(&mut bus, &mut link, text_frame(update));
     assert!(svc
         .journal()
         .iter()
@@ -397,15 +631,15 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
             Ok(())
         }
-        fn send(&mut self, frame: &str) -> Result<(), crate::device::LinkError> {
-            self.sent.push(frame.to_string());
+        fn send(&mut self, frame: Frame) -> Result<(), crate::device::LinkError> {
+            self.sent.push(frame_text(frame));
             Ok(())
         }
-        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, crate::device::LinkError> {
             Ok(if self.inbound.is_empty() {
                 None
             } else {
-                Some(self.inbound.remove(0))
+                Some(text_frame(self.inbound.remove(0)))
             })
         }
         fn close(&mut self) {}
@@ -615,15 +849,15 @@ fn outbound_frames_use_wall_clock_utc_timestamps_while_timers_stay_monotonic() {
         fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
             Ok(())
         }
-        fn send(&mut self, frame: &str) -> Result<(), crate::device::LinkError> {
-            self.sent.push(frame.to_string());
+        fn send(&mut self, frame: Frame) -> Result<(), crate::device::LinkError> {
+            self.sent.push(frame_text(frame));
             Ok(())
         }
-        fn recv(&mut self) -> Result<Option<String>, crate::device::LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, crate::device::LinkError> {
             Ok(if self.inbound.is_empty() {
                 None
             } else {
-                Some(self.inbound.remove(0))
+                Some(text_frame(self.inbound.remove(0)))
             })
         }
         fn close(&mut self) {}
@@ -700,123 +934,211 @@ fn outbound_frames_use_wall_clock_utc_timestamps_while_timers_stay_monotonic() {
 }
 
 #[test]
-fn subsample_handles_odd_and_even_lengths_without_duplicating_endpoint() {
-    let make = |n: usize| -> Vec<Buffered> {
-        (0..n)
-            .map(|i| Buffered {
-                data: Json::str(i.to_string()),
-                ts: format!("t{i}"),
-            })
-            .collect()
+fn v1_negotiation_switches_state_delta_command_and_keepalive_to_binary() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        keepalive_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    let auth = link.text_sent().first().copied().unwrap().to_string();
+    assert!(auth.contains("\"protocol_version\":1"), "{auth}");
+    link.push_text(r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert_eq!(svc.negotiated_version, 1);
+
+    let binaries = link.binary_sent();
+    assert_eq!(binaries.len(), 1, "initial full state must be binary");
+    let (env, inner) = codec::decode_frame(binaries[0]).unwrap();
+    assert_eq!(env.frame_type, FrameType::State);
+    let state = codec::decode_state(&inner).unwrap();
+    assert!(state.hashes.iter().any(|hash| hash.name == "vehicle"
+        && hash
+            .fields
+            .iter()
+            .any(|field| field.key == "state" && field.value == "parked")));
+
+    // A delta is sent as binary after a state change.
+    bus.set(StateKey::Battery0, &[("charge", "77")]);
+    svc.pump(&mut bus, &mut link);
+    svc.advance_to(5_000, &mut bus, &mut link);
+    let binaries = link.binary_sent();
+    let (env, inner) = codec::decode_frame(binaries.last().unwrap()).unwrap();
+    assert_eq!(env.frame_type, FrameType::Delta);
+    let delta = codec::decode_delta(&inner).unwrap();
+    assert!(delta.changes.iter().any(|hash| hash.name == "battery:0"
+        && hash
+            .fields
+            .iter()
+            .any(|field| field.key == "charge" && field.value == "77")));
+
+    // Binary keepalive after the interval.
+    svc.advance_to(6_000, &mut bus, &mut link);
+    let binaries = link.binary_sent();
+    let (env, inner) = codec::decode_frame(binaries.last().unwrap()).unwrap();
+    assert_eq!(env.frame_type, FrameType::Keepalive);
+    assert!(inner.is_empty());
+
+    // Binary COMMAND -> binary COMMAND_RESPONSE.
+    let command = codec::Command {
+        request_id: "req-1".into(),
+        command: "ping".into(),
+        params_json: br#"{"x":1}"#.to_vec(),
     };
-    let labels =
-        |items: &[Buffered]| -> Vec<String> { items.iter().map(|b| b.ts.clone()).collect() };
-
-    let odd = subsample(make(5));
-    assert_eq!(labels(&odd), vec!["t0", "t2", "t4"]);
-
-    let even = subsample(make(6));
-    assert_eq!(labels(&even), vec!["t0", "t2", "t4", "t5"]);
-
-    let three = subsample(make(3));
-    assert_eq!(labels(&three), vec!["t0", "t2"]);
-
-    let four = subsample(make(4));
-    assert_eq!(labels(&four), vec!["t0", "t2", "t3"]);
+    let frame = codec::encode_frame(
+        FrameType::Command,
+        0,
+        1,
+        &codec::encode_command(&command),
+    );
+    link.push_binary(frame);
+    svc.pump(&mut bus, &mut link);
+    let binaries = link.binary_sent();
+    let (env, inner) = codec::decode_frame(binaries.last().unwrap()).unwrap();
+    assert_eq!(env.frame_type, FrameType::CommandResponse);
+    let response = codec::decode_command_response(&inner).unwrap();
+    assert_eq!(response.request_id, "req-1");
+    assert_eq!(response.status, "success");
 }
 
 #[test]
-fn flush_buffered_retains_buffer_and_disconnects_on_send_error() {
-    use crate::device::LinkError;
-    use scootie_bus::client::Client;
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct FailAfterLink {
-        fail_on_send: usize,
-        sends: usize,
-        closes: usize,
-        inbound: Vec<String>,
-    }
-    impl CloudLink for FailAfterLink {
-        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
-            Ok(())
-        }
-        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
-            self.sends += 1;
-            if self.sends == self.fail_on_send {
-                return Err(LinkError::Io("broken pipe".into()));
-            }
-            Ok(())
-        }
-        fn recv(&mut self) -> Result<Option<String>, LinkError> {
-            Ok(if self.inbound.is_empty() {
-                None
-            } else {
-                Some(self.inbound.remove(0))
-            })
-        }
-        fn close(&mut self) {
-            self.closes += 1;
-        }
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-flush-buf-err-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("bus.sock");
-    let broker = scootie_bus::broker::Broker::new(
-        scootie_bus::settings::Schema::load(),
-        dir.join("settings.toml"),
-    );
-    broker.seed_settings().unwrap();
-    let listener = scootie_bus::broker::bind(&socket).unwrap();
-    let broker = Arc::new(broker);
-    std::thread::spawn(move || {
-        let _ = scootie_bus::broker::serve(broker, listener);
+fn unsupported_protocol_version_falls_back_to_v0_for_the_process() {
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        reconnect_initial_ms: 100,
+        ..ServiceConfig::default()
     });
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    assert!(link
+        .text_sent()
+        .first()
+        .unwrap()
+        .contains("\"protocol_version\":1"));
+    link.push_text(
+        r#"{"type":"auth_response","status":"error","error":"unsupported_protocol_version"}"#,
+    );
+    svc.pump(&mut bus, &mut link);
+    assert!(!svc.connected());
+    assert_eq!(svc.protocol_version, 0);
+    assert_eq!(link.closes, 1);
 
-    let mut bus = Client::connect(&socket).unwrap();
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    let auths = link.text_sent();
+    let auth = auths.last().copied().unwrap();
+    assert!(auth.contains("\"protocol_version\":0"), "{auth}");
+    link.push_text(r#"{"type":"auth_response","status":"success"}"#);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert_eq!(svc.negotiated_version, 0);
+    assert!(link
+        .text_sent()
+        .iter()
+        .any(|frame| frame.contains("\"type\":\"state\"")));
+
+    // The v0 fallback persists across later reconnects in this process.
+    svc.on_disconnect(&mut bus, &mut link, "test reset");
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    assert!(link
+        .text_sent()
+        .last()
+        .unwrap()
+        .contains("\"protocol_version\":0"));
+}
+
+#[test]
+fn offline_periods_do_not_buffer_or_replay_full_snapshot_batches() {
+    use crate::codec::FrameType;
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        transmit_ms: 10_000,
+        reconnect_initial_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    link.online = false;
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    assert!(!svc.connected());
+    svc.advance_to(10_000, &mut bus, &mut link);
+    svc.advance_to(20_000, &mut bus, &mut link);
+    assert!(link.sent.is_empty(), "offline snapshots must be discarded");
+
+    bus.set(StateKey::Vehicle, &[("state", "ready")]);
+    link.online = true;
+    svc.advance_to(25_000, &mut bus, &mut link);
+    link.inbound.push_back(v1_auth_response());
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    let binaries = link.binary_sent();
+    let types: Vec<FrameType> = binaries
+        .iter()
+        .map(|bytes| crate::codec::decode_frame(bytes).unwrap().0.frame_type)
+        .collect();
+    assert_eq!(
+        types,
+        vec![FrameType::State],
+        "reconnect must send one fresh state and no offline batch: {types:?}"
+    );
+    assert!(!link
+        .text_sent()
+        .iter()
+        .any(|text| text.contains("telemetry_batch")));
+    let (_, inner) = crate::codec::decode_frame(binaries[0]).unwrap();
+    let state = crate::codec::decode_state(&inner).unwrap();
+    assert!(state.hashes.iter().any(|hash| hash.name == "vehicle"
+        && hash
+            .fields
+            .iter()
+            .any(|field| field.key == "state" && field.value == "ready")));
+}
+
+#[test]
+fn vehicle_state_change_is_an_ordinary_delta_not_a_full_snapshot() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
     let mut svc = Service::new(ServiceConfig {
         server_url: "ws://127.0.0.1:1".into(),
         identifier: "V1".into(),
         token: "t".into(),
         ..ServiceConfig::default()
     });
-    svc.start(&mut bus).unwrap();
-    // Buffer two offline snapshots before connecting.
-    svc.buffer_snapshot(Json::obj().set("seq", Json::str("1")));
-    svc.buffer_snapshot(Json::obj().set("seq", Json::str("2")));
-    assert_eq!(svc.buffer.len(), 2);
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    assert_eq!(link.binary_sent().len(), 1);
 
-    // Send 1 = auth (ok), Send 2 = initial state snapshot (ok), Send 3 = telemetry_batch (fail!).
-    let mut link = FailAfterLink {
-        fail_on_send: 3,
-        sends: 0,
-        closes: 0,
-        inbound: vec![r#"{"type":"auth_response","status":"success"}"#.into()],
-    };
-    svc.advance_to(0, &mut bus, &mut link);
-    svc.pump(&mut bus, &mut link);
-
-    assert!(
-        !svc.connected(),
-        "failed telemetry_batch send must transition to disconnected"
-    );
-    assert_eq!(
-        svc.buffer.len(),
-        2,
-        "offline buffer must be retained when batch send fails"
-    );
-    assert!(link.closes >= 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
+    bus.set(StateKey::Vehicle, &[("state", "stand-by")]);
+    svc.flush(&mut bus, &mut link, false);
+    let binaries = link.binary_sent();
+    assert_eq!(binaries.len(), 2);
+    let (env, inner) = codec::decode_frame(binaries[1]).unwrap();
+    assert_eq!(env.frame_type, FrameType::Delta);
+    let delta = codec::decode_delta(&inner).unwrap();
+    assert!(delta.changes.iter().any(|hash| hash.name == "vehicle"
+        && hash
+            .fields
+            .iter()
+            .any(|field| field.key == "state" && field.value == "stand-by")));
 }
 
 #[test]
@@ -838,18 +1160,18 @@ fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
         fn connect(&mut self, _: &str) -> Result<(), LinkError> {
             Ok(())
         }
-        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
+        fn send(&mut self, _frame: Frame) -> Result<(), LinkError> {
             self.sends += 1;
             if self.sends == self.fail_on_send {
                 return Err(LinkError::Io("connection reset".into()));
             }
             Ok(())
         }
-        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, LinkError> {
             Ok(if self.inbound.is_empty() {
                 None
             } else {
-                Some(self.inbound.remove(0))
+                Some(text_frame(self.inbound.remove(0)))
             })
         }
         fn close(&mut self) {
@@ -903,7 +1225,6 @@ fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
     svc.pump(&mut bus, &mut link);
     assert!(svc.connected());
     assert_eq!(svc.flushes_since_full, 0);
-    let prev_vehicle_state = svc.last_vehicle_state.clone();
 
     // Mutate battery charge so a delta flush runs, and fail that send.
     bus.state_push(
@@ -919,120 +1240,52 @@ fn flush_does_not_advance_baseline_and_disconnects_on_send_error() {
         "sent_flat must be cleared on disconnect"
     );
     assert_eq!(svc.flushes_since_full, 0);
-    assert_eq!(svc.last_vehicle_state, prev_vehicle_state);
     assert!(link.closes >= 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn cold_offline_boot_buffers_periodic_snapshots_before_first_connect() {
-    use crate::device::LinkError;
-    use scootie_bus::broker::Val;
-    use scootie_bus::client::Client;
-    use scootie_bus::state_keys_capnp::StateKey;
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct OfflineThenOnlineLink {
-        online: bool,
-        sent: Vec<String>,
-        inbound: Vec<String>,
-    }
-    impl CloudLink for OfflineThenOnlineLink {
-        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
-            if self.online {
-                Ok(())
-            } else {
-                Err(LinkError::Offline("offline".into()))
-            }
-        }
-        fn send(&mut self, frame: &str) -> Result<(), LinkError> {
-            self.sent.push(frame.to_string());
-            Ok(())
-        }
-        fn recv(&mut self) -> Result<Option<String>, LinkError> {
-            Ok(if self.inbound.is_empty() {
-                None
-            } else {
-                Some(self.inbound.remove(0))
-            })
-        }
-        fn close(&mut self) {}
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "scootie-uplink-cold-offline-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("bus.sock");
-    let broker = scootie_bus::broker::Broker::new(
-        scootie_bus::settings::Schema::load(),
-        dir.join("settings.toml"),
-    );
-    broker.seed_settings().unwrap();
-    let listener = scootie_bus::broker::bind(&socket).unwrap();
-    let broker = Arc::new(broker);
-    std::thread::spawn(move || {
-        let _ = scootie_bus::broker::serve(broker, listener);
-    });
-
-    let mut bus = Client::connect(&socket).unwrap();
-    bus.state_push(
-        StateKey::Vehicle,
-        &[("state".into(), Val::Text("parked".into()))],
-    )
-    .unwrap();
-
-    let mut cfg = ServiceConfig {
+fn cold_offline_boot_discards_periodic_snapshots_and_sends_one_fresh_state() {
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
         server_url: "ws://127.0.0.1:1".into(),
         identifier: "V1".into(),
         token: "t".into(),
         transmit_ms: 10_000,
+        reconnect_initial_ms: 60_000,
         ..ServiceConfig::default()
-    };
-    cfg.reconnect_initial_ms = 60_000;
-    let mut svc = Service::new(cfg);
+    });
+    let mut link = TestLink::new();
+    link.online = false;
     svc.start(&mut bus).unwrap();
-
-    let mut link = OfflineThenOnlineLink {
-        online: false,
-        sent: Vec::new(),
-        inbound: Vec::new(),
-    };
     svc.advance_to(0, &mut bus, &mut link);
     assert!(!svc.connected());
-    assert_eq!(svc.buffer.len(), 0);
-
-    // Advance across two periodic intervals without ever having connected.
     svc.advance_to(10_000, &mut bus, &mut link);
     svc.advance_to(20_000, &mut bus, &mut link);
-    assert_eq!(
-        svc.buffer.len(),
-        2,
-        "cold offline boot must buffer periodic snapshots"
+    assert!(link.sent.is_empty(), "nothing is sent while offline");
+    assert!(
+        !svc.journal().iter().any(|line| line.contains("batch-sent")),
+        "offline snapshots must not be buffered"
     );
 
-    // When connectivity arrives, the buffered snapshots flush as a telemetry_batch.
     link.online = true;
-    link.inbound
-        .push(r#"{"type":"auth_response","status":"success"}"#.into());
-    svc.advance_to(60_000, &mut bus, &mut link);
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    link.push_text(r#"{"type":"auth_response","status":"success"}"#);
     svc.pump(&mut bus, &mut link);
     assert!(svc.connected());
-    assert!(svc.buffer.is_empty());
-    assert!(
-        link.sent.iter().any(|f| f.contains("\"telemetry_batch\"")),
-        "expected telemetry_batch frame, got {:?}",
-        link.sent
+    let texts = link.text_sent();
+    assert!(!texts.iter().any(|text| text.contains("telemetry_batch")));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("\"type\":\"state\""))
+            .count(),
+        1,
+        "reconnect sends exactly one fresh state snapshot: {texts:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1052,18 +1305,18 @@ fn send_errors_disconnect_on_keepalive_events_and_command_responses() {
         fn connect(&mut self, _: &str) -> Result<(), LinkError> {
             Ok(())
         }
-        fn send(&mut self, _frame: &str) -> Result<(), LinkError> {
+        fn send(&mut self, _frame: Frame) -> Result<(), LinkError> {
             self.sends += 1;
             if self.fail_send {
                 return Err(LinkError::Io("broken pipe".into()));
             }
             Ok(())
         }
-        fn recv(&mut self) -> Result<Option<String>, LinkError> {
+        fn recv(&mut self) -> Result<Option<Frame>, LinkError> {
             Ok(if self.inbound.is_empty() {
                 None
             } else {
-                Some(self.inbound.remove(0))
+                Some(text_frame(self.inbound.remove(0)))
             })
         }
         fn close(&mut self) {
@@ -1180,139 +1433,416 @@ fn send_errors_disconnect_on_keepalive_events_and_command_responses() {
 }
 
 #[test]
-fn offline_pump_buffers_state_events_and_chunked_batch_preserves_unsent_tail() {
-    use crate::device::LinkError;
-    use scootie_bus::client::Client;
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct ChunkLink {
-        online: bool,
-        fail_after: Option<usize>,
-        sent: Vec<String>,
-        inbound: Vec<String>,
-    }
-    impl CloudLink for ChunkLink {
-        fn connect(&mut self, _: &str) -> Result<(), LinkError> {
-            if self.online {
-                Ok(())
-            } else {
-                Err(LinkError::Offline("offline".into()))
-            }
-        }
-        fn send(&mut self, frame: &str) -> Result<(), LinkError> {
-            if let Some(limit) = self.fail_after {
-                if self.sent.len() >= limit {
-                    return Err(LinkError::Io("broken pipe".into()));
-                }
-            }
-            self.sent.push(frame.to_string());
-            Ok(())
-        }
-        fn recv(&mut self) -> Result<Option<String>, LinkError> {
-            if self.inbound.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(self.inbound.remove(0)))
-            }
-        }
-        fn close(&mut self) {}
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("scootie-uplink-offline-ev-{nanos}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let sock = dir.join("bus.sock");
-    let broker = Arc::new(scootie_bus::broker::Broker::new_in_memory(
-        scootie_bus::settings::Schema::load(),
-    ));
-    broker.seed_settings().unwrap();
-    let listener = scootie_bus::broker::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        let _ = scootie_bus::broker::serve(broker, listener);
-    });
-    let mut bus = Client::connect(&sock).unwrap();
-    bus.state_push(
-        StateKey::PowerManager,
-        &[("state".into(), Val::Text("running".into()))],
-    )
-    .unwrap();
-
+fn v1_events_batch_resend_after_reconnect_and_prune_only_on_ack() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
     let mut svc = Service::new(ServiceConfig {
         server_url: "ws://127.0.0.1:1".into(),
         identifier: "V1".into(),
         token: "t".into(),
         ..ServiceConfig::default()
     });
-    svc.start(&mut bus).unwrap();
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    assert_eq!(link.binary_sent().len(), 1);
 
-    let mut link = ChunkLink {
-        online: false,
-        fail_after: None,
-        sent: Vec::new(),
-        inbound: Vec::new(),
+    let last_event_batch = |link: &TestLink| -> Vec<codec::Event> {
+        let bytes = link
+            .binary_sent()
+            .into_iter()
+            .rev()
+            .find(|bytes| {
+                codec::decode_frame(bytes).unwrap().0.frame_type == FrameType::EventBatch
+            })
+            .expect("event batch frame");
+        let (_, inner) = codec::decode_frame(bytes).unwrap();
+        codec::decode_event_batch(&inner).unwrap().events
     };
-    svc.advance_to(0, &mut bus, &mut link);
-    assert!(!svc.connected());
 
-    // Change power-manager state while offline -> pump() must capture the event.
-    bus.state_push(
-        StateKey::PowerManager,
-        &[("state".into(), Val::Text("pre-suspend".into()))],
-    )
-    .unwrap();
+    svc.topic_event("events:faults", b"+\t1\tengine");
     svc.pump(&mut bus, &mut link);
+    let events = last_event_batch(&link);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, 1);
+    assert_eq!(events[0].name, "fault");
+    assert_eq!(
+        events[0]
+            .data
+            .iter()
+            .find(|field| field.key == "code")
+            .map(|field| field.value.as_str()),
+        Some("1")
+    );
     assert_eq!(
         svc.event_buffer.len(),
         1,
-        "offline state transition must be captured in event_buffer"
+        "events stay queued until ACK"
     );
+    assert_eq!(svc.stats.events_sent, 1);
 
-    // Queue 120 offline snapshots -> flush_buffered chunks (<= 50 each) and preserves unsent tail.
-    for i in 0..120 {
-        svc.buffer_snapshot(serde_json::json!({ "seq": i }));
-    }
-    assert_eq!(svc.buffer.len(), 120);
-
-    // Connect: allow auth (1) + state (1) + first batch chunk of 50 (1) = 3 sends, then fail 4th.
-    link.online = true;
-    link.fail_after = Some(3);
-    link.inbound
-        .push(r#"{"type":"auth_response","status":"success"}"#.into());
-    svc.advance_to(10_000, &mut bus, &mut link);
+    // Next flush sends only the new event id, not a resend of the unacked one.
+    svc.topic_event("events:faults", b"+\t2\tengine");
     svc.pump(&mut bus, &mut link);
-    assert!(!svc.connected());
-    assert_eq!(
-        svc.buffer.len(),
-        70,
-        "first chunk of 50 must be drained and remaining 70 preserved on disconnect"
-    );
+    let events = last_event_batch(&link);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, 2);
+    assert_eq!(svc.event_buffer.len(), 2);
 
-    // Reconnect without failure -> remaining 70 snapshots + offline event replay completely.
-    link.fail_after = None;
-    link.sent.clear();
-    link.inbound
-        .push(r#"{"type":"auth_response","status":"success"}"#.into());
-    svc.advance_to(30_000, &mut bus, &mut link);
+    // ACK prunes only events at or below the acknowledged id.
+    link.push_binary(codec::encode_frame(FrameType::Ack, 1, 0, &[]));
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        svc.event_buffer.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![2]
+    );
+    link.push_binary(codec::encode_frame(FrameType::Ack, 2, 0, &[]));
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.event_buffer.is_empty());
+
+    // An unacknowledged event is resent after a reconnect.
+    svc.topic_event("events:faults", b"+\t3\tengine");
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        svc.event_buffer.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3]
+    );
+    svc.on_disconnect(&mut bus, &mut link, "simulated drop");
+    assert_eq!(svc.event_buffer.len(), 1);
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
     svc.pump(&mut bus, &mut link);
     assert!(svc.connected());
-    assert!(svc.buffer.is_empty());
-    assert!(svc.event_buffer.is_empty());
-    let batch_frames = link
-        .sent
-        .iter()
-        .filter(|f| f.contains("\"telemetry_batch\""))
-        .count();
-    assert_eq!(batch_frames, 2, "70 snapshots must chunk into 50 + 20");
-    assert!(
-        link.sent
-            .iter()
-            .any(|f| f.contains("\"power_state_change\"")),
-        "offline event must replay after reconnect"
+    let events = last_event_batch(&link);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, 3);
+}
+
+#[test]
+fn inbound_liveness_timeout_is_scheduled_and_reset_by_inbound_frames() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    assert_eq!(svc.next_deadline(), Some(60_000));
+    svc.advance_to(60_000, &mut bus, &mut link);
+    assert!(svc.connected());
+    assert!(svc.stable_reset_done);
+    assert_eq!(
+        svc.next_deadline(),
+        Some(120_000),
+        "liveness deadline must drive wake scheduling"
+    );
+    svc.advance_to(119_999, &mut bus, &mut link);
+    assert!(svc.connected());
+    svc.advance_to(120_000, &mut bus, &mut link);
+    assert!(svc.connected(), "advance_to only wakes; pump checks liveness");
+    svc.pump(&mut bus, &mut link);
+    assert!(!svc.connected(), "120 s without inbound traffic disconnects");
+    assert!(svc.journal().iter().any(|line| line.contains("liveness timeout")));
+
+    // Reconnect; an inbound keepalive/activity resets the liveness deadline.
+    let mut link = TestLink::new();
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    let connected_at = retry_at;
+    svc.advance_to(connected_at + 100_000, &mut bus, &mut link);
+    assert!(svc.connected());
+    let keepalive = codec::encode_frame(FrameType::Keepalive, 0, 0, &[]);
+    link.push_binary(keepalive);
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(svc.liveness_deadline, Some(connected_at + 220_000));
+    svc.advance_to(connected_at + 219_999, &mut bus, &mut link);
+    assert!(svc.connected());
+    svc.advance_to(connected_at + 220_000, &mut bus, &mut link);
+    svc.pump(&mut bus, &mut link);
+    assert!(!svc.connected());
+}
+
+#[test]
+fn v1_event_ids_are_unique_across_boots_and_monotonic_within_a_boot() {
+    let mut first = Service::new(ServiceConfig::default());
+    first.set_wall_ms(0);
+    first.set_boot_nonce(0x1234);
+    first.topic_event("events:faults", b"+\t1\tengine");
+    let first_id = first.event_buffer[0].id;
+    assert_eq!(first_id, (0x1234u64 << 32) | 1);
+
+    first.topic_event("events:faults", b"-\t1\tengine");
+    assert_eq!(first.event_buffer[1].id, first_id + 1);
+
+    let mut rebooted = Service::new(ServiceConfig::default());
+    rebooted.set_wall_ms(0);
+    rebooted.set_boot_nonce(0x5678);
+    rebooted.topic_event("events:faults", b"+\t2\tengine");
+    assert_ne!(
+        rebooted.event_buffer[0].id,
+        first_id,
+        "a reboot with an unset clock must not reuse ids already seen by the cloud"
+    );
+}
+
+#[test]
+fn v1_partial_ack_resends_gap_events_before_newer_events() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+
+    let batches = |link: &TestLink| -> Vec<Vec<codec::Event>> {
+        link.binary_sent()
+            .into_iter()
+            .filter_map(|bytes| {
+                let (env, inner) = codec::decode_frame(bytes).unwrap();
+                if env.frame_type != FrameType::EventBatch {
+                    return None;
+                }
+                Some(codec::decode_event_batch(&inner).unwrap().events)
+            })
+            .collect()
+    };
+
+    for i in 1..=3 {
+        svc.topic_event("events:faults", format!("+\t{i}\tengine").as_bytes());
+    }
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        batches(&link)[0].iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // A partial ACK must make 2 and 3 eligible to resend, not skip them.
+    link.push_binary(codec::encode_frame(FrameType::Ack, 1, 0, &[]));
+    svc.pump(&mut bus, &mut link);
+    let resent = batches(&link).last().unwrap().iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(resent, vec![2, 3]);
+}
+
+#[test]
+fn connectivity_regained_restarts_a_pending_connect_attempt() {
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Internet, &[("status", "disconnected")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    link.defer_start = true;
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    assert_eq!(link.starts, 1);
+    assert_eq!(svc.conn, Conn::Connecting);
+
+    bus.set(StateKey::Internet, &[("status", "connected")]);
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        link.starts, 2,
+        "connectivity regained must restart an in-flight dial immediately"
+    );
+    assert_eq!(svc.conn, Conn::Connecting);
+}
+
+#[test]
+fn inbound_activity_observed_during_recv_refreshes_liveness_before_timeout() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    svc.advance_to(119_999, &mut bus, &mut link);
+    svc.advance_to(120_000, &mut bus, &mut link);
+    link.activate_on_recv = true;
+    svc.pump(&mut bus, &mut link);
+    assert!(
+        svc.connected(),
+        "ping/pong activity consumed in recv must beat the timeout check"
+    );
+    assert_eq!(svc.liveness_deadline, Some(240_000));
+}
+
+#[test]
+fn v1_event_backlog_is_chunked_into_bounded_batches() {
+    use crate::codec::{self, FrameType};
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+
+    for i in 0..150 {
+        svc.topic_event("events:faults", format!("+\t{i}\tengine").as_bytes());
+    }
+    svc.pump(&mut bus, &mut link);
+
+    let batches: Vec<Vec<codec::Event>> = link
+        .binary_sent()
+        .into_iter()
+        .filter_map(|bytes| {
+            let (env, inner) = codec::decode_frame(bytes).unwrap();
+            if env.frame_type != FrameType::EventBatch {
+                return None;
+            }
+            assert!(
+                bytes.len() < 1024 * 1024,
+                "batch frame must fit the server read limit"
+            );
+            Some(codec::decode_event_batch(&inner).unwrap().events)
+        })
+        .collect();
+    assert!(batches.len() >= 3, "150 events must span multiple frames");
+    assert!(batches.iter().all(|batch| batch.len() <= 64));
+    assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 150);
+    let highest = batches
+        .iter()
+        .flat_map(|batch| batch.iter().map(|event| event.id))
+        .max()
+        .unwrap();
+    link.push_binary(codec::encode_frame(FrameType::Ack, highest, 0, &[]));
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.event_buffer.is_empty());
+}
+
+#[test]
+fn reconnect_jitter_is_deterministic_and_bounded_within_25_percent() {
+    for base in [1_000u64, 2_000, 8_000, 60_000] {
+        for attempt in 0..32u32 {
+            let first = jittered_delay(base, attempt);
+            let second = jittered_delay(base, attempt);
+            assert_eq!(first, second, "jitter must be deterministic");
+            assert_eq!(first, jittered_delay(base, attempt));
+            let low = base - base / 4;
+            let high = base + base / 4;
+            assert!(
+                (low..=high).contains(&first),
+                "delay {first} outside [{low}, {high}] for base {base} attempt {attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn backoff_caps_at_60s_and_resets_only_after_60s_stable_connection() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        reconnect_initial_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    link.online = false;
+    svc.start(&mut bus).unwrap();
+    let mut now = 0u64;
+    let mut base = 1_000u64;
+    for _ in 0..8 {
+        svc.advance_to(now, &mut bus, &mut link);
+        let delay = svc.next_attempt_at - now;
+        assert!(
+            (base - base / 4..=base + base / 4).contains(&delay),
+            "delay {delay} out of jitter bounds for base {base}"
+        );
+        assert_eq!(svc.retry_ms, (base * 2).min(60_000));
+        now = svc.next_attempt_at;
+        base = svc.retry_ms;
+    }
+    assert_eq!(svc.retry_ms, 60_000, "backoff cap is 60 s");
+
+    // One capped attempt keeps the jittered delay inside +/-25% of 60 s.
+    svc.advance_to(now, &mut bus, &mut link);
+    let delay = svc.next_attempt_at - now;
+    assert!((45_000..=75_000).contains(&delay), "{delay}");
+    assert_eq!(svc.retry_ms, 60_000);
+
+    // Successful auth does not reset backoff until the connection is stable.
+    link.online = true;
+    let auth_at = svc.next_attempt_at;
+    svc.advance_to(auth_at, &mut bus, &mut link);
+    link.inbound.push_back(v0_auth_response());
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    assert_eq!(svc.retry_ms, 60_000, "auth success must not reset backoff");
+
+    svc.advance_to(auth_at + 30_000, &mut bus, &mut link);
+    assert!(svc.connected());
+    svc.on_disconnect(&mut bus, &mut link, "drop before stable");
+    let drop_at = auth_at + 30_000;
+    let delay = svc.next_attempt_at - drop_at;
+    assert!((45_000..=75_000).contains(&delay), "{delay}");
+    assert_eq!(svc.retry_ms, 60_000, "short connection must not reset backoff");
+
+    // Reconnect and stay stable for 60 s: backoff resets to the initial delay.
+    let retry_at = svc.next_attempt_at;
+    svc.advance_to(retry_at, &mut bus, &mut link);
+    link.inbound.push_back(v0_auth_response());
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    svc.advance_to(retry_at + 59_999, &mut bus, &mut link);
+    assert_eq!(svc.retry_ms, 60_000);
+    svc.advance_to(retry_at + 60_000, &mut bus, &mut link);
+    assert_eq!(svc.retry_ms, 1_000);
+    assert!(svc.stable_reset_done);
+}
+
+#[test]
+fn connectivity_regained_triggers_an_immediate_retry_while_disconnected() {
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Internet, &[("status", "disconnected")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        reconnect_initial_ms: 60_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    link.online = false;
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    assert!(!svc.connected());
+    assert!(svc.next_attempt_at > 0);
+
+    link.online = true;
+    bus.set(StateKey::Internet, &[("status", "connected")]);
+    let connects_before = link.connects;
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(
+        link.connects,
+        connects_before + 1,
+        "connectivity transition must retry immediately"
+    );
+    assert_eq!(svc.next_attempt_at, 0);
+    assert!(link
+        .text_sent()
+        .last()
+        .is_some_and(|frame| frame.contains("\"type\":\"auth\"")));
 }

@@ -4476,6 +4476,7 @@ dependencies = [
 name = "scootie-uplink"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "log",
  "rustls",
