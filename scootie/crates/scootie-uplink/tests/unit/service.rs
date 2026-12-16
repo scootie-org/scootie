@@ -112,6 +112,9 @@ struct MemBus {
     states: Vec<(StateKey, std::collections::BTreeMap<String, Val>)>,
     queued: Vec<(String, Vec<u8>)>,
     dirty: Option<std::collections::BTreeSet<StateKey>>,
+    pushes: Vec<(StateKey, Vec<(String, Val)>)>,
+    rpc_calls: Vec<(String, Vec<u8>, u64)>,
+    rpc_result: Result<Vec<u8>, scootie_bus::BusError>,
 }
 
 impl MemBus {
@@ -120,6 +123,9 @@ impl MemBus {
             states: Vec::new(),
             queued: Vec::new(),
             dirty: None,
+            pushes: Vec::new(),
+            rpc_calls: Vec::new(),
+            rpc_result: Ok(b"{}".to_vec()),
         }
     }
     fn set(&mut self, key: StateKey, fields: &[(&str, &str)]) {
@@ -159,6 +165,7 @@ impl scootie_bus::StateBus for MemBus {
         key: StateKey,
         fields: &[(String, Val)],
     ) -> Result<Vec<String>, scootie_bus::BusError> {
+        self.pushes.push((key, fields.to_vec()));
         let entry = match self.states.iter_mut().find(|(k, _)| *k == key) {
             Some((_, map)) => map,
             None => {
@@ -189,6 +196,19 @@ impl scootie_bus::QueueBus for MemBus {
 impl scootie_bus::MirrorMeta for MemBus {
     fn take_dirty_states(&mut self) -> Option<std::collections::BTreeSet<StateKey>> {
         self.dirty.take()
+    }
+}
+
+impl scootie_bus::RpcBus for MemBus {
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        payload: &[u8],
+        deadline_ms: u64,
+    ) -> Result<Vec<u8>, scootie_bus::BusError> {
+        self.rpc_calls
+            .push((method.to_string(), payload.to_vec(), deadline_ms));
+        self.rpc_result.clone()
     }
 }
 
@@ -250,7 +270,7 @@ fn only(initial: &Json, next: &Json) -> String {
 fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
     use scootie_bus::broker::Val;
     use scootie_bus::state_keys_capnp::StateKey;
-    use scootie_bus::traits::{MirrorMeta, QueueBus, StateBus, StatusBus};
+    use scootie_bus::traits::{MirrorMeta, QueueBus, RpcBus, StateBus, StatusBus};
     use scootie_bus::BusError;
 
     struct NoopBus;
@@ -286,6 +306,11 @@ fn failed_event_send_preserves_the_bounded_backlog_for_retry() {
         }
     }
     impl MirrorMeta for NoopBus {}
+    impl RpcBus for NoopBus {
+        fn rpc_call(&mut self, _: &str, _: &[u8], _: u64) -> Result<Vec<u8>, BusError> {
+            Ok(Vec::new())
+        }
+    }
 
     struct Link {
         fail: bool,
@@ -611,8 +636,8 @@ fn rejected_config_update_never_journals_secret_values() {
 fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_updates() {
     use scootie_bus::broker::Hash;
     use scootie_bus::{
-        BrokerStatus, BusError, DisconnectPolicy, MirrorMeta, MirroredClient, QueueBus, StateBus,
-        StatusBus, StopHandle,
+        BrokerStatus, BusError, DisconnectPolicy, MirrorMeta, MirroredClient, QueueBus, RpcBus,
+        StateBus, StatusBus, StopHandle,
     };
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -683,6 +708,16 @@ fn mirrored_client_generation_skip_avoids_redundant_collects_and_picks_up_update
         }
         fn mirror_generation(&self) -> u64 {
             self.inner.mirror_generation()
+        }
+    }
+    impl<B: RpcBus> RpcBus for CountingBus<B> {
+        fn rpc_call(
+            &mut self,
+            method: &str,
+            payload: &[u8],
+            deadline_ms: u64,
+        ) -> Result<Vec<u8>, BusError> {
+            self.inner.rpc_call(method, payload, deadline_ms)
         }
     }
 
@@ -2206,4 +2241,706 @@ fn alarm_enable_and_disable_write_the_alarm_setting() {
         .iter()
         .any(|frame| frame.contains("\"request_id\":\"alarm-off\"")
             && frame.contains("\"status\":\"success\"")));
+}
+
+fn connect_v0(svc: &mut Service, bus: &mut MemBus, link: &mut TestLink) {
+    svc.start(bus).unwrap();
+    svc.advance_to(0, bus, link);
+    link.push_text(r#"{"type":"auth_response","status":"success"}"#);
+    svc.pump(bus, link);
+    assert!(svc.connected());
+    bus.pushes.clear();
+    bus.rpc_calls.clear();
+    bus.queued.clear();
+}
+
+fn text_command(
+    svc: &mut Service,
+    bus: &mut MemBus,
+    link: &mut TestLink,
+    request_id: &str,
+    command: &str,
+    params: Json,
+) -> Json {
+    let frame = Json::obj()
+        .set("type", Json::str("command"))
+        .set("request_id", Json::str(request_id))
+        .set("command", Json::str(command))
+        .set("params", params)
+        .to_string();
+    link.push_text(frame);
+    svc.pump(bus, link);
+    let needle = format!("\"request_id\":\"{request_id}\"");
+    let text = link
+        .text_sent()
+        .into_iter()
+        .rev()
+        .find(|frame| frame.contains("\"type\":\"command_response\"") && frame.contains(&needle))
+        .unwrap_or_else(|| panic!("missing response for {request_id}"));
+    crate::json::parse(text).expect("valid command_response json")
+}
+
+fn new_connected_v0() -> (MemBus, Service, TestLink) {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_v0(&mut svc, &mut bus, &mut link);
+    (bus, svc, link)
+}
+
+#[test]
+fn setting_set_uses_firmware_allowlist_and_rejects_cloud_and_keycard_keys() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let resp = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "set-1",
+        "setting_set",
+        Json::obj()
+            .set("key", Json::str("alarm.honk"))
+            .set("value", Json::str("true")),
+    );
+    assert_eq!(resp.get("status").and_then(Json::as_str), Some("success"));
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    assert_eq!(settings.get("alarm.honk"), Some(&Val::Text("true".into())));
+    assert_eq!(bus.pushes.len(), 1);
+    assert_eq!(bus.pushes[0].0, StateKey::Settings);
+    assert_eq!(bus.pushes[0].1.len(), 1);
+
+    // Cloud provisioning and keycard credentials are never cloud-writable.
+    bus.pushes.clear();
+    for (id, key, value) in [
+        ("cloud-1", "cloud.enabled", "true"),
+        ("cloud-2", "cloud.identifier", "V2"),
+        ("cloud-3", "cloud.server-url", "wss://evil.example/ws"),
+        ("cloud-4", "cloud.token", "stolen"),
+        ("keycard-1", "keycard.authorized", "04A1"),
+        ("keycard-2", "keycard.masters", "NONE"),
+        ("unknown-1", "alarm.unknown", "x"),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "setting_set",
+            Json::obj()
+                .set("key", Json::str(key))
+                .set("value", Json::str(value)),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{key} must be rejected: {resp}"
+        );
+        assert!(!resp
+            .get("error")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .is_empty());
+    }
+    assert!(bus.pushes.is_empty(), "rejected keys must not be pushed");
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    assert!(!settings.contains_key("cloud.enabled"));
+    assert!(!settings.contains_key("keycard.authorized"));
+
+    let malformed = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "bad-1",
+        "setting_set",
+        Json::obj().set("key", Json::str("alarm.honk")),
+    );
+    assert_eq!(
+        malformed.get("status").and_then(Json::as_str),
+        Some("failed")
+    );
+}
+
+#[test]
+fn sleep_schedule_set_validates_cron_and_pushes_three_fields_atomically() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let resp = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "sleep-1",
+        "sleep_schedule_set",
+        Json::obj()
+            .set("enabled", Json::Bool(true))
+            .set("cron", Json::str("30 22 * * 1,5"))
+            .set("duration", Json::str("1h")),
+    );
+    assert_eq!(
+        resp.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{resp}"
+    );
+    assert_eq!(bus.pushes.len(), 1, "all schedule fields in one push");
+    assert_eq!(bus.pushes[0].0, StateKey::Settings);
+    let pushed = &bus.pushes[0].1;
+    assert_eq!(pushed.len(), 3);
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    assert_eq!(
+        settings.get("pm.scheduled-hibernate-enabled"),
+        Some(&Val::Text("true".into()))
+    );
+    assert_eq!(
+        settings.get("pm.scheduled-hibernate-cron"),
+        Some(&Val::Text("30 22 * * 1,5".into()))
+    );
+    assert_eq!(
+        settings.get("pm.scheduled-hibernate-duration"),
+        Some(&Val::Text("1h".into()))
+    );
+
+    // "0s" is an allowed duration string (the broker validates durations).
+    bus.pushes.clear();
+    let zero = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "sleep-2",
+        "sleep_schedule_set",
+        Json::obj()
+            .set("enabled", Json::Bool(false))
+            .set("cron", Json::str("0 0 * * *"))
+            .set("duration", Json::str("0s")),
+    );
+    assert_eq!(
+        zero.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{zero}"
+    );
+    assert_eq!(bus.pushes.len(), 1);
+
+    bus.pushes.clear();
+    for (id, enabled, cron, duration) in [
+        ("sleep-bad-1", Json::Bool(true), "60 22 * * *", "1h"),
+        ("sleep-bad-2", Json::Bool(true), "0 24 * * *", "1h"),
+        ("sleep-bad-3", Json::Bool(true), "0 22 1 * *", "1h"),
+        ("sleep-bad-4", Json::Bool(true), "0 22 * * 7", "1h"),
+        ("sleep-bad-5", Json::Bool(true), "0 22 * *", "1h"),
+        (
+            "sleep-bad-6",
+            Json::String("yes".into()),
+            "0 22 * * *",
+            "1h",
+        ),
+        ("sleep-bad-7", Json::Bool(true), "0 22 * * *", ""),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "sleep_schedule_set",
+            Json::obj()
+                .set("enabled", enabled)
+                .set("cron", Json::str(cron))
+                .set("duration", Json::str(duration)),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id} must fail: {resp}"
+        );
+    }
+    assert!(
+        bus.pushes.is_empty(),
+        "invalid schedules must not be pushed"
+    );
+}
+
+#[test]
+fn navigation_destination_and_saved_place_commands_call_bus_rpcs() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let resp = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "dest-1",
+        "set_destination",
+        Json::obj()
+            .set("lat", Json::from(52.52))
+            .set("lon", Json::from(13.405))
+            .set("label", Json::str("Home")),
+    );
+    assert_eq!(
+        resp.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{resp}"
+    );
+    assert_eq!(bus.rpc_calls.len(), 1);
+    let (method, payload, deadline) = &bus.rpc_calls[0];
+    assert_eq!(method, "navigation.destination.set");
+    assert_eq!(*deadline, 3_000);
+    let body = crate::json::parse(std::str::from_utf8(payload).unwrap()).unwrap();
+    assert_eq!(body.get("lat").and_then(Json::as_f64), Some(52.52));
+    assert_eq!(body.get("lon").and_then(Json::as_f64), Some(13.405));
+    assert_eq!(body.get("label").and_then(Json::as_str), Some("Home"));
+
+    bus.rpc_calls.clear();
+    let clear = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "dest-2",
+        "clear_destination",
+        Json::obj(),
+    );
+    assert_eq!(
+        clear.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{clear}"
+    );
+    assert_eq!(bus.rpc_calls[0].0, "navigation.destination.clear");
+    assert_eq!(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap(), "{}");
+
+    bus.rpc_calls.clear();
+    let too_long = "x".repeat(101);
+    for (id, lat, lon, label) in [
+        (
+            "dest-bad-1",
+            Json::from(91.0),
+            Json::from(0.0),
+            Json::str("x"),
+        ),
+        (
+            "dest-bad-2",
+            Json::from(0.0),
+            Json::from(181.0),
+            Json::str("x"),
+        ),
+        (
+            "dest-bad-3",
+            Json::from(0.0),
+            Json::from(0.0),
+            Json::str(too_long),
+        ),
+        (
+            "dest-bad-4",
+            Json::str("1"),
+            Json::from(0.0),
+            Json::str("x"),
+        ),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "set_destination",
+            Json::obj()
+                .set("lat", lat)
+                .set("lon", lon)
+                .set("label", label),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id}: {resp}"
+        );
+    }
+    assert!(bus.rpc_calls.is_empty());
+
+    let save = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "save-1",
+        "save_place",
+        Json::obj()
+            .set("lat", Json::from(52.5))
+            .set("lon", Json::from(13.4))
+            .set("label", Json::str("Work")),
+    );
+    assert_eq!(
+        save.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{save}"
+    );
+    assert_eq!(bus.rpc_calls.len(), 1);
+    assert_eq!(bus.rpc_calls[0].0, "settings:destinations.destination.save");
+    let body = crate::json::parse(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap()).unwrap();
+    assert_eq!(body.get("latitude").and_then(Json::as_f64), Some(52.5));
+    assert_eq!(body.get("longitude").and_then(Json::as_f64), Some(13.4));
+    assert_eq!(body.get("label").and_then(Json::as_str), Some("Work"));
+
+    bus.rpc_calls.clear();
+    let too_long = "y".repeat(81);
+    let bad_save = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "save-bad",
+        "save_place",
+        Json::obj()
+            .set("lat", Json::from(52.5))
+            .set("lon", Json::from(13.4))
+            .set("label", Json::str(too_long)),
+    );
+    assert_eq!(
+        bad_save.get("status").and_then(Json::as_str),
+        Some("failed")
+    );
+    assert!(bus.rpc_calls.is_empty());
+
+    bus.set(
+        StateKey::Settings,
+        &[
+            (
+                "dashboard.saved-locations.2.uuid",
+                "ABCDEF00-0000-4000-8000-000000000001",
+            ),
+            ("dashboard.saved-locations.2.label", "Cafe"),
+        ],
+    );
+    let delete = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "del-1",
+        "delete_place",
+        Json::obj().set("id", Json::str("abcdef00-0000-4000-8000-000000000001")),
+    );
+    assert_eq!(
+        delete.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{delete}"
+    );
+    assert_eq!(bus.rpc_calls.len(), 1);
+    assert_eq!(
+        bus.rpc_calls[0].0,
+        "settings:destinations.destination.delete"
+    );
+    let body = crate::json::parse(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap()).unwrap();
+    assert_eq!(body.get("id").and_then(Json::as_u64), Some(2));
+
+    bus.rpc_calls.clear();
+    let missing = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "del-2",
+        "delete_place",
+        Json::obj().set("id", Json::str("00000000-0000-4000-8000-000000000000")),
+    );
+    assert_eq!(missing.get("status").and_then(Json::as_str), Some("failed"));
+    assert_eq!(
+        missing.get("error").and_then(Json::as_str),
+        Some("location not found")
+    );
+    assert!(bus.rpc_calls.is_empty());
+}
+
+#[test]
+fn guest_pass_commands_validate_and_return_rpc_data() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let rpc_reply = r#"{"grant":{"id":"0102030405060708","label":"Guest","scope":2,"created_at":100,"expires_at":160,"revoked":false},"code":"scootie-access:1:abc:def:160:xyz"}"#;
+    bus.rpc_result = Ok(rpc_reply.as_bytes().to_vec());
+    let created = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "guest-1",
+        "create_guest_pass",
+        Json::obj()
+            .set("label", Json::str("Guest"))
+            .set("scope", Json::from(2))
+            .set("ttl_s", Json::from(60)),
+    );
+    assert_eq!(
+        created.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{created}"
+    );
+    let expected = crate::json::parse(rpc_reply).unwrap();
+    assert_eq!(created.get("data"), Some(&expected));
+    assert_eq!(bus.rpc_calls.len(), 1);
+    assert_eq!(bus.rpc_calls[0].0, "cloud.guest_pass.create");
+    let body = crate::json::parse(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap()).unwrap();
+    assert_eq!(body.get("scope").and_then(Json::as_u64), Some(2));
+    assert_eq!(body.get("ttl_s").and_then(Json::as_u64), Some(60));
+    assert_eq!(body.get("label").and_then(Json::as_str), Some("Guest"));
+
+    // Missing/blank label defaults to "Guest Pass".
+    bus.rpc_calls.clear();
+    let default_label = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "guest-2",
+        "create_guest_pass",
+        Json::obj()
+            .set("scope", Json::from(4))
+            .set("ttl_s", Json::from(2_592_000)),
+    );
+    assert_eq!(
+        default_label.get("status").and_then(Json::as_str),
+        Some("success")
+    );
+    let body = crate::json::parse(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap()).unwrap();
+    assert_eq!(body.get("label").and_then(Json::as_str), Some("Guest Pass"));
+
+    bus.rpc_calls.clear();
+    let too_long = "z".repeat(81);
+    for (id, label, scope, ttl) in [
+        ("guest-bad-1", "Guest", 0u64, 60u64),
+        ("guest-bad-2", "Guest", 1, 60),
+        ("guest-bad-3", "Guest", 8, 60),
+        ("guest-bad-4", "Guest", 2, 59),
+        ("guest-bad-5", "Guest", 2, 2_592_001),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "create_guest_pass",
+            Json::obj()
+                .set("label", Json::str(label))
+                .set("scope", Json::from(scope))
+                .set("ttl_s", Json::from(ttl)),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id}: {resp}"
+        );
+    }
+    let too_long_resp = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "guest-bad-6",
+        "create_guest_pass",
+        Json::obj()
+            .set("label", Json::str(too_long))
+            .set("scope", Json::from(2))
+            .set("ttl_s", Json::from(60)),
+    );
+    assert_eq!(
+        too_long_resp.get("status").and_then(Json::as_str),
+        Some("failed")
+    );
+    assert!(bus.rpc_calls.is_empty());
+
+    // RPC failure propagates as a failed command.
+    bus.rpc_result = Err(scootie_bus::BusError::Broker("no handler".into()));
+    let failed = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "guest-rpc-fail",
+        "create_guest_pass",
+        Json::obj()
+            .set("label", Json::str("Guest"))
+            .set("scope", Json::from(2))
+            .set("ttl_s", Json::from(60)),
+    );
+    assert_eq!(failed.get("status").and_then(Json::as_str), Some("failed"));
+    assert_eq!(
+        failed.get("error").and_then(Json::as_str),
+        Some("no handler")
+    );
+
+    bus.rpc_result = Ok(b"{}".to_vec());
+    bus.rpc_calls.clear();
+    let revoked = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "revoke-1",
+        "revoke_guest_pass",
+        Json::obj().set("id", Json::str("ABCDEF0123456789")),
+    );
+    assert_eq!(
+        revoked.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{revoked}"
+    );
+    assert_eq!(bus.rpc_calls[0].0, "cloud.guest_pass.revoke");
+    let body = crate::json::parse(std::str::from_utf8(&bus.rpc_calls[0].1).unwrap()).unwrap();
+    assert_eq!(
+        body.get("id").and_then(Json::as_str),
+        Some("abcdef0123456789")
+    );
+
+    bus.rpc_calls.clear();
+    for (id, bad_id) in [
+        ("revoke-bad-1", "abc"),
+        ("revoke-bad-2", "gggggggggggggggg"),
+        ("revoke-bad-3", "abcdef01234567890"),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "revoke_guest_pass",
+            Json::obj().set("id", Json::str(bad_id)),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id}"
+        );
+    }
+    assert!(bus.rpc_calls.is_empty());
+}
+
+#[test]
+fn guest_pass_binary_response_carries_data_json() {
+    use crate::codec::FrameType;
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://127.0.0.1:1".into(),
+        identifier: "V1".into(),
+        token: "t".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    let rpc_reply = br#"{"grant":{"id":"0102030405060708","label":"Guest","scope":2,"created_at":100,"expires_at":160,"revoked":false},"code":"scootie-access:1:abc:def:160:xyz"}"#;
+    bus.rpc_result = Ok(rpc_reply.to_vec());
+    let command = codec::Command {
+        request_id: "bin-1".into(),
+        command: "create_guest_pass".into(),
+        params_json: br#"{"label":"Guest","scope":2,"ttl_s":60}"#.to_vec(),
+    };
+    let frame = codec::encode_frame(FrameType::Command, 0, 1, &codec::encode_command(&command));
+    link.push_binary(frame);
+    svc.pump(&mut bus, &mut link);
+    let bytes = link
+        .binary_sent()
+        .into_iter()
+        .rev()
+        .find(|bytes| {
+            codec::decode_frame(bytes)
+                .map(|(env, _)| env.frame_type == FrameType::CommandResponse)
+                .unwrap_or(false)
+        })
+        .expect("binary command response");
+    let (_, inner) = codec::decode_frame(bytes).unwrap();
+    let response = codec::decode_command_response(&inner).unwrap();
+    assert_eq!(response.request_id, "bin-1");
+    assert_eq!(response.status, "success");
+    assert_eq!(response.data_json, rpc_reply);
+}
+
+#[test]
+fn keycard_commands_normalize_and_validate_uids() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let add = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "kc-1",
+        "keycard_add",
+        Json::obj().set("uid", Json::str("04:a1-b2.c3 de")),
+    );
+    assert_eq!(
+        add.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{add}"
+    );
+    assert_eq!(
+        bus.queued,
+        vec![("scooter:keycard".to_string(), b"add:04A1B2C3DE".to_vec())]
+    );
+    bus.queued.clear();
+    let remove = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "kc-2",
+        "keycard_remove",
+        Json::obj().set("uid", Json::str("9f00:11")),
+    );
+    assert_eq!(remove.get("status").and_then(Json::as_str), Some("success"));
+    assert_eq!(
+        bus.queued,
+        vec![("scooter:keycard".to_string(), b"remove:9F0011".to_vec())]
+    );
+    bus.queued.clear();
+    for (id, uid) in [
+        ("kc-bad-1", "NONE"),
+        ("kc-bad-2", "123"),
+        ("kc-bad-3", "ZZ"),
+        ("kc-bad-4", "00112233445566778899aa"),
+        ("kc-bad-5", "A"),
+    ] {
+        let resp = text_command(
+            &mut svc,
+            &mut bus,
+            &mut link,
+            id,
+            "keycard_add",
+            Json::obj().set("uid", Json::str(uid)),
+        );
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id}"
+        );
+    }
+    assert!(bus.queued.is_empty());
+}
+
+#[test]
+fn malformed_command_params_fail_without_panicking_and_config_update_stays_rejected() {
+    let (mut bus, mut svc, mut link) = new_connected_v0();
+    let ping = text_command(&mut svc, &mut bus, &mut link, "ping-1", "ping", Json::obj());
+    assert_eq!(ping.get("status").and_then(Json::as_str), Some("success"));
+    assert!(
+        ping.get("data").is_none(),
+        "ordinary commands carry no data"
+    );
+
+    for (id, command, params) in [
+        ("bad-1", "setting_set", Json::from(5)),
+        ("bad-2", "sleep_schedule_set", Json::obj()),
+        ("bad-3", "set_destination", Json::obj()),
+        ("bad-4", "delete_place", Json::obj()),
+        ("bad-5", "create_guest_pass", Json::obj()),
+        ("bad-6", "revoke_guest_pass", Json::obj()),
+        ("bad-7", "keycard_add", Json::obj()),
+        ("bad-8", "not_a_command", Json::obj()),
+    ] {
+        let resp = text_command(&mut svc, &mut bus, &mut link, id, command, params);
+        assert_eq!(
+            resp.get("status").and_then(Json::as_str),
+            Some("failed"),
+            "{id}: {resp}"
+        );
+    }
+
+    link.push_text(r#"{"type":"config_update","deltas":{},"restart":false}"#);
+    svc.pump(&mut bus, &mut link);
+    let rejected = link
+        .text_sent()
+        .into_iter()
+        .rev()
+        .find(|frame| frame.contains("\"type\":\"command_response\""))
+        .unwrap();
+    assert!(
+        rejected.contains("\"request_id\":\"config_update\""),
+        "{rejected}"
+    );
+    assert!(rejected.contains("\"status\":\"error\""), "{rejected}");
+    assert!(
+        rejected.contains("remote configuration is unsupported"),
+        "{rejected}"
+    );
 }

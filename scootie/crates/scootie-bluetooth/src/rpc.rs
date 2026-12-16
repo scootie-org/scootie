@@ -371,10 +371,7 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
         let Some(key) = key.as_text() else {
             return Err(E_INVALID);
         };
-        let required = scootie_access::settings_read_scope(key);
-        if !ctx.session.has_scope(required) {
-            return Err(E_DENIED);
-        }
+        scootie_access::authorize_settings_read(&ctx.session.principal(), key)?;
         if let Some(value) = hash.get(key) {
             out.push((Value::Text(key.to_string()), Value::Text(value.to_string())));
         }
@@ -385,10 +382,7 @@ fn settings_get(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
 fn settings_set(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let key = p.text_field("key").ok_or(E_INVALID)?;
     let value = p.text_field("value").ok_or(E_INVALID)?;
-    let required = scootie_access::settings_write_scope(key);
-    if !ctx.session.has_scope(required) {
-        return Err(E_DENIED);
-    }
+    scootie_access::authorize_settings_write(&ctx.session.principal(), key)?;
     ctx.bus
         .state_push(
             StateKey::Settings,
@@ -737,7 +731,7 @@ pub(crate) fn fill_os_random(out: &mut [u8]) -> Result<(), u16> {
     Ok(())
 }
 
-fn random_entropy() -> Result<[u8; 40], u16> {
+pub(crate) fn random_entropy() -> Result<[u8; 40], u16> {
     let mut out = [0u8; 40];
     fill_os_random(&mut out)?;
     Ok(out)

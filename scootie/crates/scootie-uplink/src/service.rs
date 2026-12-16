@@ -537,10 +537,10 @@ impl Service {
             Inbound::Command {
                 request_id,
                 command,
-                params: _,
+                params,
             } => {
                 if self.conn == Conn::Connected {
-                    self.dispatch(bus, link, &request_id, &command);
+                    self.dispatch(bus, link, &request_id, &command, &params);
                 }
             }
             Inbound::Keepalive => note!(self, "keepalive-recv"),
@@ -566,6 +566,7 @@ impl Service {
                             "config_update",
                             "error",
                             Some("remote configuration is unsupported; provision the local uplink configuration file"),
+                            None,
                         )
                         .is_err()
                     {
@@ -1283,11 +1284,12 @@ impl Service {
         link: &mut dyn CloudLink,
         request_id: &str,
         command: &str,
+        params: &Json,
     ) {
         note!(self, "command:{command}");
         match command {
             "ping" => {
-                self.respond(bus, link, request_id, "success", None);
+                self.respond(bus, link, request_id, "success", None, None);
             }
             "get_state" => {
                 let st = self.collect(bus);
@@ -1295,7 +1297,7 @@ impl Service {
                     self.on_disconnect(bus, link, &e.to_string());
                     return;
                 }
-                self.respond(bus, link, request_id, "success", None);
+                self.respond(bus, link, request_id, "success", None, None);
             }
             "alarm_enable" | "alarm_disable" => {
                 let value = if command == "alarm_enable" {
@@ -1305,14 +1307,58 @@ impl Service {
                 };
                 let fields = [("alarm.enabled".to_string(), Val::Text(value.to_string()))];
                 match bus.state_push(StateKey::Settings, &fields) {
-                    Ok(_) => self.respond(bus, link, request_id, "success", None),
-                    Err(e) => self.respond(bus, link, request_id, "failed", Some(&e.to_string())),
+                    Ok(_) => self.respond(bus, link, request_id, "success", None, None),
+                    Err(e) => {
+                        self.respond(bus, link, request_id, "failed", Some(&e.to_string()), None)
+                    }
                 }
+            }
+            "setting_set" => {
+                let result = cmd_setting_set(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "sleep_schedule_set" => {
+                let result = cmd_sleep_schedule_set(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "set_destination" => {
+                let result = cmd_set_destination(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "clear_destination" => {
+                let result = cmd_clear_destination(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "save_place" => {
+                let result = cmd_save_place(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "delete_place" => {
+                let result = cmd_delete_place(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "create_guest_pass" => {
+                let result = cmd_create_guest_pass(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "revoke_guest_pass" => {
+                let result = cmd_revoke_guest_pass(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
+            "keycard_add" => {
+                let result = cmd_keycard(bus, params, "add");
+                self.respond_result(bus, link, request_id, result);
+            }
+            "keycard_remove" => {
+                let result = cmd_keycard(bus, params, "remove");
+                self.respond_result(bus, link, request_id, result);
             }
             other => match bus::command_target(other) {
                 Some((queue, payload)) => match bus.queue_send(queue, payload.as_bytes()) {
-                    Ok(()) => self.respond(bus, link, request_id, "success", None),
-                    Err(e) => self.respond(bus, link, request_id, "failed", Some(&e.to_string())),
+                    Ok(()) => self.respond(bus, link, request_id, "success", None, None),
+                    Err(e) => {
+                        self.respond(bus, link, request_id, "failed", Some(&e.to_string()), None)
+                    }
                 },
                 None => self.respond(
                     bus,
@@ -1320,8 +1366,22 @@ impl Service {
                     request_id,
                     "failed",
                     Some("command not supported"),
+                    None,
                 ),
             },
+        }
+    }
+
+    fn respond_result(
+        &mut self,
+        bus: &mut impl Bus,
+        link: &mut dyn CloudLink,
+        request_id: &str,
+        result: Result<Option<Json>, String>,
+    ) {
+        match result {
+            Ok(data) => self.respond(bus, link, request_id, "success", None, data.as_ref()),
+            Err(error) => self.respond(bus, link, request_id, "failed", Some(&error), None),
         }
     }
 
@@ -1332,8 +1392,9 @@ impl Service {
         request_id: &str,
         status: &str,
         error: Option<&str>,
+        data: Option<&Json>,
     ) {
-        if let Err(e) = self.send_command_response(link, request_id, status, error) {
+        if let Err(e) = self.send_command_response(link, request_id, status, error, data) {
             self.on_disconnect(bus, link, &e.to_string());
         }
     }
@@ -1344,13 +1405,14 @@ impl Service {
         request_id: &str,
         status: &str,
         error: Option<&str>,
+        data: Option<&Json>,
     ) -> Result<(), crate::device::LinkError> {
         let ts = self.frame_timestamp_ms();
         if self.negotiated_version == 1 {
-            let frame = protocol::command_response_binary(request_id, status, error, ts);
+            let frame = protocol::command_response_binary(request_id, status, error, data, ts);
             self.send(link, Frame::Binary(frame))
         } else {
-            let frame = protocol::command_response(request_id, status, error, ts);
+            let frame = protocol::command_response(request_id, status, error, data, ts);
             self.send(link, Frame::Text(frame))
         }
     }
@@ -1401,6 +1463,269 @@ impl Service {
         self.sync_flush_deadline(link);
         Ok(())
     }
+}
+
+const NAV_DEST_SET: &str = "navigation.destination.set";
+const NAV_DEST_CLEAR: &str = "navigation.destination.clear";
+const DEST_SAVE: &str = "settings:destinations.destination.save";
+const DEST_DELETE: &str = "settings:destinations.destination.delete";
+const GUEST_PASS_CREATE: &str = "cloud.guest_pass.create";
+const GUEST_PASS_REVOKE: &str = "cloud.guest_pass.revoke";
+const RPC_DEADLINE_MS: u64 = 3_000;
+
+fn rpc_json(
+    bus: &mut impl Bus,
+    method: &str,
+    body: &Json,
+    deadline_ms: u64,
+) -> Result<Vec<u8>, String> {
+    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    bus.rpc_call(method, &payload, deadline_ms)
+        .map_err(|e| e.to_string())
+}
+
+fn cmd_setting_set(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let key = params
+        .get("key")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid key".to_string())?;
+    let value = params
+        .get("value")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid value".to_string())?;
+    if !bus::remote_setting_writable(key) {
+        return Err("setting not writable".to_string());
+    }
+    bus.state_push(
+        StateKey::Settings,
+        &[(key.to_string(), Val::Text(value.to_string()))],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(None)
+}
+
+fn valid_cron(cron: &str) -> bool {
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    if fields.len() != 5 || fields[2] != "*" || fields[3] != "*" {
+        return false;
+    }
+    let bounded = |value: &str, max: u32| -> bool {
+        !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && value
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|number| number <= max)
+    };
+    if !bounded(fields[0], 59) || !bounded(fields[1], 23) {
+        return false;
+    }
+    fields[4] == "*" || (!fields[4].is_empty() && fields[4].split(',').all(|day| bounded(day, 6)))
+}
+
+fn cmd_sleep_schedule_set(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let enabled = params
+        .get("enabled")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| "invalid enabled".to_string())?;
+    let cron = params
+        .get("cron")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid cron".to_string())?;
+    if !valid_cron(cron) {
+        return Err("invalid cron".to_string());
+    }
+    let duration = params
+        .get("duration")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid duration".to_string())?;
+    if duration.trim().is_empty() {
+        return Err("invalid duration".to_string());
+    }
+    bus.state_push(
+        StateKey::Settings,
+        &[
+            (
+                "pm.scheduled-hibernate-enabled".to_string(),
+                Val::Text(if enabled { "true" } else { "false" }.to_string()),
+            ),
+            (
+                "pm.scheduled-hibernate-cron".to_string(),
+                Val::Text(cron.to_string()),
+            ),
+            (
+                "pm.scheduled-hibernate-duration".to_string(),
+                Val::Text(duration.to_string()),
+            ),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(None)
+}
+
+fn parse_coords(params: &Json) -> Result<(f64, f64), String> {
+    let lat = params
+        .get("lat")
+        .and_then(Json::as_f64)
+        .ok_or_else(|| "invalid lat".to_string())?;
+    let lon = params
+        .get("lon")
+        .and_then(Json::as_f64)
+        .ok_or_else(|| "invalid lon".to_string())?;
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err("invalid lat".to_string());
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err("invalid lon".to_string());
+    }
+    Ok((lat, lon))
+}
+
+fn parse_label(params: &Json, default: &str, max_chars: usize) -> Result<String, String> {
+    let label = match params.get("label") {
+        None | Some(Json::Null) => default.to_string(),
+        Some(Json::String(value)) => value.clone(),
+        Some(_) => return Err("invalid label".to_string()),
+    };
+    if label.chars().count() > max_chars {
+        return Err("label too long".to_string());
+    }
+    Ok(label)
+}
+
+fn parse_guest_label(params: &Json) -> Result<String, String> {
+    let label = match params.get("label") {
+        None | Some(Json::Null) => "Guest Pass".to_string(),
+        Some(Json::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("invalid label".to_string());
+            }
+            trimmed.to_string()
+        }
+        Some(_) => return Err("invalid label".to_string()),
+    };
+    if label.chars().count() > 80 {
+        return Err("label too long".to_string());
+    }
+    Ok(label)
+}
+
+fn cmd_set_destination(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let (lat, lon) = parse_coords(params)?;
+    let label = parse_label(params, "", 100)?;
+    let body = Json::obj()
+        .set("lat", Json::from(lat))
+        .set("lon", Json::from(lon))
+        .set("label", Json::str(label));
+    rpc_json(bus, NAV_DEST_SET, &body, RPC_DEADLINE_MS)?;
+    Ok(None)
+}
+
+fn cmd_clear_destination(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    if !params.is_object() {
+        return Err("invalid params".to_string());
+    }
+    rpc_json(bus, NAV_DEST_CLEAR, &Json::obj(), RPC_DEADLINE_MS)?;
+    Ok(None)
+}
+
+fn cmd_save_place(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let (lat, lon) = parse_coords(params)?;
+    let label = parse_label(params, "", 80)?;
+    let body = Json::obj()
+        .set("latitude", Json::from(lat))
+        .set("longitude", Json::from(lon))
+        .set("label", Json::str(label));
+    rpc_json(bus, DEST_SAVE, &body, RPC_DEADLINE_MS)?;
+    Ok(None)
+}
+
+fn cmd_delete_place(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let id = params
+        .get("id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid id".to_string())?;
+    let settings = bus
+        .state_get(StateKey::Settings)
+        .map_err(|e| e.to_string())?;
+    let slot = (0..30usize)
+        .find(|slot| {
+            let key = format!("dashboard.saved-locations.{slot}.uuid");
+            settings
+                .get(&key)
+                .is_some_and(|value| value.to_string().eq_ignore_ascii_case(id))
+        })
+        .ok_or_else(|| "location not found".to_string())?;
+    let body = Json::obj().set("id", Json::from(slot as u64));
+    rpc_json(bus, DEST_DELETE, &body, RPC_DEADLINE_MS)?;
+    Ok(None)
+}
+
+fn cmd_create_guest_pass(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let label = parse_guest_label(params)?;
+    let scope = params
+        .get("scope")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| "invalid scope".to_string())?;
+    if scope == 0 || scope & !0x6 != 0 || scope > u16::MAX as u64 {
+        return Err("invalid scope".to_string());
+    }
+    let ttl_s = params
+        .get("ttl_s")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| "invalid ttl_s".to_string())?;
+    if !(60..=2_592_000).contains(&ttl_s) {
+        return Err("invalid ttl_s".to_string());
+    }
+    let body = Json::obj()
+        .set("scope", Json::from(scope))
+        .set("ttl_s", Json::from(ttl_s))
+        .set("label", Json::str(label));
+    let reply = rpc_json(bus, GUEST_PASS_CREATE, &body, 5_000)?;
+    let data: Json =
+        serde_json::from_slice(&reply).map_err(|_| "invalid guest pass response".to_string())?;
+    if !data.is_object() || data.get("grant").is_none() || data.get("code").is_none() {
+        return Err("invalid guest pass response".to_string());
+    }
+    Ok(Some(data))
+}
+
+fn cmd_revoke_guest_pass(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let id = params
+        .get("id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid id".to_string())?;
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid id".to_string());
+    }
+    let body = Json::obj().set("id", Json::str(id.to_ascii_lowercase()));
+    rpc_json(bus, GUEST_PASS_REVOKE, &body, 5_000)?;
+    Ok(None)
+}
+
+fn cmd_keycard(bus: &mut impl Bus, params: &Json, verb: &str) -> Result<Option<Json>, String> {
+    let raw = params
+        .get("uid")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid uid".to_string())?;
+    let uid: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.' | ' '))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if uid.len() < 2
+        || uid.len() > 20
+        || !uid.len().is_multiple_of(2)
+        || !uid.bytes().all(|b| b.is_ascii_hexdigit())
+        || uid == "NONE"
+    {
+        return Err("invalid uid".to_string());
+    }
+    let payload = format!("{verb}:{uid}");
+    bus.queue_send("scooter:keycard", payload.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(None)
 }
 
 /// Deterministic reconnect jitter within +/-25% of `base`, varying with the

@@ -44,6 +44,7 @@ enum StateKey {
   tripCommandResult  @31;  # hash  — scootie-vehicle
   profile            @32;  # reserved/retired
   tripExpunge        @33;  # reserved/retired
+  access             @34;  # hash  — bluetooth-service (guest grant projection)
 }
 
 # A scalar `key` is carried as a hash with the single field `value`; `hash`
@@ -101,4 +102,6 @@ const registry :List(StateKeyDef) = [
   # Trip readiness flag and command-result hash (scootie-vehicle).
   (key = tripReady,        wire = "trip:ready",                    mechanism = key, owner = "scootie-vehicle"),
   (key = tripCommandResult, wire = "trip:command-result",          mechanism = hash, owner = "scootie-vehicle"),
+  # Guest grant projection owned by bluetooth-service (no secrets).
+  (key = access,           wire = "access",                        mechanism = hash, owner = "bluetooth-service"),
 ];

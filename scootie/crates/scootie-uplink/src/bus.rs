@@ -4,15 +4,15 @@
 
 use scootie_bus::mirror::MirrorSpec;
 use scootie_bus::state_keys_capnp::StateKey;
-use scootie_bus::{MirrorMeta, QueueBus, StateBus, StateMirror, StatusBus};
+use scootie_bus::{MirrorMeta, QueueBus, RpcBus, StateBus, StateMirror, StatusBus};
 
 /// The narrow bus surface [`crate::Service`] requires: satisfied automatically
 /// by both synchronous `Client` and push-backed `MirroredClient`.
-pub trait Bus: StateBus + QueueBus + StatusBus + MirrorMeta {}
+pub trait Bus: StateBus + QueueBus + StatusBus + MirrorMeta + RpcBus {}
 
-impl<T: StateBus + QueueBus + StatusBus + MirrorMeta + ?Sized> Bus for T {}
+impl<T: StateBus + QueueBus + StatusBus + MirrorMeta + RpcBus + ?Sized> Bus for T {}
 
-/// Build the [`MirrorSpec`] subscribing to all 26 collected state hashes.
+/// Build the [`MirrorSpec`] subscribing to all 27 collected state hashes.
 pub fn mirror_spec() -> MirrorSpec {
     let mut builder = StateMirror::builder();
     for src in COLLECTED {
@@ -134,6 +134,10 @@ pub const COLLECTED: &[Src] = &[
         key: StateKey::Settings,
         wire: "settings",
     },
+    Src {
+        key: StateKey::Access,
+        wire: "access",
+    },
 ];
 
 /// Connectivity fields reflected by the cloud bridge:
@@ -144,9 +148,44 @@ pub const F_UNU_CLOUD: &str = "unu-cloud";
 /// Settings that may leave the vehicle. Anything not matching stays on the
 /// scooter, so a future secret key cannot leak by omission.
 pub fn settings_field_allowed(field: &str) -> bool {
-    const PREFIXES: [&str; 5] = ["updates.", "pm.", "alarm.", "trip.", "engine-ecu."];
-    const EXACT: [&str; 2] = ["dashboard.service-mode-active", "scooter.dual-battery"];
+    const PREFIXES: [&str; 6] = [
+        "updates.",
+        "pm.",
+        "alarm.",
+        "trip.",
+        "engine-ecu.",
+        "dashboard.saved-locations.",
+    ];
+    const EXACT: [&str; 4] = [
+        "dashboard.service-mode-active",
+        "scooter.dual-battery",
+        "cellular.apn",
+        "keycard.authorized",
+    ];
     EXACT.contains(&field) || PREFIXES.iter().any(|p| field.starts_with(p))
+}
+
+/// Settings the cloud may write by `setting_set`. Exact allowlist; cloud
+/// provisioning and credential keys stay local.
+pub fn remote_setting_writable(key: &str) -> bool {
+    const WRITABLE: [&str; 15] = [
+        "alarm.enabled",
+        "alarm.honk",
+        "alarm.duration",
+        "alarm.hairtrigger",
+        "alarm.hairtrigger-duration",
+        "alarm.l1-cooldown",
+        "alarm.seatbox-trigger",
+        "alarm.trigger.motion",
+        "alarm.trigger.handlebar",
+        "pm.scheduled-hibernate-enabled",
+        "pm.scheduled-hibernate-cron",
+        "pm.scheduled-hibernate-duration",
+        "updates.mdb.channel",
+        "updates.dbc.channel",
+        "cellular.apn",
+    ];
+    WRITABLE.contains(&key)
 }
 
 /// Map internal hop-on states to the states recognised by the cloud protocol.
@@ -218,6 +257,9 @@ impl Priority {
 /// The priority of a change to `wire[field]`: an exact field table, then a hash
 /// table, else `Medium`.
 pub fn priority_for(wire: &str, field: &str) -> Priority {
+    if wire == "access" {
+        return Priority::Immediate;
+    }
     let full = format!("{wire}[{field}]");
     match full.as_str() {
         "vehicle[state]"
@@ -240,10 +282,19 @@ pub fn priority_for(wire: &str, field: &str) -> Priority {
         | "scooter[temperature]" => return Priority::Slow,
         _ => {}
     }
+    if wire == "settings"
+        && (matches!(
+            field,
+            "updates.mdb.channel" | "updates.dbc.channel" | "cellular.apn" | "keycard.authorized"
+        ) || field.starts_with("alarm.")
+            || field.starts_with("dashboard.saved-locations.")
+            || field.starts_with("pm.scheduled-hibernate-"))
+    {
+        return Priority::Quick;
+    }
     match wire {
-        "gps" | "battery:0" | "battery:1" => Priority::Quick,
-        "navigation"
-        | "remote-access"
+        "gps" | "battery:0" | "battery:1" | "navigation" => Priority::Quick,
+        "remote-access"
         | "version:mdb"
         | "version:dbc"
         | "power-manager:busy-services"

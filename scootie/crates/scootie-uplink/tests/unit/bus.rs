@@ -29,6 +29,7 @@ fn collected_hashes_match_expected_wire_order() {
         "trip:counter",
         "remote-access",
         "settings",
+        "access",
     ];
     let wires: Vec<&str> = COLLECTED.iter().map(|s| s.wire).collect();
     assert_eq!(wires, expected);
@@ -49,11 +50,17 @@ fn the_settings_allowlist_lets_platform_keys_through_and_keeps_secrets() {
     assert!(settings_field_allowed("engine-ecu.kers"));
     assert!(settings_field_allowed("dashboard.service-mode-active"));
     assert!(settings_field_allowed("scooter.dual-battery"));
+    assert!(settings_field_allowed("cellular.apn"));
+    assert!(settings_field_allowed("keycard.authorized"));
+    assert!(settings_field_allowed("dashboard.saved-locations.0.label"));
+    assert!(settings_field_allowed("dashboard.saved-locations.29.uuid"));
     assert!(!settings_field_allowed("scooter.developer-mode"));
     // Credentials and locations must never leave the vehicle, and a future
     // key stays on the scooter by omission.
     assert!(!settings_field_allowed("cellular.password"));
     assert!(!settings_field_allowed("cellular.sim-pin"));
+    assert!(!settings_field_allowed("keycard.masters"));
+    assert!(!settings_field_allowed("keycard.phone-keys"));
     assert!(!settings_field_allowed("dashboard.route-plan.0.latitude"));
     assert!(!settings_field_allowed("some.future.key"));
     // Cloud provisioning credentials are local-only.
@@ -61,6 +68,55 @@ fn the_settings_allowlist_lets_platform_keys_through_and_keeps_secrets() {
     assert!(!settings_field_allowed("cloud.identifier"));
     assert!(!settings_field_allowed("cloud.server-url"));
     assert!(!settings_field_allowed("cloud.token"));
+}
+
+#[test]
+fn remote_setting_writable_is_the_exact_firmware_allowlist() {
+    for key in [
+        "alarm.enabled",
+        "alarm.honk",
+        "alarm.duration",
+        "alarm.hairtrigger",
+        "alarm.hairtrigger-duration",
+        "alarm.l1-cooldown",
+        "alarm.seatbox-trigger",
+        "alarm.trigger.motion",
+        "alarm.trigger.handlebar",
+        "pm.scheduled-hibernate-enabled",
+        "pm.scheduled-hibernate-cron",
+        "pm.scheduled-hibernate-duration",
+        "updates.mdb.channel",
+        "updates.dbc.channel",
+        "cellular.apn",
+    ] {
+        assert!(remote_setting_writable(key), "{key} must be writable");
+    }
+    for key in [
+        "cloud.enabled",
+        "cloud.identifier",
+        "cloud.server-url",
+        "cloud.token",
+        "keycard.authorized",
+        "keycard.masters",
+        "keycard.phone-keys",
+        "alarm.unknown",
+        "cellular.password",
+        "dashboard.saved-locations.0.label",
+        "updates.dbc.releases-url",
+    ] {
+        assert!(!remote_setting_writable(key), "{key} must not be writable");
+    }
+}
+
+#[test]
+fn access_state_key_is_registered_with_expected_wire_name() {
+    assert_eq!(scootie_bus::state_key_wire(StateKey::Access), "access");
+    assert_eq!(
+        scootie_bus::state_key_from_wire("access"),
+        Some(StateKey::Access)
+    );
+    let wires: Vec<&str> = COLLECTED.iter().map(|s| s.wire).collect();
+    assert_eq!(wires.last(), Some(&"access"));
 }
 
 #[test]
@@ -117,6 +173,28 @@ fn priorities_match_expected_buckets() {
     assert_eq!(priority_for("scooter", "temperature"), Priority::Slow);
     assert_eq!(priority_for("settings", "pm.x"), Priority::Slow);
     assert_eq!(priority_for("modem", "operator"), Priority::Medium);
+    assert_eq!(
+        priority_for("access", "grant.0102030405060708"),
+        Priority::Immediate
+    );
+    assert_eq!(priority_for("navigation", "destination"), Priority::Quick);
+    for field in [
+        "alarm.honk",
+        "dashboard.saved-locations.0.label",
+        "pm.scheduled-hibernate-enabled",
+        "pm.scheduled-hibernate-cron",
+        "pm.scheduled-hibernate-duration",
+        "updates.mdb.channel",
+        "updates.dbc.channel",
+        "cellular.apn",
+        "keycard.authorized",
+    ] {
+        assert_eq!(
+            priority_for("settings", field),
+            Priority::Quick,
+            "{field} must be Quick"
+        );
+    }
 }
 
 #[test]

@@ -43,7 +43,7 @@ use crate::firmware_update::{FirmwareUpdateConfig, FirmwareUpdater, ProcessRunne
 use crate::link::{LinkManager, NrfLink};
 use crate::mux::{self, Mux, Session};
 use crate::ota::dbc_handoff::Handoff;
-use crate::shares::GrantStore;
+use crate::shares::{Grant, GrantStore, ShareError};
 use crate::telemetry::Telemetry;
 use crate::usock::{self, Decoder};
 
@@ -104,6 +104,9 @@ impl std::fmt::Display for StartError {
 
 /// Fault code 2 in group `ble`: the nRF52 init sequence is incomplete.
 const NRF_INIT_FAULT_CODE: &str = "2";
+
+const RPC_GUEST_PASS_CREATE: &str = "cloud.guest_pass.create";
+const RPC_GUEST_PASS_REVOKE: &str = "cloud.guest_pass.revoke";
 
 type BootloaderProbe = Box<dyn FnMut(&mut dyn NrfLink) -> Result<u32, String>>;
 
@@ -622,6 +625,8 @@ impl Service {
                 "datastore/bus unreachable before opening the UART: {e}"
             )));
         }
+        Self::register_rpc_handlers(bus);
+        self.publish_access(bus);
 
         // Clear any `ble-files`/`ble-ota`/`ble-dfu` inhibitors orphaned by a
         // previous crash before opening the UART or running DFU recovery.
@@ -800,6 +805,150 @@ impl Service {
         self.lifecycle.now_ms += INIT_FRAME_SPACING_MS;
     }
 
+    fn register_rpc_handlers(bus: &mut Client) {
+        for method in [RPC_GUEST_PASS_CREATE, RPC_GUEST_PASS_REVOKE] {
+            if let Err(e) = bus.rpc_register(method) {
+                log::warn!("registering bus rpc {method} failed: {e}");
+            }
+        }
+    }
+
+    fn drain_bus_rpcs(&mut self, bus: &mut Client) {
+        loop {
+            match bus.try_next_invoke() {
+                Ok(Some(invoke)) => {
+                    let (payload, error) =
+                        self.handle_bus_rpc(bus, &invoke.method, &invoke.payload);
+                    if let Err(e) = bus.rpc_reply(invoke.call_id, &payload, &error) {
+                        log::warn!("replying to bus rpc {} failed: {e}", invoke.method);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) if e.is_idle() => break,
+                Err(e) => {
+                    log::warn!("polling bus rpc invokes failed: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_bus_rpc(
+        &mut self,
+        bus: &mut Client,
+        method: &str,
+        payload: &[u8],
+    ) -> (Vec<u8>, String) {
+        match method {
+            RPC_GUEST_PASS_CREATE => match self.bus_guest_pass_create(bus, payload) {
+                Ok(reply) => (reply, String::new()),
+                Err(error) => (Vec::new(), error),
+            },
+            RPC_GUEST_PASS_REVOKE => match self.bus_guest_pass_revoke(bus, payload) {
+                Ok(reply) => (reply, String::new()),
+                Err(error) => (Vec::new(), error),
+            },
+            _ => (Vec::new(), "unknown method".to_string()),
+        }
+    }
+
+    fn bus_guest_pass_create(
+        &mut self,
+        bus: &mut Client,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(payload).map_err(|_| "invalid json".to_string())?;
+        if !value.is_object() {
+            return Err("invalid json".to_string());
+        }
+        let scope = value
+            .get("scope")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "invalid scope".to_string())?;
+        let scope = u16::try_from(scope).map_err(|_| "invalid scope".to_string())?;
+        let ttl_s = value
+            .get("ttl_s")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "invalid ttl_s".to_string())?;
+        if !(60..=2_592_000).contains(&ttl_s) {
+            return Err("invalid ttl_s".to_string());
+        }
+        let label = match value.get("label") {
+            None | Some(serde_json::Value::Null) => "Guest Pass".to_string(),
+            Some(serde_json::Value::String(label)) => {
+                let trimmed = label.trim();
+                if trimmed.is_empty() {
+                    return Err("invalid label".to_string());
+                }
+                trimmed.to_string()
+            }
+            Some(_) => return Err("invalid label".to_string()),
+        };
+        if label.chars().count() > 80 {
+            return Err("invalid label".to_string());
+        }
+        let entropy =
+            crate::rpc::random_entropy().map_err(|_| "random source unavailable".to_string())?;
+        let now_s = self.effective_grant_now_s();
+        let grant = self
+            .phone
+            .shares
+            .create(scope, ttl_s as u32, &label, now_s, entropy)
+            .map_err(share_error_text)?;
+        self.publish_access(bus);
+        let code = grant_code(&grant);
+        let reply = format!(
+            r#"{{"grant":{},"code":{}}}"#,
+            grant_json(&grant),
+            serde_json::Value::String(code)
+        );
+        Ok(reply.into_bytes())
+    }
+
+    fn bus_guest_pass_revoke(
+        &mut self,
+        bus: &mut Client,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(payload).map_err(|_| "invalid json".to_string())?;
+        let id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "invalid id".to_string())?;
+        self.phone.shares.revoke(id).map_err(share_error_text)?;
+        self.publish_access(bus);
+        Ok(b"{}".to_vec())
+    }
+
+    /// Publish the secret-free grant projection to `StateKey::Access`, pushing
+    /// only changed/new `grant.*` fields and clearing stale ones.
+    fn publish_access(&mut self, bus: &mut Client) {
+        let mut desired = BTreeMap::new();
+        for grant in self.phone.shares.grants() {
+            desired.insert(format!("grant.{}", grant.id_hex()), grant_json(grant));
+        }
+        let current = bus.state_get(StateKey::Access).unwrap_or_default();
+        let mut fields: Vec<(String, Val)> = Vec::new();
+        for (key, value) in &desired {
+            if current.get(key).map(|v| v.to_string()).as_deref() != Some(value.as_str()) {
+                fields.push((key.clone(), Val::Text(value.clone())));
+            }
+        }
+        for key in current.keys() {
+            if key.starts_with("grant.") && !desired.contains_key(key) {
+                fields.push((key.clone(), Val::Absent));
+            }
+        }
+        if fields.is_empty() {
+            return;
+        }
+        if let Err(e) = bus.state_push(StateKey::Access, &fields) {
+            log::warn!("publishing access projection failed: {e}");
+        }
+    }
+
     /// Drain the link and forward bus state. Called by the run loop.
     pub fn pump(&mut self, bus: &mut Client, link: &mut dyn NrfLink) -> Result<(), String> {
         if self.lifecycle.fatal {
@@ -807,6 +956,7 @@ impl Service {
         }
         // Drain any buffered broker notifications before inbound USOCK handlers
         // issue synchronous bus RPCs (e.g. cb-battery state_push).
+        self.drain_bus_rpcs(bus);
         self.drain_bus_notifications(bus);
         let mut frames = Vec::new();
         while let Some(chunk) = link.read().map_err(|e| e.to_string())? {
@@ -1098,6 +1248,64 @@ impl Service {
         };
         self.w_u16(link, msg_type, subtype, value)
     }
+}
+
+fn share_error_text(error: ShareError) -> String {
+    if error == ShareError::INVALID {
+        "invalid request".to_string()
+    } else if error == ShareError::NO_SPACE {
+        "grant limit reached".to_string()
+    } else if error == ShareError::NOT_FOUND {
+        "grant not found".to_string()
+    } else if error == ShareError::EXPIRED {
+        "grant expired".to_string()
+    } else if error == ShareError::DENIED {
+        "denied".to_string()
+    } else {
+        "storage error".to_string()
+    }
+}
+
+fn grant_json(grant: &Grant) -> String {
+    format!(
+        r#"{{"id":"{}","label":{},"scope":{},"created_at":{},"expires_at":{},"revoked":{}}}"#,
+        grant.id_hex(),
+        serde_json::Value::String(grant.label.clone()),
+        grant.scope,
+        grant.created_at,
+        grant.expires_at,
+        grant.revoked
+    )
+}
+
+fn base64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let bits = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((bits >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(bits & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn grant_code(grant: &Grant) -> String {
+    format!(
+        "scootie-access:1:{}:{}:{}:{}",
+        base64url_nopad(&grant.id[..]),
+        base64url_nopad(&grant.secret[..]),
+        grant.expires_at,
+        base64url_nopad(grant.label.as_bytes())
+    )
 }
 
 /// Draw a host-session nonce. `entropy` is the four bytes the random source

@@ -1211,6 +1211,149 @@ fn small_backward_owner_clock_correction_cannot_resurrect_expired_grant() {
 }
 
 #[test]
+fn share_path_guests_are_denied_cloud_settings_via_rpc() {
+    let (mut bus, mut svc, mut link) = start_service("settings-rbac-cloud-share-all");
+    bus.seed_settings();
+    owner_session(&mut svc, &mut bus.client, &mut link);
+
+    for scopes in [SCOPE_RIDE | SCOPE_CONTROL, SCOPE_ALL] {
+        {
+            let session = svc.session_mut();
+            session.path = PATH_SHARE;
+            session.role = scootie_bluetooth::mux::Role::Guest;
+            session.scopes = scopes;
+            session.grant = None;
+        }
+        for (idx, (key, value)) in [
+            ("cloud.enabled", "true"),
+            ("cloud.identifier", "VEHICLE-2"),
+            ("cloud.server-url", "wss://evil.example/ws"),
+            ("cloud.token", "stolen"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = rpc(
+                &mut svc,
+                &mut bus.client,
+                &mut link,
+                PATH_SHARE,
+                M_SETTINGS_SET,
+                10 + idx as u32,
+                ble_cbor::map([
+                    ("key", Value::Text(key.into())),
+                    ("value", Value::Text(value.into())),
+                ]),
+            );
+            assert_eq!(
+                resp.u64_field("e"),
+                Some(E_DENIED as u64),
+                "share scopes {scopes:#x} must not write {key}: {resp:?}"
+            );
+            peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+        }
+        for (idx, key) in [
+            "cloud.enabled",
+            "cloud.identifier",
+            "cloud.server-url",
+            "cloud.token",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = rpc(
+                &mut svc,
+                &mut bus.client,
+                &mut link,
+                PATH_SHARE,
+                M_SETTINGS_GET,
+                20 + idx as u32,
+                ble_cbor::map([("keys", Value::Array(vec![Value::Text(key.into())]))]),
+            );
+            assert_eq!(
+                resp.u64_field("e"),
+                Some(E_DENIED as u64),
+                "share scopes {scopes:#x} must not read {key}: {resp:?}"
+            );
+            peer_ack_on(&mut svc, &mut bus.client, &mut link, PATH_SHARE);
+        }
+    }
+
+    // The owner path still manages cloud provisioning.
+    {
+        let session = svc.session_mut();
+        session.path = PATH_OWNER;
+        session.role = scootie_bluetooth::mux::Role::Owner;
+        session.scopes = SCOPE_ALL;
+        session.grant = None;
+    }
+    let owner_set = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_SETTINGS_SET,
+        40,
+        ble_cbor::map([
+            ("key", Value::Text("cloud.enabled".into())),
+            ("value", Value::Text("true".into())),
+        ]),
+    );
+    assert_eq!(
+        owner_set.bool_field("o"),
+        Some(true),
+        "owner must still write cloud.enabled: {owner_set:?}"
+    );
+}
+
+#[test]
+fn ble_grant_create_and_revoke_publish_access_projection() {
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("access-projection-ble");
+    owner_session(&mut svc, &mut bus.client, &mut link);
+    let (id, secret) = create_grant(&mut svc, &mut bus.client, &mut link, 2);
+    let id_hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let secret_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+
+    let access = bus.client.state_get(StateKey::Access).unwrap();
+    let raw = access
+        .get(&format!("grant.{id_hex}"))
+        .expect("grant projection field")
+        .to_string();
+    let projected: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(projected["id"], id_hex);
+    assert_eq!(projected["label"], "guest");
+    assert_eq!(projected["scope"], SCOPE_RIDE as u64);
+    assert_eq!(projected["revoked"], false);
+    assert!(projected["created_at"].as_u64().unwrap() > 0);
+    assert!(projected["expires_at"].as_u64().unwrap() > projected["created_at"].as_u64().unwrap());
+    assert!(
+        !raw.contains("secret"),
+        "projection must contain no secrets: {raw}"
+    );
+    assert!(!raw.contains(&secret_hex));
+
+    let revoked = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_ACCESS_GRANT_REVOKE,
+        3,
+        ble_cbor::map([("id", Value::Text(id_hex.clone()))]),
+    );
+    assert_eq!(revoked.bool_field("o"), Some(true), "{revoked:?}");
+    let access = bus.client.state_get(StateKey::Access).unwrap();
+    let raw = access
+        .get(&format!("grant.{id_hex}"))
+        .expect("revoked grant projection field")
+        .to_string();
+    let projected: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(projected["revoked"], true);
+}
+
+#[test]
 fn wall_clock_rollback_cannot_resurrect_expiring_share_grant() {
     let base_epoch: i64 = 1_780_000_000;
     let epoch = Arc::new(AtomicI64::new(base_epoch));

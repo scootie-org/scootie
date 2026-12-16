@@ -228,6 +228,29 @@ pub fn settings_write_scope(key: &str) -> u16 {
     }
 }
 
+fn authorize_setting(p: &Principal, key: &str, required: u16) -> Result<(), Code> {
+    // Cloud provisioning credentials are local/owner only: even a forged
+    // share-path session carrying SCOPE_ALL must never read or write them.
+    if key.starts_with("cloud.") && !p.is_owner_path() {
+        return Err(E_DENIED);
+    }
+    if required == 0 || p.scopes & required == required {
+        Ok(())
+    } else {
+        Err(E_DENIED)
+    }
+}
+
+/// Authorize `settings.get` for one key under the session's principal.
+pub fn authorize_settings_read(p: &Principal, key: &str) -> Result<(), Code> {
+    authorize_setting(p, key, settings_read_scope(key))
+}
+
+/// Authorize `settings.set` for one key under the session's principal.
+pub fn authorize_settings_write(p: &Principal, key: &str) -> Result<(), Code> {
+    authorize_setting(p, key, settings_write_scope(key))
+}
+
 /// Round-trip for the CDDL table's scope column.
 #[cfg(test)]
 fn scope_from_cddl(token: &str) -> Option<u16> {
@@ -586,6 +609,51 @@ mod tests {
                 assert_eq!(authorize(&p, MethodId(*id)), Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn guests_cannot_read_or_write_cloud_settings() {
+        const CLOUD_KEYS: &[&str] = &[
+            "cloud.enabled",
+            "cloud.identifier",
+            "cloud.server-url",
+            "cloud.token",
+        ];
+        for key in CLOUD_KEYS {
+            assert_eq!(settings_read_scope(key), SCOPE_MANAGE, "{key}");
+            assert_eq!(settings_write_scope(key), SCOPE_MANAGE, "{key}");
+        }
+        // RIDE|CONTROL guests, anonymous peers, and even a share-path session
+        // carrying every scope bit are denied cloud.* reads and writes.
+        for guest in [
+            Principal::share_path(SCOPE_RIDE | SCOPE_CONTROL),
+            Principal::share_path(SCOPE_ALL),
+            Principal::anonymous(),
+        ] {
+            for key in CLOUD_KEYS {
+                assert_eq!(
+                    authorize_settings_read(&guest, key),
+                    Err(E_DENIED),
+                    "guest read {key}"
+                );
+                assert_eq!(
+                    authorize_settings_write(&guest, key),
+                    Err(E_DENIED),
+                    "guest write {key}"
+                );
+            }
+        }
+        // Owner and local paths still manage cloud provisioning.
+        for owner in [Principal::owner_path(), Principal::local()] {
+            for key in CLOUD_KEYS {
+                assert_eq!(authorize_settings_read(&owner, key), Ok(()), "{key}");
+                assert_eq!(authorize_settings_write(&owner, key), Ok(()), "{key}");
+            }
+        }
+        // Non-cloud CONTROL preferences remain writable by a guest.
+        let guest = Principal::share_path(SCOPE_VIEW | SCOPE_RIDE | SCOPE_CONTROL);
+        assert_eq!(authorize_settings_write(&guest, "dashboard.theme"), Ok(()));
+        assert_eq!(authorize_settings_read(&guest, "dashboard.theme"), Ok(()));
     }
 
     #[test]

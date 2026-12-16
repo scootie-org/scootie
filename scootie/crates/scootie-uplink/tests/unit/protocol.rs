@@ -122,6 +122,39 @@ fn binary_command_parses_params_json_and_empty_params_default_to_object() {
 }
 
 #[test]
+fn command_response_carries_optional_json_data() {
+    let data = Json::obj()
+        .set("code", Json::str("scootie-access:1:x"))
+        .set("grant", Json::obj().set("id", Json::str("abcd")));
+    let frame = command_response("req-1", "success", None, Some(&data), 5);
+    assert!(frame.contains("\"type\":\"command_response\""), "{frame}");
+    assert!(frame.contains("\"status\":\"success\""), "{frame}");
+    assert!(
+        frame.contains("\"data\":{\"code\":\"scootie-access:1:x\",\"grant\":{\"id\":\"abcd\"}}"),
+        "{frame}"
+    );
+    let plain = command_response("req-2", "success", None, None, 5);
+    assert!(!plain.contains("\"data\""), "{plain}");
+
+    let binary = command_response_binary("req-3", "success", None, Some(&data), 5);
+    let (env, inner) = crate::codec::decode_frame(&binary).unwrap();
+    assert_eq!(env.frame_type, crate::codec::FrameType::CommandResponse);
+    let response = crate::codec::decode_command_response(&inner).unwrap();
+    assert_eq!(response.request_id, "req-3");
+    assert_eq!(response.status, "success");
+    assert_eq!(
+        serde_json::from_slice::<Json>(&response.data_json).unwrap(),
+        data
+    );
+
+    let binary_plain = command_response_binary("req-4", "failed", Some("nope"), None, 5);
+    let (_, inner) = crate::codec::decode_frame(&binary_plain).unwrap();
+    let response = crate::codec::decode_command_response(&inner).unwrap();
+    assert_eq!(response.error, "nope");
+    assert!(response.data_json.is_empty());
+}
+
+#[test]
 fn binary_keepalive_ack_and_errors_parse() {
     let keepalive = keepalive_binary(123);
     assert_eq!(parse_binary(&keepalive).unwrap(), Inbound::Keepalive);

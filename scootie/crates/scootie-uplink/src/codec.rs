@@ -110,6 +110,7 @@ pub struct CommandResponse {
     pub request_id: String,
     pub status: String,
     pub error: String,
+    pub data_json: Vec<u8>,
 }
 
 // ---------------------------------------------------------------- wire writer
@@ -623,6 +624,7 @@ pub fn encode_command_response(response: &CommandResponse) -> Vec<u8> {
     write_string(&mut out, 1, &response.request_id);
     write_string(&mut out, 2, &response.status);
     write_string(&mut out, 3, &response.error);
+    write_bytes(&mut out, 4, &response.data_json);
     out
 }
 
@@ -642,6 +644,10 @@ pub fn decode_command_response(bytes: &[u8]) -> Result<CommandResponse, String> 
             3 => {
                 expect_wire(field, wire, 2)?;
                 response.error = r.read_string()?;
+            }
+            4 => {
+                expect_wire(field, wire, 2)?;
+                response.data_json = r.read_bytes()?.to_vec();
             }
             _ => r.skip(wire)?,
         }

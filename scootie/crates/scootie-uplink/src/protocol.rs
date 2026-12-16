@@ -95,6 +95,7 @@ pub fn command_response(
     request_id: &str,
     status: &str,
     error: Option<&str>,
+    data: Option<&Json>,
     now_ms: u64,
 ) -> String {
     let mut m = Json::obj()
@@ -103,6 +104,9 @@ pub fn command_response(
         .set("status", Json::str(status));
     if let Some(e) = error {
         m = m.set("error", Json::str(e));
+    }
+    if let Some(data) = data {
+        m = m.set("data", data.clone());
     }
     m.set("timestamp", Json::str(timestamp(now_ms))).to_string()
 }
@@ -192,12 +196,18 @@ pub fn command_response_binary(
     request_id: &str,
     status: &str,
     error: Option<&str>,
+    data: Option<&Json>,
     now_ms: u64,
 ) -> Vec<u8> {
+    let data_json = match data {
+        Some(value) => serde_json::to_vec(value).unwrap_or_default(),
+        None => Vec::new(),
+    };
     let response = codec::CommandResponse {
         request_id: request_id.to_string(),
         status: status.to_string(),
         error: error.unwrap_or("").to_string(),
+        data_json,
     };
     let inner = codec::encode_command_response(&response);
     codec::encode_frame(FrameType::CommandResponse, 0, now_ms, &inner)

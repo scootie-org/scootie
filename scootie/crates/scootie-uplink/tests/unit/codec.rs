@@ -101,10 +101,38 @@ fn inner_messages_round_trip_through_the_wire_codec() {
         request_id: "req-1".into(),
         status: "failed".into(),
         error: "busy".into(),
+        data_json: br#"{"grant":{"id":"abcd"},"code":"x"}"#.to_vec(),
     };
     assert_eq!(
         decode_command_response(&encode_command_response(&response)).unwrap(),
         response
+    );
+
+    // Empty data_json is omitted from the wire; a response without field 4 decodes empty.
+    let plain = CommandResponse {
+        request_id: "req-1".into(),
+        status: "success".into(),
+        error: String::new(),
+        data_json: Vec::new(),
+    };
+    let encoded = encode_command_response(&plain);
+    assert_eq!(
+        decode_command_response(&encoded).unwrap(),
+        plain,
+        "field 4 must be omitted when data_json is empty"
+    );
+    assert_eq!(encoded, encode_command_response(&plain));
+    let encoded_without_data = {
+        let mut out = Vec::new();
+        write_string(&mut out, 1, "req-1");
+        write_string(&mut out, 2, "success");
+        out
+    };
+    assert_eq!(
+        decode_command_response(&encoded_without_data)
+            .unwrap()
+            .data_json,
+        Vec::<u8>::new()
     );
 
     // Envelope round-trip without compression.

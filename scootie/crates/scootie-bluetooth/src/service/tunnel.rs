@@ -47,6 +47,9 @@ impl Service {
     /// subscribed. Always drains even when idle so subscriptions registered on
     /// `bus` can never accumulate into a 1024-frame backlog overflow.
     pub(super) fn drain_bus_notifications(&mut self, bus: &mut Client) {
+        // Read routed RPC invokes first: the notification poll treats an
+        // inbound invoke as a protocol error and would drop the connection.
+        self.drain_bus_rpcs(bus);
         let forward_telemetry = self.phone.session.has_scope(SCOPE_VIEW)
             && !self.phone.telemetry.subscription().is_empty();
         loop {
@@ -623,6 +626,8 @@ impl Service {
         for (name, payload) in rpc_events {
             self.send_ctrl_event(&name, &payload);
         }
+        let access_changed =
+            matches!(method, M_ACCESS_GRANT_CREATE | M_ACCESS_GRANT_REVOKE) && result.is_ok();
         match result {
             Ok(Some(value)) => self.send_ctrl_response(req_id, Ok(value)),
             Ok(None) => {}
@@ -635,6 +640,9 @@ impl Service {
                     self.end_tunnel_session(bus, link);
                 }
             }
+        }
+        if access_changed {
+            self.publish_access(bus);
         }
         if rpc_end_session {
             // Five failed redeems: the answer leaves first, then the session.
