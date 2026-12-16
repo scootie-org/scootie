@@ -35,9 +35,9 @@ fn settings_seed_barrier(ctx: &mut Ctx) -> Result<(), Fail> {
         ready,
         "broker reports settings not ready after a successful connect"
     );
-    // Revision 10: 74 schema keys, 58 of them with defaults.
+    // Revision 10: 75 schema keys, 59 of them with defaults.
     check!(
-        seeded == 58,
+        seeded == 59,
         "expected the schema defaults to be seeded, got {seeded}"
     );
 
