@@ -309,8 +309,8 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, String> {
             1 => {
                 expect_wire(field, wire, 0)?;
                 let value = r.read_varint()?;
-                version = u32::try_from(value)
-                    .map_err(|_| "envelope version overflow".to_string())?;
+                version =
+                    u32::try_from(value).map_err(|_| "envelope version overflow".to_string())?;
             }
             2 => {
                 expect_wire(field, wire, 0)?;
@@ -324,8 +324,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, String> {
             3 => {
                 expect_wire(field, wire, 0)?;
                 let value = r.read_varint()?;
-                flags =
-                    u32::try_from(value).map_err(|_| "envelope flags overflow".to_string())?;
+                flags = u32::try_from(value).map_err(|_| "envelope flags overflow".to_string())?;
             }
             4 => {
                 expect_wire(field, wire, 0)?;

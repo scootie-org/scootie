@@ -484,9 +484,7 @@ impl CloudLink for WsCloud {
                         Message::Text(text) => {
                             break Ok(Some(Frame::Text(text.as_str().to_string())))
                         }
-                        Message::Binary(bytes) => {
-                            break Ok(Some(Frame::Binary(bytes.to_vec())))
-                        }
+                        Message::Binary(bytes) => break Ok(Some(Frame::Binary(bytes.to_vec()))),
                         Message::Ping(_) => {
                             // tungstenite auto-queues the Pong in `read()`; attempt one
                             // non-blocking flush and leave remainder for POLLOUT.
@@ -538,8 +536,7 @@ impl CloudLink for WsCloud {
     }
 
     fn stale(&self, timeout: Duration) -> bool {
-        self.last_inbound
-            .is_none_or(|at| at.elapsed() >= timeout)
+        self.last_inbound.is_none_or(|at| at.elapsed() >= timeout)
     }
 
     fn close(&mut self) {

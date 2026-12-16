@@ -62,7 +62,10 @@ fn delayed_handshake_uses_connect_budget_then_switches_to_short_poll_budget() {
         if let Some(frame) = cloud.recv().expect("receive frame") {
             frames.push(frame);
         } else {
-            assert!(Instant::now() < deadline, "missing inbound frames: {frames:?}");
+            assert!(
+                Instant::now() < deadline,
+                "missing inbound frames: {frames:?}"
+            );
             thread::sleep(Duration::from_millis(5));
         }
     }
