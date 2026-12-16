@@ -94,10 +94,30 @@ pub fn proof(secret: &[u8], scooter_id: &str, id: &[u8], challenge: &[u8]) -> [u
     outer.finalize().into()
 }
 
-/// `/etc/machine-id` trimmed to 32 hex characters.
+/// `/etc/machine-id` trimmed to 32 hex characters, or the U-Boot fuse-derived
+/// `scootie.hostname` when the image has no machine-id.
 pub fn scooter_id() -> String {
-    std::fs::read_to_string(DEFAULT_MACHINE_ID)
-        .map(|s| s.trim().to_lowercase())
+    let machine_id = std::fs::read_to_string(DEFAULT_MACHINE_ID).unwrap_or_default();
+    if let Some(id) = normalize_scooter_id(&machine_id) {
+        return id;
+    }
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    scooter_id_from(&machine_id, &cmdline)
+}
+
+fn normalize_scooter_id(raw: &str) -> Option<String> {
+    let id = raw.trim().to_lowercase();
+    (!id.is_empty()).then_some(id)
+}
+
+fn scooter_id_from(machine_id: &str, cmdline: &str) -> String {
+    if let Some(id) = normalize_scooter_id(machine_id) {
+        return id;
+    }
+    cmdline
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("scootie.hostname="))
+        .and_then(normalize_scooter_id)
         .unwrap_or_default()
 }
 
@@ -636,5 +656,18 @@ mod tests {
         let loaded3 = GrantStore::load(&path3, 5_000).unwrap();
         assert_eq!(loaded3.high_water_s(), 5_000);
         let _ = std::fs::remove_dir_all(dir3);
+    }
+
+    #[test]
+    fn scooter_id_prefers_machine_id_then_hostname() {
+        assert_eq!(
+            scooter_id_from("  ABCDEF1234\n", "scootie.hostname=unu-mdb-1"),
+            "abcdef1234"
+        );
+        assert_eq!(
+            scooter_id_from(" \n", "quiet scootie.hostname=unu-mdb-ABC123"),
+            "unu-mdb-abc123"
+        );
+        assert_eq!(scooter_id_from("", "quiet"), "");
     }
 }
