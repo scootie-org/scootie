@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use scootie_bus::broker::{field_text, Val};
 use scootie_bus::state_keys_capnp::StateKey;
@@ -179,6 +180,13 @@ macro_rules! note {
         #[cfg(not(test))]
         let _ = (|| format!($($arg)*), &$self);
     }};
+}
+
+fn wall_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 impl Service {
@@ -801,6 +809,7 @@ impl Service {
                 clock.as_mut(),
                 restarter.as_mut(),
             );
+            s.set_wall_now_ms(wall_now_ms());
             s.publish(bus);
         }
         let error = service.borrow().state() == GpsState::Error;

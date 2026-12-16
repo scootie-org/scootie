@@ -179,6 +179,10 @@ pub struct GpsService {
     /// to the `clock` hash once on the next publish.
     pending_clock_sync: Option<i64>,
     now_ms: u64,
+    /// Wall-clock milliseconds for the published `updated` fields. The service
+    /// clock is monotonic uptime, so production supplies this before publish;
+    /// direct tests fall back to `now_ms`.
+    wall_now_ms: Option<i64>,
 }
 
 impl GpsService {
@@ -202,7 +206,13 @@ impl GpsService {
             clock_synced: false,
             pending_clock_sync: None,
             now_ms: 0,
+            wall_now_ms: None,
         }
+    }
+
+    /// Set the real-time clock value used for the next publish.
+    pub fn set_wall_now_ms(&mut self, ms: i64) {
+        self.wall_now_ms = Some(ms);
     }
 
     pub fn state(&self) -> State {
@@ -591,6 +601,7 @@ impl GpsService {
     /// the previous publish also writes the `clock` hash once; any other tick
     /// leaves it untouched.
     pub fn publish(&mut self, bus: &mut dyn Bus) -> bool {
+        let updated_ms = self.wall_now_ms.unwrap_or(self.now_ms as i64);
         if let Some(ms) = self.pending_clock_sync {
             let fields = [
                 ("source".to_string(), Val::Text("gps".into())),
@@ -600,7 +611,7 @@ impl GpsService {
                 ),
                 (
                     "updated".to_string(),
-                    Val::Text(clock::rfc3339_seconds(self.now_ms as i64)),
+                    Val::Text(clock::rfc3339_seconds(updated_ms)),
                 ),
             ];
             match bus.state_push(StateKey::Clock, &fields) {
@@ -615,7 +626,7 @@ impl GpsService {
             connected: self.connected,
             quality: &self.quality,
             location: &self.location,
-            updated_ms: self.now_ms as i64,
+            updated_ms,
         };
         let fields = model::describe(&status);
         let pushed = match bus.state_push(StateKey::Gps, &fields) {

@@ -977,6 +977,29 @@ fn publish_writes_the_gps_hash_and_the_tpv_snapshot() {
 }
 
 #[test]
+fn publish_uses_the_wall_clock_for_updated() {
+    let broker = start_broker("wall-clock-updated");
+    let mut bus = bus_connect(&broker.socket);
+    let mut g = GpsService::new(Config::default());
+    let mut gpsd = FakeGpsd::new();
+    let (mut at, mut clock, mut restarter) = (
+        FakeAt::new(),
+        FakeClock::default(),
+        FakeRestarter {
+            restarts: 0,
+            fail: false,
+        },
+    );
+    g.tick(NOW, &mut gpsd, &mut at, &mut clock, &mut restarter);
+    g.set_wall_now_ms((NOW + 3_000) as i64);
+    g.publish(&mut bus);
+    assert_eq!(
+        hash_field(&mut bus, "updated"),
+        Val::Text("2027-01-15T08:00:03.000Z".into())
+    );
+}
+
+#[test]
 fn a_successful_gps_settime_publishes_the_clock_sync() {
     let broker = start_broker("clock-sync");
     let mut bus = bus_connect(&broker.socket);
