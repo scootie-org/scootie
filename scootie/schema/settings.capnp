@@ -8,7 +8,7 @@
 # broker validates every settings write against this schema and seeds the
 # global settings set from it so validation and defaults stay in sync.
 #
-# Revision 10 removes 24 unconsumed keys, leaving 69 active keys.
+# Revision 10 removes 24 unconsumed keys, leaving 74 active keys.
 # SettingDef numbering stays append-only; shrinking the default list does not
 # renumber the wire schema.
 #
@@ -136,6 +136,10 @@ const defaults :List(SettingDef) = [
   (key = "updates.mdb.dry-run", kind = boolean, defaultText = "false", hasDefault = true, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.mdb.last-check-time", kind = str, defaultText = "", hasDefault = false, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = ""),
   (key = "updates.mdb.releases-url", kind = str, defaultText = "https://scootie-org.github.io/scootie/releases", hasDefault = true, owner = "update-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = true, duration = false, format = ""),
+  (key = "cloud.enabled", kind = boolean, defaultText = "", hasDefault = false, owner = "uplink-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
+  (key = "cloud.identifier", kind = str, defaultText = "", hasDefault = false, owner = "uplink-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
+  (key = "cloud.server-url", kind = str, defaultText = "", hasDefault = false, owner = "uplink-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = true, duration = false, format = "", durable = true),
+  (key = "cloud.token", kind = str, defaultText = "", hasDefault = false, owner = "uplink-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
 ];
 
 # Named temporary overlays applied via `settings:overlay`. Forced values are

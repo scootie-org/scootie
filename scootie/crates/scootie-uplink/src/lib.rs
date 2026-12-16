@@ -34,15 +34,17 @@ pub use service::{Service, ServiceConfig};
 // clock. The WebSocket transport is [`ws::WsCloud`] (`ws://` for loopback,
 // `wss://` with the webpki roots on target).
 //
-// Configuration is read from `/data/uplink-service/uplink.yaml` (or
-// `--config PATH`), with `uplink.server_url`, `scooter.identifier`,
-// `scooter.token` and `environment`. Explicit flags win over the file; the file
-// lives on `/data`, so the token is never part of the image.
+// Configuration is read with precedence: non-empty CLI flags override bus
+// settings `cloud.*` (when `cloud.enabled` is present), which override
+// `/data/uplink-service/uplink.yaml` (`uplink.server_url`,
+// `scooter.identifier`, `scooter.token`, and `environment`). Manual YAML
+// provisioning remains supported while no `cloud.enabled` key exists.
 
 use crate::config::FileConfig;
 use crate::device::CloudLink;
 use crate::ws::WsCloud;
 use scootie_bus::args::{prog_name, Arg, ArgError, Parser};
+use scootie_bus::state_keys_capnp::StateKey;
 use scootie_bus::{sleep_budget, DisconnectPolicy, MirroredClient, StopHandle, WakePipe};
 use std::fs;
 use std::io::Read;
@@ -112,7 +114,11 @@ fn boot_event_nonce() -> u32 {
     let wall = system_time_ms();
     hash ^= wall as u32 ^ (wall >> 32) as u32;
     let nonce = hash & 0x7fff_ffff;
-    if nonce == 0 { 1 } else { nonce }
+    if nonce == 0 {
+        1
+    } else {
+        nonce
+    }
 }
 
 /// Read the YAML config file. An explicitly requested file must exist and be
@@ -130,6 +136,24 @@ fn load_config(path: &str, explicit: bool) -> FileConfig {
             FileConfig::default()
         }
     }
+}
+
+fn read_cloud_settings(bus: &mut impl bus::Bus) -> config::CloudSettings {
+    let Ok(hash) = bus.state_get(StateKey::Settings) else {
+        return config::CloudSettings::default();
+    };
+    let mut fields = std::collections::BTreeMap::new();
+    for key in [
+        config::KEY_CLOUD_ENABLED,
+        config::KEY_CLOUD_SERVER_URL,
+        config::KEY_CLOUD_IDENTIFIER,
+        config::KEY_CLOUD_TOKEN,
+    ] {
+        if let Some(value) = hash.get(key) {
+            fields.insert(key.to_string(), value.to_string());
+        }
+    }
+    config::CloudSettings::from_fields(&fields)
 }
 
 /// The uplink applet. `args[0]` is `scootie-uplink` (the multicall binary
@@ -220,26 +244,32 @@ pub fn applet_main(args: Vec<String>) -> i32 {
     let path = config_path.unwrap_or_else(|| config::DEFAULT_PATH.to_string());
     let file = load_config(&path, explicit);
 
-    let cfg = ServiceConfig {
-        server_url: if server_url.is_empty() {
-            file.server_url
-        } else {
-            server_url
-        },
-        identifier: if identifier.is_empty() {
-            file.identifier
-        } else {
-            identifier
-        },
-        token: if token.is_empty() { file.token } else { token },
+    let cli = FileConfig {
+        server_url,
+        identifier,
+        token,
+        environment: String::new(),
+    };
+    let cloud_settings = read_cloud_settings(&mut bus);
+    let endpoint = config::resolve_endpoint(&cli, &file, &cloud_settings);
+    let base_cfg = ServiceConfig {
         client_version: firmware_version_from(OS_RELEASE_PATH),
         environment: if file.environment.is_empty() {
             "production".to_string()
         } else {
-            file.environment
+            file.environment.clone()
         },
         ..ServiceConfig::default()
     };
+    let cfg = ServiceConfig {
+        enabled: endpoint.enabled,
+        server_url: endpoint.server_url.clone(),
+        identifier: endpoint.identifier.clone(),
+        token: endpoint.token.clone(),
+        ..base_cfg.clone()
+    };
+    let mut current_endpoint = endpoint;
+    let mut last_cloud_settings = cloud_settings;
     let mut service = Service::new(cfg);
     service.set_boot_nonce(boot_event_nonce());
     let mut link = WsCloud::with_wake(wake.wake_callback());
@@ -269,6 +299,22 @@ pub fn applet_main(args: Vec<String>) -> i32 {
             stop.stop();
             bus.stop();
             break;
+        }
+        let settings = read_cloud_settings(&mut bus);
+        if settings != last_cloud_settings {
+            last_cloud_settings = settings;
+            let endpoint = config::resolve_endpoint(&cli, &file, &last_cloud_settings);
+            if endpoint != current_endpoint {
+                current_endpoint = endpoint.clone();
+                let cfg = ServiceConfig {
+                    enabled: endpoint.enabled,
+                    server_url: endpoint.server_url,
+                    identifier: endpoint.identifier,
+                    token: endpoint.token,
+                    ..base_cfg.clone()
+                };
+                service.reconfigure(cfg, &mut bus, &mut link);
+            }
         }
         let now = start.elapsed().as_millis() as u64;
         service.set_wall_ms(system_time_ms());

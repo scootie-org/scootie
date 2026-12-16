@@ -56,6 +56,11 @@ fn the_settings_allowlist_lets_platform_keys_through_and_keeps_secrets() {
     assert!(!settings_field_allowed("cellular.sim-pin"));
     assert!(!settings_field_allowed("dashboard.route-plan.0.latitude"));
     assert!(!settings_field_allowed("some.future.key"));
+    // Cloud provisioning credentials are local-only.
+    assert!(!settings_field_allowed("cloud.enabled"));
+    assert!(!settings_field_allowed("cloud.identifier"));
+    assert!(!settings_field_allowed("cloud.server-url"));
+    assert!(!settings_field_allowed("cloud.token"));
 }
 
 #[test]

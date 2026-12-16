@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn schema_is_the_revision10_key_set() {
     let s = Schema::load();
-    assert_eq!(s.defs().len(), 70);
+    assert_eq!(s.defs().len(), 74);
     assert_eq!(
         s.get("scooter.onboarding-completed").unwrap().default,
         "false"
@@ -27,6 +27,17 @@ fn schema_is_the_revision10_key_set() {
     assert!(s.get("keycard.authorized").is_some());
     assert!(s.get("keycard.masters").is_some());
     assert!(s.get("trip.counter-reset").is_some());
+    for key in [
+        "cloud.enabled",
+        "cloud.identifier",
+        "cloud.server-url",
+        "cloud.token",
+    ] {
+        let def = s.get(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(!def.has_default, "{key} has no default");
+        assert!(def.durable, "{key} must be durable");
+        assert!(!def.credential, "{key} is not an ownership credential");
+    }
     assert_eq!(s.get("dashboard.road-display").unwrap().default, "street");
     for mode in ["street", "limit", "overspeed", "none"] {
         assert!(s.validate("dashboard.road-display", mode).is_ok());
@@ -62,6 +73,8 @@ fn validation_metadata_loads_from_schema() {
     assert_eq!(d.max, Some(300.0));
     assert!(s.get("updates.dbc.releases-url").unwrap().url);
     assert!(s.get("updates.mdb.releases-url").unwrap().url);
+    assert!(s.get("cloud.server-url").unwrap().url);
+    assert_eq!(s.get("cloud.enabled").unwrap().kind, Kind::Bool);
     assert!(s.get("pm.wake-timer-ack-timeout").unwrap().duration);
     assert!(s.get("pm.scheduled-hibernate-duration").unwrap().duration);
     assert!(s.get("updates.dbc.check-interval").unwrap().duration);
@@ -98,9 +111,12 @@ fn client_validation_returns_expected_error_texts() {
     // url: absolute http(s) with a non-empty authority.
     check("updates.mdb.releases-url", "http://localhost:8002/", None);
     check("updates.dbc.releases-url", "https://x/y", None);
+    check("cloud.server-url", "wss://uplink.example/ws", None);
+    check("cloud.server-url", "ws://127.0.0.1:8080/ws", None);
     for bad in ["not a url", "/relative", "ftp://host/x", "http://", ""] {
         check("updates.mdb.releases-url", bad, Some("invalid url"));
     }
+    check("cloud.server-url", "ftp://host/ws", Some("invalid url"));
 
     // duration: syntax check only; bounds stay the broker's job.
     check("pm.wake-timer-ack-timeout", "10s", None);
@@ -248,6 +264,7 @@ fn every_url_key_requires_an_absolute_url() {
         assert!(s.validate(key, "not a url").is_err(), "{key}");
         assert!(s.validate(key, "/relative/path").is_err(), "{key}");
         assert!(s.validate(key, "scheme:").is_err(), "{key}");
+        assert!(s.validate(key, "wss://uplink.example/ws").is_ok(), "{key}");
         if def.has_default {
             assert!(
                 s.validate(key, &def.default).is_ok(),
@@ -256,7 +273,7 @@ fn every_url_key_requires_an_absolute_url() {
             );
         }
     }
-    assert_eq!(checked, 2);
+    assert_eq!(checked, 3);
 }
 
 #[test]
@@ -426,6 +443,15 @@ fn durable_credential_and_overlay_metadata_load_from_schema() {
     }
     assert!(s.is_durable("internal.trip-counter"));
     assert!(!s.is_credential("internal.trip-counter"));
+    for key in [
+        "cloud.enabled",
+        "cloud.identifier",
+        "cloud.server-url",
+        "cloud.token",
+    ] {
+        assert!(s.is_durable(key), "{key} must be durable");
+        assert!(!s.is_credential(key), "{key} must not be a credential");
+    }
     assert!(!s.is_durable("scooter.auto-standby-seconds"));
     assert!(!s.is_credential("scooter.auto-standby-seconds"));
 

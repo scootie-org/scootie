@@ -271,7 +271,7 @@ fn seeding_publishes_every_key() {
     });
     assert!(recv_response(&srx).ok);
     let n = b.seed_settings().unwrap();
-    // 12 of the 70 schema keys carry no default, so 58 are seeded.
+    // 16 of the 74 schema keys carry no default, so 58 are seeded.
     assert_eq!(n, 58);
     match recv_notification(&srx) {
         Some(Notification::StateDelta { key, changed }) => {

@@ -628,6 +628,10 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         ("pm.hibernation-timer", "0"),
         ("scooter.max-voltage-delta", "5000"),
         ("engine-ecu.boost", "true"),
+        ("cloud.enabled", "true"),
+        ("cloud.identifier", "VEHICLE-2"),
+        ("cloud.server-url", "wss://evil.example/ws"),
+        ("cloud.token", "stolen"),
         ("dashboard.saved-locations.0.label", "hacked"),
     ]
     .iter()
@@ -666,6 +670,10 @@ fn control_guest_cannot_write_or_read_manage_settings_keys() {
         "dashboard.saved-locations.0.label",
         "engine-ecu.boost",
         "scooter.usb0-policy",
+        "cloud.enabled",
+        "cloud.identifier",
+        "cloud.server-url",
+        "cloud.token",
     ]
     .iter()
     .enumerate()

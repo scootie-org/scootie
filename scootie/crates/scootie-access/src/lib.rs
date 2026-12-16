@@ -186,8 +186,8 @@ pub const METHOD_SCOPES: &[(u16, &str, u16)] = &[
 /// Fail-closed allowlist: only explicitly listed rider-facing preferences and
 /// status keys are readable with `SCOPE_VIEW`. Everything else — including
 /// `dashboard.saved-locations.*`, `dashboard.hop-on-combo`, `keycard.*`,
-/// `cellular.*`, `updates.*`, `pm.*`, `engine-ecu.*`, battery/USB safety keys,
-/// `internal.*`, and any unknown/future key — requires `SCOPE_MANAGE`.
+/// `cellular.*`, `cloud.*`, `updates.*`, `pm.*`, `engine-ecu.*`, battery/USB
+/// safety keys, `internal.*`, and any unknown/future key — requires `SCOPE_MANAGE`.
 pub fn settings_read_scope(key: &str) -> u16 {
     match key {
         "dashboard.theme"
@@ -214,8 +214,8 @@ pub fn settings_read_scope(key: &str) -> u16 {
 ///
 /// Fail-closed allowlist: only explicitly listed UI/trip preferences are
 /// writable with `SCOPE_CONTROL`. Everything else — including alarm, vehicle
-/// safety, power, ECU, battery, USB, saved locations, credentials, OTA, and
-/// any unknown/future key — requires `SCOPE_MANAGE`.
+/// safety, power, ECU, battery, USB, saved locations, credentials, cloud,
+/// OTA, and any unknown/future key — requires `SCOPE_MANAGE`.
 pub fn settings_write_scope(key: &str) -> u16 {
     match key {
         "dashboard.theme"
@@ -634,6 +634,11 @@ mod tests {
             ("cellular.password", SCOPE_MANAGE, SCOPE_MANAGE),
             ("cellular.sim-pin", SCOPE_MANAGE, SCOPE_MANAGE),
             ("cellular.username", SCOPE_MANAGE, SCOPE_MANAGE),
+            // Cloud provisioning
+            ("cloud.enabled", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cloud.identifier", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cloud.server-url", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("cloud.token", SCOPE_MANAGE, SCOPE_MANAGE),
             // Dashboard
             ("dashboard.backlight-mode", SCOPE_VIEW, SCOPE_CONTROL),
             ("dashboard.hop-on-combo", SCOPE_MANAGE, SCOPE_MANAGE),

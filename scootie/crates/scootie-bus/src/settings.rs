@@ -463,7 +463,7 @@ pub fn client_value_error(def: &Def, value: &str) -> Option<String> {
     if !def.values.is_empty() && !def.values.iter().any(|v| v == value) {
         return Some("invalid enum".to_string());
     }
-    if def.url && !is_http_url(value) {
+    if def.url && !is_http_or_ws_url(value) {
         return Some("invalid url".to_string());
     }
     if def.duration && parse_duration_secs(value).is_none() {
@@ -478,8 +478,8 @@ fn out_of_bounds(def: &Def, value: f64) -> bool {
         || def.max.is_some_and(|max| value > max)
 }
 
-/// Check for an absolute `http`/`https` URL with a non-empty authority.
-fn is_http_url(value: &str) -> bool {
+/// Check for an absolute `http`/`https` or `ws`/`wss` URL with a non-empty authority.
+fn is_http_or_ws_url(value: &str) -> bool {
     if value
         .bytes()
         .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -489,6 +489,8 @@ fn is_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("http://")
         .or_else(|| value.strip_prefix("https://"))
+        .or_else(|| value.strip_prefix("ws://"))
+        .or_else(|| value.strip_prefix("wss://"))
     else {
         return false;
     };

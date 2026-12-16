@@ -36,6 +36,8 @@ const STABLE_CONNECTION_MS: u64 = 60_000;
 /// Runtime configuration for the uplink service.
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
+    /// When false the service stays idle: no dial, no retry until reconfigured.
+    pub enabled: bool,
     pub server_url: String,
     pub identifier: String,
     pub token: String,
@@ -58,6 +60,7 @@ pub struct ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> Self {
         ServiceConfig {
+            enabled: true,
             server_url: String::new(),
             identifier: String::new(),
             token: String::new(),
@@ -70,6 +73,16 @@ impl Default for ServiceConfig {
             buffer_max: 1000,
             full_resync_every: 20,
         }
+    }
+}
+
+impl ServiceConfig {
+    /// True when dialing is enabled and every required endpoint field is set.
+    pub fn endpoint_ready(&self) -> bool {
+        self.enabled
+            && !self.server_url.is_empty()
+            && !self.identifier.is_empty()
+            && !self.token.is_empty()
     }
 }
 
@@ -238,7 +251,11 @@ impl Service {
             }
         };
         match self.conn {
-            Conn::Disconnected => consider(Some(self.next_attempt_at)),
+            Conn::Disconnected => {
+                if self.cfg.endpoint_ready() {
+                    consider(Some(self.next_attempt_at));
+                }
+            }
             Conn::Connecting => consider(self.connect_deadline),
             Conn::AwaitingAuth => {
                 consider(self.auth_deadline);
@@ -291,10 +308,64 @@ impl Service {
         self.baseline_events(&st);
         self.seen_flat = Some(flat_quantized(&st));
         self.last_polled_gen = (gen != 0).then_some(gen);
-        self.next_attempt_at = 0;
-        self.next_periodic_at = Some(self.now + self.cfg.transmit_ms);
+        let ready = self.cfg.endpoint_ready();
+        self.next_attempt_at = if ready { 0 } else { u64::MAX };
+        self.next_periodic_at = ready.then_some(self.now + self.cfg.transmit_ms);
         note!(self, "barrier:settings-ready seeded={seeded}");
         Ok(seeded)
+    }
+
+    /// Apply a new endpoint configuration. Disabling closes the link, publishes
+    /// disconnected and stops dialing; enabling or changing endpoint closes the
+    /// current link, resets connection timers and backoff, clears the sent
+    /// baseline and schedules an immediate dial. The event buffer and preferred
+    /// protocol version survive.
+    pub fn reconfigure(
+        &mut self,
+        cfg: ServiceConfig,
+        bus: &mut impl Bus,
+        link: &mut dyn CloudLink,
+    ) {
+        let old_active = self.cfg.endpoint_ready();
+        let new_active = cfg.endpoint_ready();
+        let changed = old_active != new_active
+            || (new_active
+                && (self.cfg.server_url != cfg.server_url
+                    || self.cfg.identifier != cfg.identifier
+                    || self.cfg.token != cfg.token));
+        if !changed {
+            return;
+        }
+        self.cfg = cfg;
+        link.close();
+        self.conn = Conn::Disconnected;
+        self.publish_status(bus, false);
+        self.negotiated_version = 0;
+        self.connect_deadline = None;
+        self.auth_deadline = None;
+        self.flush_deadline = None;
+        self.liveness_deadline = None;
+        self.connected_since = None;
+        self.next_keepalive_at = None;
+        self.stable_reset_done = false;
+        self.sent_flat = None;
+        self.flushes_since_full = 0;
+        self.pending = None;
+        self.event_sent_up_to = 0;
+        self.force_retry = false;
+        self.retry_ms = self.cfg.reconnect_initial_ms;
+        self.backoff_attempt = 0;
+        if new_active {
+            self.next_periodic_at = Some(self.now.saturating_add(self.cfg.transmit_ms));
+            self.next_attempt_at = self.now;
+            log::info!("cloud endpoint reconfigured; dialing immediately");
+            note!(self, "reconfigure:enabled");
+        } else {
+            self.next_periodic_at = None;
+            self.next_attempt_at = u64::MAX;
+            log::info!("cloud connection disabled by configuration");
+            note!(self, "reconfigure:disabled");
+        }
     }
 
     /// Graceful stop (SIGTERM/SIGINT): close the cloud link and mark the
@@ -349,8 +420,7 @@ impl Service {
             self.drain_inbound(bus, link);
             self.sync_flush_deadline(link);
             if self.conn == Conn::Connected && link.take_inbound_activity() {
-                self.liveness_deadline =
-                    Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
+                self.liveness_deadline = Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
             }
             if self.conn == Conn::Connected
                 && (self.liveness_deadline.is_some_and(|d| self.now >= d)
@@ -378,8 +448,7 @@ impl Service {
             match link.recv() {
                 Ok(Some(frame)) => {
                     if self.conn == Conn::Connected {
-                        self.liveness_deadline =
-                            Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
+                        self.liveness_deadline = Some(self.now.saturating_add(LIVENESS_TIMEOUT_MS));
                     }
                     self.on_frame(bus, link, frame);
                     if self.conn == Conn::Disconnected {
@@ -442,8 +511,7 @@ impl Service {
                     return;
                 }
                 if status == "success" {
-                    self.negotiated_version = if self.protocol_version == 1
-                        && protocol_version == 1
+                    self.negotiated_version = if self.protocol_version == 1 && protocol_version == 1
                     {
                         1
                     } else {
@@ -615,6 +683,11 @@ impl Service {
     }
 
     fn try_connect(&mut self, link: &mut dyn CloudLink) {
+        if !self.cfg.endpoint_ready() {
+            self.conn = Conn::Disconnected;
+            self.next_attempt_at = u64::MAX;
+            return;
+        }
         match link.start_connect(&self.cfg.server_url) {
             crate::device::ConnectPoll::Ready => self.send_auth(link),
             crate::device::ConnectPoll::Pending => {
@@ -662,7 +735,10 @@ impl Service {
             log::warn!("cloud authentication deadline exceeded");
             self.on_disconnect(bus, link, "authentication timeout");
         }
-        if self.conn == Conn::Disconnected && now >= self.next_attempt_at {
+        if self.conn == Conn::Disconnected
+            && self.cfg.endpoint_ready()
+            && now >= self.next_attempt_at
+        {
             self.try_connect(link);
         }
         // Liveness is evaluated in `pump` after draining readable frames so a
@@ -835,7 +911,7 @@ impl Service {
         self.detect_events(&st);
         if self.force_retry {
             self.force_retry = false;
-            if self.conn != Conn::Connected {
+            if self.conn != Conn::Connected && self.cfg.endpoint_ready() {
                 self.next_attempt_at = self.now;
                 self.try_connect(link);
             }
@@ -1321,7 +1397,10 @@ fn jittered_delay(base: u64, attempt: u32) -> u64 {
     if base == 0 {
         return 0;
     }
-    let mut x = base ^ (attempt as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut x = base
+        ^ (attempt as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;

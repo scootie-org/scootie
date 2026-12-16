@@ -20,6 +20,8 @@ struct TestLink {
     fail_send: bool,
     connects: usize,
     starts: usize,
+    started_urls: Vec<String>,
+    connected_urls: Vec<String>,
     defer_start: bool,
     activate_on_recv: bool,
     closes: usize,
@@ -61,20 +63,22 @@ impl TestLink {
 }
 
 impl CloudLink for TestLink {
-    fn connect(&mut self, _: &str) -> Result<(), crate::device::LinkError> {
+    fn connect(&mut self, url: &str) -> Result<(), crate::device::LinkError> {
         self.connects += 1;
+        self.connected_urls.push(url.to_string());
         if self.online {
             Ok(())
         } else {
             Err(crate::device::LinkError::Offline("offline".into()))
         }
     }
-    fn start_connect(&mut self, _: &str) -> crate::device::ConnectPoll {
+    fn start_connect(&mut self, url: &str) -> crate::device::ConnectPoll {
         self.starts += 1;
+        self.started_urls.push(url.to_string());
         if self.defer_start {
             return crate::device::ConnectPoll::Pending;
         }
-        match self.connect("") {
+        match self.connect(url) {
             Ok(()) => crate::device::ConnectPoll::Ready,
             Err(e) => crate::device::ConnectPoll::Failed(e),
         }
@@ -174,11 +178,7 @@ impl scootie_bus::QueueBus for MemBus {
         self.queued.push((queue.to_string(), payload.to_vec()));
         Ok(())
     }
-    fn queue_receive(
-        &mut self,
-        _: &str,
-        _: u64,
-    ) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
+    fn queue_receive(&mut self, _: &str, _: u64) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
         Ok(None)
     }
     fn queue_try_receive(&mut self, _: &str) -> Result<Option<Vec<u8>>, scootie_bus::BusError> {
@@ -232,12 +232,7 @@ fn events(initial: &Json, next: &Json) -> Vec<String> {
     svc.detect_events(next);
     svc.event_buffer
         .iter()
-        .map(|event| {
-            format!(
-                "{{\"event\":\"{}\",\"data\":{}}}",
-                event.name, event.data
-            )
-        })
+        .map(|event| format!("{{\"event\":\"{}\",\"data\":{}}}", event.name, event.data))
         .collect()
 }
 
@@ -950,7 +945,9 @@ fn v1_negotiation_switches_state_delta_command_and_keepalive_to_binary() {
     svc.advance_to(0, &mut bus, &mut link);
     let auth = link.text_sent().first().copied().unwrap().to_string();
     assert!(auth.contains("\"protocol_version\":1"), "{auth}");
-    link.push_text(r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#);
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
     svc.pump(&mut bus, &mut link);
     assert!(svc.connected());
     assert_eq!(svc.negotiated_version, 1);
@@ -993,12 +990,7 @@ fn v1_negotiation_switches_state_delta_command_and_keepalive_to_binary() {
         command: "ping".into(),
         params_json: br#"{"x":1}"#.to_vec(),
     };
-    let frame = codec::encode_frame(
-        FrameType::Command,
-        0,
-        1,
-        &codec::encode_command(&command),
-    );
+    let frame = codec::encode_frame(FrameType::Command, 0, 1, &codec::encode_command(&command));
     link.push_binary(frame);
     svc.pump(&mut bus, &mut link);
     let binaries = link.binary_sent();
@@ -1451,9 +1443,7 @@ fn v1_events_batch_resend_after_reconnect_and_prune_only_on_ack() {
             .binary_sent()
             .into_iter()
             .rev()
-            .find(|bytes| {
-                codec::decode_frame(bytes).unwrap().0.frame_type == FrameType::EventBatch
-            })
+            .find(|bytes| codec::decode_frame(bytes).unwrap().0.frame_type == FrameType::EventBatch)
             .expect("event batch frame");
         let (_, inner) = codec::decode_frame(bytes).unwrap();
         codec::decode_event_batch(&inner).unwrap().events
@@ -1473,11 +1463,7 @@ fn v1_events_batch_resend_after_reconnect_and_prune_only_on_ack() {
             .map(|field| field.value.as_str()),
         Some("1")
     );
-    assert_eq!(
-        svc.event_buffer.len(),
-        1,
-        "events stay queued until ACK"
-    );
+    assert_eq!(svc.event_buffer.len(), 1, "events stay queued until ACK");
     assert_eq!(svc.stats.events_sent, 1);
 
     // Next flush sends only the new event id, not a resend of the unacked one.
@@ -1544,10 +1530,19 @@ fn inbound_liveness_timeout_is_scheduled_and_reset_by_inbound_frames() {
     svc.advance_to(119_999, &mut bus, &mut link);
     assert!(svc.connected());
     svc.advance_to(120_000, &mut bus, &mut link);
-    assert!(svc.connected(), "advance_to only wakes; pump checks liveness");
+    assert!(
+        svc.connected(),
+        "advance_to only wakes; pump checks liveness"
+    );
     svc.pump(&mut bus, &mut link);
-    assert!(!svc.connected(), "120 s without inbound traffic disconnects");
-    assert!(svc.journal().iter().any(|line| line.contains("liveness timeout")));
+    assert!(
+        !svc.connected(),
+        "120 s without inbound traffic disconnects"
+    );
+    assert!(svc
+        .journal()
+        .iter()
+        .any(|line| line.contains("liveness timeout")));
 
     // Reconnect; an inbound keepalive/activity resets the liveness deadline.
     let mut link = TestLink::new();
@@ -1589,8 +1584,7 @@ fn v1_event_ids_are_unique_across_boots_and_monotonic_within_a_boot() {
     rebooted.set_boot_nonce(0x5678);
     rebooted.topic_event("events:faults", b"+\t2\tengine");
     assert_ne!(
-        rebooted.event_buffer[0].id,
-        first_id,
+        rebooted.event_buffer[0].id, first_id,
         "a reboot with an unset clock must not reuse ids already seen by the cloud"
     );
 }
@@ -1633,7 +1627,12 @@ fn v1_partial_ack_resends_gap_events_before_newer_events() {
     // A partial ACK must make 2 and 3 eligible to resend, not skip them.
     link.push_binary(codec::encode_frame(FrameType::Ack, 1, 0, &[]));
     svc.pump(&mut bus, &mut link);
-    let resent = batches(&link).last().unwrap().iter().map(|e| e.id).collect::<Vec<_>>();
+    let resent = batches(&link)
+        .last()
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect::<Vec<_>>();
     assert_eq!(resent, vec![2, 3]);
 }
 
@@ -1798,7 +1797,10 @@ fn backoff_caps_at_60s_and_resets_only_after_60s_stable_connection() {
     let drop_at = auth_at + 30_000;
     let delay = svc.next_attempt_at - drop_at;
     assert!((45_000..=75_000).contains(&delay), "{delay}");
-    assert_eq!(svc.retry_ms, 60_000, "short connection must not reset backoff");
+    assert_eq!(
+        svc.retry_ms, 60_000,
+        "short connection must not reset backoff"
+    );
 
     // Reconnect and stay stable for 60 s: backoff resets to the initial delay.
     let retry_at = svc.next_attempt_at;
@@ -1845,4 +1847,318 @@ fn connectivity_regained_triggers_an_immediate_retry_while_disconnected() {
         .text_sent()
         .last()
         .is_some_and(|frame| frame.contains("\"type\":\"auth\"")));
+}
+
+#[test]
+fn same_endpoint_reconfigure_is_a_noop() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://old.example/ws".into(),
+        identifier: "OLD".into(),
+        token: "old-token".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    let closes = link.closes;
+    svc.reconfigure(svc.cfg.clone(), &mut bus, &mut link);
+    assert_eq!(link.closes, closes, "unchanged endpoint must not close");
+    assert!(svc.connected(), "unchanged endpoint must not disconnect");
+}
+
+#[test]
+fn reconfigure_changes_endpoint_closes_resets_and_dials_immediately() {
+    let mut bus = MemBus::new();
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://old.example/ws".into(),
+        identifier: "OLD".into(),
+        token: "old-token".into(),
+        reconnect_initial_ms: 1_000,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    assert_eq!(link.started_urls, vec!["ws://old.example/ws"]);
+
+    svc.topic_event("events:faults", b"+\t1\tengine");
+    svc.pump(&mut bus, &mut link);
+    assert_eq!(svc.event_sent_up_to, 1);
+    assert!(svc.sent_flat.is_some());
+    svc.retry_ms = 30_000;
+    svc.backoff_attempt = 4;
+    svc.pending = Some((Priority::Quick, 99_999));
+    let closes = link.closes;
+
+    svc.reconfigure(
+        ServiceConfig {
+            server_url: "ws://new.example/ws".into(),
+            identifier: "NEW".into(),
+            token: "new-token".into(),
+            reconnect_initial_ms: 1_000,
+            ..ServiceConfig::default()
+        },
+        &mut bus,
+        &mut link,
+    );
+    assert_eq!(link.closes, closes + 1, "old link must be closed");
+    assert!(!svc.connected());
+    assert_eq!(svc.conn, Conn::Disconnected);
+    assert_eq!(svc.next_attempt_at, svc.now, "reconnect must be immediate");
+    assert_eq!(svc.retry_ms, 1_000, "backoff resets to initial");
+    assert_eq!(svc.backoff_attempt, 0);
+    assert!(svc.sent_flat.is_none(), "fresh snapshot baseline required");
+    assert_eq!(svc.event_sent_up_to, 0, "unacked events must resend");
+    assert!(svc.pending.is_none());
+    assert_eq!(svc.event_buffer.len(), 1, "event buffer is preserved");
+    assert_eq!(svc.protocol_version, 1, "protocol preference is preserved");
+    assert_eq!(svc.cfg.server_url, "ws://new.example/ws");
+    let remote =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::RemoteAccess).unwrap();
+    assert_eq!(
+        remote
+            .get(bus::F_UPLINK)
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("disconnected")
+    );
+    let internet =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Internet).unwrap();
+    assert_eq!(
+        internet
+            .get(bus::F_UNU_CLOUD)
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("disconnected")
+    );
+
+    let binaries_before = link.binary_sent().len();
+    svc.advance_to(svc.now, &mut bus, &mut link);
+    assert_eq!(link.starts, 2);
+    assert_eq!(link.started_urls.last().unwrap(), "ws://new.example/ws");
+    let auth = link
+        .text_sent()
+        .iter()
+        .rev()
+        .find(|frame| frame.contains("\"type\":\"auth\""))
+        .copied()
+        .unwrap();
+    assert!(auth.contains("NEW") && auth.contains("new-token"), "{auth}");
+
+    link.push_text(
+        r#"{"type":"auth_response","status":"success","protocol_version":1,"encoding":"binary"}"#,
+    );
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+    let binaries = link.binary_sent();
+    assert!(
+        binaries.len() >= binaries_before + 2,
+        "new connection must send a fresh state snapshot and resend the unacked event"
+    );
+    let frames: Vec<_> = binaries[binaries_before..]
+        .iter()
+        .map(|bytes| crate::codec::decode_frame(bytes).unwrap().0.frame_type)
+        .collect();
+    assert!(
+        frames.contains(&crate::codec::FrameType::State),
+        "{frames:?}"
+    );
+    assert!(
+        frames.contains(&crate::codec::FrameType::EventBatch),
+        "{frames:?}"
+    );
+    assert_eq!(svc.event_sent_up_to, 1);
+}
+
+#[test]
+fn disabling_closes_and_prevents_all_dials() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "ws://old.example/ws".into(),
+        identifier: "OLD".into(),
+        token: "old-token".into(),
+        reconnect_initial_ms: 100,
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    connect_service(&mut svc, &mut bus, &mut link);
+    let closes = link.closes;
+    let starts = link.starts;
+    let sent_before = link.sent.len();
+
+    svc.reconfigure(
+        ServiceConfig {
+            enabled: false,
+            server_url: "ws://old.example/ws".into(),
+            identifier: "OLD".into(),
+            token: "old-token".into(),
+            ..ServiceConfig::default()
+        },
+        &mut bus,
+        &mut link,
+    );
+    assert_eq!(link.closes, closes + 1);
+    assert!(!svc.connected());
+    assert_eq!(svc.conn, Conn::Disconnected);
+    assert_eq!(
+        svc.next_deadline(),
+        None,
+        "disabled service has no dial timer"
+    );
+    let remote =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::RemoteAccess).unwrap();
+    assert_eq!(
+        remote
+            .get(bus::F_UPLINK)
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("disconnected")
+    );
+
+    for now in [1_000, 60_000, 3_600_000] {
+        svc.advance_to(now, &mut bus, &mut link);
+        assert_eq!(link.starts, starts, "disabled service must never dial");
+        assert_eq!(
+            link.sent.len(),
+            sent_before,
+            "disabled service sends nothing"
+        );
+        assert!(!svc.connected());
+    }
+    // Reconfigure while disabled still does not dial.
+    svc.reconfigure(
+        ServiceConfig {
+            enabled: false,
+            server_url: "ws://other.example/ws".into(),
+            identifier: "OTHER".into(),
+            token: "other-token".into(),
+            ..ServiceConfig::default()
+        },
+        &mut bus,
+        &mut link,
+    );
+    svc.advance_to(3_700_000, &mut bus, &mut link);
+    assert_eq!(link.starts, starts);
+}
+
+#[test]
+fn re_enabling_dials_immediately() {
+    let mut bus = MemBus::new();
+    let mut svc = Service::new(ServiceConfig {
+        enabled: false,
+        server_url: "ws://old.example/ws".into(),
+        identifier: "OLD".into(),
+        token: "old-token".into(),
+        ..ServiceConfig::default()
+    });
+    let mut link = TestLink::new();
+    svc.start(&mut bus).unwrap();
+    svc.advance_to(0, &mut bus, &mut link);
+    assert_eq!(link.starts, 0, "disabled start must stay idle");
+
+    svc.reconfigure(
+        ServiceConfig {
+            enabled: true,
+            server_url: "ws://new.example/ws".into(),
+            identifier: "NEW".into(),
+            token: "new-token".into(),
+            ..ServiceConfig::default()
+        },
+        &mut bus,
+        &mut link,
+    );
+    assert_eq!(svc.next_attempt_at, svc.now);
+    svc.advance_to(svc.now, &mut bus, &mut link);
+    assert_eq!(link.starts, 1);
+    assert_eq!(link.started_urls, vec!["ws://new.example/ws"]);
+    let auth = link
+        .text_sent()
+        .iter()
+        .find(|frame| frame.contains("\"type\":\"auth\""))
+        .copied()
+        .unwrap();
+    assert!(auth.contains("NEW") && auth.contains("new-token"), "{auth}");
+    link.push_text(r#"{"type":"auth_response","status":"success"}"#);
+    svc.pump(&mut bus, &mut link);
+    assert!(svc.connected());
+}
+
+#[test]
+fn incomplete_or_disabled_config_stays_idle_and_never_dials() {
+    let configs = [
+        ServiceConfig::default(),
+        ServiceConfig {
+            server_url: "ws://incomplete.example/ws".into(),
+            identifier: "ID".into(),
+            ..ServiceConfig::default()
+        },
+        ServiceConfig {
+            server_url: "ws://incomplete.example/ws".into(),
+            token: "token".into(),
+            ..ServiceConfig::default()
+        },
+        ServiceConfig {
+            enabled: false,
+            server_url: "ws://disabled.example/ws".into(),
+            identifier: "ID".into(),
+            token: "token".into(),
+            ..ServiceConfig::default()
+        },
+    ];
+    for cfg in configs {
+        let mut bus = MemBus::new();
+        let mut svc = Service::new(cfg);
+        let mut link = TestLink::new();
+        svc.start(&mut bus).unwrap();
+        svc.advance_to(0, &mut bus, &mut link);
+        svc.try_connect(&mut link);
+        svc.advance_to(60_000, &mut bus, &mut link);
+        assert_eq!(link.starts, 0, "incomplete config must not dial");
+        assert_eq!(link.connects, 0);
+        assert!(!svc.connected());
+        assert_eq!(svc.next_deadline(), None);
+    }
+}
+
+#[test]
+fn cloud_telemetry_never_exports_cloud_settings_or_token() {
+    let mut bus = MemBus::new();
+    bus.set(
+        StateKey::Settings,
+        &[
+            ("cloud.enabled", "true"),
+            ("cloud.identifier", "VEHICLE-1"),
+            ("cloud.server-url", "wss://user:pass@uplink.example/ws"),
+            ("cloud.token", "super-secret-token"),
+            ("updates.mdb.channel", "stable"),
+        ],
+    );
+    bus.set(StateKey::Vehicle, &[("state", "parked")]);
+    let mut svc = Service::new(ServiceConfig {
+        server_url: "wss://user:pass@uplink.example/ws".into(),
+        identifier: "VEHICLE-1".into(),
+        token: "super-secret-token".into(),
+        ..ServiceConfig::default()
+    });
+    let collected = svc.collect(&mut bus);
+    let text = collected.to_string();
+    assert!(
+        !text.contains("cloud."),
+        "cloud settings must not be exported: {text}"
+    );
+    assert!(
+        !text.contains("super-secret-token"),
+        "cloud token must never appear in telemetry state: {text}"
+    );
+    assert!(
+        !text.contains("user:pass"),
+        "endpoint credentials must not appear in telemetry state: {text}"
+    );
+    let settings = collected.get("settings").unwrap();
+    assert_eq!(
+        settings.get("updates.mdb.channel").and_then(Json::as_str),
+        Some("stable")
+    );
+    assert!(settings.get("cloud.enabled").is_none());
+    assert!(settings.get("cloud.token").is_none());
 }
