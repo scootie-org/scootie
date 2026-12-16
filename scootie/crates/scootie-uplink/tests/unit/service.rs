@@ -2860,6 +2860,29 @@ fn keycard_commands_normalize_and_validate_uids() {
         vec![("scooter:keycard".to_string(), b"add:04A1B2C3DE".to_vec())]
     );
     bus.queued.clear();
+    let add_labeled = text_command(
+        &mut svc,
+        &mut bus,
+        &mut link,
+        "kc-label",
+        "keycard_add",
+        Json::obj()
+            .set("uid", Json::str("04A1B2C3DE"))
+            .set("label", Json::str(" Wallet Card ")),
+    );
+    assert_eq!(
+        add_labeled.get("status").and_then(Json::as_str),
+        Some("success"),
+        "{add_labeled}"
+    );
+    let settings =
+        <MemBus as scootie_bus::StateBus>::state_get(&mut bus, StateKey::Settings).unwrap();
+    let labels = settings
+        .get("keycard.labels")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert_eq!(labels, r#"{"04A1B2C3DE":"Wallet Card"}"#);
+    bus.queued.clear();
     let remove = text_command(
         &mut svc,
         &mut bus,

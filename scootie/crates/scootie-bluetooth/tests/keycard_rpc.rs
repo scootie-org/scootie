@@ -370,7 +370,13 @@ fn keycard_list_pages_every_credential_at_32() {
     bus.client
         .state_push(
             StateKey::Settings,
-            &[("keycard.authorized".to_string(), Val::Text(cards.join(",")))],
+            &[
+                ("keycard.authorized".to_string(), Val::Text(cards.join(","))),
+                (
+                    "keycard.labels".to_string(),
+                    Val::Text("{\"04AA0000\":\"Wallet Card\"}".to_string()),
+                ),
+            ],
         )
         .unwrap();
 
@@ -398,6 +404,16 @@ fn keycard_list_pages_every_credential_at_32() {
         p.get("aliases").is_none(),
         "aliases are not a driver feature"
     );
+    match p.get("labels") {
+        Some(Value::Map(entries)) => assert_eq!(
+            entries.iter().find_map(|(k, v)| match (k, v) {
+                (Value::Text(key), Value::Text(label)) if key == "04AA0000" => Some(label.as_str()),
+                _ => None,
+            }),
+            Some("Wallet Card")
+        ),
+        other => panic!("labels map missing: {other:?}"),
+    }
 
     let second = rpc(
         &mut svc,

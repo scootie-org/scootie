@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn schema_is_the_revision10_key_set() {
     let s = Schema::load();
-    assert_eq!(s.defs().len(), 74);
+    assert_eq!(s.defs().len(), 75);
     assert_eq!(
         s.get("scooter.onboarding-completed").unwrap().default,
         "false"
@@ -25,6 +25,7 @@ fn schema_is_the_revision10_key_set() {
     );
     assert!(s.get("cellular.apn").is_some());
     assert!(s.get("keycard.authorized").is_some());
+    assert!(s.get("keycard.labels").is_some());
     assert!(s.get("keycard.masters").is_some());
     assert!(s.get("trip.counter-reset").is_some());
     for key in [

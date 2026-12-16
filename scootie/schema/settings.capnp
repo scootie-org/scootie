@@ -8,13 +8,14 @@
 # broker validates every settings write against this schema and seeds the
 # global settings set from it so validation and defaults stay in sync.
 #
-# Revision 10 removes 24 unconsumed keys, leaving 74 active keys.
+# Revision 10 removes 24 unconsumed keys, leaving 75 active keys.
 # SettingDef numbering stays append-only; shrinking the default list does not
 # renumber the wire schema.
 #
 # Keycard credential keys are stored in the central settings store:
 #   keycard.authorized  the rider/authorized-card list
 #   keycard.masters     the master-card list
+#   keycard.labels      JSON object mapping UID -> display label (owner-only)
 # Encoding: a single comma-separated string of canonical UPPERCASE-hex UIDs,
 # each 1–10 bytes (even number of hex digits), e.g. "04A1B2C3,9F". The empty
 # string "" denotes an empty list. `keycard.masters` MAY additionally hold the
@@ -98,6 +99,7 @@ const defaults :List(SettingDef) = [
   (key = "engine-ecu.kers-power", kind = integer, defaultText = "", hasDefault = false, owner = "ecu-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = true, max = 65535, url = false, duration = false, format = ""),
   (key = "engine-ecu.kers-power-dual", kind = integer, defaultText = "", hasDefault = false, owner = "ecu-service", transient = false, readOnly = false, values = [], hasMin = true, min = 0, hasMax = true, max = 65535, url = false, duration = false, format = ""),
   (key = "keycard.authorized", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),
+  (key = "keycard.labels", kind = str, defaultText = "{}", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
   (key = "internal.trip-counter", kind = str, defaultText = "", hasDefault = false, owner = "scootie-vehicle", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true),
   (key = "keycard.phone-keys", kind = str, defaultText = "", hasDefault = false, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),
   (key = "keycard.masters", kind = str, defaultText = "", hasDefault = true, owner = "keycard-service", transient = false, readOnly = false, values = [], hasMin = false, min = 0, hasMax = false, max = 0, url = false, duration = false, format = "", durable = true, credential = true),

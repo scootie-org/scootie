@@ -156,11 +156,12 @@ pub fn settings_field_allowed(field: &str) -> bool {
         "engine-ecu.",
         "dashboard.saved-locations.",
     ];
-    const EXACT: [&str; 4] = [
+    const EXACT: [&str; 5] = [
         "dashboard.service-mode-active",
         "scooter.dual-battery",
         "cellular.apn",
         "keycard.authorized",
+        "keycard.labels",
     ];
     EXACT.contains(&field) || PREFIXES.iter().any(|p| field.starts_with(p))
 }
@@ -285,7 +286,11 @@ pub fn priority_for(wire: &str, field: &str) -> Priority {
     if wire == "settings"
         && (matches!(
             field,
-            "updates.mdb.channel" | "updates.dbc.channel" | "cellular.apn" | "keycard.authorized"
+            "updates.mdb.channel"
+                | "updates.dbc.channel"
+                | "cellular.apn"
+                | "keycard.authorized"
+                | "keycard.labels"
         ) || field.starts_with("alarm.")
             || field.starts_with("dashboard.saved-locations.")
             || field.starts_with("pm.scheduled-hibernate-"))

@@ -754,6 +754,7 @@ mod tests {
             ("internal.trip-counter", SCOPE_MANAGE, SCOPE_MANAGE),
             // Keycard
             ("keycard.authorized", SCOPE_MANAGE, SCOPE_MANAGE),
+            ("keycard.labels", SCOPE_MANAGE, SCOPE_MANAGE),
             ("keycard.masters", SCOPE_MANAGE, SCOPE_MANAGE),
             ("keycard.phone-keys", SCOPE_MANAGE, SCOPE_MANAGE),
             // Power manager

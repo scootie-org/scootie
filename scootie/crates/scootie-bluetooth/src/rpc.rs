@@ -567,6 +567,33 @@ fn keycard_setting(ctx: &mut RpcCtx, key: &str) -> Result<Vec<String>, u16> {
         .unwrap_or_default())
 }
 
+fn keycard_labels(ctx: &mut RpcCtx) -> Value {
+    let entries = settings_hash(ctx)
+        .ok()
+        .and_then(|hash| hash.get("keycard.labels").map(|value| value.to_string()))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(uid, value)| {
+                    let label = value.as_str()?.trim().to_string();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        Value::Text(uid.trim().to_ascii_uppercase()),
+                        Value::Text(label),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Map(entries)
+}
+
 fn keycard_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
     let cards = keycard_setting(ctx, "keycard.authorized")?;
     let masters = keycard_setting(ctx, "keycard.masters")?;
@@ -595,6 +622,7 @@ fn keycard_list(ctx: &mut RpcCtx, p: &Value) -> Result<Value, u16> {
             Value::Text("master".into()),
             Value::Array(buckets.remove(&Field::Master).unwrap_or_default()),
         ),
+        (Value::Text("labels".into()), keycard_labels(ctx)),
     ];
     if let Some(next) = next {
         out.push((Value::Text("next".into()), Value::U64(next as u64)));

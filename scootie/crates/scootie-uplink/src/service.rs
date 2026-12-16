@@ -1353,6 +1353,10 @@ impl Service {
                 let result = cmd_keycard(bus, params, "remove");
                 self.respond_result(bus, link, request_id, result);
             }
+            "keycard_label_set" => {
+                let result = cmd_keycard_label_set(bus, params);
+                self.respond_result(bus, link, request_id, result);
+            }
             other => match bus::command_target(other) {
                 Some((queue, payload)) => match bus.queue_send(queue, payload.as_bytes()) {
                     Ok(()) => self.respond(bus, link, request_id, "success", None, None),
@@ -1704,11 +1708,7 @@ fn cmd_revoke_guest_pass(bus: &mut impl Bus, params: &Json) -> Result<Option<Jso
     Ok(None)
 }
 
-fn cmd_keycard(bus: &mut impl Bus, params: &Json, verb: &str) -> Result<Option<Json>, String> {
-    let raw = params
-        .get("uid")
-        .and_then(Json::as_str)
-        .ok_or_else(|| "invalid uid".to_string())?;
+fn normalize_keycard_uid(raw: &str) -> Result<String, String> {
     let uid: String = raw
         .chars()
         .filter(|c| !matches!(c, ':' | '-' | '.' | ' '))
@@ -1722,9 +1722,127 @@ fn cmd_keycard(bus: &mut impl Bus, params: &Json, verb: &str) -> Result<Option<J
     {
         return Err("invalid uid".to_string());
     }
+    Ok(uid)
+}
+
+fn parse_keycard_label(params: &Json) -> Result<Option<String>, String> {
+    let Some(value) = params.get("label") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let raw = value
+        .as_str()
+        .ok_or_else(|| "invalid label".to_string())?
+        .trim();
+    if raw.chars().count() > 60 || raw.chars().any(|c| c.is_control()) {
+        return Err("invalid label".to_string());
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn read_keycard_labels(bus: &mut impl Bus) -> Result<serde_json::Map<String, Json>, String> {
+    let settings = bus
+        .state_get(StateKey::Settings)
+        .map_err(|e| e.to_string())?;
+    let raw = settings
+        .get("keycard.labels")
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    match serde_json::from_str::<Json>(&raw) {
+        Ok(Json::Object(map)) => Ok(map),
+        _ => Ok(serde_json::Map::new()),
+    }
+}
+
+fn write_keycard_labels(
+    bus: &mut impl Bus,
+    labels: serde_json::Map<String, Json>,
+) -> Result<(), String> {
+    let normalized: serde_json::Map<String, Json> = labels
+        .into_iter()
+        .filter_map(|(uid, value)| {
+            let uid = normalize_keycard_uid(&uid).ok()?;
+            let label = value.as_str()?.trim();
+            (!label.is_empty()).then(|| (uid, Json::str(label)))
+        })
+        .collect();
+    let encoded =
+        serde_json::to_string(&Json::Object(normalized)).map_err(|e| e.to_string())?;
+    bus.state_push(
+        StateKey::Settings,
+        &[("keycard.labels".to_string(), Val::Text(encoded))],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn keycard_authorized(bus: &mut impl Bus, uid: &str) -> Result<bool, String> {
+    let settings = bus
+        .state_get(StateKey::Settings)
+        .map_err(|e| e.to_string())?;
+    let raw = settings
+        .get("keycard.authorized")
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    Ok(raw
+        .split(',')
+        .map(|entry| entry.trim().to_ascii_uppercase())
+        .any(|entry| entry == uid))
+}
+
+fn set_keycard_label(bus: &mut impl Bus, uid: &str, label: Option<&str>) -> Result<(), String> {
+    let mut labels = read_keycard_labels(bus)?;
+    match label.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(name) => {
+            labels.insert(uid.to_string(), Json::str(name));
+        }
+        None => {
+            labels.remove(uid);
+        }
+    }
+    write_keycard_labels(bus, labels)
+}
+
+fn cmd_keycard(bus: &mut impl Bus, params: &Json, verb: &str) -> Result<Option<Json>, String> {
+    let raw = params
+        .get("uid")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid uid".to_string())?;
+    let uid = normalize_keycard_uid(raw)?;
+    let label = parse_keycard_label(params)?;
     let payload = format!("{verb}:{uid}");
     bus.queue_send("scooter:keycard", payload.as_bytes())
         .map_err(|e| e.to_string())?;
+    match verb {
+        "add" => {
+            if let Some(name) = label.as_deref() {
+                set_keycard_label(bus, &uid, Some(name))?;
+            }
+        }
+        "remove" => {
+            set_keycard_label(bus, &uid, None)?;
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn cmd_keycard_label_set(bus: &mut impl Bus, params: &Json) -> Result<Option<Json>, String> {
+    let raw = params
+        .get("uid")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "invalid uid".to_string())?;
+    let uid = normalize_keycard_uid(raw)?;
+    let label = parse_keycard_label(params)?;
+    if !keycard_authorized(bus, &uid)? {
+        return Err("keycard not found".to_string());
+    }
+    set_keycard_label(bus, &uid, label.as_deref())?;
     Ok(None)
 }
 

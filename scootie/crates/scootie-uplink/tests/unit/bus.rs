@@ -52,6 +52,7 @@ fn the_settings_allowlist_lets_platform_keys_through_and_keeps_secrets() {
     assert!(settings_field_allowed("scooter.dual-battery"));
     assert!(settings_field_allowed("cellular.apn"));
     assert!(settings_field_allowed("keycard.authorized"));
+    assert!(settings_field_allowed("keycard.labels"));
     assert!(settings_field_allowed("dashboard.saved-locations.0.label"));
     assert!(settings_field_allowed("dashboard.saved-locations.29.uuid"));
     assert!(!settings_field_allowed("scooter.developer-mode"));
@@ -97,6 +98,7 @@ fn remote_setting_writable_is_the_exact_firmware_allowlist() {
         "cloud.server-url",
         "cloud.token",
         "keycard.authorized",
+        "keycard.labels",
         "keycard.masters",
         "keycard.phone-keys",
         "alarm.unknown",
