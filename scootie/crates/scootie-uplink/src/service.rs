@@ -1771,8 +1771,7 @@ fn write_keycard_labels(
             (!label.is_empty()).then(|| (uid, Json::str(label)))
         })
         .collect();
-    let encoded =
-        serde_json::to_string(&Json::Object(normalized)).map_err(|e| e.to_string())?;
+    let encoded = serde_json::to_string(&Json::Object(normalized)).map_err(|e| e.to_string())?;
     bus.state_push(
         StateKey::Settings,
         &[("keycard.labels".to_string(), Val::Text(encoded))],
