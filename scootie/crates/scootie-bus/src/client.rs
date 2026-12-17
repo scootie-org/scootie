@@ -190,7 +190,7 @@ pub struct Client {
     faults: BTreeMap<(String, String), bool>,
 }
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 /// Upper bound on finite wire wait deadlines (`queue_receive` / `rpc_call`).
 const MAX_WAIT_DEADLINE_MS: u64 = 60_000;

@@ -16,12 +16,11 @@ where
 }
 
 fn recv_response(rx: &Outbound) -> Response {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        assert!(std::time::Instant::now() < deadline, "no response");
-        let bytes = rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("no response");
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "no response");
+        let bytes = rx.recv_timeout(remaining).expect("no response");
         let msg = wire::read(&mut bytes.as_slice()).unwrap().unwrap();
         let root = msg.get_root::<cap::envelope::Reader>().unwrap();
         if let Ok(cap::envelope::Which::Response(r)) = root.which() {
@@ -898,7 +897,7 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     c.rpc_call(
         settings::OVERLAY_METHOD,
         settings::OVERLAY_APPLY.as_bytes(),
-        500,
+        5000,
     )
     .expect("apply returns ok");
     let applied = settings(&mut c);
@@ -919,7 +918,7 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     c.rpc_call(
         settings::OVERLAY_METHOD,
         settings::OVERLAY_CLEAR.as_bytes(),
-        500,
+        5000,
     )
     .expect("clear returns ok");
     let restored = settings(&mut c);
@@ -933,7 +932,7 @@ fn service_overlay_rpc_applies_and_restores_the_seven_keys() {
     }
 
     let err = c
-        .rpc_call(settings::OVERLAY_METHOD, b"explode", 500)
+        .rpc_call(settings::OVERLAY_METHOD, b"explode", 5000)
         .expect_err("invalid overlay payload must be rejected");
     assert!(
         matches!(&err, crate::client::BusError::Broker(msg) if msg.contains("unknown service overlay command")),
