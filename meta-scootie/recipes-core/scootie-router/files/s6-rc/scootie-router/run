@@ -1,0 +1,36 @@
+#!/usr/bin/execlineb -P
+# Offline router daemon (pinned to CPU 0; scootie-ui uses CPU 1).
+# Starts when the active map view carries router/manifest.json and
+# router/base.pack; otherwise sets /run/scootie/router-gated so finish exits 125
+# without crash-looping.
+
+foreground { /bin/mkdir -p /run/scootie /run/log/scootie-router }
+
+ifelse { /bin/test -f /run/maps/router/manifest.json }
+{
+    ifelse { /bin/test -f /run/maps/router/base.pack }
+    {
+        foreground { /bin/rm -f /run/scootie/router-gated }
+        pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-router }
+        fdmove -c 2 1
+        exec /usr/bin/scootie-run-limits
+            --name scootie-router --cpu-weight 25 --affinity 0 --
+            /usr/bin/scootie-router serve
+            --listen 127.0.0.1:8002
+            --pack /run/maps/router/base.pack
+            --manifest /run/maps/router/manifest.json
+    }
+    foreground {
+        pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-router }
+        /bin/echo "scootie-router: no /run/maps/router/base.pack; not starting. Install a .scootiemap bundle with scootie-map-install."
+    }
+    foreground { /bin/touch /run/scootie/router-gated }
+    exit 1
+}
+
+foreground {
+    pipeline -w { /usr/bin/s6-log -b n1 s1000000 t /run/log/scootie-router }
+    /bin/echo "scootie-router: no /run/maps/router/manifest.json; not starting. Install a .scootiemap bundle with scootie-map-install."
+}
+foreground { /bin/touch /run/scootie/router-gated }
+exit 1

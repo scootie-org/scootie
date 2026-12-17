@@ -1,0 +1,9 @@
+#!/usr/bin/execlineb -P
+# BLE map update service: consumes map range sessions from the bus, drives the
+# range update engine, and publishes map update status on the ota hash.
+foreground { mkdir -p /run/scootie /run/log/scootie-mapstore }
+pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-mapstore }
+fdmove -c 2 1
+exec /usr/bin/scootie-run-limits
+  --name scootie-mapstore --cpu-weight 50 --memory-max 256M --
+  /usr/bin/scootie-mapstore service --socket /run/scootie/bus.sock

@@ -1,0 +1,32 @@
+[package]
+name = "scootie-mapstore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-mapstore — device-side .scootiemap install, range update, verification, and atomic active slots"
+
+[lib]
+name = "scootie_mapstore"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-mapstore"
+path = "src/bin/scootie-mapstore.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-log = { workspace = true }
+scootie-router-format = { workspace = true }
+scootie-bus = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+rusqlite = { version = "0.40", features = ["bundled"] }
+# Range updates over HTTP/HTTPS. `tls` is ureq's rustls backend (no OpenSSL).
+ureq = { version = "2.12", features = ["tls"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -81,7 +81,9 @@ pub trait Host {
     }
     /// The release tag update-service targets for `component`
     /// (`ota.update-version:<component>`), when a plan exists. A RANGE_OPEN
-    /// naming a different tag is refused with [`RANGE_BAD_PARAMS`].
+    /// naming a different tag is refused with [`RANGE_BAD_PARAMS`]. Map range
+    /// sessions are driven by mapstore, not update-service, so the tag is not
+    /// checked against a firmware update plan.
     fn expected_update_version(&mut self, _component: Component) -> Option<String> {
         None
     }
@@ -750,19 +752,29 @@ impl Receiver {
             return;
         }
 
-        // Refuse a release the update service is not preparing for.
-        if let Some(expected) = host.expected_update_version(open.component) {
-            if expected != open.tag {
-                log::warn!(
-                    "OTA: RANGE_OPEN tag {} does not match the target {expected}",
-                    open.tag
-                );
-                host.send_status(&ack(RANGE_BAD_PARAMS));
-                return;
+        // Refuse a release the update service is not preparing for. Map
+        // sessions have no firmware update plan; mapstore consumes the tag.
+        if open.component != Component::Map {
+            if let Some(expected) = host.expected_update_version(open.component) {
+                if expected != open.tag {
+                    log::warn!(
+                        "OTA: RANGE_OPEN tag {} does not match the target {expected}",
+                        open.tag
+                    );
+                    host.send_status(&ack(RANGE_BAD_PARAMS));
+                    return;
+                }
             }
         }
-        // Refuse the version the board already runs, like START does.
-        if same_version(&open.tag, &host.installed_version(open.component)) {
+        // Refuse the version the board already runs, like START does. Map tags
+        // are arbitrary release labels, so compare them verbatim.
+        let installed = host.installed_version(open.component);
+        let already_installed = if open.component == Component::Map {
+            !installed.is_empty() && installed == open.tag
+        } else {
+            same_version(&open.tag, &installed)
+        };
+        if already_installed {
             log::info!(
                 "OTA: {} is already installed on {}, refusing the range session",
                 open.tag,

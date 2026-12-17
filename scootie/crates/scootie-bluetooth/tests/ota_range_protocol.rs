@@ -36,6 +36,15 @@ fn range_limits_are_the_planned_ones() {
 }
 
 #[test]
+fn component_names_keep_legacy_wire_names_and_add_map() {
+    use scootie_bluetooth::ota::types as otap;
+    assert_eq!(otap::Component::Mdb.name(), "mdb");
+    assert_eq!(otap::Component::Dbc.name(), "dbc");
+    assert_eq!(otap::Component::Nrf.name(), "nrf");
+    assert_eq!(otap::Component::Map.name(), "map");
+}
+
+#[test]
 fn path_validation_is_per_component() {
     for bad in ["/etc/passwd", "../x", "a//b", "a/./b", "a\0b"] {
         assert!(!bulk::valid_path(bad), "{bad}");

@@ -28,7 +28,9 @@ const MDB_PRESET: &[&str] = &[
 ];
 
 #[cfg(feature = "dbc")]
-const DBC_PRESET: &[&str] = &["broker", "cli", "link", "update", "ui"];
+const DBC_PRESET: &[&str] = &[
+    "broker", "cli", "link", "update", "ui", "router", "mapstore",
+];
 
 fn output_text(output: &Output) -> String {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();

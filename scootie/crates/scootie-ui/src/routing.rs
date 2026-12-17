@@ -1,12 +1,13 @@
-//! On-device Valhalla turn-by-turn routing client and progress tracker.
+//! On-device routing client and progress tracker.
 //!
-//! Queries the local Valhalla daemon (`http://127.0.0.1:8002/route`) off the UI
+//! Queries the local routing daemon (`http://127.0.0.1:8002/route`) off the UI
 //! thread with `costing = "motor_scooter"` and `shape_format = "polyline6"`,
 //! decodes the polyline6 geometry and maneuvers, tracks along-route progress,
-//! triggers bounded off-route reroutes, and degrades cleanly when Valhalla or
-//! `/data/valhalla/tiles.tar` is absent.
+//! triggers bounded off-route reroutes, and degrades cleanly when the router
+//! pack is absent.
 
 use std::io::Read;
+use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,28 +15,34 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-/// Default on-device Valhalla HTTP route endpoint.
-pub const DEFAULT_VALHALLA_URL: &str = "http://127.0.0.1:8002/route";
-/// Mounted `.scootiemap` Valhalla `tile_dir` (level 2 local tiles).
-pub const VALHALLA_TILE_DIR: &str = "/run/maps/valhalla/2";
-/// Fallback on-device Valhalla tile archive path.
-pub const VALHALLA_TILES_PATH: &str = "/data/valhalla/tiles.tar";
+/// Default on-device router HTTP route endpoint.
+pub const DEFAULT_ROUTER_URL: &str = "http://127.0.0.1:8002/route";
+/// Router pack manifest in the active map directory.
+pub const ROUTER_MANIFEST_PATH: &str = "/run/maps/router/manifest.json";
+/// Router base pack in the active map directory.
+pub const ROUTER_PACK_PATH: &str = "/run/maps/router/base.pack";
 
-/// True when either the mounted `.scootiemap` `tile_dir` or fallback `tiles.tar` is present.
-pub fn valhalla_tiles_present() -> bool {
-    std::fs::metadata(VALHALLA_TILE_DIR)
-        .map(|m| m.is_dir())
+fn nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
-        || std::fs::metadata(VALHALLA_TILES_PATH)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
 }
 
-/// Minimum movement (m) before re-querying Valhalla `/locate` for road/speed context.
+/// True when both the router manifest and base pack are present and non-empty.
+pub fn routing_tiles_present_at(manifest: &Path, pack: &Path) -> bool {
+    nonempty_file(manifest) && nonempty_file(pack)
+}
+
+/// True when the active map directory carries a router manifest and base pack.
+pub fn routing_tiles_present() -> bool {
+    routing_tiles_present_at(Path::new(ROUTER_MANIFEST_PATH), Path::new(ROUTER_PACK_PATH))
+}
+
+/// Minimum movement (m) before re-querying the router `/locate` endpoint for road/speed context.
 const LOCATE_MIN_MOVE_M: f64 = 15.0;
-/// Minimum interval between Valhalla `/locate` requests.
+/// Minimum interval between router `/locate` requests.
 const LOCATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
-/// Backoff when `/locate` fails (e.g. no maps installed -> Valhalla gated down).
+/// Backoff when `/locate` fails (e.g. no maps installed -> router gated down).
 const LOCATE_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Distance off the active route polyline before requesting a reroute.
@@ -44,7 +51,7 @@ pub const OFF_ROUTE_THRESHOLD_M: f64 = 50.0;
 pub const ARRIVAL_THRESHOLD_M: f64 = 25.0;
 /// Minimum interval between automatic off-route reroutes.
 pub const REROUTE_COOLDOWN: Duration = Duration::from_secs(10);
-/// Initial retry backoff when Valhalla is unreachable or warming up.
+/// Initial retry backoff when the router is unreachable or warming up.
 const RETRY_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Short timeouts so a wedged or absent daemon never stalls routing recovery.
@@ -84,7 +91,7 @@ impl LatLng {
     }
 }
 
-/// One parsed maneuver from a Valhalla trip leg.
+/// One parsed maneuver from a route trip leg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteManeuver {
     /// UI maneuver kind matching `ui/map.slint::ManeuverGlyph`.
@@ -98,7 +105,7 @@ pub struct RouteManeuver {
     pub roundabout_exit: Option<u32>,
 }
 
-/// One decoded single-leg Valhalla route.
+/// One decoded single-leg route.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Route {
     pub waypoints: Vec<LatLng>,
@@ -129,7 +136,7 @@ pub struct RouteProgress {
     pub arrived: bool,
 }
 
-/// Road name + speed limit snapped from local Valhalla `/locate`.
+/// Road name + speed limit snapped from local router `/locate`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoadContext {
     pub road_name: Option<String>,
@@ -162,7 +169,7 @@ pub struct RoutingInput {
     pub has_fix: bool,
 }
 
-/// Decode a Google Polyline6 string (precision 6, used by Valhalla).
+/// Decode a Google Polyline6 string (precision 6, used by the route API).
 pub fn decode_polyline6(encoded: &str) -> Vec<LatLng> {
     let bytes = encoded.as_bytes();
     let len = bytes.len();
@@ -218,8 +225,8 @@ fn decode_varint(bytes: &[u8], index: &mut usize) -> Option<i64> {
     Some(delta)
 }
 
-/// Map a Valhalla maneuver type code (1..=38) to the Slint `ManeuverGlyph` kind.
-pub fn map_valhalla_maneuver(code: i64) -> &'static str {
+/// Map a router maneuver type code (1..=38) to the Slint `ManeuverGlyph` kind.
+pub fn map_maneuver_code(code: i64) -> &'static str {
     match code {
         // kStart / kStartRight / kStartLeft
         1 => "straight",
@@ -248,7 +255,7 @@ pub fn map_valhalla_maneuver(code: i64) -> &'static str {
     }
 }
 
-/// Build the Valhalla `/route` JSON request payload (`motor_scooter`, polyline6).
+/// Build the `/route` JSON request payload (`motor_scooter`, polyline6).
 pub fn build_route_request(from: LatLng, to: LatLng, heading: Option<f64>) -> Value {
     let mut origin = json!({
         "lat": from.lat,
@@ -300,7 +307,7 @@ pub fn route_to_geojson(waypoints: &[LatLng]) -> String {
     .to_string()
 }
 
-/// Parse a Valhalla `/route` JSON response into a [`Route`].
+/// Parse a `/route` JSON response into a [`Route`].
 pub fn parse_route_response(data: &[u8]) -> Result<Route, String> {
     let root: Value = serde_json::from_slice(data).map_err(|e| format!("invalid json: {e}"))?;
     let leg = root
@@ -308,7 +315,7 @@ pub fn parse_route_response(data: &[u8]) -> Result<Route, String> {
         .and_then(|t| t.get("legs"))
         .and_then(|l| l.as_array())
         .and_then(|arr| arr.first())
-        .ok_or_else(|| "missing trip.legs[0] in Valhalla response".to_string())?;
+        .ok_or_else(|| "missing trip.legs[0] in router response".to_string())?;
 
     let shape = leg
         .get("shape")
@@ -364,7 +371,7 @@ pub fn parse_route_response(data: &[u8]) -> Result<Route, String> {
                 None
             };
             maneuvers.push(RouteManeuver {
-                kind: map_valhalla_maneuver(code),
+                kind: map_maneuver_code(code),
                 distance_m: obj.get("length").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0,
                 duration_s: obj.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 begin_shape_index,
@@ -527,7 +534,7 @@ pub fn format_duration_s(seconds: i64) -> String {
     }
 }
 
-/// Upper bound on Valhalla HTTP response body size to prevent runaway allocations.
+/// Upper bound on router HTTP response body size to prevent runaway allocations.
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build a keep-alive HTTP/1.1 client with strict connect, read, and write timeouts.
@@ -539,7 +546,7 @@ fn build_agent(connect_timeout: Duration, io_timeout: Duration) -> ureq::Agent {
         .build()
 }
 
-/// Derive Valhalla's `/locate` URL from a `/route` endpoint URL.
+/// Derive the `/locate` URL from a `/route` endpoint URL.
 pub fn locate_url_from_route_url(route_url: &str) -> String {
     if let Some(prefix) = route_url.strip_suffix("/route") {
         format!("{prefix}/locate")
@@ -548,7 +555,7 @@ pub fn locate_url_from_route_url(route_url: &str) -> String {
     }
 }
 
-/// Build the Valhalla `/locate` JSON request payload (`motor_scooter`, verbose).
+/// Build the `/locate` JSON request payload (`motor_scooter`, verbose).
 pub fn build_locate_request(pos: LatLng, heading: Option<f64>) -> Value {
     let mut loc = json!({
         "lat": pos.lat,
@@ -566,7 +573,7 @@ pub fn build_locate_request(pos: LatLng, heading: Option<f64>) -> Value {
     })
 }
 
-/// Parse a verbose Valhalla `/locate` response into road name and speed limit.
+/// Parse a verbose `/locate` response into road name and speed limit.
 pub fn parse_locate_response(data: &[u8]) -> Result<RoadContext, String> {
     let root: Value = serde_json::from_slice(data).map_err(|e| format!("invalid json: {e}"))?;
     let first = root
@@ -611,14 +618,14 @@ pub fn parse_locate_response(data: &[u8]) -> Result<RoadContext, String> {
     })
 }
 
-fn post_valhalla_json(
+fn post_router_json(
     agent: &ureq::Agent,
     endpoint_url: &str,
     payload: &str,
 ) -> Result<Vec<u8>, String> {
     if !endpoint_url.starts_with("http://") {
         return Err(format!(
-            "unsupported Valhalla URL scheme (expected http://): {endpoint_url}"
+            "unsupported router URL scheme (expected http://): {endpoint_url}"
         ));
     }
     let response = match agent
@@ -627,19 +634,19 @@ fn post_valhalla_json(
         .send_string(payload)
     {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("Valhalla HTTP {code}")),
+        Err(ureq::Error::Status(code, _)) => return Err(format!("router HTTP {code}")),
         Err(ureq::Error::Transport(e)) => return Err(format!("request {endpoint_url}: {e}")),
     };
 
     if response.status() != 200 {
-        return Err(format!("Valhalla HTTP {}", response.status()));
+        return Err(format!("router HTTP {}", response.status()));
     }
     if response
         .header("Content-Length")
         .and_then(|v| v.parse::<usize>().ok())
         .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES)
     {
-        return Err("Valhalla response too large".to_string());
+        return Err("router response too large".to_string());
     }
 
     let mut body = Vec::new();
@@ -649,12 +656,12 @@ fn post_valhalla_json(
         .read_to_end(&mut body)
         .map_err(|e| format!("read response: {e}"))?;
     if body.len() > MAX_RESPONSE_BODY_BYTES {
-        return Err("Valhalla response too large".to_string());
+        return Err("router response too large".to_string());
     }
     Ok(body)
 }
 
-fn query_valhalla_with(
+fn query_router_with(
     agent: &ureq::Agent,
     endpoint_url: &str,
     from: LatLng,
@@ -662,23 +669,23 @@ fn query_valhalla_with(
     heading: Option<f64>,
 ) -> Result<Route, String> {
     let payload = build_route_request(from, to, heading).to_string();
-    let body = post_valhalla_json(agent, endpoint_url, &payload)?;
+    let body = post_router_json(agent, endpoint_url, &payload)?;
     parse_route_response(&body)
 }
 
-fn query_valhalla_locate_with(
+fn query_router_locate_with(
     agent: &ureq::Agent,
     locate_url: &str,
     pos: LatLng,
     heading: Option<f64>,
 ) -> Result<RoadContext, String> {
     let payload = build_locate_request(pos, heading).to_string();
-    let body = post_valhalla_json(agent, locate_url, &payload)?;
+    let body = post_router_json(agent, locate_url, &payload)?;
     parse_locate_response(&body)
 }
 
-/// Query Valhalla `/route` over local HTTP/1.1 with strict connect & I/O timeouts.
-pub fn query_valhalla(
+/// Query router `/route` over local HTTP/1.1 with strict connect & I/O timeouts.
+pub fn query_router(
     endpoint_url: &str,
     from: LatLng,
     to: LatLng,
@@ -687,11 +694,11 @@ pub fn query_valhalla(
     io_timeout: Duration,
 ) -> Result<Route, String> {
     let agent = build_agent(connect_timeout, io_timeout);
-    query_valhalla_with(&agent, endpoint_url, from, to, heading)
+    query_router_with(&agent, endpoint_url, from, to, heading)
 }
 
-/// Query Valhalla `/locate` over local HTTP/1.1 for current road name & speed limit.
-pub fn query_valhalla_locate(
+/// Query router `/locate` over local HTTP/1.1 for current road name & speed limit.
+pub fn query_router_locate(
     locate_url: &str,
     pos: LatLng,
     heading: Option<f64>,
@@ -699,10 +706,10 @@ pub fn query_valhalla_locate(
     io_timeout: Duration,
 ) -> Result<RoadContext, String> {
     let agent = build_agent(connect_timeout, io_timeout);
-    query_valhalla_locate_with(&agent, locate_url, pos, heading)
+    query_router_locate_with(&agent, locate_url, pos, heading)
 }
 
-/// Non-blocking background Valhalla routing worker.
+/// Non-blocking background router worker.
 ///
 /// The UI and bus threads call [`RoutingWorker::submit`] without ever blocking
 /// on HTTP I/O, and read the latest [`NavState`] from [`RoutingWorker::latest`].
@@ -727,7 +734,7 @@ impl RoutingWorker {
         let worker_state = Arc::clone(&state);
 
         let _ = thread::Builder::new()
-            .name("valhalla-router".to_string())
+            .name("router-worker".to_string())
             .spawn(move || {
                 routing_loop(endpoint_url, rx, worker_pending, worker_state, on_update);
             });
@@ -806,9 +813,9 @@ fn routing_loop(
             continue;
         };
 
-        // Update live road name + speed limit via Valhalla `/locate` when GPS
+        // Update live road name + speed limit via router `/locate` when GPS
         // has a recent fix (works both while free-riding and while navigating).
-        // Degrades silently with 30 s backoff when Valhalla is gated down (no maps).
+        // Degrades silently with 30 s backoff when the router is gated down (no maps).
         if let Some(pos) = input.position.filter(|p| p.is_valid() && input.has_fix) {
             let moved_enough =
                 last_locate_pos.is_none_or(|prev| prev.distance_m(pos) >= LOCATE_MIN_MOVE_M);
@@ -816,7 +823,7 @@ fn routing_loop(
             let not_backed_off = locate_backoff_until.is_none_or(|until| Instant::now() >= until);
             if moved_enough && interval_ok && not_backed_off {
                 last_locate_at = Some(Instant::now());
-                match query_valhalla_locate_with(&agent, &locate_url, pos, input.heading) {
+                match query_router_locate_with(&agent, &locate_url, pos, input.heading) {
                     Ok(ctx) => {
                         road_ctx = ctx;
                         last_locate_pos = Some(pos);
@@ -859,7 +866,7 @@ fn routing_loop(
             retry_backoff = RETRY_BACKOFF_MIN;
         }
 
-        // Wait for a valid GPS fix before querying Valhalla.
+        // Wait for a valid GPS fix before querying the router.
         let Some(pos) = input.position.filter(|p| p.is_valid() && input.has_fix) else {
             publish(NavState {
                 active: true,
@@ -886,7 +893,7 @@ fn routing_loop(
         }
 
         if need_query && next_retry_at.is_none_or(|deadline| Instant::now() >= deadline) {
-            match query_valhalla_with(&agent, &endpoint_url, pos, dest_pos, input.heading) {
+            match query_router_with(&agent, &endpoint_url, pos, dest_pos, input.heading) {
                 Ok(route) => {
                     active_route = Some(route);
                     last_reroute_at = Some(Instant::now());
@@ -894,7 +901,7 @@ fn routing_loop(
                     retry_backoff = RETRY_BACKOFF_MIN;
                 }
                 Err(e) => {
-                    eprintln!("scootie-ui: valhalla route failed: {e}");
+                    eprintln!("scootie-ui: router route failed: {e}");
                     next_retry_at = Some(Instant::now() + retry_backoff);
                     retry_backoff = (retry_backoff * 2).min(RETRY_BACKOFF_MAX);
                     if active_route.is_none() {

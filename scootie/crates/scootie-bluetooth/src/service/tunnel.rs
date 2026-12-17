@@ -109,6 +109,7 @@ impl Service {
         self.pump_bulk_reads();
         self.apply_bulk_inhibitor(bus);
         self.poll_ota_install_fields(bus);
+        self.poll_ota_map_fields(bus);
         self.poll_ota_range_requests(bus);
         self.flush_outbound(link);
     }
@@ -189,7 +190,7 @@ impl Service {
         let Ok(hash) = self.read_state(bus, StateKey::Ota) else {
             return;
         };
-        for component in ["mdb", "dbc"] {
+        for component in ["mdb", "dbc", "map"] {
             for field in [
                 format!("install-progress:{component}"),
                 format!("status:{component}"),
@@ -209,7 +210,13 @@ impl Service {
     fn poll_ota_install_fields(&mut self, bus: &mut Client) {
         let receiver = &self.update.ota_tunnel.receiver;
         if receiver.state() != ota::State::Installing && !receiver.waiting_outcome() {
-            self.update.ota_seen.clear();
+            // Keep the map relay's baseline while a map range session is open.
+            let map_open = receiver
+                .range_session()
+                .is_some_and(|session| session.component == ota::Component::Map);
+            if !map_open {
+                self.update.ota_seen.clear();
+            }
             return;
         }
         let Ok(hash) = self.read_state(bus, StateKey::Ota) else {
@@ -275,6 +282,74 @@ impl Service {
                 &value,
                 &mut host,
             );
+        }
+    }
+
+    /// Relay mapstore's map-update progress (`status:map`, progress percent,
+    /// error text on the `ota` hash) to the phone while a map range session is
+    /// open. Map updates do not pass through the bundled-install receiver.
+    fn poll_ota_map_fields(&mut self, bus: &mut Client) {
+        let map_open = self
+            .update
+            .ota_tunnel
+            .receiver
+            .range_session()
+            .is_some_and(|session| session.component == ota::Component::Map);
+        if !map_open {
+            return;
+        }
+        let Ok(hash) = self.read_state(bus, StateKey::Ota) else {
+            return;
+        };
+        let status = hash.get("status:map").map(ToString::to_string);
+        let pct_field = ["install-progress:map", "download-progress:map"]
+            .into_iter()
+            .find_map(|field| hash.get(field).map(|value| (field, value.to_string())));
+        let detail = hash
+            .get("error-message:map")
+            .or_else(|| hash.get("error:map"))
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let mut changed = false;
+        if let Some(status) = status.as_deref() {
+            let slot = "ota.status:map".to_string();
+            if self.update.ota_seen.get(&slot).map(String::as_str) != Some(status) {
+                self.update.ota_seen.insert(slot, status.to_string());
+                changed = true;
+            }
+        }
+        if let Some((field, text)) = &pct_field {
+            let slot = format!("ota.{field}");
+            if self.update.ota_seen.get(&slot) != Some(text) {
+                self.update.ota_seen.insert(slot, text.clone());
+                changed = true;
+            }
+        }
+        let status_is_error = matches!(status.as_deref(), Some("failure" | "error" | "failed"));
+        let detail_slot = "ota.error-message:map".to_string();
+        if self.update.ota_seen.get(&detail_slot).map(String::as_str) != Some(detail.as_str())
+            && status_is_error
+        {
+            self.update.ota_seen.insert(detail_slot, detail.clone());
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let mut fields: Vec<(&'static str, ble_cbor::Value)> = Vec::new();
+        if let Some(status) = status {
+            fields.push(("phase", ble_cbor::Value::Text(status)));
+        }
+        if let Some((_, text)) = pct_field {
+            if let Some(pct) = text.parse::<i64>().ok().filter(|p| (0..=100).contains(p)) {
+                fields.push(("pct", ble_cbor::Value::U64(pct as u64)));
+            }
+        }
+        if status_is_error && !detail.is_empty() {
+            fields.push(("detail", ble_cbor::Value::Text(detail)));
+        }
+        if !fields.is_empty() {
+            self.send_ctrl_event("ota.progress", &ble_cbor::map(fields));
         }
     }
 
@@ -864,8 +939,9 @@ impl Service {
     ) -> Result<ble_cbor::Value, u16> {
         // The entry point authorized this method (MANAGE, or VIEW for status).
         // Snapshot pre-install `ota` status before `ota.complete` queues
-        // `update-from-file:` and switches the receiver to `Installing`.
-        if method == M_OTA_COMPLETE {
+        // `update-from-file:` and switches the receiver to `Installing`, and
+        // baseline map fields before a range session starts relaying them.
+        if method == M_OTA_COMPLETE || method == M_OTA_RANGE_OPEN {
             self.snapshot_ota_seen(bus);
         }
         let now = self.lifecycle.now_ms;

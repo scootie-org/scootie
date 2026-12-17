@@ -1,39 +1,37 @@
 #!/bin/sh
-# scootie-maps-mount — mount the active .scootiemap SquashFS bundle at /run/maps.
+# scootie-maps-mount — expose the active map directory at /run/maps.
 #
 # Runs once at boot after scootie-early (so /data is mounted) and before
-# scootie-ui and scootie-valhalla. Non-fatal when absent so the scooter boots
-# cleanly without offline maps.
+# scootie-ui and scootie-router. Points /run/maps at the mapstore active
+# directory. Non-fatal when no map is installed so the scooter boots cleanly
+# without offline maps.
 set -eu
 
-BUNDLE="${SCOOTIE_MAP_BUNDLE:-/data/maps/region.scootiemap}"
+ACTIVE="${SCOOTIE_MAP_ACTIVE:-/data/maps/active/current}"
 MOUNTPOINT="${SCOOTIE_MAP_MOUNT:-/run/maps}"
-
-mkdir -p "$MOUNTPOINT"
 
 if grep -qs " $MOUNTPOINT " /proc/mounts; then
     exit 0
 fi
 
-if [ ! -f "$BUNDLE" ]; then
-    # Fallback: pick the newest *.scootiemap dropped directly in /data/maps/.
-    for candidate in /data/maps/*.scootiemap; do
-        if [ -f "$candidate" ]; then
-            BUNDLE="$candidate"
-            break
-        fi
-    done
-fi
-
-if [ ! -f "$BUNDLE" ]; then
-    echo "scootie-maps: no .scootiemap bundle found in /data/maps; continuing without map mount" >&2
+if [ ! -d "$ACTIVE" ]; then
+    echo "scootie-maps: no active map at $ACTIVE; continuing without maps" >&2
     exit 0
 fi
 
-if mount -t squashfs -o loop,ro "$BUNDLE" "$MOUNTPOINT"; then
-    echo "scootie-maps: mounted $BUNDLE at $MOUNTPOINT" >&2
-    exit 0
+mkdir -p "$(dirname "$MOUNTPOINT")"
+
+if [ -L "$MOUNTPOINT" ]; then
+    if [ "$(readlink "$MOUNTPOINT" 2>/dev/null || true)" = "$ACTIVE" ]; then
+        exit 0
+    fi
+    rm -f "$MOUNTPOINT"
+elif [ -e "$MOUNTPOINT" ]; then
+    if ! rmdir "$MOUNTPOINT" 2>/dev/null; then
+        echo "scootie-maps: $MOUNTPOINT exists and is not an empty directory; leaving it unchanged" >&2
+        exit 0
+    fi
 fi
 
-echo "scootie-maps: failed to mount $BUNDLE at $MOUNTPOINT; continuing degraded" >&2
-exit 0
+ln -s "$ACTIVE" "$MOUNTPOINT"
+echo "scootie-maps: linked $MOUNTPOINT -> $ACTIVE" >&2

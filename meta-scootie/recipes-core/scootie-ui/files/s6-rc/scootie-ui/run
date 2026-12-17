@@ -4,7 +4,7 @@
 # `scootie-drm-holder` starts before this unit and holds card1 open for the
 # UI's lifetime so closing a DRM fd never triggers drm_fb_helper_lastclose()
 # on imx-drm. Pinned to CPU 1 (`--affinity 1`) so the UI has a dedicated A9
-# core while Valhalla runs on CPU 0.
+# core while scootie-router runs on CPU 0.
 foreground { mkdir -p /run/scootie /run/log/scootie-ui }
 # Persistent caches on /data so Mesa shader and fontconfig caches survive
 # reboots on the read-only rootfs.
@@ -14,7 +14,7 @@ export MESA_SHADER_CACHE_DIR /data/cache/mesa
 # `t` stamps each line TAI64N so `s6-tai64nlocal` produces wall-clock times.
 pipeline -w { s6-log -b n1 s1000000 t /run/log/scootie-ui }
 fdmove -c 2 1
-# Offline .scootiemap bundle mountpoint (falls back to /data/maps/map.mbtiles in scootie-ui).
+# Active map view resolved by scootie-maps (falls back to /data/maps/map.mbtiles in scootie-ui).
 export SCOOTIE_MAP_DIR /run/maps
 export SCOOTIE_MAP_MBTILES /run/maps/map.mbtiles
 export SCOOTIE_GEOCODER_BIN /run/maps/geocoder.bin

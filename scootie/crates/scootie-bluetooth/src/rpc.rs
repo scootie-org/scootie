@@ -781,6 +781,9 @@ fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
         ("nrf", Value::Text(field(&system, "nrf-fw-version"))),
         ("mdb", Value::Text(mdb)),
         ("dbc", Value::Text(dbc)),
+        ("mapVersion", Value::Text(field(&system, "map-version"))),
+        ("mapRegion", Value::Text(field(&system, "map-region"))),
+        ("mapRoot", Value::Text(field(&system, "map-root"))),
         ("proto", Value::U64(PROTO_VERSION as u64)),
     ]))
 }
@@ -1069,6 +1072,91 @@ mod tests {
             "system.reset_info must propagate bus error as E_UNAVAILABLE"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_reports_installed_map_metadata_from_system_state() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "scootie-bt-rpc-version-map-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let broker = Arc::new(scootie_bus::broker::Broker::new(
+            Schema::load(),
+            dir.join("settings.toml"),
+        ));
+        broker.seed_settings().unwrap();
+        let stop = scootie_bus::StopHandle::new().unwrap();
+        let stop_srv = stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            let _ = scootie_bus::broker::serve_listeners(broker, Some(listener), None, stop_srv);
+        });
+
+        let mut bus = Client::connect(&socket).unwrap();
+        bus.state_push(
+            StateKey::System,
+            &[("nrf-fw-version".to_string(), Val::Text("v2.8.0".into()))],
+        )
+        .unwrap();
+        let mut session = crate::mux::Session::new(PATH_OWNER, "scooter", 247);
+        session.role = crate::mux::Role::Owner;
+        session.scopes = SCOPE_ALL;
+        let mut telemetry = Telemetry::new().unwrap();
+        let mut shares = GrantStore::load(dir.join("grants.json"), 1_000).unwrap();
+        let mut bulk = Bulk::new(vec![], crate::mux::DEFAULT_MAX_FRAGMENT);
+        let mut events = Vec::new();
+        let mut end_session = false;
+        let root_password = crate::root_password::RootPasswordPaths::default();
+        let mut call = |bus: &mut Client| {
+            let mut ctx = RpcCtx {
+                bus,
+                session: &mut session,
+                telemetry: &mut telemetry,
+                shares: &mut shares,
+                bulk: &mut bulk,
+                scooter_id: "scooter".into(),
+                now_ms: 0,
+                now_s: 1_000,
+                events: &mut events,
+                end_session: &mut end_session,
+                origin: scootie_bus::Origin::Local,
+                root_password: &root_password,
+            };
+            dispatch(&mut ctx, M_SYSTEM_VERSION, &crate::ble_cbor::map([]))
+        };
+
+        let missing = call(&mut bus).unwrap();
+        assert_eq!(missing.text_field("nrf"), Some("v2.8.0"));
+        assert_eq!(missing.text_field("mapVersion"), Some(""));
+        assert_eq!(missing.text_field("mapRegion"), Some(""));
+        assert_eq!(missing.text_field("mapRoot"), Some(""));
+
+        bus.state_push(
+            StateKey::System,
+            &[
+                ("map-version".to_string(), Val::Text("2026.12.01".into())),
+                ("map-region".to_string(), Val::Text("bb".into())),
+                ("map-root".to_string(), Val::Text("abc123".into())),
+            ],
+        )
+        .unwrap();
+        let present = call(&mut bus).unwrap();
+        assert_eq!(present.text_field("mapVersion"), Some("2026.12.01"));
+        assert_eq!(present.text_field("mapRegion"), Some("bb"));
+        assert_eq!(present.text_field("mapRoot"), Some("abc123"));
+
+        stop.stop();
+        let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

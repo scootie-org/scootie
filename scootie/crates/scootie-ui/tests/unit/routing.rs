@@ -3,6 +3,34 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
+#[test]
+fn routing_tiles_present_requires_manifest_and_pack() {
+    let dir = std::env::temp_dir().join(format!(
+        "scootie-routing-tiles-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("manifest.json");
+    let pack = dir.join("base.pack");
+
+    assert!(!routing_tiles_present_at(&manifest, &pack));
+    std::fs::write(&manifest, b"{}").unwrap();
+    assert!(!routing_tiles_present_at(&manifest, &pack));
+    std::fs::write(&pack, b"pack").unwrap();
+    assert!(routing_tiles_present_at(&manifest, &pack));
+    std::fs::write(&manifest, b"").unwrap();
+    assert!(!routing_tiles_present_at(&manifest, &pack));
+    std::fs::write(&manifest, b"{}").unwrap();
+    std::fs::write(&pack, b"").unwrap();
+    assert!(!routing_tiles_present_at(&manifest, &pack));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Read one complete HTTP/1.1 request (headers + `Content-Length` body) from a mock server socket.
 fn read_http_request(stream: &mut TcpStream) -> String {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -83,7 +111,7 @@ fn polyline6_round_trips_berlin_coordinates_and_handles_truncation() {
 }
 
 #[test]
-fn valhalla_request_matches_motor_scooter_polyline6_contract() {
+fn router_request_matches_motor_scooter_polyline6_contract() {
     let from = LatLng::new(52.52, 13.405);
     let to = LatLng::new(52.53, 13.42);
     let req = build_route_request(from, to, Some(90.0));
@@ -97,20 +125,20 @@ fn valhalla_request_matches_motor_scooter_polyline6_contract() {
 }
 
 #[test]
-fn valhalla_maneuver_mapping_covers_turns_roundabouts_and_arrival() {
-    assert_eq!(map_valhalla_maneuver(1), "straight");
-    assert_eq!(map_valhalla_maneuver(4), "arrive");
-    assert_eq!(map_valhalla_maneuver(10), "turn-right");
-    assert_eq!(map_valhalla_maneuver(15), "turn-left");
-    assert_eq!(map_valhalla_maneuver(11), "turn-sharp-right");
-    assert_eq!(map_valhalla_maneuver(14), "turn-sharp-left");
-    assert_eq!(map_valhalla_maneuver(13), "u-turn-left");
-    assert_eq!(map_valhalla_maneuver(26), "roundabout");
-    assert_eq!(map_valhalla_maneuver(27), "roundabout-exit");
+fn router_maneuver_mapping_covers_turns_roundabouts_and_arrival() {
+    assert_eq!(map_maneuver_code(1), "straight");
+    assert_eq!(map_maneuver_code(4), "arrive");
+    assert_eq!(map_maneuver_code(10), "turn-right");
+    assert_eq!(map_maneuver_code(15), "turn-left");
+    assert_eq!(map_maneuver_code(11), "turn-sharp-right");
+    assert_eq!(map_maneuver_code(14), "turn-sharp-left");
+    assert_eq!(map_maneuver_code(13), "u-turn-left");
+    assert_eq!(map_maneuver_code(26), "roundabout");
+    assert_eq!(map_maneuver_code(27), "roundabout-exit");
 }
 
 #[test]
-fn parse_and_track_valhalla_route_progress_and_off_route_detection() {
+fn parse_and_track_router_route_progress_and_off_route_detection() {
     let pts = vec![
         LatLng::new(52.520000, 13.400000),
         LatLng::new(52.520000, 13.405000), // ~339 m east
@@ -184,7 +212,7 @@ fn parse_and_track_valhalla_route_progress_and_off_route_detection() {
 }
 
 #[test]
-fn query_valhalla_talks_http_to_local_mock_server_and_handles_unavailable() {
+fn query_router_talks_http_to_local_mock_server_and_handles_unavailable() {
     let pts = vec![
         LatLng::new(52.520000, 13.400000),
         LatLng::new(52.521000, 13.402000),
@@ -232,7 +260,7 @@ fn query_valhalla_talks_http_to_local_mock_server_and_handles_unavailable() {
     });
 
     let url = format!("http://{addr}/route");
-    let route = query_valhalla(
+    let route = query_router(
         &url,
         pts[0],
         pts[1],
@@ -240,13 +268,13 @@ fn query_valhalla_talks_http_to_local_mock_server_and_handles_unavailable() {
         Duration::from_secs(1),
         Duration::from_secs(1),
     )
-    .expect("mock valhalla route succeeds");
+    .expect("mock router route succeeds");
     server.join().unwrap();
     assert_eq!(route.waypoints.len(), 2);
     assert_eq!(route.maneuvers[0].street_name, "Alexanderstraße");
 
     // Closed port degrades cleanly with an error instead of hanging or panicking.
-    let err = query_valhalla(
+    let err = query_router(
         &url,
         pts[0],
         pts[1],
@@ -298,7 +326,7 @@ fn locate_url_and_response_parse_road_name_and_speed_limit() {
 }
 
 #[test]
-fn query_valhalla_locate_talks_to_local_mock_server() {
+fn query_router_locate_talks_to_local_mock_server() {
     let response_json = serde_json::json!([{
         "edges": [{
             "edge_info": { "names": ["Unter den Linden"] },
@@ -322,7 +350,7 @@ fn query_valhalla_locate_talks_to_local_mock_server() {
         stream.write_all(http.as_bytes()).unwrap();
     });
 
-    let ctx = query_valhalla_locate(
+    let ctx = query_router_locate(
         &format!("http://{addr}/locate"),
         LatLng::new(52.5170, 13.3888),
         Some(90.0),
@@ -336,10 +364,10 @@ fn query_valhalla_locate_talks_to_local_mock_server() {
 }
 
 #[test]
-fn query_valhalla_succeeds_against_keep_alive_server_without_eof() {
-    // Regression test for prime_server (Valhalla's HTTP daemon), which replies
-    // with Content-Length + Connection: Keep-Alive and keeps the TCP socket open
-    // even when the client sends Connection: close.
+fn query_router_succeeds_against_keep_alive_server_without_eof() {
+    // Regression test for keep-alive HTTP daemons that reply with Content-Length
+    // + Connection: Keep-Alive and keep the TCP socket open even when the client
+    // sends Connection: close.
     let pts = vec![
         LatLng::new(52.520000, 13.400000),
         LatLng::new(52.521000, 13.402000),
@@ -390,7 +418,7 @@ fn query_valhalla_succeeds_against_keep_alive_server_without_eof() {
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
-    let route = query_valhalla(
+    let route = query_router(
         &format!("http://{addr}/route"),
         pts[0],
         pts[1],
@@ -406,7 +434,7 @@ fn query_valhalla_succeeds_against_keep_alive_server_without_eof() {
 }
 
 #[test]
-fn query_valhalla_locate_handles_keep_alive_chunked_response() {
+fn query_router_locate_handles_keep_alive_chunked_response() {
     let part1 = r#"[{"edges":[{"edge_info":{"names":["Friedrichstraße"]},"#;
     let part2 = r#""edge":{"speed_limit":30}}]}]"#;
 
@@ -429,7 +457,7 @@ fn query_valhalla_locate_handles_keep_alive_chunked_response() {
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
-    let ctx = query_valhalla_locate(
+    let ctx = query_router_locate(
         &format!("http://{addr}/locate"),
         LatLng::new(52.5170, 13.3888),
         None,
@@ -444,7 +472,7 @@ fn query_valhalla_locate_handles_keep_alive_chunked_response() {
 }
 
 #[test]
-fn query_valhalla_non_200_keep_alive_returns_status_immediately() {
+fn query_router_non_200_keep_alive_returns_status_immediately() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -463,7 +491,7 @@ fn query_valhalla_non_200_keep_alive_returns_status_immediately() {
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
-    let err = query_valhalla(
+    let err = query_router(
         &format!("http://{addr}/route"),
         LatLng::new(52.52, 13.40),
         LatLng::new(52.53, 13.41),
@@ -474,11 +502,11 @@ fn query_valhalla_non_200_keep_alive_returns_status_immediately() {
     .expect_err("HTTP 400 must fail");
     let _ = done_tx.send(());
     server.join().unwrap();
-    assert_eq!(err, "Valhalla HTTP 400");
+    assert_eq!(err, "router HTTP 400");
 }
 
 #[test]
-fn query_valhalla_rejects_oversized_response_body() {
+fn query_router_rejects_oversized_response_body() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -492,7 +520,7 @@ fn query_valhalla_rejects_oversized_response_body() {
         let _ = stream.flush();
     });
 
-    let err = query_valhalla_locate(
+    let err = query_router_locate(
         &format!("http://{addr}/locate"),
         LatLng::new(52.5170, 13.3888),
         None,
@@ -501,7 +529,7 @@ fn query_valhalla_rejects_oversized_response_body() {
     )
     .expect_err("oversized Content-Length must be rejected");
     server.join().unwrap();
-    assert_eq!(err, "Valhalla response too large");
+    assert_eq!(err, "router response too large");
 }
 
 #[test]
@@ -530,9 +558,9 @@ fn persistent_agent_reuses_keep_alive_connection() {
 
     let agent = build_agent(Duration::from_millis(500), Duration::from_millis(500));
     let url = format!("http://{addr}/locate");
-    let ctx1 = query_valhalla_locate_with(&agent, &url, LatLng::new(52.52, 13.40), None)
+    let ctx1 = query_router_locate_with(&agent, &url, LatLng::new(52.52, 13.40), None)
         .expect("first keep-alive request");
-    let ctx2 = query_valhalla_locate_with(&agent, &url, LatLng::new(52.53, 13.41), None)
+    let ctx2 = query_router_locate_with(&agent, &url, LatLng::new(52.53, 13.41), None)
         .expect("second keep-alive request on same socket");
     server.join().unwrap();
     assert_eq!(ctx1.road_name.as_deref(), Some("Torstraße"));

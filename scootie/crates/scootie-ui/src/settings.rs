@@ -57,10 +57,6 @@ pub const REMOVED: &[(&str, &str)] = &[
         "dashboard.maps-available",
         "no on-demand map assets: tiles ship in the image",
     ),
-    (
-        "dashboard.valhalla-url",
-        "valhalla endpoint is a build constant, not an option",
-    ),
     // --- screens without UI controls ---
     ("dashboard.service-mode-active", "service mode not reached"),
     (

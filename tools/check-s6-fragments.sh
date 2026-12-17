@@ -47,7 +47,7 @@ meta=$root/meta-scootie
 # the scootie bus; neither does the supervised pppd process.
 non_bus="default scootie-bus scootie-bus-ready scootie-early scootie-maps scootie-netcfg scootie-chrony scootie-clock-stamp \
 scootie-getty scootie-ssh scootie-udev scootie-udev-trigger scootie-udhcpd gpsd scootie-drm-holder \
-scootie-ui-prefetch scootie-valhalla scootie-ppp dbus-system modemmanager"
+scootie-ui-prefetch scootie-router scootie-ppp dbus-system modemmanager"
 
 is_non_bus() {
     for n in $non_bus; do

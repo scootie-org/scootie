@@ -81,6 +81,7 @@ run_test "test-swupdate-config" python3 ./meta-scootie/recipes-support/swupdate/
 # 7-14: previously unwired host tests
 run_if_cmds "test-release-publish" "zck unzck mkfs.ext4 debugfs" python3 ./tools/test-release-publish.py -v
 run_test "test_applets" python3 ./meta-scootie/recipes-core/scootie-applets/tests/test_applets.py -v
+run_test "test_maps" python3 ./meta-scootie/recipes-core/scootie-maps/tests/test_maps.py -v
 run_test "test_device" python3 ./meta-scootie/recipes-core/scootie-gpsd/tests/test_device.py -v
 run_test "test_ppp_service" python3 ./meta-scootie/recipes-core/scootie-link/tests/test_ppp_service.py -v
 run_if_cmds "test_dbc_standalone" "busybox" python3 ./meta-scootie/recipes-core/scootie-supervisor/tests/test_dbc_standalone.py -v

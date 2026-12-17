@@ -1,5 +1,5 @@
 {
-  "source": "Berlin sample route; Valhalla maneuver indices refer to scootie-map/assets/routes/route1.geojson",
+  "source": "Berlin sample route; maneuver indices refer to scootie-map/assets/routes/route1.geojson",
   "maneuvers": [
     {
       "type": 2,

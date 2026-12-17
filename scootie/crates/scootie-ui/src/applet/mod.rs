@@ -1,8 +1,8 @@
 //! `scootie-ui` — the DBC dashboard binary.
 //!
 //! One process: the bus client, the dashboard service, the in-process backlight
-//! controller, the Valhalla routing worker, the MapLibre worker, and the Slint
-//! window. All blocking bus RPCs, backlight I/O, Valhalla HTTP queries, and map
+//! controller, the router worker, the MapLibre worker, and the Slint
+//! window. All blocking bus RPCs, backlight I/O, router HTTP queries, and map
 //! rendering run off the Slint UI thread so the dashboard never stalls.
 
 #[cfg(feature = "map")]

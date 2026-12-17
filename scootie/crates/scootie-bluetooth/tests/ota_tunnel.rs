@@ -587,6 +587,251 @@ fn ota_range_dbc_component_polls_dbc_req_queue_and_routes_to_dbc_range_queue() {
 }
 
 #[test]
+fn ota_range_map_routes_queues_progress_and_clears_map_fields() {
+    use scootie_bluetooth::ble_cbor::Value;
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("ota-range-map");
+    hello_owner(&mut svc, &mut bus.client, &mut link);
+
+    // Installed map version is read from system.map-version for the
+    // already-installed refusal.
+    bus.client
+        .state_push(
+            StateKey::System,
+            &[("map-version".to_string(), Val::Text("map-2026-02".into()))],
+        )
+        .unwrap();
+    let conflict = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_OPEN,
+        2,
+        scootie_bluetooth::ble_cbor::map([
+            ("component", Value::Text("map".into())),
+            ("tag", Value::Text("map-2026-02".into())),
+            ("size", Value::U64(1 << 20)),
+            ("sha256", Value::Bytes(vec![0xAB; 32])),
+        ]),
+    );
+    assert_eq!(conflict.u64_field("e"), Some(E_CONFLICT as u64));
+
+    // A stale terminal map status before the session opens must not be relayed.
+    bus.client
+        .state_push(
+            StateKey::Ota,
+            &[("status:map".to_string(), Val::Text("success".into()))],
+        )
+        .unwrap();
+
+    let open = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_OPEN,
+        3,
+        scootie_bluetooth::ble_cbor::map([
+            ("component", Value::Text("map".into())),
+            ("tag", Value::Text("map-2026-03".into())),
+            ("size", Value::U64(1 << 20)),
+            ("sha256", Value::Bytes(vec![0xAB; 32])),
+        ]),
+    );
+    assert_eq!(open.bool_field("o"), Some(true), "map range_open: {open:?}");
+    let range_sess = open.get("p").and_then(|p| p.u32_field("session")).unwrap();
+    let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+    let text = |field: &str| -> Option<String> { ota_hash.get(field).map(|v| v.to_string()) };
+    assert_eq!(text("range-session:map").as_deref(), Some("open"));
+    assert_eq!(text("range-tag:map").as_deref(), Some("map-2026-03"));
+    assert_eq!(text("range-image-size:map").as_deref(), Some("1048576"));
+    assert_eq!(
+        text("range-zck-sha256:map").as_deref(),
+        Some("ab".repeat(32).as_str())
+    );
+    assert_eq!(text("range-max-in-flight:map").as_deref(), Some("4"));
+    let open_cmd = bus
+        .client
+        .queue_receive("scooter:update:map", 500)
+        .unwrap()
+        .expect("mapstore open request");
+    assert_eq!(
+        String::from_utf8(open_cmd).unwrap(),
+        "range-session:open:map-2026-03"
+    );
+
+    svc.advance_to(100, &mut bus.client, &mut link);
+    peer_ack(&mut svc, &mut bus.client, &mut link);
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    let progress_events = |link: &WireLink| -> Vec<scootie_bluetooth::ble_cbor::Value> {
+        ctrl_responses(link)
+            .into_iter()
+            .filter(|v| v.text_field("ev") == Some("ota.progress"))
+            .collect()
+    };
+    assert!(
+        progress_events(&link).is_empty(),
+        "stale snapshot status must not be relayed: {:?}",
+        progress_events(&link)
+    );
+
+    // Mapstore progress on the `ota` hash reaches the phone as ota.progress.
+    bus.client
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("status:map".to_string(), Val::Text("downloading".into())),
+                ("install-progress:map".to_string(), Val::Text("25".into())),
+            ],
+        )
+        .unwrap();
+    svc.advance_to(120, &mut bus.client, &mut link);
+    peer_ack(&mut svc, &mut bus.client, &mut link);
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    let progress = progress_events(&link);
+    let last = progress.last().expect("downloading ota.progress");
+    let p = last.get("p").unwrap();
+    assert_eq!(p.text_field("phase"), Some("downloading"));
+    assert_eq!(p.u64_field("pct"), Some(25));
+
+    // A mapstore range request on scooter:ota:map:req becomes ota.range_req.
+    bus.client
+        .queue_send("scooter:ota:map:req", b"range-req:1024:8")
+        .unwrap();
+    svc.advance_to(140, &mut bus.client, &mut link);
+    peer_ack(&mut svc, &mut bus.client, &mut link);
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    let req = ctrl_responses(&link)
+        .into_iter()
+        .find(|v| v.text_field("ev") == Some("ota.range_req"))
+        .expect("outbound ota.range_req for map");
+    let p = req.get("p").unwrap();
+    assert_eq!(p.u64_field("offset"), Some(1024));
+    assert_eq!(p.u64_field("len"), Some(8));
+
+    // The phone's data frame lands on scooter:ota:map:range with its offset.
+    let data_frame = bulk::encode_data_frame(range_sess, 1024, b"mapchunk");
+    send_message(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        CH_OTA,
+        &data_frame,
+    );
+    let delivered = bus
+        .client
+        .queue_receive("scooter:ota:map:range", 500)
+        .unwrap()
+        .expect("range bytes on scooter:ota:map:range");
+    assert_eq!(&delivered[..8], &1024u64.to_le_bytes());
+    assert_eq!(&delivered[8..], b"mapchunk");
+
+    // Terminal mapstore status reaches the phone; fetched/reused are read at
+    // range_end and the map capability is cleared.
+    bus.client
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("fetched:map".to_string(), Val::Text("4096".into())),
+                ("reused:map".to_string(), Val::Text("8192".into())),
+                ("status:map".to_string(), Val::Text("success".into())),
+            ],
+        )
+        .unwrap();
+    svc.advance_to(160, &mut bus.client, &mut link);
+    peer_ack(&mut svc, &mut bus.client, &mut link);
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    let progress = progress_events(&link);
+    let last = progress.last().expect("terminal ota.progress");
+    assert_eq!(
+        last.get("p").and_then(|p| p.text_field("phase")),
+        Some("success")
+    );
+
+    let end = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_END,
+        4,
+        scootie_bluetooth::ble_cbor::map([("session", Value::U64(u64::from(range_sess)))]),
+    );
+    assert_eq!(end.bool_field("o"), Some(true), "map range_end: {end:?}");
+    let p = end.get("p").unwrap();
+    assert_eq!(p.u64_field("fetched"), Some(4096));
+    assert_eq!(p.u64_field("reused"), Some(8192));
+    let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+    for field in [
+        "range-session:map",
+        "range-tag:map",
+        "range-image-size:map",
+        "range-zck-sha256:map",
+        "range-max-in-flight:map",
+    ] {
+        assert_eq!(
+            ota_hash.get(field).map(|v| v.to_string()).as_deref(),
+            Some(""),
+            "{field} must be cleared"
+        );
+    }
+    let end_cmd = bus
+        .client
+        .queue_receive("scooter:update:map", 500)
+        .unwrap()
+        .expect("mapstore end request");
+    assert_eq!(String::from_utf8(end_cmd).unwrap(), "range-session:end");
+}
+
+#[test]
+fn range_capability_clear_without_a_session_covers_map_fields() {
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("ota-range-map-clear");
+    hello_owner(&mut svc, &mut bus.client, &mut link);
+    bus.client
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("range-session:map".to_string(), Val::Text("open".into())),
+                ("range-tag:map".to_string(), Val::Text("map-stale".into())),
+                ("range-image-size:map".to_string(), Val::Text("1024".into())),
+                (
+                    "range-zck-sha256:map".to_string(),
+                    Val::Text("ab".repeat(32)),
+                ),
+                ("range-max-in-flight:map".to_string(), Val::Text("4".into())),
+            ],
+        )
+        .unwrap();
+    link_event(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        &[LINK_EV_DISCONNECTED],
+    );
+    let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
+    for field in [
+        "range-session:map",
+        "range-tag:map",
+        "range-image-size:map",
+        "range-zck-sha256:map",
+        "range-max-in-flight:map",
+    ] {
+        assert_eq!(
+            ota_hash.get(field).map(|v| v.to_string()).as_deref(),
+            Some(""),
+            "{field} must be cleared without a local session"
+        );
+    }
+}
+
+#[test]
 fn pre_install_idle_or_stale_error_does_not_discard_staged_swu_before_update_service_starts() {
     use scootie_bus::broker::Val;
     use scootie_bus::state_keys_capnp::StateKey;

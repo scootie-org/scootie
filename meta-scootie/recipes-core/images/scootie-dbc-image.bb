@@ -15,7 +15,7 @@ IMAGE_INSTALL = "packagegroup-scootie-base"
 IMAGE_INSTALL:append = " libubootenv-bin"
 IMAGE_INSTALL:append = " boot-assets"
 IMAGE_INSTALL:append = " scootie-ui scootie-drm-holder"
-IMAGE_INSTALL:append = " scootie-maps valhalla prime-server scootie-valhalla"
+IMAGE_INSTALL:append = " scootie-maps scootie-router scootie-mapstore"
 
 require scootie-slot-payload.inc
 

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle, ModelRc, VecModel};
 
-use crate::routing::valhalla_tiles_present;
+use crate::routing::routing_tiles_present;
 
 use super::snapshot::{UiCache, UiSnapshot};
 use super::{read_map_manifest, resolve_mbtiles_path, Dashboard, InfoRow, SystemInfo};
@@ -22,6 +22,39 @@ fn info_row(label: &str, value: impl Into<String>) -> InfoRow {
 
 fn rows_model(rows: Vec<InfoRow>) -> ModelRc<InfoRow> {
     ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn component_addresses(manifest: &serde_json::Value) -> Option<u64> {
+    fn count_from(component: &serde_json::Value) -> Option<u64> {
+        component
+            .get("addresses")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                component
+                    .get("counts")
+                    .and_then(|counts| counts.get("addresses"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+    }
+
+    if let Some(n) = manifest
+        .pointer("/geocoder/addresses")
+        .and_then(serde_json::Value::as_u64)
+    {
+        return Some(n);
+    }
+    match manifest.get("components")? {
+        serde_json::Value::Object(components) => components.get("geocoder").and_then(count_from),
+        serde_json::Value::Array(components) => components
+            .iter()
+            .find(|component| {
+                ["name", "kind", "id"].iter().any(|key| {
+                    component.get(*key).and_then(serde_json::Value::as_str) == Some("geocoder")
+                })
+            })
+            .and_then(count_from),
+        _ => None,
+    }
 }
 
 pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut UiCache) {
@@ -94,7 +127,7 @@ pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut
     let map_tiles_installed = std::fs::metadata(&mbtiles_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
-    let valhalla_tiles_installed = valhalla_tiles_present();
+    let router_tiles_installed = routing_tiles_present();
     let manifest = read_map_manifest();
     let pack_region = manifest
         .as_ref()
@@ -106,11 +139,7 @@ pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut
         .and_then(|m| m.get("version"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let pack_addrs = manifest
-        .as_ref()
-        .and_then(|m| m.get("geocoder"))
-        .and_then(|g| g.get("addresses"))
-        .and_then(|v| v.as_u64());
+    let pack_addrs = manifest.as_ref().and_then(component_addresses);
 
     // Page 0: Components
     si.set_mdb(rows_model(vec![
@@ -293,8 +322,8 @@ pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut
     ]));
     si.set_routing(rows_model(vec![
         info_row(
-            "Routing Tiles:",
-            if valhalla_tiles_installed {
+            "Router Pack:",
+            if router_tiles_installed {
                 "Installed"
             } else {
                 "Not installed"
@@ -309,4 +338,39 @@ pub(super) fn refresh_system_info(ui: &Dashboard, snap: &UiSnapshot, cache: &mut
             },
         ),
     ]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::component_addresses;
+    use serde_json::json;
+
+    #[test]
+    fn manifest_v3_components_provide_geocoder_addresses() {
+        let v3 = json!({
+            "schema_version": 3,
+            "region": "berlin_brandenburg",
+            "version": "2026-12",
+            "components": {
+                "tiles": {"count": 10},
+                "router": {"chunks": 4},
+                "geocoder": {"addresses": 12345}
+            }
+        });
+        assert_eq!(component_addresses(&v3), Some(12345));
+
+        let array = json!({
+            "schema_version": 3,
+            "components": [
+                {"name": "tiles"},
+                {"kind": "geocoder", "counts": {"addresses": 99}}
+            ]
+        });
+        assert_eq!(component_addresses(&array), Some(99));
+
+        let legacy = json!({"geocoder": {"addresses": 7}});
+        assert_eq!(component_addresses(&legacy), Some(7));
+
+        assert_eq!(component_addresses(&json!({"schema_version": 3})), None);
+    }
 }

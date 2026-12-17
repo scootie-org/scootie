@@ -32,6 +32,10 @@ scootie-motion = { path = "../scootie-motion", optional = true }
 scootie-pm = { path = "../scootie-pm", optional = true }
 scootie-telemetry = { path = "../scootie-telemetry", optional = true }
 scootie-vehicle = { path = "../scootie-vehicle", optional = true }
+# DBC only. Offline routing daemon on 127.0.0.1:8002.
+scootie-router = { path = "../scootie-router", optional = true }
+# DBC only. Materializes and updates the active map under /data/maps/active.
+scootie-mapstore = { workspace = true, optional = true }
 # DBC only. `default-features = false` keeps the host `software` renderer out;
 # `applet-ui` selects the device backend (linuxkms + map) below.
 scootie-ui = { path = "../scootie-ui", default-features = false, optional = true }
@@ -61,6 +65,8 @@ applet-motion = ["dep:scootie-motion"]
 applet-pm = ["dep:scootie-pm"]
 applet-telemetry = ["dep:scootie-telemetry"]
 applet-vehicle = ["dep:scootie-vehicle"]
+applet-router = ["dep:scootie-router"]
+applet-mapstore = ["dep:scootie-mapstore"]
 applet-ui = ["dep:scootie-ui", "scootie-ui/linuxkms", "scootie-ui/map"]
 
 # Board presets, exactly `[presets]` in `applets.toml` (the manifest test keeps
@@ -87,6 +93,8 @@ dbc = [
     "applet-link",
     "applet-update",
     "applet-ui",
+    "applet-router",
+    "applet-mapstore",
 ]
 
 [lints]

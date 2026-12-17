@@ -72,6 +72,8 @@ pub enum Component {
     Dbc,
     /// The nRF52 firmware zip: staged here, then flashed over the serial link.
     Nrf,
+    /// A `.scootiemap` synchronized over a phone range session; never a bundle.
+    Map,
 }
 
 impl Component {
@@ -81,6 +83,7 @@ impl Component {
             Component::Mdb => "mdb",
             Component::Dbc => "dbc",
             Component::Nrf => "nrf",
+            Component::Map => "map",
         }
     }
 }

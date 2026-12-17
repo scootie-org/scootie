@@ -26,10 +26,14 @@ const OWNED_INHIBITOR_PREFIXES: &[&str] = &[
 
 /// Clear every component's published `ota.range-*` fields on the bus.
 pub(super) fn clear_published_range_capability(bus: &mut Client) {
-    let fields: Vec<(String, Val)> = [ota::Component::Mdb, ota::Component::Dbc]
-        .into_iter()
-        .flat_map(|component| ota::handoff::range_capability_fields(component, None))
-        .collect();
+    let fields: Vec<(String, Val)> = [
+        ota::Component::Mdb,
+        ota::Component::Dbc,
+        ota::Component::Map,
+    ]
+    .into_iter()
+    .flat_map(|component| ota::handoff::range_capability_fields(component, None))
+    .collect();
     if let Err(e) = bus.state_push(StateKey::Ota, &fields) {
         log::warn!("OTA: clearing the range capability failed: {e}");
     }
@@ -114,12 +118,17 @@ impl ota::Host for TunnelHost<'_> {
             ota::Component::Mdb => (StateKey::VersionMdb, "version_id"),
             ota::Component::Dbc => (StateKey::VersionDbc, "version_id"),
             ota::Component::Nrf => (StateKey::System, "nrf-fw-version"),
+            ota::Component::Map => (StateKey::System, "map-version"),
         };
         mirror_state_get(self.mirror, self.bus, key)
             .ok()
             .and_then(|h| {
                 h.get(field)
-                    .or_else(|| h.get("version"))
+                    .or_else(|| {
+                        (component != ota::Component::Map)
+                            .then(|| h.get("version"))
+                            .flatten()
+                    })
                     .map(|v| v.to_string())
             })
             .unwrap_or_default()
@@ -150,6 +159,9 @@ impl ota::Host for TunnelHost<'_> {
                     format!("firmware-update-file:{}", path.display()).as_bytes(),
                 )
                 .map_err(|e| e.to_string()),
+            // A map is synchronized through its range session, never installed
+            // from a staged bundle.
+            ota::Component::Map => Err("map updates use a range session".to_owned()),
         }
     }
 
@@ -255,13 +267,15 @@ impl ota::Host for TunnelHost<'_> {
     }
 
     fn clear_range_capability(&mut self) {
-        let _ = self.bus.state_push(
-            StateKey::Ota,
-            &[
-                ("range-session:mdb".to_string(), Val::Text(String::new())),
-                ("range-session:dbc".to_string(), Val::Text(String::new())),
-            ],
-        );
+        let fields: Vec<(String, Val)> = [
+            ota::Component::Mdb,
+            ota::Component::Dbc,
+            ota::Component::Map,
+        ]
+        .into_iter()
+        .flat_map(|component| ota::handoff::range_capability_fields(component, None))
+        .collect();
+        let _ = self.bus.state_push(StateKey::Ota, &fields);
     }
 }
 

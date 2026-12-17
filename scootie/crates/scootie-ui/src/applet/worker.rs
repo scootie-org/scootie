@@ -11,7 +11,7 @@ use scootie_bus::{DisconnectPolicy, MirroredClient, StopHandle};
 use crate::backlight::{Service as Backlight, ServiceConfig as BacklightConfig};
 use crate::bus::start_mirror;
 use crate::geocoder::Geocoder;
-use crate::routing::{LatLng, NavState, RoutingInput, RoutingWorker, DEFAULT_VALHALLA_URL};
+use crate::routing::{LatLng, NavState, RoutingInput, RoutingWorker, DEFAULT_ROUTER_URL};
 use crate::{Display, DisplayError, Phase, Screen, Service};
 
 use super::snapshot::{UiBridge, UiSnapshot};
@@ -225,10 +225,10 @@ pub(super) fn bus_worker_loop(
         let _ = bl_tx.send(WorkerEvent::BacklightSample);
     })));
 
-    let valhalla_url =
-        std::env::var("SCOOTIE_VALHALLA_URL").unwrap_or_else(|_| DEFAULT_VALHALLA_URL.into());
+    let router_url =
+        std::env::var("SCOOTIE_ROUTER_URL").unwrap_or_else(|_| DEFAULT_ROUTER_URL.into());
     let tx_routing = tx_worker.clone();
-    let router = RoutingWorker::start(valhalla_url, move |nav| {
+    let router = RoutingWorker::start(router_url, move |nav| {
         let _ = tx_routing.send(WorkerEvent::RoutingUpdated(nav));
     });
 

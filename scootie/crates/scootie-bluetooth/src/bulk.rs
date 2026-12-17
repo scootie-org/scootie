@@ -653,6 +653,8 @@ impl Ota {
                     ("chunk", Value::U64(otap::MAX_CHUNK_SIZE as u64)),
                 ]));
             }
+            // Map updates use the range-session path, never a bundled START.
+            "map" => return Err(E_INVALID),
             _ => return Err(E_INVALID),
         };
         let mut sha256 = [0u8; 32];
@@ -868,6 +870,7 @@ impl Ota {
             None | Some(Value::Null) => otap::Component::Mdb,
             Some(Value::Text(s)) if s == "mdb" => otap::Component::Mdb,
             Some(Value::Text(s)) if s == "dbc" => otap::Component::Dbc,
+            Some(Value::Text(s)) if s == "map" => otap::Component::Map,
             Some(_) => return Err(E_INVALID),
         };
         let tag = p.text_field("tag").ok_or(E_INVALID)?;

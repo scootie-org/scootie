@@ -7,8 +7,8 @@
 # remove an applet here and nowhere else: `feature` is the Cargo feature that
 # compiles the code in, `crate` is the Rust package providing `applet_main`,
 # `package` is the OE package that owns the applet's service files (or, for an
-# applet with no service, the package that ships its binary — today that is the
-# multicall package for `cli`; every other value equals the crate name), and
+# applet with no service, the package that ships its binary — the multicall
+# package for `cli`; every other value equals the crate name), and
 # `s6` is the installed s6 fragment directory that launches it. `s6` is omitted
 # for applets with no service. Note: `package` and `s6` are validated by
 # `meta-scootie/recipes-core/scootie-applets/tests/test_applets.py` rather than
@@ -19,7 +19,7 @@
 
 [presets]
 mdb = ["broker", "cli", "link", "update", "alarm", "battery", "bluetooth", "ecu", "keycard", "modem", "motion", "pm", "telemetry", "vehicle"]
-dbc = ["broker", "cli", "link", "update", "ui"]
+dbc = ["broker", "cli", "link", "update", "ui", "router", "mapstore"]
 
 [applets.broker]
 feature = "applet-broker"
@@ -112,3 +112,15 @@ feature = "applet-ui"
 crate = "scootie-ui"
 package = "scootie-ui"
 s6 = "scootie-ui"
+
+[applets.router]
+feature = "applet-router"
+crate = "scootie-router"
+package = "scootie-router"
+s6 = "scootie-router"
+
+[applets.mapstore]
+feature = "applet-mapstore"
+crate = "scootie-mapstore"
+package = "scootie-mapstore"
+s6 = "scootie-mapstore"

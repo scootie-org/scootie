@@ -1,7 +1,8 @@
-SUMMARY = "scootie-maps — single-artifact .scootiemap SquashFS mount and installer"
-DESCRIPTION = "Mounts /data/maps/region.scootiemap read-only at /run/maps at boot \
-(before scootie-ui and scootie-valhalla start) and provides scootie-map-install \
-to validate and atomically activate a single .scootiemap region bundle."
+SUMMARY = "scootie-maps — active map view resolver and .scootiemap installer"
+DESCRIPTION = "Points /run/maps at the active map directory at boot (before \
+scootie-ui and scootie-router start) and provides scootie-map-install to \
+validate and atomically activate a single .scootiemap bundle via \
+scootie-mapstore."
 LICENSE = "CC-BY-NC-SA-4.0"
 LIC_FILES_CHKSUM = "file://${SCOOTIE_LAYERDIR}/files/common-licenses/CC-BY-NC-SA-4.0;md5=8d649ac9d684ced179cbad40ff105852"
 
@@ -14,8 +15,10 @@ SRC_URI = " \
 S = "${UNPACKDIR}"
 
 RDEPENDS:${PN} = " \
+    scootie-applets \
     scootie-supervisor \
     execline \
+    s6 \
     busybox \
 "
 

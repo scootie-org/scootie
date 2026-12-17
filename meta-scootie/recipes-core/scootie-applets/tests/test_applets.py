@@ -132,6 +132,15 @@ class ManifestTests(unittest.TestCase):
         self.assertNotIn("scootie-cli", self.recipes,
                          "no scootie-cli OE recipe should exist")
 
+    def test_mapstore_names_its_service_recipe(self):
+        mapstore = self.applets["mapstore"]
+        self.assertEqual(mapstore["package"], "scootie-mapstore",
+                         "mapstore's service recipe owns its s6 fragment")
+        self.assertEqual(mapstore["s6"], "scootie-mapstore",
+                         "mapstore must name its s6 fragment")
+        self.assertIn("mapstore", self.presets["dbc"])
+        self.assertNotIn("mapstore", self.presets["mdb"])
+
     def test_every_package_names_an_existing_recipe(self):
         for applet, meta in self.applets.items():
             package = meta["package"]
@@ -211,6 +220,8 @@ class ManifestTests(unittest.TestCase):
 
     def test_board_exclusions(self):
         self.assertNotIn("ui", self.presets["mdb"], "MDB must not select ui")
+        self.assertNotIn("router", self.presets["mdb"], "MDB must not select router")
+        self.assertNotIn("mapstore", self.presets["mdb"], "MDB must not select mapstore")
         for name in DBC_ONLY_EXCLUSIONS:
             self.assertNotIn(name, self.presets["dbc"],
                              f"DBC must not select {name}")

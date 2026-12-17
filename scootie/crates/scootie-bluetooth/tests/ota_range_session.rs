@@ -16,11 +16,13 @@ use scootie_bluetooth::ota::types as otap;
 struct RecordingHost {
     statuses: Vec<Vec<u8>>,
     notified: Vec<String>,
+    notified_components: Vec<(otap::Component, String)>,
     cleared: u32,
     published: u32,
     published_components: Vec<(otap::Component, bool)>,
     range_chunks: Vec<(otap::Component, u64, Vec<u8>)>,
     stats: (u64, u64),
+    expected: Option<String>,
 }
 
 impl ota::Host for RecordingHost {
@@ -46,6 +48,9 @@ impl ota::Host for RecordingHost {
         None
     }
     fn publish_status(&mut self, _status: &ota::Status) {}
+    fn expected_update_version(&mut self, _component: otap::Component) -> Option<String> {
+        self.expected.clone()
+    }
     fn publish_range_session(
         &mut self,
         component: otap::Component,
@@ -58,8 +63,10 @@ impl ota::Host for RecordingHost {
     fn range_stats(&mut self, _component: otap::Component) -> (u64, u64) {
         self.stats
     }
-    fn notify_range(&mut self, _component: otap::Component, request: &str) {
+    fn notify_range(&mut self, component: otap::Component, request: &str) {
         self.notified.push(request.to_string());
+        self.notified_components
+            .push((component, request.to_string()));
     }
     fn range_data(&mut self, component: otap::Component, offset: u64, data: &[u8]) {
         self.range_chunks.push((component, offset, data.to_vec()));
@@ -361,6 +368,147 @@ fn enqueue_range_req_validates_bounds_and_caps_in_flight() {
         offset: 8192,
         len: 4
     }));
+}
+
+fn map_open_payload(tag: &str, sha_bytes: &[u8]) -> Value {
+    scootie_bluetooth::ble_cbor::map([
+        ("component", Value::Text("map".into())),
+        ("tag", Value::Text(tag.into())),
+        ("size", Value::U64(1 << 20)),
+        ("sha256", Value::Bytes(sha_bytes.to_vec())),
+    ])
+}
+
+#[test]
+fn map_range_open_accepts_arbitrary_tag_without_firmware_update_plan() {
+    let mut ota = Ota::new(temp_dir("map-open"));
+    let mut host = RecordingHost {
+        expected: Some("firmware-v9".into()),
+        ..RecordingHost::default()
+    };
+
+    // The firmware target check still applies to MDB, but never to a map.
+    assert_eq!(
+        ota.range_open(&open_payload("other-tag"), 0, &mut host),
+        Err(E_INVALID)
+    );
+    assert!(ota.receiver.range_session().is_none());
+
+    // Tag and digest validation is unchanged for map opens.
+    assert_eq!(
+        ota.range_open(&map_open_payload("map-2026-03", &[9u8; 31]), 0, &mut host),
+        Err(E_INVALID)
+    );
+    assert_eq!(
+        ota.range_open(&map_open_payload("", &sha()), 0, &mut host),
+        Err(E_INVALID)
+    );
+
+    let response = ota
+        .range_open(&map_open_payload("map-2026-03", &sha()), 0, &mut host)
+        .expect("map range open");
+    let session = response.u32_field("session").expect("session id");
+    assert!(session >= 1);
+    assert_eq!(
+        ota.receiver.range_session().map(|s| s.component),
+        Some(otap::Component::Map)
+    );
+    assert_eq!(
+        host.published_components.last(),
+        Some(&(otap::Component::Map, true))
+    );
+    assert!(host
+        .notified_components
+        .iter()
+        .any(|(component, request)| *component == otap::Component::Map
+            && request == "range-session:open:map-2026-03"));
+}
+
+#[test]
+fn map_range_req_data_stats_and_end_route_through_the_map_component() {
+    use scootie_bluetooth::bulk::encode_data_frame;
+
+    let mut ota = Ota::new(temp_dir("map-flow"));
+    let mut host = RecordingHost {
+        stats: (4096, 8192),
+        ..RecordingHost::default()
+    };
+    let session = ota
+        .range_open(&map_open_payload("map-2026-03", &sha()), 0, &mut host)
+        .unwrap()
+        .u32_field("session")
+        .unwrap();
+
+    let req = scootie_bluetooth::ble_cbor::map([
+        ("session", Value::U64(u64::from(session))),
+        ("offset", Value::U64(1024)),
+        ("length", Value::U64(8)),
+    ]);
+    ota.range_req(&req, 0, &mut host).unwrap();
+    assert_eq!(
+        host.notified_components.last(),
+        Some(&(otap::Component::Map, "range-req:1024:8".to_string()))
+    );
+
+    let frame = encode_data_frame(session, 1024, b"mapchunk");
+    ota.on_data(&frame, 10, &mut host).unwrap();
+    assert_eq!(
+        host.range_chunks,
+        vec![(otap::Component::Map, 1024, b"mapchunk".to_vec())]
+    );
+
+    let end = ota
+        .range_end(
+            &scootie_bluetooth::ble_cbor::map([("session", Value::U64(u64::from(session)))]),
+            20,
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(end.u64_field("fetched"), Some(4096));
+    assert_eq!(end.u64_field("reused"), Some(8192));
+    assert_eq!(
+        host.published_components.last(),
+        Some(&(otap::Component::Map, false))
+    );
+    assert!(host
+        .notified_components
+        .iter()
+        .any(|(component, request)| *component == otap::Component::Map
+            && request == "range-session:end"));
+    assert!(ota.receiver.range_session().is_none());
+}
+
+#[test]
+fn map_range_disconnect_clears_session_and_notifies_mapstore() {
+    let mut ota = Ota::new(temp_dir("map-disconnect"));
+    let mut host = RecordingHost::default();
+    ota.range_open(&map_open_payload("map-2026-03", &sha()), 0, &mut host)
+        .unwrap();
+    ota.receiver.disconnect(&mut host);
+    assert!(ota.receiver.range_session().is_none());
+    assert_eq!(
+        host.published_components.last(),
+        Some(&(otap::Component::Map, false))
+    );
+    assert!(host
+        .notified_components
+        .iter()
+        .any(|(component, request)| *component == otap::Component::Map
+            && request == "range-session:end"));
+}
+
+#[test]
+fn map_start_is_rejected_because_maps_use_range_sessions() {
+    let mut ota = Ota::new(temp_dir("map-start"));
+    let mut host = RecordingHost::default();
+    let start = scootie_bluetooth::ble_cbor::map([
+        ("component", Value::Text("map".into())),
+        ("bundle_id", Value::Text("map-bundle".into())),
+        ("size", Value::U64(1)),
+        ("sha256", Value::Bytes(sha())),
+    ]);
+    assert_eq!(ota.start(&start, 0, &mut host), Err(E_INVALID));
+    assert!(!ota.busy());
 }
 
 #[test]

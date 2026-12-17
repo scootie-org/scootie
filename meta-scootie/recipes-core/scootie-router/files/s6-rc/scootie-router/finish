@@ -1,0 +1,13 @@
+#!/bin/sh
+# Exit 125 when gated on missing router packs so s6-supervise marks the service
+# down permanently instead of crash-looping. Otherwise pause 5s before restart
+# (skipping the delay on SIGTERM, $2 == 15); timeout-finish is 10000ms.
+if [ -e /run/scootie/router-gated ]; then
+    rm -f /run/scootie/router-gated
+    exit 125
+fi
+if [ "$2" = 15 ]; then
+    exit 0
+fi
+sleep 5
+exit 0

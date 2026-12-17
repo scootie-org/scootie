@@ -1,0 +1,24 @@
+[package]
+name = "scootie-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "scootie-router — offline scooter routing engine implementing the /route and /locate HTTP subset"
+
+[lib]
+name = "scootie_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scootie-router"
+path = "src/bin/scootie-router.rs"
+
+[dependencies]
+log = { workspace = true }
+scootie-log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+scootie-router-format = { workspace = true }
+
+[lints]
+workspace = true
