@@ -262,7 +262,7 @@ fn edges_match(
     }
     let unpaved1 = e1.surface >= fmt::surface::COMPACTED;
     let unpaved2 = e2.surface >= fmt::surface::COMPACTED;
-    if e1.road_class != e2.road_class
+    !(e1.road_class != e2.road_class
         || e1.is_link() != e2.is_link()
         || e1.use_type != e2.use_type
         || (e1.flags & fmt::edge_flags::TOLL != 0) != (e2.flags & fmt::edge_flags::TOLL != 0)
@@ -271,11 +271,7 @@ fn edges_match(
             != (e2.flags & fmt::edge_flags::DESTINATION_ONLY_HGV != 0)
         || unpaved1 != unpaved2
         || e1.surface != e2.surface
-        || e1.is_roundabout() != e2.is_roundabout()
-    {
-        return false;
-    }
-    true
+        || e1.is_roundabout() != e2.is_roundabout())
 }
 
 fn turn_forbidden(

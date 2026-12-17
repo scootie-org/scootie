@@ -1081,10 +1081,7 @@ fn try_include_prev(
         return true;
     }
 
-    if cur.names.is_empty() && step_tokens[i - 1].is_empty() && include_unnamed_prev_edge(&ctx) {
-        return true;
-    }
-    false
+    cur.names.is_empty() && step_tokens[i - 1].is_empty() && include_unnamed_prev_edge(&ctx)
 }
 
 fn compute_begin_names(
