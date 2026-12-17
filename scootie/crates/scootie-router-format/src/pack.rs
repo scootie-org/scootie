@@ -692,9 +692,13 @@ pub fn changed_buckets(
     sort_records(&mut old_sorted);
     let mut changed = Vec::new();
     for (kind_idx, kind) in RecordKind::ALL.iter().enumerate() {
-        for bucket in 0..BUCKET_COUNT {
+        for (bucket, root) in target_manifest.bucket_roots[kind_idx]
+            .iter()
+            .enumerate()
+            .take(BUCKET_COUNT)
+        {
             let actual = hex(&bucket_root(&old_sorted, *kind, bucket));
-            if actual != target_manifest.bucket_roots[kind_idx][bucket] {
+            if actual != *root {
                 changed.push((*kind, bucket));
             }
         }
@@ -791,9 +795,13 @@ where
     let mut stats = SyncStats::default();
     let mut ops = Vec::new();
     for (kind_idx, kind) in RecordKind::ALL.iter().enumerate() {
-        for bucket in 0..BUCKET_COUNT {
+        for (bucket, root) in target_manifest.bucket_roots[kind_idx]
+            .iter()
+            .enumerate()
+            .take(BUCKET_COUNT)
+        {
             let local_bucket_hash = hex(&bucket_root(&local_sorted, *kind, bucket));
-            if local_bucket_hash == target_manifest.bucket_roots[kind_idx][bucket] {
+            if local_bucket_hash == *root {
                 continue;
             }
             stats.changed_buckets += 1;

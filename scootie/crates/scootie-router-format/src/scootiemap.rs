@@ -1356,9 +1356,8 @@ fn serialize_header(header: &ImageHeader) -> Result<Vec<u8>, FormatError> {
     push_u32(&mut out, version_len);
     out.extend_from_slice(header.region.as_bytes());
     out.extend_from_slice(header.version.as_bytes());
-    for component in 0..COMPONENT_COUNT {
-        for bucket in 0..BUCKET_COUNT {
-            let desc = &header.buckets[component][bucket];
+    for buckets in header.buckets.iter().take(COMPONENT_COUNT) {
+        for desc in buckets.iter().take(BUCKET_COUNT) {
             push_u64(&mut out, desc.offset);
             push_u32(&mut out, desc.compressed_len);
             push_u32(&mut out, desc.raw_len);
@@ -2731,8 +2730,7 @@ pub fn write_index_file(path: &Path, index: &ImageIndex) -> Result<(), FormatErr
     push_u32(&mut out, header_len_u32);
     out.extend_from_slice(&header_bytes);
     for component in ComponentKind::ALL {
-        for bucket in 0..BUCKET_COUNT {
-            let table = &index.buckets[component.index()][bucket];
+        for table in index.buckets[component.index()].iter().take(BUCKET_COUNT) {
             if table.entries.is_empty() {
                 push_u32(&mut out, 0);
                 push_u32(&mut out, 0);

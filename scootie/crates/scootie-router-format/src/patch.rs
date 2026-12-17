@@ -1415,8 +1415,8 @@ pub fn decode_geocoder_row_patch(
                 return Err(FormatError::new("geocoder XOR row delta length mismatch"));
             }
             let mut out = Vec::with_capacity(new_len);
-            for i in 0..new_len {
-                out.push(row.data[i] ^ old.get(i).copied().unwrap_or(0));
+            for (i, byte) in row.data.iter().enumerate().take(new_len) {
+                out.push(*byte ^ old.get(i).copied().unwrap_or(0));
             }
             Ok(out)
         }
@@ -1465,8 +1465,8 @@ pub fn decode_router_row_patch(
                 return Err(FormatError::new("router XOR row delta length mismatch"));
             }
             let mut out = Vec::with_capacity(new_len);
-            for i in 0..new_len {
-                out.push(row.data[i] ^ old.get(i).copied().unwrap_or(0));
+            for (i, byte) in row.data.iter().enumerate().take(new_len) {
+                out.push(*byte ^ old.get(i).copied().unwrap_or(0));
             }
             Ok(out)
         }

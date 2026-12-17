@@ -2370,8 +2370,8 @@ impl<'a> GeocoderPutSource<'a> {
                             return Err(FormatError::new("geocoder XOR row delta length mismatch"));
                         }
                         let mut out = Vec::with_capacity(new_len);
-                        for i in 0..new_len {
-                            out.push(row.data[i] ^ old.get(i).copied().unwrap_or(0));
+                        for (i, byte) in row.data.iter().enumerate().take(new_len) {
+                            out.push(*byte ^ old.get(i).copied().unwrap_or(0));
                         }
                         Ok(GeocoderPutPayload::Owned(out))
                     }
