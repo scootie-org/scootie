@@ -90,8 +90,10 @@ const MAX_BUCKET_TABLE_COMPRESSED: usize = 64 * 1024 * 1024;
 const MAX_METADATA_LEN: u64 = 64 * 1024 * 1024;
 const MAX_TILE_LEN: u64 = 512 * 1024 * 1024;
 const MAX_GEOCODER_BIN_LEN: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_CHUNK_RAW_LEN: u32 = 256 * 1024 * 1024;
-const MAX_CHUNK_COMPRESSED_LEN: u64 = 512 * 1024 * 1024;
+// A region's entire SCRGEO1 pack is stored as one raw chunk; the largest
+// regions are well over 512 MiB.
+const MAX_CHUNK_RAW_LEN: u32 = 2 * 1024 * 1024 * 1024;
+const MAX_CHUNK_COMPRESSED_LEN: u64 = 2 * 1024 * 1024 * 1024;
 
 const LEAF_TILE_TAG: &[u8; 8] = b"SCMAP03T";
 const LEAF_CHUNK_TAG: &[u8; 8] = b"SCMAP03C";
