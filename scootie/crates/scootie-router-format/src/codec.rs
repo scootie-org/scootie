@@ -596,6 +596,25 @@ impl ViaRestrictionRecord {
     }
 }
 
+impl SpatialRecord {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64_vec(&self.edges);
+        w.out
+    }
+
+    pub fn decode(key: u64, data: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(data);
+        let edges = r.u64_vec()?;
+        r.finish()?;
+        Ok(Self { key, edges })
+    }
+
+    pub fn raw(&self) -> RawRecord {
+        RawRecord::new(RecordKind::Spatial, self.key, self.encode())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,24 +651,5 @@ mod tests {
         assert!(EdgeAccessRestrictionRecord::decode_text("plain name")
             .unwrap()
             .is_none());
-    }
-}
-
-impl SpatialRecord {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u64_vec(&self.edges);
-        w.out
-    }
-
-    pub fn decode(key: u64, data: &[u8]) -> Result<Self, FormatError> {
-        let mut r = Reader::new(data);
-        let edges = r.u64_vec()?;
-        r.finish()?;
-        Ok(Self { key, edges })
-    }
-
-    pub fn raw(&self) -> RawRecord {
-        RawRecord::new(RecordKind::Spatial, self.key, self.encode())
     }
 }
