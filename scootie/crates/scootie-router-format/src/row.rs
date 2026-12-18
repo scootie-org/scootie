@@ -53,6 +53,7 @@ const KEY_SHIFT: u8 = 4;
 const KEY_MASK: u8 = 0x30;
 const FULL_REFS_FLAG: u8 = 0x40;
 const RESERVED_MASK: u8 = 0x80;
+const LLINDEX_FLAG: u8 = RESERVED_MASK;
 const STABLE_REF_MASK: u32 = 0x00ff_ffff;
 const STABLE_REF_SENTINEL: u32 = 0x00ff_ffff;
 
@@ -248,7 +249,7 @@ impl RowRefContext {
 /// True when a row carries full 64-bit references instead of stable 24-bit ids.
 pub fn row_uses_full_refs(bytes: &[u8]) -> Result<bool, FormatError> {
     let header = *bytes.first().ok_or_else(|| FormatError::new("empty row"))?;
-    if header & 0x80 != 0 {
+    if header & RESERVED_MASK != 0 && row_kind(bytes)? != RecordKind::Edge {
         return Err(FormatError::new("row header reserved bit is set"));
     }
     Ok(header & FULL_REFS_FLAG != 0)
@@ -621,7 +622,12 @@ fn encode_row_internal(
             let derived =
                 derive_edge_key(edge.way_id, edge.from, edge.to, edge.geom_reversed) == record.key;
             let state = u8::from(derived);
-            let mut out = vec![kind as u8 | (state << KEY_SHIFT) | ref_flag];
+            let mut out = vec![
+                kind as u8
+                    | (state << KEY_SHIFT)
+                    | ref_flag
+                    | if edge.llindex != 0 { LLINDEX_FLAG } else { 0 },
+            ];
             if state == 0 {
                 write_explicit_key(kind, &mut out, record.key);
             }
@@ -701,6 +707,18 @@ fn encode_row_internal(
                     out.push(0);
                     put_varint(&mut out, edge.access_forward as u64);
                     put_varint(&mut out, edge.access_reverse as u64);
+                }
+            }
+            if edge.llindex != 0 {
+                put_varint(&mut out, edge.llindex as u64);
+            }
+            if edge.lane_count != 0 || edge.name_consistency != 0 || !edge.names.is_empty() {
+                out.push(edge.lane_count);
+                out.push(edge.name_consistency);
+                put_varint(&mut out, edge.names.len() as u64);
+                for name in &edge.names {
+                    write_stable_ref(&mut out, name.key, &ctx.names, full);
+                    out.push(u8::from(name.is_route_number));
                 }
             }
             Ok(out)
@@ -800,16 +818,17 @@ pub fn decode_row_with_context(
 ) -> Result<RawRecord, FormatError> {
     let mut c = Cursor::new(bytes);
     let header = c.u8()?;
-    if header & RESERVED_MASK != 0 {
-        return Err(FormatError::new("row header reserved bits are set"));
-    }
     let full = header & FULL_REFS_FLAG != 0;
     let kind = RecordKind::from_u8(header & KIND_MASK)
         .ok_or_else(|| FormatError::new("invalid row record kind"))?;
+    if header & RESERVED_MASK != 0 && kind != RecordKind::Edge {
+        return Err(FormatError::new("row header reserved bits are set"));
+    }
+    let has_llindex = header & LLINDEX_FLAG != 0;
     let raw = header & RAW_FLAG != 0;
     let state = (header & KEY_MASK) >> KEY_SHIFT;
     if raw {
-        if state != 0 {
+        if state != 0 || has_llindex {
             return Err(FormatError::new("raw row has invalid key state"));
         }
         let key = read_explicit_key(kind, &mut c)?;
@@ -968,6 +987,31 @@ pub fn decode_row_with_context(
                     }
                 }
             };
+            let llindex = if has_llindex {
+                u32::try_from(c.varint()?)
+                    .map_err(|_| FormatError::new("edge llindex out of range"))?
+            } else {
+                0
+            };
+            let (lane_count, name_consistency, names) = if c.remaining() == 0 {
+                (0, 0, Vec::new())
+            } else {
+                let lane_count = c.u8()?;
+                let name_consistency = c.u8()?;
+                let count = usize::try_from(c.varint()?)
+                    .map_err(|_| FormatError::new("edge name list too long"))?;
+                if count > c.remaining() {
+                    return Err(FormatError::new("edge name list exceeds row"));
+                }
+                let mut names = Vec::with_capacity(count);
+                for _ in 0..count {
+                    names.push(EdgeNameRef {
+                        key: read_stable_ref(&mut c, &ctx.names, full, "name")?,
+                        is_route_number: c.u8()? != 0,
+                    });
+                }
+                (lane_count, name_consistency, names)
+            };
             c.finish()?;
             let key = match state {
                 0 => explicit_key.expect("explicit key"),
@@ -978,8 +1022,12 @@ pub fn decode_row_with_context(
                 from,
                 to,
                 way_id,
+                llindex,
                 name_key,
                 ref_key,
+                names,
+                lane_count,
+                name_consistency,
                 geom_key,
                 speed_kph,
                 speed_limit_kph,
@@ -1083,11 +1131,12 @@ fn decode_coord(value: i64, what: &str) -> Result<i32, FormatError> {
 /// Parse the record kind byte of a row without decoding payload fields.
 pub fn row_kind(bytes: &[u8]) -> Result<RecordKind, FormatError> {
     let header = *bytes.first().ok_or_else(|| FormatError::new("empty row"))?;
-    if header & RESERVED_MASK != 0 {
+    let kind = RecordKind::from_u8(header & KIND_MASK)
+        .ok_or_else(|| FormatError::new("invalid row record kind"))?;
+    if header & RESERVED_MASK != 0 && kind != RecordKind::Edge {
         return Err(FormatError::new("row header reserved bits are set"));
     }
-    RecordKind::from_u8(header & KIND_MASK)
-        .ok_or_else(|| FormatError::new("invalid row record kind"))
+    Ok(kind)
 }
 
 /// Derive only the stable record key of a row. Edge keys with derived state
@@ -1100,16 +1149,16 @@ pub fn decode_row_key(
 ) -> Result<(RecordKind, u64), FormatError> {
     let mut c = Cursor::new(bytes);
     let header = c.u8()?;
-    if header & RESERVED_MASK != 0 {
-        return Err(FormatError::new("row header reserved bits are set"));
-    }
     let kind = RecordKind::from_u8(header & KIND_MASK)
         .ok_or_else(|| FormatError::new("invalid row record kind"))?;
+    if header & RESERVED_MASK != 0 && kind != RecordKind::Edge {
+        return Err(FormatError::new("row header reserved bits are set"));
+    }
     let full = header & FULL_REFS_FLAG != 0;
     let raw = header & RAW_FLAG != 0;
     let state = (header & KEY_MASK) >> KEY_SHIFT;
     if raw {
-        if state != 0 {
+        if state != 0 || header & LLINDEX_FLAG != 0 {
             return Err(FormatError::new("raw row has invalid key state"));
         }
         return Ok((kind, read_explicit_key(kind, &mut c)?));

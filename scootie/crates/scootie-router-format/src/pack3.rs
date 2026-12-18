@@ -36,8 +36,9 @@ use crate::FormatError;
 
 pub const PACK3_MAGIC: &[u8; 8] = b"SCRPACK3";
 /// File container version stored in the `SCRPACK3` single-file header.
-pub const PACK3_FILE_VERSION: u32 = 2;
+pub const PACK3_FILE_VERSION: u32 = 3;
 const PACK3_VERSION: u32 = PACK3_FILE_VERSION;
+const PACK3_PRE_LLINDEX_VERSION: u32 = 2;
 const PACK3_HEADER_LEN: usize = 20;
 const PACK3_ENTRY_LEN: usize = 64;
 const SECTION_COUNT: usize = 6;
@@ -62,7 +63,8 @@ const CHUNK_HEADER_FIXED: usize = 32;
 
 const NAME_COLS: usize = 5;
 const NODE_COLS: usize = 9;
-const EDGE_COLS: usize = 30;
+const EDGE_PRE_LLINDEX_COLS: usize = 30;
+const EDGE_COLS: usize = 31;
 const GEOM_COLS: usize = 9;
 const VIA_COLS: usize = 4;
 const SPATIAL_COLS: usize = 3;
@@ -112,7 +114,9 @@ const EDGE_FLAGS: usize = 25;
 const EDGE_ACCESS_FORWARD: usize = 26;
 const EDGE_ACCESS_REVERSE: usize = 27;
 const EDGE_REVERSED: usize = 28;
-const EDGE_FALLBACK: usize = 29;
+const EDGE_LLINDEX: usize = 29;
+const EDGE_FALLBACK: usize = 30;
+const EDGE_PRE_LLINDEX_FALLBACK: usize = 29;
 
 const GEOM_COUNTS: usize = 0;
 const GEOM_DERIVED: usize = 1;
@@ -939,6 +943,7 @@ struct ChunkHeader<'a> {
     section_records: u64,
     record_count: usize,
     columns: Vec<&'a [u8]>,
+    version: u32,
 }
 
 fn encode_chunk_raw(
@@ -989,7 +994,7 @@ fn parse_chunk_raw<'a>(
         return Err(FormatError::new("bad pack3 chunk magic"));
     }
     let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if version != PACK3_VERSION {
+    if version != PACK3_VERSION && version != PACK3_PRE_LLINDEX_VERSION {
         return Err(FormatError::new(format!(
             "unsupported pack3 chunk version {version}"
         )));
@@ -1021,6 +1026,11 @@ fn parse_chunk_raw<'a>(
         return Err(FormatError::new("pack3 chunk record count is unreasonable"));
     }
     let col_count = u32::from_le_bytes(data[28..32].try_into().unwrap()) as usize;
+    let expected_cols = if kind == RecordKind::Edge as u8 && version == PACK3_PRE_LLINDEX_VERSION {
+        EDGE_PRE_LLINDEX_COLS
+    } else {
+        expected_cols
+    };
     if col_count != expected_cols {
         return Err(FormatError::new(format!(
             "pack3 chunk has {col_count} columns, expected {expected_cols}"
@@ -1063,6 +1073,7 @@ fn parse_chunk_raw<'a>(
         section_records,
         record_count,
         columns,
+        version,
     })
 }
 
@@ -1157,7 +1168,7 @@ pub fn parse_pack3(data: &[u8]) -> Result<Vec<Pack3Chunk>, FormatError> {
         return Err(FormatError::new("bad pack3 magic"));
     }
     let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if version != PACK3_VERSION {
+    if version != PACK3_VERSION && version != PACK3_PRE_LLINDEX_VERSION {
         return Err(FormatError::new(format!(
             "unsupported pack3 version {version}"
         )));
@@ -1665,12 +1676,19 @@ fn encode_edge_chunks(
         let mut flags_col = Vec::new();
         let mut access_forward_col = Vec::new();
         let mut access_reverse_col = Vec::new();
+        let mut llindex_col = Vec::new();
         let mut rev_bits = vec![0u8; bitset_len(count)];
         let mut fallback = RawFallbackWriter::new(count);
         for (i, rec) in rows.iter().enumerate() {
             let edge = match EdgeRecord::decode(rec.key, &rec.payload) {
-                Ok(edge) => edge,
-                Err(_) => {
+                Ok(edge)
+                    if edge.lane_count == 0
+                        && edge.name_consistency == 0
+                        && edge.names.is_empty() =>
+                {
+                    edge
+                }
+                _ => {
                     fallback.mark(i, &rec.payload);
                     write_forced_escape(&mut from_bw, &mut from_esc, 0, node_ids);
                     write_forced_escape(&mut to_bw, &mut to_esc, 0, node_ids);
@@ -1690,6 +1708,7 @@ fn encode_edge_chunks(
                     varint(&mut flags_col, 0);
                     varint(&mut access_forward_col, 0);
                     varint(&mut access_reverse_col, 0);
+                    varint(&mut llindex_col, 0);
                     continue;
                 }
             };
@@ -1716,6 +1735,7 @@ fn encode_edge_chunks(
             varint(&mut flags_col, edge.flags as u64);
             varint(&mut access_forward_col, edge.access_forward as u64);
             varint(&mut access_reverse_col, edge.access_reverse as u64);
+            varint(&mut llindex_col, edge.llindex as u64);
             if rev {
                 set_bit(&mut rev_bits, i);
             }
@@ -1778,6 +1798,7 @@ fn encode_edge_chunks(
                 access_forward_col,
                 access_reverse_col,
                 rev_bits,
+                llindex_col,
                 fallback.finish(),
             ],
         )?;
@@ -2431,6 +2452,12 @@ fn decode_edges_pass1(
         let hdr = open_block(block)?;
         let cols = &hdr.columns;
         let count = hdr.record_count;
+        let has_llindex = hdr.version >= PACK3_VERSION;
+        let fallback_col = if has_llindex {
+            cols[EDGE_FALLBACK]
+        } else {
+            cols[EDGE_PRE_LLINDEX_FALLBACK]
+        };
         validate_bitset(cols[EDGE_KEY_DERIVED], count)?;
         validate_bitset(cols[EDGE_GEOM_MASK], count)?;
         validate_bitset(cols[EDGE_NAME_MASK], count)?;
@@ -2485,7 +2512,7 @@ fn decode_edges_pass1(
         )?;
         let mut way_reader = BitReader::new(cols[EDGE_WAY_INDEX]);
         let mut key_exc = Cursor::new(cols[EDGE_KEY_EXCEPTIONS]);
-        let raw_fallback = RawFallbackReader::new(cols[EDGE_FALLBACK], count)?;
+        let raw_fallback = RawFallbackReader::new(fallback_col, count)?;
         let mut prev_key: Option<u64> = None;
         for i in 0..count {
             let from_key = resolve_required_ref(&mut from_bw, &mut from_esc, node_resolver)?;
@@ -2727,6 +2754,12 @@ fn decode_edges_pass2(
         let hdr = open_block(block)?;
         let cols = &hdr.columns;
         let count = hdr.record_count;
+        let has_llindex = hdr.version >= PACK3_VERSION;
+        let fallback_col = if has_llindex {
+            cols[EDGE_FALLBACK]
+        } else {
+            cols[EDGE_PRE_LLINDEX_FALLBACK]
+        };
         validate_bitset(cols[EDGE_KEY_DERIVED], count)?;
         validate_bitset(cols[EDGE_GEOM_MASK], count)?;
         validate_bitset(cols[EDGE_NAME_MASK], count)?;
@@ -2802,7 +2835,8 @@ fn decode_edges_pass2(
         let mut flags_cur = Cursor::new(cols[EDGE_FLAGS]);
         let mut access_forward_cur = Cursor::new(cols[EDGE_ACCESS_FORWARD]);
         let mut access_reverse_cur = Cursor::new(cols[EDGE_ACCESS_REVERSE]);
-        let mut raw_fallback = RawFallbackReader::new(cols[EDGE_FALLBACK], count)?;
+        let mut llindex_cur = Cursor::new(if has_llindex { cols[EDGE_LLINDEX] } else { &[] });
+        let mut raw_fallback = RawFallbackReader::new(fallback_col, count)?;
         for i in 0..count {
             let from_key = resolve_required_ref(&mut from_bw, &mut from_esc, node_resolver)?;
             let to_key = resolve_required_ref(&mut to_bw, &mut to_esc, node_resolver)?;
@@ -2839,14 +2873,24 @@ fn decode_edges_pass2(
                 .map_err(|_| FormatError::new("edge access_forward out of range"))?;
             let access_reverse = u16::try_from(access_reverse_cur.var_u64()?)
                 .map_err(|_| FormatError::new("edge access_reverse out of range"))?;
+            let llindex = if has_llindex {
+                u32::try_from(llindex_cur.var_u64()?)
+                    .map_err(|_| FormatError::new("edge llindex out of range"))?
+            } else {
+                0
+            };
             let raw_fb = raw_fallback.is_fallback(i);
             let edge = EdgeRecord {
                 key,
                 from: from_key,
                 to: to_key,
                 way_id,
+                llindex,
                 name_key,
                 ref_key,
+                names: Vec::new(),
+                lane_count: 0,
+                name_consistency: 0,
                 geom_key,
                 speed_kph,
                 speed_limit_kph: cols[EDGE_LIMIT][i],
@@ -2879,6 +2923,9 @@ fn decode_edges_pass2(
         flags_cur.finish()?;
         access_forward_cur.finish()?;
         access_reverse_cur.finish()?;
+        if has_llindex {
+            llindex_cur.finish()?;
+        }
         raw_fallback.finish()?;
     }
     records.sort_by_key(|r| r.key);

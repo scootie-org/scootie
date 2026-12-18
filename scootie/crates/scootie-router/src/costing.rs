@@ -233,6 +233,12 @@ impl CostModel {
         self.opts.top_speed_kph
     }
 
+    /// Valhalla `MotorScooterCost::AStarCostFactor()`:
+    /// `kSpeedFactor[top_speed_] * min_linear_cost_factor_`.
+    pub fn astar_cost_factor(&self) -> f32 {
+        speed_factor_f32(self.opts.top_speed_kph as u32)
+    }
+
     pub fn edge_allowed(&self, graph: &Graph, edge_idx: u32) -> bool {
         let edge = &graph.edges[edge_idx as usize];
         edge.access_forward & K_MOPED_ACCESS != 0
@@ -421,6 +427,17 @@ impl CostModel {
 
     /// Lower-bound speed used by A* in km/h. Ferries use raw edge speed, so
     /// include the fastest ferry to keep the heuristic admissible.
+    /// Edge-level traffic control flags exposed to costing. Valhalla's
+    /// runtime transition matrix already folds these into `stop_impact`.
+    pub fn edge_traffic_control(&self, graph: &Graph, edge_idx: u32) -> (bool, bool, bool) {
+        let edge = &graph.edges[edge_idx as usize];
+        (
+            edge.is_traffic_signal(),
+            edge.is_stop_sign(),
+            edge.is_yield_sign(),
+        )
+    }
+
     pub fn heuristic_speed_kph(&self, graph: &Graph) -> f64 {
         self.opts
             .top_speed_kph
@@ -429,38 +446,71 @@ impl CostModel {
     }
 }
 
-fn edge_name_texts<'a>(graph: &'a Graph, edge: &Edge) -> Vec<&'a str> {
-    let mut texts = Vec::with_capacity(4);
+fn for_each_name_token<'a>(
+    graph: &'a Graph,
+    edge: &Edge,
+    mut f: impl FnMut(&'a str) -> bool,
+) -> bool {
+    // Current packs store the exact ordered EdgeInfo tokens, including
+    // official names. Legacy packs only have name_key/ref_key.
+    if !edge.names.is_empty() {
+        for name in &edge.names {
+            if let Some(text) = graph.names.get(&name.key) {
+                for part in text.split(';') {
+                    if !part.is_empty() && f(part) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     for key in [edge.name_key, edge.ref_key] {
         if key == fmt::NONE_KEY {
             continue;
         }
         if let Some(text) = graph.names.get(&key) {
             // Valhalla splits both name and ref on ';' (GetTagTokens) before
-            // comparing base names, so "B 1;B 5" shares "B 1" with "B 1".
+            // comparing base names, preserving whitespace within each token.
             for part in text.split(';') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() && !texts.contains(&trimmed) {
-                    texts.push(trimmed);
+                if !part.is_empty() && f(part) {
+                    return true;
                 }
             }
         }
     }
-    texts
+    false
+}
+
+fn has_name_token(graph: &Graph, edge: &Edge) -> bool {
+    for_each_name_token(graph, edge, |_| true)
 }
 
 /// Valhalla ConsistentNames: two edges are consistent when both have no names
-/// (name or route ref), or they share a base name from their name/ref lists.
+/// or they share a base name from their ordered EdgeInfo tokens.
 pub fn names_consistent(graph: &Graph, a: &Edge, b: &Edge) -> bool {
-    if a.name_key == b.name_key && a.ref_key == b.ref_key {
+    if a.name_key == b.name_key
+        && a.ref_key == b.ref_key
+        && (a.name_key != fmt::NONE_KEY || a.ref_key != fmt::NONE_KEY || a.names == b.names)
+    {
         return true;
     }
-    let a_names = edge_name_texts(graph, a);
-    let b_names = edge_name_texts(graph, b);
-    if a_names.is_empty() && b_names.is_empty() {
+    let mut a_has = false;
+    let mut b_has = false;
+    let matched = for_each_name_token(graph, a, |an| {
+        a_has = true;
+        for_each_name_token(graph, b, |bn| {
+            b_has = true;
+            an == bn
+        })
+    });
+    if matched {
         return true;
     }
-    a_names.iter().any(|an| b_names.iter().any(|bn| an == bn))
+    if !a_has {
+        b_has = has_name_token(graph, b);
+    }
+    !a_has && !b_has
 }
 
 /// Turn angle classification lookup table.
@@ -478,22 +528,41 @@ pub fn turn_type_from_degree(degree: u32) -> u8 {
     }
 }
 
-pub(crate) fn osrm_turn_lookup(angle: i32, right_hand: bool) -> f64 {
-    let symmetric = if angle > 180 { angle - 360 } else { angle };
-    let (bias_num, bias_den) = if symmetric >= 0 {
-        if right_hand {
-            (K_OSRM_TURN_BIAS_INV, K_OSRM_TURN_BIAS)
-        } else {
+fn build_turn_lookup(right_hand: bool) -> [f64; 360] {
+    let mut table = [0.0f64; 360];
+    for (angle, slot) in table.iter_mut().enumerate() {
+        let angle = angle as i32;
+        let symmetric = if angle > 180 { angle - 360 } else { angle };
+        let (bias_num, bias_den) = if symmetric >= 0 {
+            if right_hand {
+                (K_OSRM_TURN_BIAS_INV, K_OSRM_TURN_BIAS)
+            } else {
+                (K_OSRM_TURN_BIAS, K_OSRM_TURN_BIAS_INV)
+            }
+        } else if right_hand {
             (K_OSRM_TURN_BIAS, K_OSRM_TURN_BIAS_INV)
-        }
-    } else if right_hand {
-        (K_OSRM_TURN_BIAS, K_OSRM_TURN_BIAS_INV)
+        } else {
+            (K_OSRM_TURN_BIAS_INV, K_OSRM_TURN_BIAS)
+        };
+        let mag = symmetric.unsigned_abs() as f64;
+        let exponent = -((13.0 * bias_num * mag / 180.0) - 6.5 * bias_den);
+        *slot = K_OSRM_TURN_PENALTY / (1.0 + exponent.exp());
+    }
+    table
+}
+
+static OSRM_TURN_LEFT: std::sync::LazyLock<[f64; 360]> =
+    std::sync::LazyLock::new(|| build_turn_lookup(false));
+static OSRM_TURN_RIGHT: std::sync::LazyLock<[f64; 360]> =
+    std::sync::LazyLock::new(|| build_turn_lookup(true));
+
+pub(crate) fn osrm_turn_lookup(angle: i32, right_hand: bool) -> f64 {
+    let idx = angle.rem_euclid(360) as usize;
+    if right_hand {
+        OSRM_TURN_RIGHT[idx]
     } else {
-        (K_OSRM_TURN_BIAS_INV, K_OSRM_TURN_BIAS)
-    };
-    let mag = symmetric.unsigned_abs() as f64;
-    let exponent = -((13.0 * bias_num * mag / 180.0) - 6.5 * bias_den);
-    K_OSRM_TURN_PENALTY / (1.0 + exponent.exp())
+        OSRM_TURN_LEFT[idx]
+    }
 }
 
 pub(crate) fn osrm_turn_duration_raw(
@@ -522,7 +591,7 @@ fn osrm_turn_duration(graph: &Graph, from_edge_idx: u32, to_edge_idx: u32, node:
     osrm_turn_duration_raw(
         turn_degree,
         node.drive_on_right(),
-        node.flags & node_flags::TRAFFIC_SIGNAL != 0,
+        node.has_traffic_signal(),
         physical_edge_degree(graph, node),
     )
 }
@@ -533,6 +602,9 @@ fn osrm_turn_duration(graph: &Graph, from_edge_idx: u32, to_edge_idx: u32, node:
 /// distinct undirected physical segments touching the node. Only the `> 2`
 /// threshold in OSRMCarTurnDuration is observable, so stop at 3.
 fn physical_edge_degree(graph: &Graph, node: &Node) -> usize {
+    if node.outgoing.len() >= 3 || node.incoming.len() >= 3 {
+        return 3;
+    }
     let mut seen = [(0_u64, 0_u32, 0_u32, 0_u64); 3];
     let mut count = 0usize;
     for &edge_idx in node.outgoing.iter().chain(node.incoming.iter()) {
@@ -561,11 +633,27 @@ fn physical_edge_degree(graph: &Graph, node: &Node) -> usize {
 /// Valhalla's `kSpeedFactor[s]` is a compile-time float table:
 /// `(kSecPerHour * 0.001f) / float(s)` seconds per metre, with slot 0 set to
 /// `kSecPerHour`.
+static SPEED_FACTOR_TABLE: std::sync::LazyLock<[f32; 253]> = std::sync::LazyLock::new(|| {
+    let mut table = [0.0f32; 253];
+    table[0] = 3600.0_f32;
+    let mut s = 1usize;
+    while s < table.len() {
+        table[s] = (3600.0_f32 * 0.001_f32) / s as f32;
+        s += 1;
+    }
+    table
+});
+
 fn speed_factor_f32(speed: u32) -> f32 {
-    if speed == 0 {
-        3600.0_f32
-    } else {
-        (3600.0_f32 * 0.001_f32) / speed as f32
+    match SPEED_FACTOR_TABLE.get(speed as usize) {
+        Some(&value) => value,
+        None => {
+            if speed == 0 {
+                3600.0_f32
+            } else {
+                (3600.0_f32 * 0.001_f32) / speed as f32
+            }
+        }
     }
 }
 

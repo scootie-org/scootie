@@ -1,23 +1,34 @@
-//! Bidirectional A* search modelling Valhalla's BidirectionalAStar:
-//! independent forward/reverse hierarchy transition budgets, frontier
-//! selection by sort cost with hierarchy-limit forcing, edge-overlap
-//! connection detection, and a 420 s post-connection cost threshold.
+//! Bidirectional A* search ported from Valhalla 3.6.3
+//! `thor::BidirectionalAStar`: f32 costs and sorting, in-place temporary
+//! label updates, Valhalla's DoubleBucketQueue ordering (including its
+//! unchanged-bucket decrease behavior and overflow rebasing), exact A*
+//! heuristic factor and hierarchy-limit pruning.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use scootie_router_format as fmt;
 
 use crate::costing::CostModel;
+use crate::geo;
 use crate::graph::{Edge, Graph, SnapCandidate};
 use crate::search::{next_hist_context, PathStep, RouteSolution};
 
-// Valhalla defaults from hierarchy_limits.h for bidirectional A*.
+// Valhalla hierarchy_limits.h defaults for bidirectional A*.
 const K_MAX_UP_TRANSITIONS: [u64; 3] = [0, 400, 100];
 const K_SCALE: [u64; 3] = [1, 1, 1];
-const K_EXPAND_WITHIN_M: [f64; 3] = [1.0e8, 20_000.0, 5_000.0];
-const K_THRESHOLD_DELTA: f64 = 420.0;
+const K_EXPAND_WITHIN_M: [f32; 3] = [f32::MAX, 20_000.0, 5_000.0];
+const K_THRESHOLD_DELTA: f32 = 420.0;
+static BIDIR_TRACE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("SCOOTIE_BIDIR_TRACE").is_some());
+
+macro_rules! btrace {
+    ($($arg:tt)*) => {
+        if *BIDIR_TRACE {
+            eprintln!($($arg)*);
+        }
+    };
+}
 
 fn edge_level(edge: &Edge) -> usize {
     if edge.road_class <= fmt::road_class::PRIMARY {
@@ -29,18 +40,18 @@ fn edge_level(edge: &Edge) -> usize {
     }
 }
 
-fn stop_expanding(level: usize, up: &[u64; 3], dist: f64, relax: bool) -> bool {
-    // RelaxHierarchyLimits for bidirectional search: 8x transitions, 2x distance.
-    let (max_scale, dist_scale) = if relax { (8, 2.0) } else { (1, 1.0) };
-    up[level] > K_MAX_UP_TRANSITIONS[level] * K_SCALE[level] * max_scale
-        && dist > K_EXPAND_WITHIN_M[level] * dist_scale
+fn stop_expanding(level: usize, up: &[u64; 3], dist: f32, relax: bool) -> bool {
+    // DynamicCost::RelaxHierarchyLimits(using_bidirectional=true).
+    let (max_scale, dist_scale) = if relax {
+        (8u64, 2.0f32)
+    } else {
+        (1u64, 1.0f32)
+    };
+    let max_up = K_MAX_UP_TRANSITIONS[level] * K_SCALE[level] * max_scale;
+    let within = K_EXPAND_WITHIN_M[level] * dist_scale;
+    up[level] > max_up && dist > within
 }
 
-fn bucket_of(cost: f64) -> i64 {
-    cost.floor() as i64
-}
-
-const STATUS_UNREACHED: u8 = 0;
 const STATUS_TEMPORARY: u8 = 1;
 const STATUS_PERMANENT: u8 = 2;
 const STATUS_SKIPPED: u8 = 3;
@@ -99,34 +110,70 @@ fn is_reverse_uturn(graph: &Graph, cur: u32, candidate: u32, node_idx: u32) -> b
     p.from == c.to && p.to == c.from && p.way_id == c.way_id && p.geom_key == c.geom_key
 }
 
-// Valhalla midgard::DistanceApproximator: pythagorean approximation using
-// kMetersPerDegreeLat and cosf of the test point latitude. Asymmetric when the
-// two points differ in latitude; the asymmetry is what Valhalla's cost_diff_
-// compensates for between the forward and reverse searches.
-const K_METERS_PER_DEG_LAT: f64 = 110567.0;
-
-fn approx_distance_m(center_lat: f64, center_lon: f64, lat: f64, lon: f64) -> f64 {
-    let lng_scale = ((center_lat.to_radians()) as f32).cos() as f64;
-    let dy = (lat - center_lat) * K_METERS_PER_DEG_LAT;
-    let dx = (lon - center_lon) * lng_scale * K_METERS_PER_DEG_LAT;
-    (dy * dy + dx * dx).sqrt()
-}
-
-fn node_distance_to_points(graph: &Graph, node_idx: u32, points: &[(f64, f64)]) -> f64 {
-    if points.is_empty() {
-        return 0.0;
-    }
-    let node = &graph.nodes[node_idx as usize];
-    let lat = node.lat();
-    let lon = node.lon();
-    points
+/// Return the flag on the directed edge opposing an actual forward-traversal
+/// edge. Reverse labels in Valhalla inherit not_thru from that opposing edge.
+/// Legacy packs without an opposing record retain the base edge's flag.
+fn opposing_not_thru(graph: &Graph, edge_idx: u32) -> bool {
+    let edge = &graph.edges[edge_idx as usize];
+    let node_idx = edge.to;
+    let opposing = graph.nodes[node_idx as usize]
+        .outgoing
         .iter()
-        .map(|&(tlat, tlon)| approx_distance_m(tlat, tlon, lat, lon))
-        .fold(f64::INFINITY, f64::min)
+        .copied()
+        .chain(graph.shortcuts_out(node_idx).iter().copied())
+        .find(|&candidate| is_reverse_uturn(graph, candidate, edge_idx, node_idx));
+    opposing.map_or_else(
+        || edge.is_not_thru(),
+        |idx| graph.edges[idx as usize].is_not_thru(),
+    )
 }
 
-fn heuristic_m(graph: &Graph, node_idx: u32, target_points: &[(f64, f64)]) -> f64 {
-    node_distance_to_points(graph, node_idx, target_points)
+// Valhalla midgard::DistanceApproximator + AStarHeuristic, in f32 as in
+// distanceapproximator.h / astarheuristic.h.
+const K_METERS_PER_DEG_LAT: f64 = 110567.0;
+const K_RAD_PER_DEG: f32 = std::f32::consts::PI / 180.0_f32;
+
+#[derive(Clone, Copy)]
+struct AstarHeuristic {
+    center_lat: f64,
+    center_lon: f64,
+    m_per_lng_degree: f64,
+    costfactor: f32,
+}
+
+impl AstarHeuristic {
+    fn new(lat: f64, lon: f64, costfactor: f32) -> Self {
+        // DistanceApproximator::LngScalePerLat: cosf(double * float) returns float.
+        let lng_scale = ((lat * K_RAD_PER_DEG as f64) as f32).cos() as f64;
+        Self {
+            center_lat: lat,
+            center_lon: lon,
+            m_per_lng_degree: lng_scale * K_METERS_PER_DEG_LAT,
+            costfactor,
+        }
+    }
+
+    fn distance_squared(&self, lat: f64, lon: f64) -> f64 {
+        let lat_m = (lat - self.center_lat) * K_METERS_PER_DEG_LAT;
+        let lon_m = (lon - self.center_lon) * self.m_per_lng_degree;
+        let lat_sq = lat_m * lat_m;
+        let lon_sq = lon_m * lon_m;
+        lat_sq + lon_sq
+    }
+
+    /// AStarHeuristic::GetDistance: sqrtf(double DistanceSquared).
+    fn distance_at(&self, lat: f64, lon: f64) -> f32 {
+        (self.distance_squared(lat, lon) as f32).sqrt()
+    }
+
+    fn heuristic(&self, lat: f64, lon: f64) -> f32 {
+        self.distance_at(lat, lon) * self.costfactor
+    }
+}
+
+fn node_ll(graph: &Graph, node_idx: u32) -> (f64, f64) {
+    let node = &graph.nodes[node_idx as usize];
+    (node.lat(), node.lon())
 }
 
 // Level presence mask for a node, mirroring Valhalla's node existing on every
@@ -145,84 +192,215 @@ fn node_level_mask(graph: &Graph, node_idx: u32) -> u8 {
 struct FLabel {
     edge: u32,
     parent: Option<u32>,
-    from_frac: f64,
-    to_frac: f64,
-    g: f64,
-    time: f64,
-    dist: f64,
+    g: f32,
+    time: f32,
+    sortcost: f32,
+    tc_cost: f32,
     hist_id: u32,
-    limit_dist: f64,
+    limit_dist: f32,
+    not_thru: bool,
+    not_thru_pruning: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RLabel {
     edge: u32,
     next: Option<u32>,
-    to_frac: f64,
-    g: f64,
-    time: f64,
-    dist: f64,
-    limit_dist: f64,
+    g: f32,
+    time: f32,
+    sortcost: f32,
+    tc_cost: f32,
+    limit_dist: f32,
+    not_thru: bool,
+    not_thru_pruning: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct FOpen {
-    bucket: i64,
-    sortcost: f64,
-    seq: u64,
-    label: u32,
+trait QueueLabel {
+    fn sortcost(&self) -> f32;
 }
-impl PartialEq for FOpen {
-    fn eq(&self, other: &Self) -> bool {
-        self.bucket == other.bucket
-            && self.sortcost.to_bits() == other.sortcost.to_bits()
-            && self.seq == other.seq
-            && self.label == other.label
-    }
-}
-impl Eq for FOpen {}
-impl PartialOrd for FOpen {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for FOpen {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .bucket
-            .cmp(&self.bucket)
-            .then_with(|| self.seq.cmp(&other.seq))
+
+impl QueueLabel for FLabel {
+    fn sortcost(&self) -> f32 {
+        self.sortcost
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ROpen {
-    bucket: i64,
-    sortcost: f64,
-    seq: u64,
+impl QueueLabel for RLabel {
+    fn sortcost(&self) -> f32 {
+        self.sortcost
+    }
+}
+
+const K_BUCKET_RANGE: f32 = 20_000.0;
+const K_BUCKET_COUNT: usize = 20_000;
+const K_BUCKETS: usize = K_BUCKET_COUNT + 1;
+
+#[derive(Clone, Copy)]
+enum BucketTarget {
+    Low(usize),
+    Overflow,
+}
+
+/// Port of Valhalla `baldr::DoubleBucketQueue` with UnitSize=1 and
+/// kBucketCount=20000: floor-second LIFO buckets plus overflow rebasing.
+struct DoubleBucketQueue {
+    buckets: Vec<Vec<u32>>,
+    touched: Vec<usize>,
+    overflow: Vec<u32>,
+    mincost: f64,
+    maxcost: f32,
+    currentcost: f32,
+    current: usize,
+}
+
+impl DoubleBucketQueue {
+    fn new() -> Self {
+        Self {
+            buckets: (0..K_BUCKETS).map(|_| Vec::new()).collect(),
+            touched: Vec::new(),
+            overflow: Vec::new(),
+            mincost: 0.0,
+            maxcost: 0.0,
+            currentcost: 0.0,
+            current: 0,
+        }
+    }
+
+    fn reuse(&mut self, mincost: f32) {
+        let c = mincost as u32;
+        let currentcost = c as f32;
+        self.currentcost = currentcost;
+        self.mincost = currentcost as f64;
+        self.maxcost = (self.mincost + K_BUCKET_RANGE as f64) as f32;
+        self.current = 0;
+        for idx in self.touched.drain(..) {
+            self.buckets[idx].clear();
+        }
+        self.overflow.clear();
+    }
+
+    fn push_low(&mut self, idx: usize, label: u32) {
+        let bucket = &mut self.buckets[idx];
+        if bucket.is_empty() {
+            self.touched.push(idx);
+        }
+        bucket.push(label);
+    }
+
+    fn target(&self, cost: f32) -> BucketTarget {
+        if cost < self.currentcost {
+            let idx = self.current.min(K_BUCKETS - 1);
+            BucketTarget::Low(idx)
+        } else if cost < self.maxcost {
+            let idx = ((cost as f64 - self.mincost) * 1.0_f32 as f64) as u32 as usize;
+            BucketTarget::Low(idx.min(K_BUCKETS - 1))
+        } else {
+            BucketTarget::Overflow
+        }
+    }
+
+    fn add(&mut self, label: u32, sortcost: f32) {
+        match self.target(sortcost) {
+            BucketTarget::Low(idx) => self.push_low(idx, label),
+            BucketTarget::Overflow => self.overflow.push(label),
+        }
+    }
+
+    /// Mirrors Valhalla's `decrease(label, newcost)`: it reads the old
+    /// sortcost from the label container, compares old/new bucket vectors by
+    /// value, and does nothing when they are the same bucket (keeping the
+    /// label's LIFO position).
+    fn decrease(&mut self, label: u32, old_sortcost: f32, new_sortcost: f32) {
+        let prev = self.target(old_sortcost);
+        let next = self.target(new_sortcost);
+        // A queued label lives in exactly one bucket, so two distinct bucket
+        // vectors cannot have equal contents. Valhalla's vector `!=` check
+        // therefore reduces to same-bucket identity; checking that is O(1).
+        let same = match (prev, next) {
+            (BucketTarget::Low(a), BucketTarget::Low(b)) => a == b,
+            (BucketTarget::Overflow, BucketTarget::Overflow) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        match next {
+            BucketTarget::Low(idx) => self.push_low(idx, label),
+            BucketTarget::Overflow => self.overflow.push(label),
+        }
+        match prev {
+            BucketTarget::Low(idx) => {
+                self.buckets[idx].retain(|&l| l != label);
+            }
+            BucketTarget::Overflow => {
+                self.overflow.retain(|&l| l != label);
+            }
+        }
+    }
+
+    fn advance_empty(&mut self) -> bool {
+        while self.current < K_BUCKETS && self.buckets[self.current].is_empty() {
+            self.current += 1;
+            self.currentcost += 1.0_f32;
+        }
+        self.current == K_BUCKETS
+    }
+
+    fn pop<L: QueueLabel>(&mut self, labels: &[L]) -> Option<u32> {
+        if self.advance_empty() {
+            if self.overflow.is_empty() {
+                if self.current > 0 {
+                    self.current -= 1;
+                }
+                return None;
+            }
+            self.empty_overflow(labels);
+            if self.advance_empty() {
+                return None;
+            }
+        }
+        self.buckets[self.current].pop()
+    }
+
+    fn empty_overflow<L: QueueLabel>(&mut self, labels: &[L]) {
+        let Some(first) = self.overflow.first().copied() else {
+            self.currentcost = self.mincost as f32;
+            self.current = 0;
+            return;
+        };
+        let mut min_cost = labels[first as usize].sortcost();
+        for &label in self.overflow.iter().skip(1) {
+            let cost = labels[label as usize].sortcost();
+            if cost < min_cost {
+                min_cost = cost;
+            }
+        }
+        let min = min_cost;
+        self.mincost +=
+            (((min as f64 - self.mincost) / K_BUCKET_RANGE as f64).floor()) * K_BUCKET_RANGE as f64;
+        if self.mincost > min as f64 {
+            self.mincost -= K_BUCKET_RANGE as f64;
+        } else if self.mincost + (K_BUCKET_RANGE as f64) < min as f64 {
+            self.mincost += K_BUCKET_RANGE as f64;
+        }
+        self.maxcost = (self.mincost + K_BUCKET_RANGE as f64) as f32;
+        let old = std::mem::take(&mut self.overflow);
+        for label in old {
+            let cost = labels[label as usize].sortcost();
+            if cost < self.maxcost {
+                let idx = ((cost as f64 - self.mincost) * 1.0_f32 as f64) as u32 as usize;
+                self.push_low(idx.min(K_BUCKETS - 1), label);
+            } else {
+                self.overflow.push(label);
+            }
+        }
+        self.currentcost = self.mincost as f32;
+        self.current = 0;
+    }
+}
+
+struct TopRef {
     label: u32,
-}
-impl PartialEq for ROpen {
-    fn eq(&self, other: &Self) -> bool {
-        self.bucket == other.bucket
-            && self.sortcost.to_bits() == other.sortcost.to_bits()
-            && self.seq == other.seq
-            && self.label == other.label
-    }
-}
-impl Eq for ROpen {}
-impl PartialOrd for ROpen {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ROpen {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .bucket
-            .cmp(&self.bucket)
-            .then_with(|| self.seq.cmp(&other.seq))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -231,253 +409,165 @@ enum BestConn {
         edge: u32,
         from_frac: f64,
         to_frac: f64,
-        g: f64,
+        g: f32,
     },
     Edge {
         fwd_label: u32,
         rev_label: u32,
-        g: f64,
+        g: f32,
     },
 }
 
+const K_EDGE_CACHE_SIZE: usize = 1 << 14;
+const K_EDGE_CACHE_MASK: usize = K_EDGE_CACHE_SIZE - 1;
+const STATUS_INDEX_MASK: u32 = 0x0fff_ffff;
+
+#[derive(Clone, Copy, Default)]
+struct EdgeCostEntry {
+    gen: u32,
+    key: u32,
+    cost: f32,
+    time: f32,
+}
+
 struct Scratch {
-    fwd_best: Vec<f64>,
-    fwd_stamps: Vec<u32>,
-    rev_best: Vec<f64>,
-    rev_stamps: Vec<u32>,
-    fwd_edge_g: Vec<f64>,
-    fwd_edge_stamp: Vec<u32>,
-    fwd_edge_label: Vec<u32>,
-    rev_edge_label: Vec<u32>,
-    fwd_state: Vec<u8>,
-    fwd_state_stamp: Vec<u32>,
-    rev_state: Vec<u8>,
-    rev_state_stamp: Vec<u32>,
+    edge_cost_cache: Vec<EdgeCostEntry>,
+    restriction_edges: Vec<u32>,
+    fwd_status: Vec<u32>,
+    fwd_touched: Vec<u32>,
+    rev_status: Vec<u32>,
+    rev_touched: Vec<u32>,
     generation: u32,
-    hist_best: HashMap<(u32, u32), f64>,
     f_labels: Vec<FLabel>,
     r_labels: Vec<RLabel>,
-    f_heap: BinaryHeap<FOpen>,
-    r_heap: BinaryHeap<ROpen>,
-    seq_f: u64,
-    seq_r: u64,
+    f_queue: DoubleBucketQueue,
+    r_queue: DoubleBucketQueue,
+    heur_fwd: AstarHeuristic,
+    heur_rev: AstarHeuristic,
+    factor: f32,
     up_fwd: [u64; 3],
     up_rev: [u64; 3],
     relax: bool,
+    not_thru_pruning: bool,
 }
 
 impl Scratch {
     fn new() -> Self {
         Self {
-            fwd_best: Vec::new(),
-            fwd_stamps: Vec::new(),
-            rev_best: Vec::new(),
-            rev_stamps: Vec::new(),
-            fwd_edge_g: Vec::new(),
-            fwd_edge_stamp: Vec::new(),
-            fwd_edge_label: Vec::new(),
-            rev_edge_label: Vec::new(),
-            fwd_state: Vec::new(),
-            fwd_state_stamp: Vec::new(),
-            rev_state: Vec::new(),
-            rev_state_stamp: Vec::new(),
+            edge_cost_cache: vec![EdgeCostEntry::default(); K_EDGE_CACHE_SIZE],
+            restriction_edges: Vec::new(),
+            fwd_status: Vec::new(),
+            fwd_touched: Vec::new(),
+            rev_status: Vec::new(),
+            rev_touched: Vec::new(),
             generation: 0,
-            hist_best: HashMap::new(),
             f_labels: Vec::new(),
             r_labels: Vec::new(),
-            f_heap: BinaryHeap::new(),
-            r_heap: BinaryHeap::new(),
-            seq_f: 0,
-            seq_r: 0,
+            f_queue: DoubleBucketQueue::new(),
+            r_queue: DoubleBucketQueue::new(),
+            heur_fwd: AstarHeuristic::new(0.0, 0.0, 0.0),
+            heur_rev: AstarHeuristic::new(0.0, 0.0, 0.0),
+            factor: 0.0,
             up_fwd: [0; 3],
             up_rev: [0; 3],
             relax: false,
+            not_thru_pruning: true,
         }
     }
 
-    fn prepare(&mut self, edge_count: usize) {
-        if self.fwd_best.len() < edge_count {
-            self.fwd_best.resize(edge_count, f64::INFINITY);
-            self.fwd_stamps.resize(edge_count, 0);
-            self.rev_best.resize(edge_count, f64::INFINITY);
-            self.rev_stamps.resize(edge_count, 0);
-            self.fwd_edge_g.resize(edge_count, f64::INFINITY);
-            self.fwd_edge_stamp.resize(edge_count, 0);
-            self.fwd_edge_label.resize(edge_count, u32::MAX);
-            self.rev_edge_label.resize(edge_count, u32::MAX);
-            self.fwd_state.resize(edge_count, 0);
-            self.fwd_state_stamp.resize(edge_count, 0);
-            self.rev_state.resize(edge_count, 0);
-            self.rev_state_stamp.resize(edge_count, 0);
+    fn prepare(&mut self, graph: &Graph) {
+        let edge_count = graph.edges.len();
+        if self.fwd_status.len() < edge_count {
+            self.fwd_status.resize(edge_count, 0);
+            self.rev_status.resize(edge_count, 0);
         }
+        for edge in self.fwd_touched.drain(..) {
+            self.fwd_status[edge as usize] = 0;
+        }
+        for edge in self.rev_touched.drain(..) {
+            self.rev_status[edge as usize] = 0;
+        }
+        self.restriction_edges.clear();
+        for restriction in &graph.restrictions {
+            if let Some(&edge) = restriction.pattern.first() {
+                self.restriction_edges.push(edge);
+            }
+        }
+        self.restriction_edges.sort_unstable();
+        self.restriction_edges.dedup();
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.fwd_stamps.fill(0);
-            self.rev_stamps.fill(0);
-            self.fwd_edge_stamp.fill(0);
-            self.fwd_state_stamp.fill(0);
-            self.rev_state_stamp.fill(0);
+            self.edge_cost_cache.fill(EdgeCostEntry::default());
             self.generation = 1;
         }
-        self.hist_best.clear();
         self.f_labels.clear();
         self.r_labels.clear();
-        self.f_heap.clear();
-        self.r_heap.clear();
-        self.seq_f = 0;
-        self.seq_r = 0;
         self.up_fwd = [0; 3];
         self.up_rev = [0; 3];
     }
 
     fn fwd_state(&self, edge: u32) -> u8 {
-        let i = edge as usize;
-        if self.fwd_state_stamp[i] == self.generation {
-            self.fwd_state[i]
-        } else {
-            STATUS_UNREACHED
-        }
+        (self.fwd_status[edge as usize] >> 28) as u8
     }
     fn rev_state(&self, edge: u32) -> u8 {
+        (self.rev_status[edge as usize] >> 28) as u8
+    }
+    fn is_restriction_start(&self, edge: u32) -> bool {
+        self.restriction_edges.binary_search(&edge).is_ok()
+    }
+    fn edge_cost_f32(&mut self, graph: &Graph, costing: &CostModel, edge: u32) -> (f32, f32) {
+        let idx = ((edge as usize).wrapping_mul(0x9e37_79b1) >> 16) & K_EDGE_CACHE_MASK;
+        let entry = &mut self.edge_cost_cache[idx];
+        if entry.gen == self.generation && entry.key == edge {
+            return (entry.cost, entry.time);
+        }
+        let ec = costing.edge_cost(graph, edge);
+        let cost = ec.cost as f32;
+        let time = ec.time as f32;
+        *entry = EdgeCostEntry {
+            gen: self.generation,
+            key: edge,
+            cost,
+            time,
+        };
+        (cost, time)
+    }
+
+    fn fwd_index(&self, edge: u32) -> u32 {
+        self.fwd_status[edge as usize] & STATUS_INDEX_MASK
+    }
+    fn rev_index(&self, edge: u32) -> u32 {
+        self.rev_status[edge as usize] & STATUS_INDEX_MASK
+    }
+    fn set_fwd_status(&mut self, edge: u32, state: u8, index: u32) {
         let i = edge as usize;
-        if self.rev_state_stamp[i] == self.generation {
-            self.rev_state[i]
-        } else {
-            STATUS_UNREACHED
+        if self.fwd_status[i] == 0 {
+            self.fwd_touched.push(edge);
         }
+        self.fwd_status[i] = ((state as u32) << 28) | (index & STATUS_INDEX_MASK);
     }
-    fn set_fwd_state(&mut self, edge: u32, state: u8) {
+    fn set_rev_status(&mut self, edge: u32, state: u8, index: u32) {
         let i = edge as usize;
-        self.fwd_state_stamp[i] = self.generation;
-        self.fwd_state[i] = state;
+        if self.rev_status[i] == 0 {
+            self.rev_touched.push(edge);
+        }
+        self.rev_status[i] = ((state as u32) << 28) | (index & STATUS_INDEX_MASK);
     }
-    fn set_rev_state(&mut self, edge: u32, state: u8) {
+    fn update_fwd_state(&mut self, edge: u32, state: u8) {
         let i = edge as usize;
-        self.rev_state_stamp[i] = self.generation;
-        self.rev_state[i] = state;
-    }
-    fn mark_fwd_temp(&mut self, edge: u32) {
-        let st = self.fwd_state(edge);
-        if st != STATUS_PERMANENT {
-            self.set_fwd_state(edge, STATUS_TEMPORARY);
+        let old = self.fwd_status[i];
+        if old == 0 {
+            self.fwd_touched.push(edge);
         }
+        self.fwd_status[i] = ((state as u32) << 28) | (old & STATUS_INDEX_MASK);
     }
-    fn mark_rev_temp(&mut self, edge: u32) {
-        let st = self.rev_state(edge);
-        if st != STATUS_PERMANENT {
-            self.set_rev_state(edge, STATUS_TEMPORARY);
+    fn update_rev_state(&mut self, edge: u32, state: u8) {
+        let i = edge as usize;
+        let old = self.rev_status[i];
+        if old == 0 {
+            self.rev_touched.push(edge);
         }
-    }
-    fn mark_fwd_skipped(&mut self, edge: u32) {
-        let st = self.fwd_state(edge);
-        if st == STATUS_UNREACHED || st == STATUS_SKIPPED {
-            self.set_fwd_state(edge, STATUS_SKIPPED);
-        }
-    }
-    fn mark_rev_skipped(&mut self, edge: u32) {
-        let st = self.rev_state(edge);
-        if st == STATUS_UNREACHED || st == STATUS_SKIPPED {
-            self.set_rev_state(edge, STATUS_SKIPPED);
-        }
-    }
-
-    fn fwd_get(&self, edge: u32, hist_id: u32) -> f64 {
-        if hist_id == 0 {
-            let idx = edge as usize;
-            if self.fwd_stamps[idx] == self.generation {
-                self.fwd_best[idx]
-            } else {
-                f64::INFINITY
-            }
-        } else {
-            self.hist_best
-                .get(&(edge, hist_id))
-                .copied()
-                .unwrap_or(f64::INFINITY)
-        }
-    }
-
-    fn fwd_update(&mut self, edge: u32, hist_id: u32, g: f64) -> bool {
-        if hist_id == 0 {
-            let idx = edge as usize;
-            if self.fwd_stamps[idx] != self.generation {
-                self.fwd_stamps[idx] = self.generation;
-                self.fwd_best[idx] = g;
-                true
-            } else if g + 1e-9 < self.fwd_best[idx] {
-                self.fwd_best[idx] = g;
-                true
-            } else {
-                false
-            }
-        } else {
-            let key = (edge, hist_id);
-            let old = self.hist_best.get(&key).copied().unwrap_or(f64::INFINITY);
-            if g + 1e-9 < old {
-                self.hist_best.insert(key, g);
-                true
-            } else {
-                false
-            }
-        }
-    }
-
-    fn rev_get(&self, edge: u32) -> f64 {
-        let idx = edge as usize;
-        if self.rev_stamps[idx] == self.generation {
-            self.rev_best[idx]
-        } else {
-            f64::INFINITY
-        }
-    }
-
-    fn rev_update(&mut self, edge: u32, g: f64) -> bool {
-        let idx = edge as usize;
-        if self.rev_stamps[idx] != self.generation {
-            self.rev_stamps[idx] = self.generation;
-            self.rev_best[idx] = g;
-            true
-        } else if g + 1e-9 < self.rev_best[idx] {
-            self.rev_best[idx] = g;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn fwd_edge_record(&mut self, edge: u32, g: f64, label: u32) {
-        let idx = edge as usize;
-        if self.fwd_edge_stamp[idx] != self.generation {
-            self.fwd_edge_stamp[idx] = self.generation;
-            self.fwd_edge_g[idx] = g;
-            self.fwd_edge_label[idx] = label;
-        } else if g + 1e-9 < self.fwd_edge_g[idx] {
-            self.fwd_edge_g[idx] = g;
-            self.fwd_edge_label[idx] = label;
-        }
-    }
-
-    fn fwd_edge_best(&self, edge: u32) -> Option<(f64, u32)> {
-        let idx = edge as usize;
-        if self.fwd_edge_stamp[idx] == self.generation {
-            Some((self.fwd_edge_g[idx], self.fwd_edge_label[idx]))
-        } else {
-            None
-        }
-    }
-
-    fn rev_edge_label_idx(&self, edge: u32) -> Option<u32> {
-        let idx = edge as usize;
-        if self.rev_stamps[idx] == self.generation {
-            let l = self.rev_edge_label[idx];
-            if l != u32::MAX {
-                Some(l)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        self.rev_status[i] = ((state as u32) << 28) | (old & STATUS_INDEX_MASK);
     }
 }
 
@@ -494,7 +584,7 @@ fn take_scratch() -> Scratch {
 
 fn return_scratch(s: Scratch) {
     if let Ok(mut guard) = SCRATCH_POOL.lock() {
-        if guard.len() < 8 {
+        if guard.len() < 4 {
             guard.push(s);
         }
     }
@@ -570,10 +660,10 @@ fn expand_fwd_successor(
     cell: fmt::TurnCell,
     ignore_forbidden: bool,
     allow_destination_only: bool,
-    origin_points: &[(f64, f64)],
-    target_points: &[(f64, f64)],
-    heur_speed_mps: f64,
-    heur_scale: f64,
+    _origin_points: &[(f64, f64)],
+    _target_points: &[(f64, f64)],
+    _heur_speed_mps: f64,
+    _heur_scale: f64,
 ) -> bool {
     if scratch.fwd_state(to_edge_idx) == STATUS_PERMANENT {
         return true;
@@ -591,44 +681,89 @@ fn expand_fwd_successor(
     if cell.forbidden && !ignore_forbidden {
         return false;
     }
-    if !graph.restriction_matches.is_empty()
+    if parent.hist_id != 0
         && crate::search::restrictions_forbid_graph(graph, parent.hist_id, to_edge_idx)
     {
         return false;
     }
     let trans = costing.transition_cost(graph, parent.edge, to_edge_idx, node_idx, cell);
-    let ec = costing.edge_cost(graph, to_edge_idx);
-    let new_g = parent.g + trans.cost + ec.cost;
-    let new_time = parent.time + trans.time + ec.time;
-    let new_dist = parent.dist + ec.distance_m;
-    let new_hist = next_hist_context(graph, parent.hist_id, to_edge_idx);
-    if scratch.fwd_update(to_edge_idx, new_hist, new_g) {
-        let limit_dist = node_distance_to_points(graph, to_edge.to, origin_points);
-        let label_idx = scratch.f_labels.len() as u32;
-        scratch.f_labels.push(FLabel {
-            edge: to_edge_idx,
-            parent: Some(parent_idx),
-            from_frac: 0.0,
-            to_frac: 1.0,
-            g: new_g,
-            time: new_time,
-            dist: new_dist,
-            hist_id: new_hist,
-            limit_dist,
-        });
-        scratch.mark_fwd_temp(to_edge_idx);
-        scratch.fwd_edge_record(to_edge_idx, new_g, label_idx);
-        let h = heuristic_m(graph, to_edge.to, target_points) * heur_scale / heur_speed_mps;
-        let sortcost = new_g + h;
-        scratch.f_heap.push(FOpen {
-            bucket: bucket_of(sortcost),
-            sortcost,
-            seq: scratch.seq_f,
-            label: label_idx,
-        });
-        scratch.seq_f += 1;
+    let (ec_cost, ec_time) = scratch.edge_cost_f32(graph, costing, to_edge_idx);
+    let tc_cost = trans.cost as f32;
+    let new_cost = (parent.g + ec_cost) + tc_cost;
+    let new_time = (parent.time + ec_time) + trans.time as f32;
+    let new_hist = if parent.hist_id == 0 {
+        if scratch.is_restriction_start(to_edge_idx) {
+            next_hist_context(graph, 0, to_edge_idx)
+        } else {
+            0
+        }
+    } else {
+        next_hist_context(graph, parent.hist_id, to_edge_idx)
+    };
+    let not_thru = to_edge.is_not_thru();
+    let not_thru_pruning = if scratch.not_thru_pruning {
+        parent.not_thru_pruning || !not_thru
+    } else {
+        false
+    };
+    let state = scratch.fwd_state(to_edge_idx);
+    if state == STATUS_TEMPORARY {
+        let idx = scratch.fwd_index(to_edge_idx);
+        let lab = &mut scratch.f_labels[idx as usize];
+        if new_cost < lab.g {
+            btrace!(
+                "FTEMP parent={} child={} key={} old={} new={}",
+                parent_idx,
+                to_edge_idx,
+                to_edge.key,
+                lab.g,
+                new_cost
+            );
+            let old_g = lab.g;
+            let old_sortcost = lab.sortcost;
+            let new_sortcost = old_sortcost - (old_g - new_cost);
+            scratch.f_queue.decrease(idx, old_sortcost, new_sortcost);
+            let lab = &mut scratch.f_labels[idx as usize];
+            lab.parent = Some(parent_idx);
+            lab.g = new_cost;
+            lab.time = new_time;
+            lab.sortcost = new_sortcost;
+            lab.tc_cost = tc_cost;
+            lab.hist_id = new_hist;
+        }
+        return true;
     }
-    true
+    let (lat, lon) = node_ll(graph, to_edge.to);
+    let sort_dist = scratch.heur_fwd.distance_at(lat, lon);
+    let sortcost = new_cost + (sort_dist * scratch.factor);
+    let limit_dist = scratch.heur_rev.distance_at(lat, lon);
+    let label_idx = scratch.f_labels.len() as u32;
+    scratch.f_labels.push(FLabel {
+        edge: to_edge_idx,
+        parent: Some(parent_idx),
+        g: new_cost,
+        time: new_time,
+        sortcost,
+        tc_cost,
+        hist_id: new_hist,
+        limit_dist,
+        not_thru,
+        not_thru_pruning,
+    });
+    scratch.f_queue.add(label_idx, sortcost);
+    scratch.set_fwd_status(to_edge_idx, STATUS_TEMPORARY, label_idx);
+    btrace!(
+        "FNEW parent={} label={} child={} key={} node={} g={} sort={} hist={}",
+        parent_idx,
+        label_idx,
+        to_edge_idx,
+        to_edge.key,
+        to_edge.to,
+        new_cost,
+        sortcost,
+        new_hist
+    );
+    !(parent.not_thru_pruning && not_thru)
 }
 
 fn parent_edge_is_destonly(graph: &Graph, edge_idx: u32) -> bool {
@@ -647,10 +782,10 @@ fn expand_rev_successor(
     cell: fmt::TurnCell,
     ignore_forbidden: bool,
     allow_destination_only: bool,
-    origin_points: &[(f64, f64)],
-    target_points: &[(f64, f64)],
-    heur_speed_mps: f64,
-    heur_scale: f64,
+    _origin_points: &[(f64, f64)],
+    _target_points: &[(f64, f64)],
+    _heur_speed_mps: f64,
+    _heur_scale: f64,
     max_pat: usize,
 ) -> bool {
     if scratch.rev_state(pred_edge_idx) == STATUS_PERMANENT {
@@ -668,42 +803,80 @@ fn expand_rev_successor(
     if cell.forbidden && !ignore_forbidden {
         return false;
     }
-    if reverse_restrictions_forbid(graph, pred_edge_idx, cur_idx, &scratch.r_labels, max_pat) {
+    if scratch.is_restriction_start(pred_edge_idx)
+        && reverse_restrictions_forbid(graph, pred_edge_idx, cur_idx, &scratch.r_labels, max_pat)
+    {
         return false;
     }
     let trans = costing.transition_cost(graph, pred_edge_idx, cur.edge, node_idx, cell);
-    let ec = costing.edge_cost(graph, pred_edge_idx);
-    let new_g = ec.cost + trans.cost + cur.g;
-    let new_time = ec.time + trans.time + cur.time;
-    let new_dist = ec.distance_m + cur.dist;
-    if scratch.rev_update(pred_edge_idx, new_g) {
-        let limit_dist = node_distance_to_points(graph, pred_edge.from, target_points);
-        let label_idx = scratch.r_labels.len() as u32;
-        scratch.r_labels.push(RLabel {
-            edge: pred_edge_idx,
-            next: Some(cur_idx),
-            to_frac: 1.0,
-            g: new_g,
-            time: new_time,
-            dist: new_dist,
-            limit_dist,
-        });
-        scratch.mark_rev_temp(pred_edge_idx);
-        scratch.rev_edge_label[pred_edge_idx as usize] = label_idx;
-        let h = heuristic_m(graph, pred_edge.from, origin_points) * heur_scale / heur_speed_mps;
-        let sortcost = new_g + h;
-        scratch.r_heap.push(ROpen {
-            bucket: bucket_of(sortcost),
-            sortcost,
-            seq: scratch.seq_r,
-            label: label_idx,
-        });
-        scratch.seq_r += 1;
+    let (ec_cost, ec_time) = scratch.edge_cost_f32(graph, costing, pred_edge_idx);
+    let tc_cost = trans.cost as f32;
+    let new_cost = (cur.g + ec_cost) + tc_cost;
+    let new_time = (cur.time + ec_time) + trans.time as f32;
+    let not_thru = opposing_not_thru(graph, pred_edge_idx);
+    let not_thru_pruning = if scratch.not_thru_pruning {
+        cur.not_thru_pruning || !not_thru
+    } else {
+        false
+    };
+    let state = scratch.rev_state(pred_edge_idx);
+    if state == STATUS_TEMPORARY {
+        let idx = scratch.rev_index(pred_edge_idx);
+        let lab = &mut scratch.r_labels[idx as usize];
+        if new_cost < lab.g {
+            btrace!(
+                "RTEMP parent={} child={} key={} old={} new={}",
+                cur_idx,
+                pred_edge_idx,
+                pred_edge.key,
+                lab.g,
+                new_cost
+            );
+            let old_g = lab.g;
+            let old_sortcost = lab.sortcost;
+            let new_sortcost = old_sortcost - (old_g - new_cost);
+            scratch.r_queue.decrease(idx, old_sortcost, new_sortcost);
+            let lab = &mut scratch.r_labels[idx as usize];
+            lab.next = Some(cur_idx);
+            lab.g = new_cost;
+            lab.time = new_time;
+            lab.sortcost = new_sortcost;
+            lab.tc_cost = tc_cost;
+        }
+        return true;
     }
-    true
+    let (lat, lon) = node_ll(graph, pred_edge.from);
+    let sort_dist = scratch.heur_rev.distance_at(lat, lon);
+    let sortcost = new_cost + (sort_dist * scratch.factor);
+    let limit_dist = scratch.heur_fwd.distance_at(lat, lon);
+    let label_idx = scratch.r_labels.len() as u32;
+    scratch.r_labels.push(RLabel {
+        edge: pred_edge_idx,
+        next: Some(cur_idx),
+        g: new_cost,
+        time: new_time,
+        sortcost,
+        tc_cost,
+        limit_dist,
+        not_thru,
+        not_thru_pruning,
+    });
+    scratch.r_queue.add(label_idx, sortcost);
+    scratch.set_rev_status(pred_edge_idx, STATUS_TEMPORARY, label_idx);
+    btrace!(
+        "RNEW parent={} label={} child={} key={} node={} g={} sort={}",
+        cur_idx,
+        label_idx,
+        pred_edge_idx,
+        pred_edge.key,
+        pred_edge.from,
+        new_cost,
+        sortcost
+    );
+    !(cur.not_thru_pruning && not_thru)
 }
 
-fn validate_path_restrictions(graph: &Graph, steps: &[PathStep]) -> bool {
+pub(crate) fn validate_path_restrictions(graph: &Graph, steps: &[PathStep]) -> bool {
     if graph.restrictions.is_empty() || steps.is_empty() {
         return true;
     }
@@ -722,6 +895,7 @@ struct BaseSeg {
     edge: u32,
     from_frac: f64,
     to_frac: f64,
+    shortcut_inner: bool,
 }
 
 fn expand_label_seg(
@@ -732,11 +906,12 @@ fn expand_label_seg(
     to_frac: f64,
 ) {
     if graph.is_shortcut_edge(edge) {
-        for &base_edge in graph.shortcut_chain_slice(edge) {
+        for (i, &base_edge) in graph.shortcut_chain_slice(edge).iter().enumerate() {
             out.push(BaseSeg {
                 edge: base_edge,
                 from_frac: 0.0,
                 to_frac: 1.0,
+                shortcut_inner: i > 0,
             });
         }
     } else {
@@ -744,6 +919,7 @@ fn expand_label_seg(
             edge,
             from_frac,
             to_frac,
+            shortcut_inner: false,
         });
     }
 }
@@ -786,6 +962,7 @@ fn recost_base_segments(
             to_frac: seg.to_frac,
             distance_m: step_dist,
             time: step_time.max(0.0),
+            shortcut_inner: seg.shortcut_inner,
         });
     }
     if !validate_path_restrictions(graph, &steps) {
@@ -804,6 +981,8 @@ fn build_solution(
     costing: &CostModel,
     scratch: &Scratch,
     best: &BestConn,
+    start_fracs: &HashMap<u32, f64>,
+    goal_fracs: &HashMap<u32, f64>,
 ) -> Result<RouteSolution, String> {
     let mut segs: Vec<BaseSeg> = Vec::new();
     match *best {
@@ -820,42 +999,53 @@ fn build_solution(
             rev_label,
             ..
         } => {
-            let fl = &scratch.f_labels[fwd_label as usize];
+            // Valhalla FormPath walks the forward label chain through the
+            // connection edge, then the reverse chain starting at the reverse
+            // label's predecessor (our `next` points toward the destination).
             let mut fchain = Vec::new();
-            let mut cur = fl.parent;
+            let mut cur = Some(fwd_label);
             while let Some(ci) = cur {
                 fchain.push(ci);
                 cur = scratch.f_labels[ci as usize].parent;
             }
             fchain.reverse();
-            for &ci in &fchain {
-                let l = &scratch.f_labels[ci as usize];
-                expand_label_seg(graph, &mut segs, l.edge, l.from_frac, l.to_frac);
-            }
             let mut rchain = Vec::new();
-            let mut cur = Some(rev_label);
+            let mut cur = scratch.r_labels[rev_label as usize].next;
             while let Some(ci) = cur {
                 rchain.push(ci);
                 cur = scratch.r_labels[ci as usize].next;
             }
-            for (i, &ci) in rchain.iter().enumerate() {
-                let rl = &scratch.r_labels[ci as usize];
-                // When the forward label is an origin seed on the connection
-                // edge, the leading edge starts at the origin fraction, not at
-                // the edge's start node.
-                let from_frac = if i == 0 && fl.parent.is_none() && fl.edge == rl.edge {
-                    fl.from_frac
+            let path_len = fchain.len() + rchain.len();
+            for (pos, &ci) in fchain.iter().enumerate() {
+                let l = &scratch.f_labels[ci as usize];
+                let from_frac = if l.parent.is_none() {
+                    start_fracs.get(&l.edge).copied().unwrap_or(0.0)
                 } else {
                     0.0
                 };
-                expand_label_seg(graph, &mut segs, rl.edge, from_frac, rl.to_frac);
+                let to_frac = if pos + 1 == path_len {
+                    goal_fracs.get(&l.edge).copied().unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                expand_label_seg(graph, &mut segs, l.edge, from_frac, to_frac);
+            }
+            for (pos, &ci) in rchain.iter().enumerate() {
+                let rl = &scratch.r_labels[ci as usize];
+                let is_last = fchain.len() + pos + 1 == path_len;
+                let to_frac = if is_last {
+                    goal_fracs.get(&rl.edge).copied().unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                expand_label_seg(graph, &mut segs, rl.edge, 0.0, to_frac);
             }
         }
     }
     recost_base_segments(graph, costing, &segs)
 }
 
-fn shortcut_fwd_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_dist: f64) -> bool {
+fn shortcut_fwd_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_dist: f32) -> bool {
     let se = &graph.edges[sidx as usize];
     let lvl = edge_level(se);
     let opp = scratch.rev_state(sidx);
@@ -863,12 +1053,12 @@ fn shortcut_fwd_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_d
     let allow =
         opp == STATUS_TEMPORARY || opp == STATUS_PERMANENT || (opp != STATUS_SKIPPED && stop);
     if !allow {
-        scratch.mark_fwd_skipped(sidx);
+        scratch.set_fwd_status(sidx, STATUS_SKIPPED, 0);
     }
     allow
 }
 
-fn shortcut_rev_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_dist: f64) -> bool {
+fn shortcut_rev_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_dist: f32) -> bool {
     let se = &graph.edges[sidx as usize];
     let lvl = edge_level(se);
     let opp = scratch.fwd_state(sidx);
@@ -876,7 +1066,7 @@ fn shortcut_rev_allowed(graph: &Graph, scratch: &mut Scratch, sidx: u32, limit_d
     let allow =
         opp == STATUS_TEMPORARY || opp == STATUS_PERMANENT || (opp != STATUS_SKIPPED && stop);
     if !allow {
-        scratch.mark_rev_skipped(sidx);
+        scratch.set_rev_status(sidx, STATUS_SKIPPED, 0);
     }
     allow
 }
@@ -890,6 +1080,7 @@ fn find_route_bidir_inner(
     origin_points: &[(f64, f64)],
     allow_destination_only: bool,
     relax: bool,
+    not_thru_pruning: bool,
     scratch: &mut Scratch,
 ) -> Result<RouteSolution, String> {
     if starts.is_empty() {
@@ -898,28 +1089,40 @@ fn find_route_bidir_inner(
     if goals.is_empty() {
         return Err("no suitable edges near destination".to_string());
     }
-    scratch.prepare(graph.edges.len());
+    scratch.prepare(graph);
     scratch.relax = relax;
+    scratch.not_thru_pruning = not_thru_pruning;
 
-    // Valhalla initializes the forward A* heuristic with the first correlated
-    // destination edge point before SetDestination filters candidates.
+    // Valhalla Init() uses the first correlated edge point of each location
+    // before SetOrigin/SetDestination filter their candidate lists.
     let target_points: Vec<(f64, f64)> = goals
         .first()
         .map(|g| vec![(g.snap_lat, g.snap_lon)])
         .unwrap_or_default();
+    let origin_pt = origin_points.first().copied().unwrap_or((0.0, 0.0));
+    let dest_pt = target_points.first().copied().unwrap_or((0.0, 0.0));
+    // Real packs have heuristic_scale == 1.0, matching Valhalla's
+    // AStarCostFactor exactly. Keep the pack admissibility scale for synthetic
+    // packs whose recorded lengths are shorter than their endpoint chord.
+    let factor = costing.astar_cost_factor() * graph.heuristic_scale as f32;
+    let heur_speed_mps = 0.0_f64;
+    let heur_scale = factor as f64;
+    scratch.factor = factor;
+    scratch.heur_fwd = AstarHeuristic::new(dest_pt.0, dest_pt.1, factor);
+    scratch.heur_rev = AstarHeuristic::new(origin_pt.0, origin_pt.1, factor);
+    let mincostf = scratch.heur_fwd.heuristic(origin_pt.0, origin_pt.1);
+    let mincostr = scratch.heur_rev.heuristic(dest_pt.0, dest_pt.1);
+    scratch.f_queue.reuse(mincostf);
+    scratch.r_queue.reuse(mincostr);
+    let cost_diff = mincostf - mincostr;
 
-    let has_origin_outbound = starts
+    let retained_edges: Vec<u32> = starts.iter().map(|s| s.edge_idx).collect();
+    let origins = augment_origin_candidates(graph, costing, starts);
+    let origin_snap_min = origins
         .iter()
-        .any(|s| s.fraction.clamp(0.0, 1.0) < 1.0 - 1e-9);
-    let starts: Vec<SnapCandidate> = if has_origin_outbound {
-        starts
-            .iter()
-            .filter(|s| s.fraction.clamp(0.0, 1.0) < 1.0 - 1e-9)
-            .cloned()
-            .collect()
-    } else {
-        starts.to_vec()
-    };
+        .map(|s| origin_snap_score(s.distance_m))
+        .fold(f32::MAX, f32::min);
+    let starts = eligible_origin_starts(origins);
     let has_dest_inbound = goals.iter().any(|g| g.fraction.clamp(0.0, 1.0) > 1e-9);
     let goals: Vec<SnapCandidate> = if has_dest_inbound {
         goals
@@ -931,7 +1134,17 @@ fn find_route_bidir_inner(
         goals.to_vec()
     };
 
+    let mut start_fracs: HashMap<u32, f64> = HashMap::new();
+    for start in &starts {
+        if !costing.edge_allowed(graph, start.edge_idx) {
+            continue;
+        }
+        start_fracs
+            .entry(start.edge_idx)
+            .or_insert(start.fraction.clamp(0.0, 1.0));
+    }
     let mut goal_by_edge: HashMap<u32, (f64, f64)> = HashMap::new();
+    let mut goal_fracs: HashMap<u32, f64> = HashMap::new();
     for goal in &goals {
         if !costing.edge_allowed(graph, goal.edge_idx) {
             continue;
@@ -945,12 +1158,11 @@ fn find_route_bidir_inner(
         goal_by_edge
             .entry(goal.edge_idx)
             .or_insert((frac, snap_cost));
+        goal_fracs.entry(goal.edge_idx).or_insert(frac);
     }
     if goal_by_edge.is_empty() {
         return Err("no suitable edges near destination".to_string());
     }
-    let heur_speed_mps = costing.heuristic_speed_kph(graph) / 3.6;
-    let heur_scale = graph.heuristic_scale;
     let max_pat = graph
         .restrictions
         .iter()
@@ -959,7 +1171,7 @@ fn find_route_bidir_inner(
         .unwrap_or(0);
 
     let mut best: Option<BestConn> = None;
-    let mut threshold = f64::INFINITY;
+    let mut threshold = f32::MAX;
 
     // Direct same-edge routes.
     for start in &starts {
@@ -971,10 +1183,10 @@ fn find_route_bidir_inner(
             if g_frac + 1e-9 >= s_frac {
                 let delta = (g_frac - s_frac).max(0.0);
                 let ec = costing.edge_cost(graph, start.edge_idx);
-                let start_snap = if start.distance_m.is_finite() {
+                let start_snap = if retained_edges.contains(&start.edge_idx) {
                     start.distance_m.max(0.0)
                 } else {
-                    0.0
+                    origin_snap_penalty(start.distance_m, origin_snap_min) as f64
                 };
                 let g = ec.cost * delta + start_snap + goal_snap;
                 update_best_conn(
@@ -984,296 +1196,273 @@ fn find_route_bidir_inner(
                         edge: start.edge_idx,
                         from_frac: s_frac,
                         to_frac: g_frac.max(s_frac),
-                        g,
+                        g: g as f32,
                     },
-                    g,
+                    g as f32,
                 );
             }
         }
     }
 
-    // Forward initial states.
+    // Forward initial states (SetOrigin).
     for start in &starts {
         if !costing.edge_allowed(graph, start.edge_idx) {
             continue;
         }
         let s_frac = start.fraction.clamp(0.0, 1.0);
-        let frac = (1.0 - s_frac).max(0.0);
+        let frac = (1.0_f32 - s_frac as f32).max(f32::EPSILON);
         let ec = costing.edge_cost(graph, start.edge_idx);
-        let start_snap = if start.distance_m.is_finite() {
+        let start_snap = if retained_edges.contains(&start.edge_idx) {
             start.distance_m.max(0.0)
         } else {
-            0.0
+            origin_snap_penalty(start.distance_m, origin_snap_min) as f64
         };
-        let g = ec.cost * frac + start_snap;
-        let time = ec.time * frac;
-        let dist = ec.distance_m * frac;
+        let partial_cost = ec.cost as f32 * frac;
+        let g = (partial_cost as f64 + start_snap) as f32;
+        let time = ec.time as f32 * frac;
         let hist_id = next_hist_context(graph, 0, start.edge_idx);
-        if scratch.fwd_update(start.edge_idx, hist_id, g) {
-            scratch.mark_fwd_temp(start.edge_idx);
-            let edge = &graph.edges[start.edge_idx as usize];
-            let limit_dist = node_distance_to_points(graph, edge.to, origin_points);
-            let idx = scratch.f_labels.len() as u32;
-            scratch.f_labels.push(FLabel {
-                edge: start.edge_idx,
-                parent: None,
-                from_frac: s_frac,
-                to_frac: 1.0,
-                g,
-                time,
-                dist,
-                hist_id,
-                limit_dist,
-            });
-            scratch.fwd_edge_record(start.edge_idx, g, idx);
-            let h = heuristic_m(graph, edge.to, &target_points) * heur_scale / heur_speed_mps;
-            let sortcost = g + h;
-            scratch.f_heap.push(FOpen {
-                bucket: bucket_of(sortcost),
-                sortcost,
-                seq: scratch.seq_f,
-                label: idx,
-            });
-            scratch.seq_f += 1;
-        }
+        let edge = &graph.edges[start.edge_idx as usize];
+        let (lat, lon) = node_ll(graph, edge.to);
+        let sort_dist = scratch.heur_fwd.distance_at(lat, lon);
+        let sortcost = g + (sort_dist * factor);
+        let limit_dist = scratch.heur_rev.distance_at(lat, lon);
+        let idx = scratch.f_labels.len() as u32;
+        scratch.f_labels.push(FLabel {
+            edge: start.edge_idx,
+            parent: None,
+            g,
+            time,
+            sortcost,
+            tc_cost: 0.0,
+            hist_id,
+            limit_dist,
+            not_thru: false,
+            not_thru_pruning: !edge.is_not_thru(),
+        });
+        scratch.f_queue.add(idx, sortcost);
+        scratch.set_fwd_status(start.edge_idx, STATUS_TEMPORARY, idx);
     }
 
-    // Reverse initial states from destination.
+    // Reverse initial states from destination (SetDestination).
     for goal in &goals {
         if !costing.edge_allowed(graph, goal.edge_idx) {
             continue;
         }
-        let frac = goal.fraction.clamp(0.0, 1.0);
+        let frac = (goal.fraction.clamp(0.0, 1.0) as f32).max(f32::EPSILON);
         let snap_cost = if goal.distance_m.is_finite() {
             goal.distance_m.max(0.0)
         } else {
             0.0
         };
+        let ec = costing.edge_cost(graph, goal.edge_idx);
+        let partial_cost = ec.cost as f32 * frac;
+        let g = (partial_cost as f64 + snap_cost) as f32;
+        let time = ec.time as f32 * frac;
         let edge = &graph.edges[goal.edge_idx as usize];
-        if frac > 1e-9 {
-            let ec = costing.edge_cost(graph, goal.edge_idx);
-            let g = ec.cost * frac + snap_cost;
-            let time = ec.time * frac;
-            let dist = ec.distance_m * frac;
-            if scratch.rev_update(goal.edge_idx, g) {
-                scratch.mark_rev_temp(goal.edge_idx);
-                let limit_dist = node_distance_to_points(graph, edge.from, &target_points);
-                let idx = scratch.r_labels.len() as u32;
-                scratch.r_labels.push(RLabel {
-                    edge: goal.edge_idx,
-                    next: None,
-                    to_frac: frac,
-                    g,
-                    time,
-                    dist,
-                    limit_dist,
-                });
-                scratch.rev_edge_label[goal.edge_idx as usize] = idx;
-                let h = heuristic_m(graph, edge.from, origin_points) * heur_scale / heur_speed_mps;
-                let sortcost = g + h;
-                scratch.r_heap.push(ROpen {
-                    bucket: bucket_of(sortcost),
-                    sortcost,
-                    seq: scratch.seq_r,
-                    label: idx,
-                });
-                scratch.seq_r += 1;
-            }
-        } else {
-            // Destination at the start node of this edge: seed each incoming edge ending here.
-            let node_idx = edge.from;
-            let incoming: Vec<u32> = graph.nodes[node_idx as usize].incoming.clone();
-            for p in incoming {
-                if !costing.edge_allowed(graph, p) {
-                    continue;
-                }
-                let pe = &graph.edges[p as usize];
-                let ec = costing.edge_cost(graph, p);
-                let g = ec.cost + snap_cost;
-                let time = ec.time;
-                let dist = ec.distance_m;
-                if scratch.rev_update(p, g) {
-                    scratch.mark_rev_temp(p);
-                    let limit_dist = node_distance_to_points(graph, pe.from, &target_points);
-                    let idx = scratch.r_labels.len() as u32;
-                    scratch.r_labels.push(RLabel {
-                        edge: p,
-                        next: None,
-                        to_frac: 1.0,
-                        g,
-                        time,
-                        dist,
-                        limit_dist,
-                    });
-                    scratch.rev_edge_label[p as usize] = idx;
-                    let h =
-                        heuristic_m(graph, pe.from, origin_points) * heur_scale / heur_speed_mps;
-                    let sortcost = g + h;
-                    scratch.r_heap.push(ROpen {
-                        bucket: bucket_of(sortcost),
-                        sortcost,
-                        seq: scratch.seq_r,
-                        label: idx,
-                    });
-                    scratch.seq_r += 1;
-                }
-            }
-        }
+        let (lat, lon) = node_ll(graph, edge.from);
+        let sort_dist = scratch.heur_rev.distance_at(lat, lon);
+        let sortcost = g + (sort_dist * factor);
+        let limit_dist = scratch.heur_fwd.distance_at(lat, lon);
+        let idx = scratch.r_labels.len() as u32;
+        let not_thru_pruning = !opposing_not_thru(graph, goal.edge_idx);
+        scratch.r_labels.push(RLabel {
+            edge: goal.edge_idx,
+            next: None,
+            g,
+            time,
+            sortcost,
+            tc_cost: 0.0,
+            limit_dist,
+            not_thru: false,
+            not_thru_pruning,
+        });
+        scratch.r_queue.add(idx, sortcost);
+        scratch.set_rev_status(goal.edge_idx, STATUS_TEMPORARY, idx);
     }
 
-    let mut loop_count = 0usize;
     let mut expand_forward = true;
     let mut expand_reverse = true;
-    let mut fwd_pred_label: Option<u32> = None;
-    let mut rev_pred_label: Option<u32> = None;
-    let mut fwd_pred_sortcost = f64::INFINITY;
-    let mut rev_pred_sortcost = f64::INFINITY;
-    let mut fwd_pred_limit_dist = 0.0_f64;
-    let mut rev_pred_limit_dist = 0.0_f64;
-    // Valhalla compensates for the asymmetric DistanceApproximator between the
-    // two search directions with cost_diff_.
-    let cost_diff = {
-        let (olat, olon) = origin_points.first().copied().unwrap_or((0.0, 0.0));
-        let (dlat, dlon) = target_points.first().copied().unwrap_or((0.0, 0.0));
-        let mincostf = approx_distance_m(dlat, dlon, olat, olon) * heur_scale / heur_speed_mps;
-        let mincostr = approx_distance_m(olat, olon, dlat, dlon) * heur_scale / heur_speed_mps;
-        mincostf - mincostr
-    };
-    loop {
-        loop_count += 1;
-        if loop_count > 5_000_000 {
-            return Err("bidirectional search iteration limit exceeded".to_string());
-        }
+    let mut fwd_pred_idx: Option<u32> = None;
+    let mut rev_pred_idx: Option<u32> = None;
+    let mut fwd_pred: Option<FLabel> = None;
+    let mut rev_pred: Option<RLabel> = None;
+
+    'search: loop {
         if expand_forward {
-            // Drop stale entries from the top of the forward queue.
-            let popped = loop {
-                match scratch.f_heap.peek().copied() {
-                    Some(top) => {
-                        let l = &scratch.f_labels[top.label as usize];
-                        if l.g > scratch.fwd_get(l.edge, l.hist_id) + 1e-9 {
-                            scratch.f_heap.pop();
-                        } else {
-                            break Some(scratch.f_heap.pop().unwrap());
-                        }
+            match scratch.f_queue.pop(&scratch.f_labels) {
+                Some(pop_idx) => {
+                    let fl = scratch.f_labels[pop_idx as usize];
+                    fwd_pred_idx = Some(pop_idx);
+                    fwd_pred = Some(fl);
+                    scratch.update_fwd_state(fl.edge, STATUS_PERMANENT);
+                    if fl.sortcost + cost_diff > threshold {
+                        break 'search;
                     }
-                    None => break None,
-                }
-            };
-            if let Some(top) = popped {
-                let fl = scratch.f_labels[top.label as usize];
-                let edge_idx = fl.edge;
-                fwd_pred_label = Some(top.label);
-                fwd_pred_sortcost = top.sortcost;
-                fwd_pred_limit_dist = fl.limit_dist;
-                // Forward path to this edge can't be improved, so settle it.
-                scratch.set_fwd_state(edge_idx, STATUS_PERMANENT);
-                if top.sortcost + cost_diff > threshold {
-                    break;
-                }
-                let rs = scratch.rev_state(edge_idx);
-                let rev_seed = rs == STATUS_TEMPORARY
-                    && scratch
-                        .rev_edge_label_idx(edge_idx)
-                        .map(|ri| scratch.r_labels[ri as usize].next.is_none())
-                        .unwrap_or(false);
-                if rs == STATUS_PERMANENT || rev_seed {
-                    if let Some(ri) = scratch.rev_edge_label_idx(edge_idx) {
-                        let rl = scratch.r_labels[ri as usize];
-                        if rl.edge == edge_idx {
-                            let ec = costing.edge_cost(graph, edge_idx);
-                            let c = fl.g + rl.g - ec.cost;
-                            update_best_conn(
-                                &mut best,
-                                &mut threshold,
-                                BestConn::Edge {
-                                    fwd_label: top.label,
-                                    rev_label: ri,
-                                    g: c,
-                                },
+                    let edge_idx = fl.edge;
+                    let rs = scratch.rev_state(edge_idx);
+                    let rev_is_seed = rs == STATUS_TEMPORARY
+                        && scratch.r_labels[scratch.rev_index(edge_idx) as usize]
+                            .next
+                            .is_none();
+                    if rs == STATUS_PERMANENT || rev_is_seed {
+                        let rev_label_idx = scratch.rev_index(edge_idx);
+                        if !connection_restrictions_forbid(graph, scratch, pop_idx, rev_label_idx) {
+                            let rl = scratch.r_labels[rev_label_idx as usize];
+                            let c = if let Some(p) = fl.parent {
+                                (scratch.f_labels[p as usize].g + rl.g) + fl.tc_cost
+                            } else {
+                                let oppcost = rl
+                                    .next
+                                    .map(|ni| scratch.r_labels[ni as usize].g)
+                                    .unwrap_or(0.0);
+                                (fl.g + oppcost) + rl.tc_cost
+                            };
+                            btrace!(
+                                "CONN_F fwd={} rev={} edge={} key={} c={} old_best={:?}",
+                                pop_idx,
+                                rev_label_idx,
+                                edge_idx,
+                                graph.edges[edge_idx as usize].key,
                                 c,
+                                best
                             );
-                            continue;
+                            let conn = BestConn::Edge {
+                                fwd_label: pop_idx,
+                                rev_label: rev_label_idx,
+                                g: c,
+                            };
+                            if *BIDIR_TRACE {
+                                match build_solution(
+                                    graph,
+                                    costing,
+                                    scratch,
+                                    &conn,
+                                    &start_fracs,
+                                    &goal_fracs,
+                                ) {
+                                    Ok(solution) => btrace!(
+                                        "RECOST_F c={} recost={} distance={} steps={}",
+                                        c,
+                                        solution.cost,
+                                        solution.distance_m,
+                                        solution.steps.len()
+                                    ),
+                                    Err(error) => btrace!("RECOST_F c={} error={}", c, error),
+                                }
+                            }
+                            update_best_conn(&mut best, &mut threshold, conn, c);
+                            continue 'search;
+                        } else {
+                            btrace!(
+                                "REJECT_F fwd={} rev={} edge={} key={}",
+                                pop_idx,
+                                rev_label_idx,
+                                edge_idx,
+                                graph.edges[edge_idx as usize].key
+                            );
                         }
                     }
                 }
-            } else {
-                if best.is_some() {
-                    break;
+                None => {
+                    if best.is_some() {
+                        break 'search;
+                    }
+                    return Err("no route found".to_string());
                 }
-                return Err("no route found".to_string());
             }
         }
         if expand_reverse {
-            // Drop stale entries from the top of the reverse queue.
-            let popped = loop {
-                match scratch.r_heap.peek().copied() {
-                    Some(top) => {
-                        let l = &scratch.r_labels[top.label as usize];
-                        if l.g > scratch.rev_get(l.edge) + 1e-9 {
-                            scratch.r_heap.pop();
-                        } else {
-                            break Some(scratch.r_heap.pop().unwrap());
-                        }
+            match scratch.r_queue.pop(&scratch.r_labels) {
+                Some(pop_idx) => {
+                    let rl = scratch.r_labels[pop_idx as usize];
+                    rev_pred_idx = Some(pop_idx);
+                    rev_pred = Some(rl);
+                    scratch.update_rev_state(rl.edge, STATUS_PERMANENT);
+                    if rl.sortcost > threshold {
+                        break 'search;
                     }
-                    None => break None,
-                }
-            };
-            if let Some(top) = popped {
-                let rl = scratch.r_labels[top.label as usize];
-                let edge_idx = rl.edge;
-                rev_pred_label = Some(top.label);
-                rev_pred_sortcost = top.sortcost;
-                rev_pred_limit_dist = rl.limit_dist;
-                // Reverse path to this edge can't be improved, so settle it.
-                scratch.set_rev_state(edge_idx, STATUS_PERMANENT);
-                if top.sortcost > threshold {
-                    break;
-                }
-                let fs = scratch.fwd_state(edge_idx);
-                let fwd_seed = fs == STATUS_TEMPORARY
-                    && scratch
-                        .fwd_edge_best(edge_idx)
-                        .map(|(_, li)| scratch.f_labels[li as usize].parent.is_none())
-                        .unwrap_or(false);
-                if fs == STATUS_PERMANENT || fwd_seed {
-                    if let Some((fg, li)) = scratch.fwd_edge_best(edge_idx) {
-                        let fl = scratch.f_labels[li as usize];
-                        if fl.edge == edge_idx {
-                            let ec = costing.edge_cost(graph, edge_idx);
-                            let c = fg + rl.g - ec.cost;
-                            update_best_conn(
-                                &mut best,
-                                &mut threshold,
-                                BestConn::Edge {
-                                    fwd_label: li,
-                                    rev_label: top.label,
-                                    g: c,
-                                },
+                    let edge_idx = rl.edge;
+                    let fs = scratch.fwd_state(edge_idx);
+                    let fwd_is_seed = fs == STATUS_TEMPORARY
+                        && scratch.f_labels[scratch.fwd_index(edge_idx) as usize]
+                            .parent
+                            .is_none();
+                    if fs == STATUS_PERMANENT || fwd_is_seed {
+                        let fwd_label_idx = scratch.fwd_index(edge_idx);
+                        if !connection_restrictions_forbid(graph, scratch, fwd_label_idx, pop_idx) {
+                            let fl = scratch.f_labels[fwd_label_idx as usize];
+                            let c = if let Some(ni) = rl.next {
+                                (scratch.r_labels[ni as usize].g + fl.g) + rl.tc_cost
+                            } else {
+                                let oppcost = fl
+                                    .parent
+                                    .map(|pi| scratch.f_labels[pi as usize].g)
+                                    .unwrap_or(0.0);
+                                (rl.g + oppcost) + fl.tc_cost
+                            };
+                            btrace!(
+                                "CONN_R fwd={} rev={} edge={} key={} c={} old_best={:?}",
+                                fwd_label_idx,
+                                pop_idx,
+                                edge_idx,
+                                graph.edges[edge_idx as usize].key,
                                 c,
+                                best
                             );
-                            continue;
+                            let conn = BestConn::Edge {
+                                fwd_label: fwd_label_idx,
+                                rev_label: pop_idx,
+                                g: c,
+                            };
+                            if *BIDIR_TRACE {
+                                match build_solution(
+                                    graph,
+                                    costing,
+                                    scratch,
+                                    &conn,
+                                    &start_fracs,
+                                    &goal_fracs,
+                                ) {
+                                    Ok(solution) => btrace!(
+                                        "RECOST_R c={} recost={} distance={} steps={}",
+                                        c,
+                                        solution.cost,
+                                        solution.distance_m,
+                                        solution.steps.len()
+                                    ),
+                                    Err(error) => btrace!("RECOST_R c={} error={}", c, error),
+                                }
+                            }
+                            update_best_conn(&mut best, &mut threshold, conn, c);
+                            continue 'search;
+                        } else {
+                            btrace!(
+                                "REJECT_R fwd={} rev={} edge={} key={}",
+                                fwd_label_idx,
+                                pop_idx,
+                                edge_idx,
+                                graph.edges[edge_idx as usize].key
+                            );
                         }
                     }
                 }
-            } else {
-                if best.is_some() {
-                    break;
+                None => {
+                    if best.is_some() {
+                        break 'search;
+                    }
+                    return Err("no route found".to_string());
                 }
-                return Err("no route found".to_string());
             }
         }
 
-        let forward_exhausted = fwd_pred_label.is_none();
-        let reverse_exhausted = rev_pred_label.is_none();
-        if forward_exhausted && reverse_exhausted {
-            break;
-        }
         // Exhaust hierarchy limits simultaneously in both directions.
         let mut force_f = false;
         let mut force_r = false;
         for level in (1..=2usize).rev() {
-            let f_stop = stop_expanding(level, &scratch.up_fwd, fwd_pred_limit_dist, scratch.relax);
-            let r_stop = stop_expanding(level, &scratch.up_rev, rev_pred_limit_dist, scratch.relax);
+            let f_pred = fwd_pred.expect("forward predecessor");
+            let r_pred = rev_pred.expect("reverse predecessor");
+            let f_stop = stop_expanding(level, &scratch.up_fwd, f_pred.limit_dist, scratch.relax);
+            let r_stop = stop_expanding(level, &scratch.up_rev, r_pred.limit_dist, scratch.relax);
             if r_stop && !f_stop {
                 force_f = true;
                 break;
@@ -1282,37 +1471,33 @@ fn find_route_bidir_inner(
                 break;
             }
         }
-        if !forward_exhausted
-            && ((!force_r && (fwd_pred_sortcost + cost_diff) < rev_pred_sortcost)
-                || force_f
-                || reverse_exhausted)
-        {
+        let f_pred = fwd_pred.expect("forward predecessor");
+        let r_pred = rev_pred.expect("reverse predecessor");
+        if (!force_r && (f_pred.sortcost + cost_diff) < r_pred.sortcost) || force_f {
             expand_forward = true;
             expand_reverse = false;
-            let top_label = fwd_pred_label.unwrap();
-            let top = FOpen {
-                bucket: 0,
-                sortcost: 0.0,
-                seq: 0,
-                label: top_label,
-            };
-            let fl = scratch.f_labels[top_label as usize];
+            let top_label = fwd_pred_idx.expect("forward popped label");
+            let top = TopRef { label: top_label };
+            let fl = f_pred;
             let edge_idx = fl.edge;
             let edge = &graph.edges[edge_idx as usize];
             let level = edge_level(edge);
-            // Prune path if the maximum number of upward transitions has been
-            // exceeded on this hierarchy level.
-            if stop_expanding(level, &scratch.up_fwd, fl.limit_dist, scratch.relax) {
+            // Settled not-thru labels can connect the trees above, but Valhalla
+            // does not expand beyond them while pruning is active.
+            if (fl.not_thru && fl.not_thru_pruning)
+                || stop_expanding(level, &scratch.up_fwd, fl.limit_dist, scratch.relax)
+            {
                 continue;
             }
             // Reach-based pruning lower bound for the forward branch.
-            if threshold.is_finite() && fl.parent.is_some() {
-                let ec = costing.edge_cost(graph, edge_idx);
-                let h_rev =
-                    heuristic_m(graph, edge.to, origin_points) * heur_scale / heur_speed_mps;
-                let route_lower_bound = fl.g - ec.cost + rev_pred_sortcost - h_rev;
-                if route_lower_bound > threshold {
-                    continue;
+            if threshold != f32::MAX {
+                if let Some(parent) = fl.parent {
+                    let parent_g = scratch.f_labels[parent as usize].g;
+                    let h_rev = fl.limit_dist * scratch.factor;
+                    let route_lower_bound = ((parent_g + fl.tc_cost) + r_pred.sortcost) - h_rev;
+                    if route_lower_bound > threshold {
+                        continue;
+                    }
                 }
             }
             let node_idx = edge.to;
@@ -1323,7 +1508,7 @@ fn find_route_bidir_inner(
 
             if node.barrier_blocked {
                 let mut cand = None;
-                for &to_edge_idx in &node.outgoing {
+                for &to_edge_idx in graph.ordered_outgoing(node_idx) {
                     if is_forward_uturn(graph, edge_idx, to_edge_idx, node_idx) {
                         cand = Some(to_edge_idx);
                         break;
@@ -1423,7 +1608,7 @@ fn find_route_bidir_inner(
                     disable_uturn = true;
                 }
             }
-            for &to_edge_idx in &node.outgoing {
+            for &to_edge_idx in graph.ordered_outgoing(node_idx) {
                 let to_edge = &graph.edges[to_edge_idx as usize];
                 if edge_level(to_edge) != level {
                     continue;
@@ -1463,12 +1648,29 @@ fn find_route_bidir_inner(
                 }
                 if is_down == 0 {
                     scratch.up_fwd[level] += 1;
+                    btrace!(
+                        "UP_F node={} edge={} level={} target={} up={:?}",
+                        node_idx,
+                        edge_idx,
+                        level,
+                        target_level,
+                        scratch.up_fwd
+                    );
                 } else if stop_expanding(
                     target_level,
                     &scratch.up_fwd,
                     fl.limit_dist,
                     scratch.relax,
                 ) {
+                    btrace!(
+                        "DOWN_BLOCK_F node={} edge={} level={} target={} up={:?} dist={}",
+                        node_idx,
+                        edge_idx,
+                        level,
+                        target_level,
+                        scratch.up_fwd,
+                        fl.limit_dist
+                    );
                     continue;
                 }
                 let mut trans_mask: u32 = 0;
@@ -1505,7 +1707,7 @@ fn find_route_bidir_inner(
                         disable_uturn = true;
                     }
                 }
-                for &to_edge_idx in &node.outgoing {
+                for &to_edge_idx in graph.ordered_outgoing(node_idx) {
                     let to_edge = &graph.edges[to_edge_idx as usize];
                     if edge_level(to_edge) != target_level {
                         continue;
@@ -1583,30 +1785,26 @@ fn find_route_bidir_inner(
         } else {
             expand_forward = false;
             expand_reverse = true;
-            let top_label = rev_pred_label.unwrap();
-            let top = ROpen {
-                bucket: 0,
-                sortcost: 0.0,
-                seq: 0,
-                label: top_label,
-            };
-            let rl = scratch.r_labels[top_label as usize];
+            let top_label = rev_pred_idx.expect("reverse popped label");
+            let top = TopRef { label: top_label };
+            let rl = r_pred;
             let edge_idx = rl.edge;
             let edge = &graph.edges[edge_idx as usize];
             let level = edge_level(edge);
-            // Prune path if the maximum number of upward transitions has been
-            // exceeded on this hierarchy level.
-            if stop_expanding(level, &scratch.up_rev, rl.limit_dist, scratch.relax) {
+            if (rl.not_thru && rl.not_thru_pruning)
+                || stop_expanding(level, &scratch.up_rev, rl.limit_dist, scratch.relax)
+            {
                 continue;
             }
             // Reach-based pruning lower bound for the reverse branch.
-            if threshold.is_finite() && rl.next.is_some() {
-                let ec = costing.edge_cost(graph, edge_idx);
-                let h_fwd =
-                    heuristic_m(graph, edge.from, &target_points) * heur_scale / heur_speed_mps;
-                let route_lower_bound = rl.g - ec.cost + fwd_pred_sortcost - h_fwd;
-                if route_lower_bound > threshold {
-                    continue;
+            if threshold != f32::MAX {
+                if let Some(parent) = rl.next {
+                    let parent_g = scratch.r_labels[parent as usize].g;
+                    let h_fwd = rl.limit_dist * scratch.factor;
+                    let route_lower_bound = ((parent_g + rl.tc_cost) + f_pred.sortcost) - h_fwd;
+                    if route_lower_bound > threshold {
+                        continue;
+                    }
                 }
             }
             let node_idx = edge.from;
@@ -1617,7 +1815,7 @@ fn find_route_bidir_inner(
 
             if node.barrier_blocked {
                 let mut cand = None;
-                for &p_idx in &node.incoming {
+                for &p_idx in graph.ordered_incoming(node_idx) {
                     if is_reverse_uturn(graph, edge_idx, p_idx, node_idx) {
                         cand = Some(p_idx);
                         break;
@@ -1691,6 +1889,9 @@ fn find_route_bidir_inner(
                 }
                 if is_reverse_uturn(graph, edge_idx, sidx, node_idx) {
                     uturn_ref = Some(sidx);
+                    if let Some(meta) = graph.shortcut_meta(sidx) {
+                        same_mask |= meta.rev_mask;
+                    }
                     continue;
                 }
                 if !shortcut_rev_allowed(graph, scratch, sidx, rl.limit_dist) {
@@ -1720,7 +1921,7 @@ fn find_route_bidir_inner(
                     disable_uturn = true;
                 }
             }
-            for &p_idx in &node.incoming {
+            for &p_idx in graph.ordered_incoming(node_idx) {
                 let pe = &graph.edges[p_idx as usize];
                 if edge_level(pe) != level {
                     continue;
@@ -1760,12 +1961,29 @@ fn find_route_bidir_inner(
                 }
                 if is_down == 0 {
                     scratch.up_rev[level] += 1;
+                    btrace!(
+                        "UP_R node={} edge={} level={} target={} up={:?}",
+                        node_idx,
+                        edge_idx,
+                        level,
+                        target_level,
+                        scratch.up_rev
+                    );
                 } else if stop_expanding(
                     target_level,
                     &scratch.up_rev,
                     rl.limit_dist,
                     scratch.relax,
                 ) {
+                    btrace!(
+                        "DOWN_BLOCK_R node={} edge={} level={} target={} up={:?} dist={}",
+                        node_idx,
+                        edge_idx,
+                        level,
+                        target_level,
+                        scratch.up_rev,
+                        rl.limit_dist
+                    );
                     continue;
                 }
                 let mut trans_mask: u32 = 0;
@@ -1803,7 +2021,7 @@ fn find_route_bidir_inner(
                         disable_uturn = true;
                     }
                 }
-                for &p_idx in &node.incoming {
+                for &p_idx in graph.ordered_incoming(node_idx) {
                     let pe = &graph.edges[p_idx as usize];
                     if edge_level(pe) != target_level {
                         continue;
@@ -1887,33 +2105,216 @@ fn find_route_bidir_inner(
     let Some(best) = best else {
         return Err("no route found".to_string());
     };
-    // Edge connection where rev_label == u32::MAX is a node-goal shortcut stored as Direct above.
-    let solution = build_solution(graph, costing, scratch, &best)?;
+    btrace!(
+        "DONE best={:?} labels={}/{} up={:?}/{:?}",
+        best,
+        scratch.f_labels.len(),
+        scratch.r_labels.len(),
+        scratch.up_fwd,
+        scratch.up_rev
+    );
+    let solution = build_solution(graph, costing, scratch, &best, &start_fracs, &goal_fracs)?;
+    btrace!(
+        "SOLUTION cost={} time={} distance={} steps={}",
+        solution.cost,
+        solution.time,
+        solution.distance_m,
+        solution.steps.len()
+    );
     if !validate_path_restrictions(graph, &solution.steps) {
         return Err("route violates turn restriction".to_string());
     }
     Ok(solution)
 }
 
-fn update_best_conn(best: &mut Option<BestConn>, threshold: &mut f64, conn: BestConn, cost: f64) {
-    if best.is_none() || costs_less(cost, best.as_ref()) {
+fn connection_restrictions_forbid(
+    graph: &Graph,
+    scratch: &Scratch,
+    fwd_label: u32,
+    rev_label: u32,
+) -> bool {
+    let mut hist = scratch.f_labels[fwd_label as usize].hist_id;
+    let mut current = scratch.r_labels[rev_label as usize].next;
+    while hist != 0 {
+        let Some(index) = current else {
+            break;
+        };
+        let label = &scratch.r_labels[index as usize];
+        if crate::search::restrictions_forbid_graph(graph, hist, label.edge) {
+            return true;
+        }
+        hist = next_hist_context(graph, hist, label.edge);
+        current = label.next;
+    }
+    false
+}
+
+fn update_best_conn(best: &mut Option<BestConn>, threshold: &mut f32, conn: BestConn, cost: f32) {
+    let better = match best {
+        None => true,
+        Some(BestConn::Direct { g, .. }) => cost < *g,
+        Some(BestConn::Edge { g, .. }) => cost < *g,
+    };
+    if better {
         *best = Some(conn);
         *threshold = cost + K_THRESHOLD_DELTA;
     }
 }
 
-fn costs_less(cost: f64, best: Option<&BestConn>) -> bool {
-    match best {
-        None => true,
-        Some(BestConn::Direct { g, .. }) | Some(BestConn::Edge { g, .. }) => cost + 1e-9 < *g,
+fn edge_normal_at_snap(graph: &Graph, start: &SnapCandidate) -> Option<(f64, f64)> {
+    let pts = geo::points_f64(&graph.edge_points(start.edge_idx));
+    if pts.len() < 2 {
+        return None;
+    }
+    let cum = geo::cumulative_lengths(&pts);
+    let total = *cum.last()?;
+    if total <= 0.0 {
+        return None;
+    }
+    let target = start.fraction.clamp(0.0, 1.0) * total;
+    let mut seg = pts.len() - 2;
+    for i in 0..pts.len() - 1 {
+        if target <= cum[i + 1] || i + 1 == pts.len() - 1 {
+            seg = i;
+            break;
+        }
+    }
+    let (alat, alon) = pts[seg];
+    let (blat, blon) = pts[seg + 1];
+    let cos_lat = start.snap_lat.to_radians().cos();
+    let dx = (blon - alon).to_radians() * cos_lat * geo::EARTH_RADIUS_M;
+    let dy = (blat - alat).to_radians() * geo::EARTH_RADIUS_M;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.0 {
+        return None;
+    }
+    Some((-dy / len, dx / len))
+}
+
+fn requested_origin_from_starts(graph: &Graph, starts: &[SnapCandidate]) -> Option<(f64, f64)> {
+    let first = starts.first()?;
+    if first.distance_m <= 1e-9 {
+        return Some((first.snap_lat, first.snap_lon));
+    }
+    let base = starts.iter().find(|s| s.distance_m > 1e-9)?;
+    let (nx, ny) = edge_normal_at_snap(graph, base)?;
+    let cos_lat = base.snap_lat.to_radians().cos();
+    let k = geo::EARTH_RADIUS_M.to_radians();
+    let scale_x = cos_lat * k;
+    let scale_y = k;
+    let to_local = |lat: f64, lon: f64| {
+        (
+            (lon - base.snap_lon) * scale_x,
+            (lat - base.snap_lat) * scale_y,
+        )
+    };
+    let mut best: Option<(f64, f64, f64)> = None;
+    for other in starts {
+        if other.edge_idx == base.edge_idx || other.distance_m <= 1e-9 {
+            continue;
+        }
+        let Some((ox, oy)) = edge_normal_at_snap(graph, other) else {
+            continue;
+        };
+        if (nx * oy - ny * ox).abs() < 0.1 {
+            continue;
+        }
+        for sign in [-1.0_f64, 1.0_f64] {
+            let px = nx * base.distance_m * sign;
+            let py = ny * base.distance_m * sign;
+            let (qx, qy) = to_local(other.snap_lat, other.snap_lon);
+            let projected = ((px - qx) * ox + (py - qy) * oy).abs();
+            let error = (projected - other.distance_m).abs();
+            if best.is_none_or(|b| error < b.0) {
+                best = Some((error, px, py));
+            }
+        }
+    }
+    let (_, px, py) = best?;
+    Some((base.snap_lat + py / scale_y, base.snap_lon + px / scale_x))
+}
+
+fn augment_origin_candidates(
+    graph: &Graph,
+    costing: &CostModel,
+    starts: &[SnapCandidate],
+) -> Vec<SnapCandidate> {
+    let Some(first) = starts.first() else {
+        return Vec::new();
+    };
+    let (query_lat, query_lon) =
+        requested_origin_from_starts(graph, starts).unwrap_or((first.snap_lat, first.snap_lon));
+    // Valhalla's SetOrigin sees every loki correlation candidate inside the
+    // origin radius, not just the router's nearest-5m snap subset.
+    let correlated = graph.snap_candidates(
+        query_lat,
+        query_lon,
+        50.0,
+        None,
+        180.0,
+        |e| costing.edge_allowed(graph, e),
+        0,
+    );
+    if correlated.is_empty() {
+        return starts.to_vec();
+    }
+    merge_origin_candidates(starts, correlated)
+}
+
+fn merge_origin_candidates(
+    starts: &[SnapCandidate],
+    correlated: Vec<SnapCandidate>,
+) -> Vec<SnapCandidate> {
+    let mut merged = starts.to_vec();
+    for candidate in correlated {
+        if !merged
+            .iter()
+            .any(|existing| existing.edge_idx == candidate.edge_idx)
+        {
+            merged.push(candidate);
+        }
+    }
+    merged.sort_by(|a, b| {
+        a.distance_m
+            .total_cmp(&b.distance_m)
+            .then_with(|| a.edge_idx.cmp(&b.edge_idx))
+    });
+    merged
+}
+
+fn origin_snap_score(distance_m: f64) -> f32 {
+    if distance_m.is_finite() {
+        let d = distance_m.max(0.0) as f32;
+        d * d * 10.0
+    } else {
+        0.0
     }
 }
 
-pub fn find_route_bidir_strict(
+fn origin_snap_penalty(distance_m: f64, min_score: f32) -> f32 {
+    (origin_snap_score(distance_m) - min_score).min(14_400.0)
+}
+
+fn eligible_origin_starts(starts: Vec<SnapCandidate>) -> Vec<SnapCandidate> {
+    let has_outbound = starts
+        .iter()
+        .any(|s| s.fraction.clamp(0.0, 1.0) < 1.0 - 1e-9);
+    if has_outbound {
+        starts
+            .into_iter()
+            .filter(|s| s.fraction.clamp(0.0, 1.0) < 1.0 - 1e-9)
+            .collect()
+    } else {
+        starts
+    }
+}
+
+fn find_route_bidir_pass(
     graph: &Graph,
     costing: &CostModel,
     starts: &[SnapCandidate],
     goals: &[SnapCandidate],
+    relaxed: bool,
 ) -> Result<RouteSolution, String> {
     let mut scratch = take_scratch();
     // Valhalla initializes the reverse A* heuristic with the first correlated
@@ -1928,47 +2329,282 @@ pub fn find_route_bidir_strict(
         starts,
         goals,
         &origin_points,
-        false,
-        false,
+        relaxed,
+        relaxed,
+        !relaxed,
         &mut scratch,
     );
     return_scratch(scratch);
     result
 }
 
-pub fn find_route_bidir(
+pub fn find_route_bidir_strict(
     graph: &Graph,
     costing: &CostModel,
     starts: &[SnapCandidate],
     goals: &[SnapCandidate],
 ) -> Result<RouteSolution, String> {
-    let mut scratch = take_scratch();
-    let origin_points: Vec<(f64, f64)> = starts
-        .first()
-        .map(|s| vec![(s.snap_lat, s.snap_lon)])
-        .unwrap_or_default();
-    let mut result = find_route_bidir_inner(
-        graph,
-        costing,
-        starts,
-        goals,
-        &origin_points,
-        false,
-        false,
-        &mut scratch,
-    );
-    if result.is_err() {
-        result = find_route_bidir_inner(
-            graph,
-            costing,
-            starts,
-            goals,
-            &origin_points,
+    find_route_bidir_pass(graph, costing, starts, goals, false)
+}
+
+pub fn find_route_bidir_relaxed(
+    graph: &Graph,
+    costing: &CostModel,
+    starts: &[SnapCandidate],
+    goals: &[SnapCandidate],
+) -> Result<RouteSolution, String> {
+    find_route_bidir_pass(graph, costing, starts, goals, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Node;
+
+    fn candidate(edge_idx: u32, fraction: f64, distance_m: f64) -> SnapCandidate {
+        SnapCandidate {
+            edge_idx,
+            fraction,
+            distance_m,
+            snap_lat: 0.0,
+            snap_lon: 0.0,
+            snap_heading: 0.0,
+        }
+    }
+
+    fn uturn_edge(from: u32, to: u32, flags: u32) -> Edge {
+        Edge {
+            key: 0,
+            from,
+            to,
+            way_id: 1,
+            llindex: 0,
+            name_key: 0,
+            ref_key: 0,
+            names: Vec::new(),
+            lane_count: 1,
+            name_consistency: 0,
+            geom_key: 1,
+            speed_kph: 30,
+            speed_limit_kph: 30,
+            length_m: 10,
+            grade_index: 0,
+            road_class: 0,
+            use_type: 0,
+            surface: 0,
+            density: 0,
+            flags,
+            access_forward: 1 << 9,
+            access_reverse: 1 << 9,
+            geom_reversed: false,
+            geom_idx: 0,
+            start_heading: 0.0,
+            end_heading: 0.0,
+            from_out_idx: 0,
+            to_in_idx: 0,
+        }
+    }
+
+    fn uturn_node(lat_e7: i32, lon_e7: i32, turn: [u8; 2]) -> Node {
+        Node {
+            key: 0,
+            lat_e7,
+            lon_e7,
+            density: 0,
+            flags: 0,
+            incoming: vec![0],
+            outgoing: vec![1],
+            turn_matrix: turn.to_vec(),
+            barrier_blocked: false,
+            synthetic_split: false,
+        }
+    }
+
+    fn uturn_fixture(
+        parent_pruning: bool,
+        child_not_thru: bool,
+        turn_type: u8,
+        stop_impact: u8,
+    ) -> (Graph, CostModel, Scratch, FLabel, bool) {
+        let mut graph = Graph::default();
+        let flags = if child_not_thru {
+            fmt::edge_flags::NOT_THRU
+        } else {
+            0
+        };
+        graph.edges = vec![uturn_edge(0, 1, 0), uturn_edge(1, 0, flags)];
+        let turn = [turn_type | (stop_impact << 4), 0];
+        graph.nodes = vec![
+            uturn_node(100_000_000, 100_000_000, [0, 0]),
+            uturn_node(100_000_100, 100_000_000, turn),
+        ];
+        graph.base_edge_count = 2;
+        let costing = CostModel::new(Default::default());
+        let mut scratch = Scratch::new();
+        scratch.prepare(&graph);
+        let parent = FLabel {
+            edge: 0,
+            parent: None,
+            g: 10.0,
+            time: 2.0,
+            sortcost: 10.0,
+            tc_cost: 0.0,
+            hist_id: 0,
+            limit_dist: 0.0,
+            not_thru: true,
+            not_thru_pruning: parent_pruning,
+        };
+        scratch.f_labels.push(parent);
+        let cell = turn_cell_between(&graph, 0, 1, 1);
+        let suppress = expand_fwd_successor(
+            &graph,
+            &costing,
+            &mut scratch,
+            0,
+            parent,
+            1,
+            1,
+            cell,
+            false,
             true,
+            &[],
+            &[],
+            0.0,
+            0.0,
+        );
+        (graph, costing, scratch, parent, suppress)
+    }
+
+    #[test]
+    fn destination_seed_g_uses_goal_fraction_partial_cost() {
+        let mut from_node = fmt::NodeRecord::new(1, 100_000_000, 100_000_000);
+        from_node.outgoing = vec![10];
+        from_node.resize_turns();
+        let mut to_node = fmt::NodeRecord::new(2, 100_000_100, 100_000_000);
+        to_node.incoming = vec![10];
+        to_node.resize_turns();
+        let edge = fmt::EdgeRecord {
+            key: 10,
+            from: 1,
+            to: 2,
+            way_id: 10,
+            llindex: 1,
+            name_key: fmt::NONE_KEY,
+            ref_key: fmt::NONE_KEY,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
+            geom_key: 500,
+            speed_kph: 30,
+            speed_limit_kph: 50,
+            length_m: 11,
+            grade_index: fmt::FLAT_GRADE_INDEX,
+            road_class: fmt::road_class::RESIDENTIAL,
+            use_type: fmt::use_type::ROAD,
+            surface: fmt::surface::PAVED_SMOOTH,
+            density: 0,
+            flags: 0,
+            access_forward: (1 << 9) | 1,
+            access_reverse: (1 << 9) | 1,
+            geom_reversed: false,
+        };
+        let geometry = fmt::GeometryRecord {
+            points: vec![
+                fmt::Point::new(100_000_000, 100_000_000),
+                fmt::Point::new(100_000_100, 100_000_000),
+            ],
+        };
+        let records = vec![
+            from_node.raw(),
+            to_node.raw(),
+            edge.raw(),
+            geometry.raw(500),
+        ];
+        let graph = Graph::build(records).expect("graph");
+        let costing = CostModel::new(Default::default());
+        let fraction = 0.279_097_817_438_448_1_f64;
+        let mut start = candidate(0, 0.0, 0.0);
+        start.snap_lat = 100_000_000.0 / 1e7;
+        start.snap_lon = 100_000_000.0 / 1e7;
+        let mut goal = candidate(0, fraction, 0.0);
+        goal.snap_lat = 100_000_030.0 / 1e7;
+        goal.snap_lon = 100_000_000.0 / 1e7;
+        let origin = (start.snap_lat, start.snap_lon);
+        let mut scratch = Scratch::new();
+        let _ = find_route_bidir_inner(
+            &graph,
+            &costing,
+            &[start],
+            &[goal],
+            &[origin],
+            false,
+            false,
             true,
             &mut scratch,
         );
+        let ec = costing.edge_cost(&graph, 0);
+        let frac = fraction as f32;
+        let expected_g = ((ec.cost as f32 * frac) as f64) as f32;
+        assert_eq!(scratch.r_labels[0].edge, 0);
+        assert!((scratch.r_labels[0].g - expected_g).abs() < 1e-4);
+        assert!((scratch.r_labels[0].time - ec.time as f32 * frac).abs() < 1e-4);
     }
-    return_scratch(scratch);
-    result
+
+    #[test]
+    fn origin_seeding_keeps_correlated_dead_end_edge() {
+        let nearest = vec![
+            candidate(444178, 1.7e-12, 0.0),
+            candidate(335735, 0.0, 0.0),
+            candidate(506756, 0.0, 0.0),
+        ];
+        let correlated = vec![
+            candidate(437520, 0.99999999999827, 0.0),
+            candidate(481116, 1.0, 0.0),
+            candidate(196641, 0.7708, 33.0),
+            candidate(781771, 0.2292, 33.0),
+            candidate(671901, 0.0, 34.0),
+            candidate(246024, 1.0, 34.0),
+            candidate(639889, 0.0, 36.0),
+        ];
+        let eligible = eligible_origin_starts(merge_origin_candidates(&nearest, correlated));
+        let edges: Vec<u32> = eligible.iter().map(|s| s.edge_idx).collect();
+        assert_eq!(
+            edges,
+            vec![335735, 444178, 506756, 196641, 781771, 671901, 639889]
+        );
+    }
+
+    #[test]
+    fn dead_end_and_not_thru_expansion_control_uturn_suppression() {
+        let (_, _, normal, _, normal_suppresses) =
+            uturn_fixture(true, false, fmt::turn_type::REVERSE, 3);
+        assert!(normal_suppresses);
+        assert!(normal.f_labels[1].not_thru_pruning);
+
+        let (_, _, pruned, _, pruned_suppresses) =
+            uturn_fixture(true, true, fmt::turn_type::REVERSE, 3);
+        assert!(!pruned_suppresses);
+        assert!(pruned.f_labels[1].not_thru_pruning);
+
+        let (_, _, open, _, open_suppresses) =
+            uturn_fixture(false, true, fmt::turn_type::REVERSE, 3);
+        assert!(open_suppresses);
+        assert!(!open.f_labels[1].not_thru_pruning);
+    }
+
+    #[test]
+    fn uturn_transition_cost_uses_reverse_turn_cell() {
+        let (graph, costing, reverse, _, _) =
+            uturn_fixture(true, false, fmt::turn_type::REVERSE, 3);
+        let (straight_graph, _, straight, _, _) =
+            uturn_fixture(true, false, fmt::turn_type::STRAIGHT, 3);
+        assert!(reverse.f_labels[1].tc_cost > 0.0);
+        assert!(reverse.f_labels[1].tc_cost > straight.f_labels[1].tc_cost);
+        let edge_cost = costing.edge_cost(&graph, 1).cost as f32;
+        assert!(
+            (reverse.f_labels[1].g - (10.0 + edge_cost + reverse.f_labels[1].tc_cost)).abs() < 1e-4
+        );
+        assert!(costing.edge_allowed(&graph, 1));
+        assert!(costing.edge_allowed(&straight_graph, 1));
+    }
 }

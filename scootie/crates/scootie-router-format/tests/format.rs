@@ -31,8 +31,12 @@ fn sample_records() -> Vec<RawRecord> {
         from: 1001,
         to: 1002,
         way_id: 100,
+        llindex: 37,
         name_key,
         ref_key: NONE_KEY,
+        names: Vec::new(),
+        lane_count: 0,
+        name_consistency: 0,
         geom_key,
         speed_kph: 30,
         speed_limit_kph: 30,
@@ -95,6 +99,15 @@ fn record_roundtrips_and_pack_manifest() {
             RecordKind::Edge => {
                 let decoded = EdgeRecord::decode(record.key, &record.payload).unwrap();
                 assert_eq!(decoded.raw(), *record);
+                let mut legacy = decoded.clone();
+                legacy.llindex = 0;
+                let legacy_payload = legacy.encode();
+                assert_eq!(
+                    EdgeRecord::decode(record.key, &legacy_payload)
+                        .unwrap()
+                        .llindex,
+                    0
+                );
             }
             RecordKind::Geometry => {
                 let decoded = GeometryRecord::decode(&record.payload).unwrap();
@@ -136,6 +149,49 @@ fn record_roundtrips_and_pack_manifest() {
     assert_eq!(read_manifest.bucket_roots.len(), 6);
     assert_eq!(read_manifest.bucket_roots[0].len(), BUCKET_COUNT);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn initial_restriction_flags_survive_delta_and_compact_packs() {
+    fn initial_flags(records: &[RawRecord]) -> u32 {
+        let record = records
+            .iter()
+            .find(|record| record.kind == RecordKind::Edge && record.key == 10)
+            .unwrap();
+        EdgeRecord::decode(record.key, &record.payload)
+            .unwrap()
+            .flags
+    }
+
+    let mut records = sample_records();
+    let edge = records
+        .iter_mut()
+        .find(|record| record.kind == RecordKind::Edge && record.key == 10)
+        .unwrap();
+    let mut parsed = EdgeRecord::decode(edge.key, &edge.payload).unwrap();
+    parsed.flags |= edge_flags::INITIAL_RESTRICTIONS_VALID
+        | edge_flags::INITIAL_START_RESTRICTION
+        | edge_flags::INITIAL_END_RESTRICTION;
+    *edge = parsed.raw();
+    let expected = parsed.flags;
+    assert_eq!(initial_flags(&records), expected);
+
+    let delta = diff_records(&[], &records).unwrap();
+    let decoded_delta = decode_delta(&encode_delta(&delta).unwrap()).unwrap();
+    let applied = apply_delta(&[], &decoded_delta).unwrap();
+    assert_eq!(initial_flags(&applied), expected);
+
+    let packed = pack3::encode_pack3(&records).unwrap();
+    let (decoded, _) = pack3::decode_pack3(&packed.chunks).unwrap();
+    assert_eq!(initial_flags(&decoded), expected);
+
+    let edge = records
+        .iter()
+        .find(|record| record.kind == RecordKind::Edge && record.key == 10)
+        .unwrap();
+    let row = row::encode_row(edge).unwrap();
+    let decoded = row::decode_row(&row).unwrap();
+    assert_eq!(initial_flags(&[decoded]), expected);
 }
 
 #[test]
@@ -292,8 +348,12 @@ fn compact_v2_derived_and_fallback_roundtrip_deterministic() {
             from: 100,
             to: 200,
             way_id: 55,
+            llindex: 7,
             name_key: name1_key,
             ref_key: ref1_key,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: geom1_key,
             speed_kph: 30,
             speed_limit_kph: 50,
@@ -313,8 +373,12 @@ fn compact_v2_derived_and_fallback_roundtrip_deterministic() {
             from: 200,
             to: 100,
             way_id: 55,
+            llindex: 7,
             name_key: name1_key,
             ref_key: NONE_KEY,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: geom1_key,
             speed_kph: 30,
             speed_limit_kph: 50,
@@ -334,8 +398,12 @@ fn compact_v2_derived_and_fallback_roundtrip_deterministic() {
             from: 300,
             to: 999,
             way_id: 999_999,
+            llindex: 9,
             name_key: 444_444,
             ref_key: 555_555,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: 666_666,
             speed_kph: 50,
             speed_limit_kph: 255,
@@ -355,8 +423,12 @@ fn compact_v2_derived_and_fallback_roundtrip_deterministic() {
             from: 300,
             to: 999,
             way_id: 56,
+            llindex: 10,
             name_key: NONE_KEY,
             ref_key: NONE_KEY,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: geom2_key,
             speed_kph: 35,
             speed_limit_kph: 0,
@@ -656,8 +728,12 @@ fn compact_delta_all_kinds_references_and_determinism() {
         from,
         to,
         way_id,
+        llindex: 41,
         name_key,
         ref_key,
+        names: Vec::new(),
+        lane_count: 0,
+        name_consistency: 0,
         geom_key,
         speed_kph: 40,
         speed_limit_kph: 50,

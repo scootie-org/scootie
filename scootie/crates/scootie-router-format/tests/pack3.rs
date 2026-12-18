@@ -34,8 +34,12 @@ fn sample_records() -> Vec<RawRecord> {
         from: 1001,
         to: 1002,
         way_id: 100,
+        llindex: 37,
         name_key,
         ref_key: NONE_KEY,
+        names: Vec::new(),
+        lane_count: 0,
+        name_consistency: 0,
         geom_key,
         speed_kph: 30,
         speed_limit_kph: 30,
@@ -120,8 +124,12 @@ fn large_records(perturb_node: Option<usize>) -> Vec<RawRecord> {
             from: node_key(i),
             to: node_key(i + 1),
             way_id: (i / 10) as u64 + 1,
+            llindex: i as u32,
             name_key: name_keys[i],
             ref_key: NONE_KEY,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: geom_keys[i],
             speed_kph: 30 + (i % 50) as u16,
             speed_limit_kph: 50,
@@ -276,7 +284,7 @@ fn pack3_rejects_corruption_and_bad_metadata() {
     assert!(parse_pack3(&bad_magic).is_err());
 
     let mut bad_version = good.clone();
-    bad_version[8] ^= 1;
+    bad_version[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(parse_pack3(&bad_version).is_err());
 
     let mut bad_flags = good.clone();

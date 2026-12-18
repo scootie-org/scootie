@@ -30,6 +30,100 @@ pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 /// Smallest absolute difference between two headings, in degrees.
+/// Valhalla `GetOffsetForHeading`: distance along the trip polyline used to
+/// compute edge begin/end headings.
+pub fn heading_offset_m(road_class: u8, _use_type: u8) -> f64 {
+    let mut offset = 15.0_f32;
+    if road_class < 2 {
+        offset *= 1.6_f32;
+    } else if road_class < 5 {
+        offset *= 1.4_f32;
+    }
+    offset as f64
+}
+
+/// Quantize a rounded heading through NodeInfo's 8-bit heading storage.
+pub(crate) fn quantize_node_heading(raw_deg: f64) -> u16 {
+    const K_HEADING_SHRINK: f32 = 255.0 / 359.0;
+    const K_HEADING_EXPAND: f32 = 359.0 / 255.0;
+    let rounded = raw_deg.round() as u32 % 360;
+    let stored = ((rounded as f32) * K_HEADING_SHRINK).round() as u32;
+    (((stored as f32) * K_HEADING_EXPAND).round() as u32 % 360) as u16
+}
+
+/// Valhalla `kRadEarthMeters` used by `PointLL::Distance`.
+pub fn valhalla_distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    // Valhalla's kRadEarthMeters is a float constant (6378160.187f == 6378160.0).
+    const K_RAD_EARTH_METERS: f64 = 6_378_160.0;
+    let p1 = a.0.to_radians();
+    let p2 = b.0.to_radians();
+    let dp = p2 - p1;
+    let dl = (b.1 - a.1).to_radians();
+    let h =
+        ((dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2)).clamp(0.0, 1.0);
+    K_RAD_EARTH_METERS * 2.0 * h.sqrt().asin()
+}
+
+/// Valhalla `PointLL::HeadingAlongPolyline` for points `idx0..=idx1`.
+pub fn heading_along_polyline(pts: &[(f64, f64)], dist: f64, idx0: usize, idx1: usize) -> f64 {
+    if idx1 <= idx0 || idx1 >= pts.len() {
+        return 0.0;
+    }
+    if idx1 - idx0 > 1 {
+        let mut d = 0.0_f64;
+        let mut i0 = idx0;
+        let mut i1 = idx0 + 1;
+        while d < dist && i1 <= idx1 {
+            let seg = valhalla_distance_m(pts[i0], pts[i1]);
+            if seg > 0.0 && d + seg > dist {
+                let pct = (dist - d) / seg;
+                let ll = (
+                    pts[i0].0 + (pts[i1].0 - pts[i0].0) * pct,
+                    pts[i0].1 + (pts[i1].1 - pts[i0].1) * pct,
+                );
+                return bearing_deg(pts[idx0].0, pts[idx0].1, ll.0, ll.1);
+            }
+            d += seg;
+            i0 += 1;
+            i1 += 1;
+        }
+    }
+    bearing_deg(pts[idx0].0, pts[idx0].1, pts[idx1].0, pts[idx1].1)
+}
+
+/// Valhalla `PointLL::HeadingAtEndOfPolyline` for points `idx0..=idx1`.
+pub fn heading_at_end_of_polyline(pts: &[(f64, f64)], dist: f64, idx0: usize, idx1: usize) -> f64 {
+    if idx1 <= idx0 || idx1 >= pts.len() {
+        return 0.0;
+    }
+    if idx1 - idx0 > 1 {
+        let mut d = 0.0_f64;
+        let mut i1 = idx1;
+        let mut i0 = idx1 - 1;
+        while d < dist && i0 >= idx0 {
+            let seg = valhalla_distance_m(pts[i0], pts[i1]);
+            if seg > 0.0 && d + seg > dist {
+                let pct = (dist - d) / seg;
+                let ll = (
+                    pts[i1].0 + (pts[i0].0 - pts[i1].0) * pct,
+                    pts[i1].1 + (pts[i0].1 - pts[i1].1) * pct,
+                );
+                return bearing_deg(ll.0, ll.1, pts[idx1].0, pts[idx1].1);
+            }
+            if i0 == idx0 {
+                break;
+            }
+            d += seg;
+            i1 -= 1;
+            i0 -= 1;
+        }
+    }
+    bearing_deg(pts[idx0].0, pts[idx0].1, pts[idx1].0, pts[idx1].1)
+}
+
 pub fn angular_diff_deg(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(360.0);
     if d > 180.0 {
@@ -45,6 +139,103 @@ pub fn point_f64(p: Point) -> (f64, f64) {
 
 pub fn points_f64(points: &[Point]) -> Vec<(f64, f64)> {
     points.iter().map(|p| (p.lat(), p.lon())).collect()
+}
+
+/// Quantize a pack point through Valhalla OSMNode::latlng() and 1e-6 shape
+/// encoding. The offset reconstruction preserves rounding at half-1e-6 boundaries.
+pub(crate) fn quantized_point(point: Point) -> (f64, f64) {
+    fn coordinate(v_e7: i32, offset_deg: f64) -> f64 {
+        let units = (v_e7 as i64 + (offset_deg * 1e7) as i64) as f64;
+        let ll = units * 1e-7 - offset_deg;
+        (ll * 1e6).round() * 1e-6
+    }
+    (
+        coordinate(point.lat_e7, 90.0),
+        coordinate(point.lon_e7, 180.0),
+    )
+}
+
+/// Valhalla Loki's percent_along for an original query and stored edge shape.
+/// Opposing directed edges complement the ratio from this same projection.
+pub(crate) fn valhalla_edge_fraction(
+    points: &[Point],
+    length_m: u32,
+    query: (f64, f64),
+    reversed: bool,
+) -> f64 {
+    if points.len() < 2 || length_m == 0 {
+        return 0.0;
+    }
+    let lon_scale = (query.0 * std::f64::consts::PI / 180.0).cos();
+    let lng_scale = ((query.0 * (std::f32::consts::PI / 180.0) as f64) as f32).cos() as f64;
+    let m_per_lng_degree = lng_scale * 110_567.0;
+    let mut best_sq = f64::INFINITY;
+    let mut best_index = 0;
+    let mut best_point = quantized_point(points[0]);
+    for index in 0..points.len() - 1 {
+        let u = quantized_point(points[index]);
+        let v = quantized_point(points[index + 1]);
+        let point = if u == v {
+            u
+        } else {
+            let bx = v.1 - u.1;
+            let by = v.0 - u.0;
+            let bx2 = bx * lon_scale;
+            let sq = bx2 * bx2 + by * by;
+            let mut scale = (query.1 - u.1) * lon_scale * bx2 + (query.0 - u.0) * by;
+            if scale <= 0.0 {
+                u
+            } else if scale >= sq {
+                v
+            } else {
+                scale /= sq;
+                (u.0 + by * scale, u.1 + bx * scale)
+            }
+        };
+        let lat_m = (point.0 - query.0) * 110_567.0;
+        let lon_m = (point.1 - query.1) * m_per_lng_degree;
+        let distance_sq = lat_m * lat_m + lon_m * lon_m;
+        if distance_sq < best_sq {
+            best_sq = distance_sq;
+            best_index = index;
+            best_point = point;
+        }
+    }
+    let mut total_length = 0.0;
+    let mut partial_length = 0.0;
+    for index in 0..points.len() - 1 {
+        let a = quantized_point(points[index]);
+        let b = quantized_point(points[index + 1]);
+        let segment = valhalla_distance_m(a, b);
+        if index < best_index {
+            partial_length += segment;
+        }
+        total_length += segment;
+    }
+    partial_length += valhalla_distance_m(quantized_point(points[best_index]), best_point);
+    // Packs should carry the rounded shape length; synthetic packs may carry a
+    // larger length_m, which must not pull an endpoint snap below fraction 1.
+    let denominator = (length_m as f64).min(total_length.round()).max(1.0);
+    let ratio = if best_index == points.len() - 2
+        && best_point == quantized_point(points[points.len() - 1])
+    {
+        1.0
+    } else {
+        partial_length.min(denominator) / denominator
+    };
+    if reversed {
+        1.0 - ratio
+    } else {
+        ratio
+    }
+}
+
+/// TripLeg SetHeadings reads the six-digit trip shape without NodeInfo quantization.
+pub(crate) fn trip_heading_point(point: (f64, f64)) -> (f64, f64) {
+    (
+        (point.0 * 1e6).round() * 1e-6,
+        (point.1 * 1e6).round() * 1e-6,
+    )
 }
 
 /// Project a point onto the segment a-b. Returns (t, snapped_lat, snapped_lon, distance_m).
@@ -248,17 +439,23 @@ pub fn decode_polyline6(encoded: &str) -> Vec<(f64, f64)> {
 }
 
 pub fn cardinal_direction(heading_deg: f64) -> &'static str {
-    const NAMES: [&str; 8] = [
-        "north",
-        "northeast",
-        "east",
-        "southeast",
-        "south",
-        "southwest",
-        "west",
-        "northwest",
-    ];
-    let h = heading_deg.rem_euclid(360.0);
-    let idx = (((h + 22.5) / 45.0).floor() as usize) % 8;
-    NAMES[idx]
+    // Valhalla Odin DetermineCardinalDirection uses integer-degree thresholds.
+    let h = heading_deg.round().rem_euclid(360.0) as u32;
+    if !(24..=336).contains(&h) {
+        "north"
+    } else if (24..=66).contains(&h) {
+        "northeast"
+    } else if (67..=113).contains(&h) {
+        "east"
+    } else if (114..=156).contains(&h) {
+        "southeast"
+    } else if (157..=203).contains(&h) {
+        "south"
+    } else if (204..=246).contains(&h) {
+        "southwest"
+    } else if (247..=293).contains(&h) {
+        "west"
+    } else {
+        "northwest"
+    }
 }

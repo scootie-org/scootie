@@ -2119,7 +2119,9 @@ fn parse_patch_body(
                     }
                     let start = c.pos;
                     let row = c.take(len)?;
-                    if row[0] & 0x80 != 0 || row[0] & 0x07 != kind {
+                    if (row[0] & 0x80 != 0 && row[0] & 0x07 != RecordKind::Edge as u8)
+                        || row[0] & 0x07 != kind
+                    {
                         return Err(FormatError::new("patch row header is invalid"));
                     }
                     router_puts.push(RouterPutWire::Raw {

@@ -889,7 +889,8 @@ pub fn apply_delta_layer_files(
 #[cfg(test)]
 mod any_to_any_tests {
     use super::*;
-    use crate::model::{NameRecord, RecordKind};
+    use crate::model::{EdgeRecord, NameRecord, RecordKind, FLAT_GRADE_INDEX};
+    use crate::{road_class, surface, use_type};
 
     fn name(text: &str) -> RawRecord {
         let record = NameRecord {
@@ -897,6 +898,55 @@ mod any_to_any_tests {
         };
         let key = content_key(b"name", record.text.as_bytes());
         record.raw(key)
+    }
+
+    fn edge(llindex: u32) -> RawRecord {
+        EdgeRecord {
+            key: 42,
+            from: 1,
+            to: 2,
+            way_id: 7,
+            llindex,
+            name_key: 0,
+            ref_key: 0,
+            names: Vec::new(),
+            lane_count: 0,
+            name_consistency: 0,
+            geom_key: 0,
+            speed_kph: 30,
+            speed_limit_kph: 50,
+            length_m: 100,
+            grade_index: FLAT_GRADE_INDEX,
+            road_class: road_class::RESIDENTIAL,
+            use_type: use_type::ROAD,
+            surface: surface::PAVED,
+            density: 0,
+            flags: 0,
+            access_forward: 1,
+            access_reverse: 1,
+            geom_reversed: false,
+        }
+        .raw()
+    }
+
+    #[test]
+    fn any_to_any_compact_delta_preserves_llindex() {
+        let a = vec![edge(1)];
+        let c = vec![edge(u32::MAX)];
+        let manifest = manifest("test", "c", "config", "input", &c, "").unwrap();
+        let delta = bucket_sync_delta(&a, &c, &manifest).unwrap();
+        let decoded = decode_delta(&encode_delta(&delta).unwrap()).unwrap();
+        let applied = apply_delta(&a, &decoded).unwrap();
+        assert_eq!(applied, c);
+        let RecordKind::Edge = applied[0].kind else {
+            panic!("expected edge record");
+        };
+        assert_eq!(
+            EdgeRecord::decode(applied[0].key, &applied[0].payload)
+                .unwrap()
+                .llindex,
+            u32::MAX
+        );
     }
 
     #[test]

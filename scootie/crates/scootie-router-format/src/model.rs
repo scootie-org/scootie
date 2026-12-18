@@ -95,6 +95,8 @@ pub mod use_type {
     pub const CULDESAC: u8 = 9;
     pub const LIVING_STREET: u8 = 10;
     pub const SERVICE_ROAD: u8 = 11;
+    /// Valhalla `Use::kFootway` (25); `kPedestrian` (28) is normalized to this by GraphBuilder.
+    pub const FOOTWAY: u8 = 25;
     pub const FERRY: u8 = 22;
 }
 
@@ -149,6 +151,21 @@ pub mod edge_flags {
     pub const END_RESTRICTION: u32 = 1 << 15;
     /// Valhalla `DirectedEdge::destonly_hgv()`.
     pub const DESTINATION_ONLY_HGV: u32 = 1 << 16;
+    /// Valhalla `DirectedEdge::traffic_signal()` from a non-intersection shape node.
+    pub const TRAFFIC_SIGNAL: u32 = 1 << 17;
+    /// Valhalla `DirectedEdge::stop_sign()` (shape node or intersection node propagation).
+    pub const STOP_SIGN: u32 = 1 << 18;
+    /// Valhalla `DirectedEdge::yield_sign()` (shape node or intersection node propagation).
+    pub const YIELD_SIGN: u32 = 1 << 19;
+    /// Valhalla `DirectedEdge::not_thru()`: the edge enters a region with no other exit.
+    pub const NOT_THRU: u32 = 1 << 20;
+    /// The initial pre-GraphValidator restriction anchors below are authoritative.
+    /// Packs without this bit use the final START/END flags for shortcut contraction.
+    pub const INITIAL_RESTRICTIONS_VALID: u32 = 1 << 21;
+    /// Initial pre-GraphValidator `start_restriction() != 0`.
+    pub const INITIAL_START_RESTRICTION: u32 = 1 << 22;
+    /// Initial pre-GraphValidator `end_restriction() != 0`.
+    pub const INITIAL_END_RESTRICTION: u32 = 1 << 23;
 }
 
 pub mod node_flags {
@@ -164,11 +181,95 @@ pub mod node_flags {
     pub const TOLL_GANTRY: u32 = 1 << 9;
     /// Valhalla `NodeType::kSumpBuster`.
     pub const SUMP_BUSTER: u32 = 1 << 10;
+    /// Valhalla `NodeType::kMotorWayJunction` (`highway=motorway_junction`).
+    pub const MOTORWAY_JUNCTION: u32 = 1 << 11;
 }
 
 pub mod via_restriction_kind {
     pub const NO: u8 = 0;
     pub const ONLY: u8 = 1;
+}
+
+/// Valhalla `baldr::Sign::Type` values for edge guidance signs.
+pub mod sign_type {
+    pub const EXIT_NUMBER: u8 = 0;
+    pub const EXIT_BRANCH: u8 = 1;
+    pub const EXIT_TOWARD: u8 = 2;
+    pub const EXIT_NAME: u8 = 3;
+    pub const GUIDE_BRANCH: u8 = 4;
+    pub const GUIDE_TOWARD: u8 = 5;
+    pub const JUNCTION_NAME: u8 = 6;
+    pub const GUIDANCE_VIEW_JUNCTION: u8 = 7;
+    pub const GUIDANCE_VIEW_SIGNBOARD: u8 = 8;
+    pub const TOLL_NAME: u8 = 9;
+}
+
+/// One guided-edge sign, ordered as Valhalla `GraphBuilder::CreateSignInfoList`
+/// leaves its stable-sorted `std::vector<SignInfo>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeSign {
+    pub sign_type: u8,
+    /// Valhalla `SignInfo::is_route_num()`; for guidance views this encodes base vs overlay.
+    pub is_route_number: bool,
+    /// Valhalla `SignInfo::is_tagged()`.
+    pub tagged: bool,
+    pub text: String,
+}
+
+/// All signs attached to one directed edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeSignRecord {
+    pub edge_key: u64,
+    pub signs: Vec<EdgeSign>,
+}
+
+/// Valhalla `baldr::AccessType` values for `AccessRestriction`.
+pub mod access_type {
+    pub const HAZMAT: u8 = 0;
+    pub const MAX_HEIGHT: u8 = 1;
+    pub const MAX_WIDTH: u8 = 2;
+    pub const MAX_LENGTH: u8 = 3;
+    pub const MAX_WEIGHT: u8 = 4;
+    pub const MAX_AXLE_LOAD: u8 = 5;
+    pub const TIMED_ALLOWED: u8 = 6;
+    pub const TIMED_DENIED: u8 = 7;
+    pub const DESTINATION_ALLOWED: u8 = 8;
+    pub const MAX_AXLES: u8 = 9;
+}
+
+/// Valhalla access mode bit masks.
+pub mod access_mode {
+    pub const AUTO: u16 = 1;
+    pub const PEDESTRIAN: u16 = 2;
+    pub const BICYCLE: u16 = 4;
+    pub const TRUCK: u16 = 8;
+    pub const EMERGENCY: u16 = 16;
+    pub const TAXI: u16 = 32;
+    pub const BUS: u16 = 64;
+    pub const HOV: u16 = 128;
+    pub const WHEELCHAIR: u16 = 256;
+    pub const MOPED: u16 = 512;
+    pub const MOTORCYCLE: u16 = 1024;
+    pub const ALL: u16 = 4095;
+    pub const VEHICULAR: u16 = AUTO | TRUCK | MOPED | MOTORCYCLE | TAXI | BUS | HOV;
+}
+
+/// Valhalla `baldr::AccessRestriction` for one directed edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeAccessRestriction {
+    pub restriction_type: u8,
+    pub modes: u16,
+    pub value: u64,
+    pub except_destination: bool,
+}
+
+/// Access restrictions attached to one directed edge, ordered as Valhalla's
+/// tile list stores them. `modes` is `DirectedEdge::access_restriction()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeAccessRestrictionRecord {
+    pub edge_key: u64,
+    pub modes: u16,
+    pub restrictions: Vec<EdgeAccessRestriction>,
 }
 
 /// Valhalla weighted-grade bucket: 6 is flat (0%).
@@ -184,14 +285,31 @@ pub struct GeometryRecord {
     pub points: Vec<Point>,
 }
 
+/// One ordered edge-name token matching Valhalla `EdgeInfo::GetNames(false)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeNameRef {
+    pub key: u64,
+    pub is_route_number: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeRecord {
     pub key: u64,
     pub from: u64,
     pub to: u64,
     pub way_id: u64,
+    /// Relative physical-segment order from Valhalla GraphBuilder `llindex_`.
+    /// Zero is also the compatibility default for packs predating this field.
+    pub llindex: u32,
     pub name_key: u64,
     pub ref_key: u64,
+    /// Ordered Valhalla street name tokens (`name`, ref for limited access,
+    /// `ref`, `official_name` in `OSMWay::GetNames` order).
+    pub names: Vec<EdgeNameRef>,
+    /// Valhalla `DirectedEdge::lanecount()` (4-bit, 0..=15).
+    pub lane_count: u8,
+    /// Valhalla `DirectedEdge::name_consistency()` local-edge bit mask.
+    pub name_consistency: u8,
     pub geom_key: u64,
     pub speed_kph: u16,
     /// Posted speed limit for `/locate`; 255 means unknown/none.

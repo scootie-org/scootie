@@ -68,6 +68,7 @@ struct EdgeSpec {
     access_forward: u16,
     access_reverse: u16,
     points: Option<Vec<Point>>,
+    names: Vec<EdgeNameRef>,
 }
 
 impl EdgeSpec {
@@ -90,9 +91,10 @@ impl EdgeSpec {
             density: 0,
             flags: 0,
             geom_reversed: false,
-            access_forward: 1 << 9,
-            access_reverse: 1 << 9,
+            access_forward: (1 << 9) | 1,
+            access_reverse: (1 << 9) | 1,
             points: None,
+            names: Vec::new(),
         }
     }
 }
@@ -149,8 +151,12 @@ impl PackBuilder {
             from: spec.from,
             to: spec.to,
             way_id: spec.way_id,
+            llindex: spec.way_id as u32,
             name_key: spec.name_key,
             ref_key: spec.ref_key,
+            names: spec.names,
+            lane_count: 0,
+            name_consistency: 0,
             geom_key: spec.geom_key,
             speed_kph: spec.speed_kph,
             speed_limit_kph: spec.speed_limit_kph,
@@ -527,6 +533,92 @@ fn simple_two_way_engine() -> Engine {
 }
 
 #[test]
+fn transition_maneuver_penalty_uses_ordered_edge_names() {
+    let transition_cost = |second_has_primary_name: bool| {
+        let mut b = PackBuilder::new();
+        b.add_name(100, "Official Name");
+        let a = b.add_node(1, 52.5200, 13.4000);
+        let bn = b.add_node(2, 52.5200, 13.4020);
+        let c = b.add_node(3, 52.5200, 13.4040);
+        for (key, from, to, primary, ordered) in [
+            (10, a, bn, false, true),
+            (12, bn, a, false, true),
+            (11, bn, c, second_has_primary_name, second_has_primary_name),
+            (13, c, bn, second_has_primary_name, second_has_primary_name),
+        ] {
+            let mut spec = EdgeSpec::new(key, from, to, 0, 100);
+            if primary {
+                spec.name_key = 100;
+            }
+            if ordered {
+                spec.names.push(EdgeNameRef {
+                    key: 100,
+                    is_route_number: false,
+                });
+            }
+            if key >= 12 {
+                spec.way_id = key - 2;
+                spec.geom_key = 2_000_000 + key - 2;
+                spec.geom_reversed = true;
+            }
+            b.add_edge(spec);
+        }
+        b.set_turn(2, 10, 11, TurnCell::default());
+        let graph = Graph::build(b.build_records()).unwrap();
+        let model = CostModel::new(CostingOptions::default());
+        let from = graph.edges.iter().position(|e| e.key == 10).unwrap() as u32;
+        let to = graph.edges.iter().position(|e| e.key == 11).unwrap() as u32;
+        let pred = &graph.edges[from as usize];
+        let edge = &graph.edges[to as usize];
+        let node = &graph.nodes[pred.to as usize];
+        let cell = node.turn_cell(pred.to_in_idx as usize, edge.from_out_idx as usize);
+        model.transition_cost(&graph, from, to, pred.to, cell).cost
+    };
+
+    assert_eq!(transition_cost(true), 0.0);
+    assert_eq!(transition_cost(false), 5.0);
+}
+
+#[test]
+fn transition_maneuver_penalty_preserves_name_token_whitespace() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, " L 15");
+    b.add_name(101, "L 15");
+    let a = b.add_node(1, 52.5200, 13.4000);
+    let m = b.add_node(2, 52.5200, 13.4020);
+    let c = b.add_node(3, 52.5200, 13.4040);
+    let mut first = EdgeSpec::new(10, a, m, 0, 100);
+    first.names.push(EdgeNameRef {
+        key: 100,
+        is_route_number: false,
+    });
+    let mut second = EdgeSpec::new(11, m, c, 0, 100);
+    second.names.push(EdgeNameRef {
+        key: 101,
+        is_route_number: false,
+    });
+    b.add_edge(first);
+    b.add_edge(second);
+    b.set_turn(2, 10, 11, TurnCell::default());
+
+    let graph = Graph::build(b.build_records()).unwrap();
+    let from = graph.edges.iter().position(|e| e.key == 10).unwrap() as u32;
+    let to = graph.edges.iter().position(|e| e.key == 11).unwrap() as u32;
+    assert!(!scootie_router::costing::names_consistent(
+        &graph,
+        &graph.edges[from as usize],
+        &graph.edges[to as usize],
+    ));
+    let pred = &graph.edges[from as usize];
+    let edge = &graph.edges[to as usize];
+    let node = &graph.nodes[pred.to as usize];
+    let cell = node.turn_cell(pred.to_in_idx as usize, edge.from_out_idx as usize);
+    let transition =
+        CostModel::new(CostingOptions::default()).transition_cost(&graph, from, to, pred.to, cell);
+    assert_eq!(transition.cost, 5.0);
+}
+
+#[test]
 fn polyline6_matches_firmware_decoder_and_handles_negative_and_truncation() {
     let points = vec![
         (52.520008, 13.404954),
@@ -719,6 +811,83 @@ fn turn_matrix_restriction_and_via_way_restriction_are_honored() {
 }
 
 #[test]
+fn via_way_connection_rejection_selects_cheaper_legal_detour() {
+    let mut b = PackBuilder::new();
+    for (key, name) in [
+        (300, "PQ"),
+        (301, "QR"),
+        (302, "RS"),
+        (303, "SD"),
+        (304, "Cheap detour"),
+        (305, "Expensive detour"),
+    ] {
+        b.add_name(key, name);
+    }
+    let p = b.add_node(1, 52.5200, 13.4000);
+    let q = b.add_node(2, 52.5205, 13.4000);
+    let r = b.add_node(3, 52.5210, 13.4000);
+    let s = b.add_node(4, 52.5215, 13.4000);
+    let d = b.add_node(5, 52.5220, 13.4000);
+    let t = b.add_node(6, 52.5210, 13.4020);
+    let u = b.add_node(7, 52.5210, 13.4040);
+    b.add_edge(EdgeSpec::new(50, p, q, 300, 100));
+    b.add_edge(EdgeSpec::new(51, q, r, 301, 100));
+    b.add_edge(EdgeSpec::new(52, r, s, 302, 100));
+    b.add_edge(EdgeSpec::new(53, s, d, 303, 100));
+    b.add_edge(EdgeSpec::new(54, r, t, 304, 200));
+    b.add_edge(EdgeSpec::new(55, t, s, 304, 200));
+    b.add_edge(EdgeSpec::new(56, r, u, 305, 400));
+    b.add_edge(EdgeSpec::new(57, u, s, 305, 400));
+    b.add_restriction(via_restriction_kind::NO, &[50], &[51, 52], &[53]);
+    let engine = Engine::from_records(b.build_records()).unwrap();
+    let costing = CostModel::new(CostingOptions::default());
+    let candidate = |key: u64, fraction: f64| {
+        let edge_idx = engine
+            .graph
+            .edges
+            .iter()
+            .position(|edge| edge.key == key)
+            .unwrap() as u32;
+        let edge = &engine.graph.edges[edge_idx as usize];
+        let node = if fraction == 0.0 {
+            &engine.graph.nodes[edge.from as usize]
+        } else {
+            &engine.graph.nodes[edge.to as usize]
+        };
+        SnapCandidate {
+            edge_idx,
+            fraction,
+            distance_m: 0.0,
+            snap_lat: node.lat(),
+            snap_lon: node.lon(),
+            snap_heading: 0.0,
+        }
+    };
+    let starts = vec![candidate(50, 0.0)];
+    let nearest_goals = vec![candidate(53, 1.0)];
+    let full_goals = engine.graph.snap_candidates(
+        52.5220,
+        13.4000,
+        150.0,
+        None,
+        180.0,
+        |edge| costing.edge_allowed(&engine.graph, edge),
+        0,
+    );
+    assert!(full_goals.len() > nearest_goals.len());
+
+    for goals in [&nearest_goals, &full_goals] {
+        let solution = search::find_route(&engine.graph, &costing, &starts, goals).unwrap();
+        let keys = solution
+            .steps
+            .iter()
+            .map(|step| engine.graph.edges[step.edge_idx as usize].key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [50, 51, 54, 55, 53]);
+    }
+}
+
+#[test]
 fn roundabout_has_enter_and_exit_maneuvers_with_exit_count() {
     let mut b = PackBuilder::new();
     b.add_name(100, "Approach Road");
@@ -814,6 +983,103 @@ fn narrative_merges_same_street_refs_and_emits_valhalla_wording() {
         maneuvers[3]["instruction"].as_str().unwrap(),
         "You have arrived at your destination."
     );
+}
+
+#[test]
+fn node271768130_headings_produce_sharp_left_and_valhalla_transition_cost() {
+    let mut b = PackBuilder::new();
+    let a = b.add_node(10732421283, 52.5212022, 13.1879977);
+    let n = b.add_node(271768130, 52.5213145, 13.1876227);
+    let c = b.add_node(10732421278, 52.5211343, 13.1879125);
+    let d = b.add_node(271768378, 52.5213647, 13.1873016);
+    b.nodes.get_mut(&n).unwrap().density = 7;
+
+    let mut incoming = EdgeSpec::new(1, a, n, 0, 28);
+    incoming.way_id = 1153991025;
+    incoming.geom_key = 3001;
+    incoming.road_class = road_class::SERVICE_OTHER;
+    incoming.use_type = use_type::SERVICE_ROAD;
+    incoming.density = 7;
+    b.add_edge(incoming);
+
+    let mut outgoing = EdgeSpec::new(2, n, c, 0, 28);
+    outgoing.way_id = 367327694;
+    outgoing.geom_key = 3002;
+    outgoing.road_class = road_class::SERVICE_OTHER;
+    outgoing.use_type = use_type::SERVICE_ROAD;
+    outgoing.density = 7;
+    b.add_edge(outgoing);
+
+    let mut reverse_incoming = EdgeSpec::new(3, n, a, 0, 28);
+    reverse_incoming.way_id = 1153991025;
+    reverse_incoming.geom_key = 3001;
+    reverse_incoming.geom_reversed = true;
+    reverse_incoming.points = Some(vec![
+        Point::new(525_212_022, 131_879_977),
+        Point::new(525_213_145, 131_876_227),
+    ]);
+    reverse_incoming.road_class = road_class::SERVICE_OTHER;
+    reverse_incoming.use_type = use_type::SERVICE_ROAD;
+    reverse_incoming.density = 7;
+    b.add_edge(reverse_incoming);
+
+    let mut third = EdgeSpec::new(4, n, d, 0, 23);
+    third.way_id = 367327694;
+    third.geom_key = 3003;
+    third.geom_reversed = true;
+    third.points = Some(vec![
+        Point::new(525_213_647, 131_873_016),
+        Point::new(525_213_593, 131_874_664),
+        Point::new(525_213_145, 131_876_227),
+    ]);
+    third.road_class = road_class::SERVICE_OTHER;
+    third.use_type = use_type::SERVICE_ROAD;
+    third.density = 7;
+    b.add_edge(third);
+
+    let cell = TurnCell {
+        turn_type: turn_type::SHARP_LEFT,
+        stop_impact: 7,
+        edge_to_right: true,
+        edge_to_left: false,
+        forbidden: false,
+    };
+    b.set_turn(n, 1, 2, cell);
+    let engine = Engine::from_records(b.build_records()).unwrap();
+    let edge_idx = |key| {
+        engine
+            .graph
+            .edges
+            .iter()
+            .position(|edge| edge.key == key)
+            .unwrap() as u32
+    };
+    let incoming_idx = edge_idx(1);
+    let outgoing_idx = edge_idx(2);
+    assert_eq!(engine.graph.edge_start_heading(edge_idx(3)), 115.0);
+    assert_eq!(engine.graph.edge_end_heading(incoming_idx), 295.0);
+    assert_eq!(engine.graph.edge_start_heading(outgoing_idx), 137.0);
+    let degree = engine.graph.turn_degree(incoming_idx, outgoing_idx);
+    assert_eq!(degree, 202);
+    assert_eq!(
+        scootie_router::costing::turn_type_from_degree(degree),
+        turn_type::SHARP_LEFT
+    );
+
+    let node_idx = engine
+        .graph
+        .nodes
+        .iter()
+        .position(|node| node.key == n)
+        .unwrap() as u32;
+    let transition = CostModel::new(CostingOptions::default()).transition_cost(
+        &engine.graph,
+        incoming_idx,
+        outgoing_idx,
+        node_idx,
+        cell,
+    );
+    assert!((transition.cost - 31.85).abs() < 0.0001);
 }
 
 #[test]
@@ -929,6 +1195,46 @@ fn narrative_combines_tiny_turn_into_valhalla_u_turn() {
         "Make a left U-turn at Richard-Sorge-Straße to stay on Landsberger Allee."
     );
     assert_eq!(maneuvers[1]["street_names"], json!(["Landsberger Allee"]));
+}
+
+#[test]
+fn narrative_internal_u_turn_uses_turn_counts_and_cross_street() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Alexanderstraße");
+    b.add_name(101, "Holzmarktstraße");
+    let a = b.add_node(1, 52.0000, 13.0000);
+    let bn = b.add_node(2, 52.0005, 13.0000);
+    let c = b.add_node(3, 52.0010, 13.0000);
+    let d = b.add_node(4, 52.0010, 12.9998);
+    let e = b.add_node(5, 52.0005, 12.99981);
+    let f = b.add_node(6, 52.0000, 12.99982);
+    for (key, from, to, name, length, internal) in [
+        (10, a, bn, 100, 56, false),
+        (11, bn, c, 101, 56, true),
+        (12, c, d, 101, 14, true),
+        (13, d, e, 101, 56, true),
+        (14, e, f, 100, 56, false),
+    ] {
+        let mut spec = EdgeSpec::new(key, from, to, name, length);
+        spec.flags = edge_flags::ONEWAY;
+        if internal {
+            spec.flags |= edge_flags::INTERNAL;
+        }
+        b.add_edge(spec);
+    }
+    let engine = Engine::from_records(b.build_records()).unwrap();
+    let value = route_engine(&engine, (52.0000, 13.0000), (52.0000, 12.99982));
+    assert_firmware_route_contract(&value);
+    let maneuvers = route_leg(&value)["maneuvers"].as_array().unwrap();
+    let types: Vec<i64> = maneuvers
+        .iter()
+        .map(|m| m["type"].as_i64().unwrap())
+        .collect();
+    assert_eq!(types, vec![1, 13, 4]);
+    assert_eq!(
+        maneuvers[1]["instruction"].as_str().unwrap(),
+        "Make a left U-turn at Holzmarktstraße to stay on Alexanderstraße."
+    );
 }
 
 #[test]
@@ -1300,6 +1606,83 @@ fn barrier_node_allows_uturn_but_not_pass_through() {
 }
 
 #[test]
+fn destination_snap_fraction_uses_valhalla_length_ratio_and_complements_opposing_edge() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Long Road");
+    let a = b.add_node(1, 52.0, 13.0);
+    let c = b.add_node(2, 52.0, 13.002);
+    let full = geo::valhalla_distance_m((52.0, 13.0), (52.0, 13.002));
+    let half = (full * 0.5).round() as u32;
+    b.add_two_way(10, 11, a, c, 100, half, 30);
+    let engine = Engine::from_records(b.build_records()).unwrap();
+    let costing = CostModel::new(CostingOptions::default());
+    let candidates = engine.graph.snap_candidates(
+        52.0,
+        13.0005,
+        100.0,
+        None,
+        180.0,
+        |edge| costing.edge_allowed(&engine.graph, edge),
+        8,
+    );
+    let edge = |key: u64| {
+        candidates
+            .iter()
+            .find(|candidate| engine.graph.edges[candidate.edge_idx as usize].key == key)
+            .unwrap()
+    };
+    let forward = edge(10);
+    let reverse = edge(11);
+    assert!((forward.snap_lat - reverse.snap_lat).abs() < 1e-12);
+    assert!((forward.snap_lon - reverse.snap_lon).abs() < 1e-12);
+    assert!(
+        (forward.fraction - 0.5).abs() < 0.01,
+        "Valhalla divides partial shape length by edge.length_m, got {}",
+        forward.fraction
+    );
+    assert!(
+        (forward.fraction + reverse.fraction - 1.0).abs() < 1e-12,
+        "opposing fractions must complement from one projection: {} + {}",
+        forward.fraction,
+        reverse.fraction
+    );
+}
+
+#[test]
+fn narrative_start_heading_uses_offset_along_quantized_polyline() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "East Road");
+    let a = b.add_node(1, 52.0, 13.0);
+    let c = b.add_node(2, 52.0000045, 13.0015);
+    let mut edge = EdgeSpec::new(10, a, c, 100, 110);
+    edge.flags = edge_flags::ONEWAY;
+    edge.points = Some(vec![
+        Point::new(520_000_000, 130_000_000),
+        Point::new(520_000_045, 130_000_000),
+        Point::new(520_000_045, 130_015_000),
+    ]);
+    b.add_edge(edge);
+    let engine = Engine::from_records(b.build_records()).unwrap();
+    let value = route_engine(&engine, (52.0, 13.0001), (52.0000045, 13.0015));
+    assert_firmware_route_contract(&value);
+    let maneuvers = route_leg(&value)["maneuvers"].as_array().unwrap();
+    let first = &maneuvers[0];
+    assert_eq!(
+        first["instruction"].as_str().unwrap(),
+        "Drive east on East Road."
+    );
+    let bearing_after = first["bearing_after"].as_i64().unwrap();
+    assert!(
+        (75..=105).contains(&bearing_after),
+        "offset heading should point east, got {bearing_after}"
+    );
+    let shape = firmware_decode_polyline6(route_leg(&value)["shape"].as_str().unwrap());
+    assert!(shape
+        .iter()
+        .all(|&(lat, lon)| (lat * 1e6).round() / 1e6 == lat && (lon * 1e6).round() / 1e6 == lon));
+}
+
+#[test]
 fn first_pass_avoids_destination_only_and_second_pass_allows_it() {
     // A -> X, then a short destination-only X -> B vs a longer normal X -> C -> B.
     let mut b = PackBuilder::new();
@@ -1558,11 +1941,13 @@ fn delta_layer_adds_modifies_deletes_and_updates_route_and_locate() {
     let len = route_leg(&route)["summary"]["length"].as_f64().unwrap();
     assert!(len < 0.1, "shortcut via M should win, got {len}");
     let maneuvers = route_leg(&route)["maneuvers"].as_array().unwrap();
-    assert!(maneuvers.iter().any(|m| m["street_names"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "Shortcut")));
+    assert!(maneuvers.iter().any(|m| {
+        m["street_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Shortcut")
+    }));
 
     // New name/speed_limit on modified edge near B... query at point near M for shortcut.
     let at_m = engine
@@ -2207,6 +2592,344 @@ fn graph_rejects_inconsistent_node_adjacency() {
     assert!(Graph::build(records.clone()).is_err());
     let err = Engine::from_records(records).err().unwrap();
     assert!(err.contains("missing from node"), "{err}");
+}
+
+#[test]
+fn graph_loads_edge_signs_for_base_edges() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Straight Road");
+    let a = b.add_node(1, 52.5200, 13.4000);
+    let c = b.add_node(2, 52.5210, 13.4020);
+    b.add_edge(EdgeSpec::new(10, a, c, 100, 100));
+    let signs = vec![
+        EdgeSign {
+            sign_type: sign_type::EXIT_NUMBER,
+            is_route_number: false,
+            tagged: false,
+            text: "7".to_string(),
+        },
+        EdgeSign {
+            sign_type: sign_type::GUIDE_TOWARD,
+            is_route_number: false,
+            tagged: false,
+            text: "Erkner".to_string(),
+        },
+    ];
+    let mut records = b.build_records();
+    records.push(
+        EdgeSignRecord {
+            edge_key: 10,
+            signs: signs.clone(),
+        }
+        .raw(),
+    );
+    let mut bad = records.clone();
+    let graph = Graph::build(records).expect("graph with signs");
+    let idx = graph.edges.iter().position(|e| e.key == 10).unwrap() as u32;
+    assert_eq!(graph.signs_for_edge(idx), signs.as_slice());
+    assert_eq!(graph.signs_for_edge(u32::MAX), &[]);
+    assert!(graph.names.contains_key(&100));
+    assert_eq!(graph.names.len(), 1);
+
+    bad.push(
+        EdgeSignRecord {
+            edge_key: 999,
+            signs,
+        }
+        .raw(),
+    );
+    let err = Graph::build(bad).err().unwrap();
+    assert!(err.contains("missing edge"), "{err}");
+}
+
+fn not_thru_route_fixture(flags: u32) -> Graph {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Region Road");
+    b.add_name(101, "Alternate Road");
+    let n1 = b.add_node(1, 52.5200, 13.4000);
+    let n2 = b.add_node(2, 52.5210, 13.4000);
+    let n3 = b.add_node(3, 52.5220, 13.4000);
+    let n4 = b.add_node(4, 52.5230, 13.4000);
+    let n5 = b.add_node(5, 52.5215, 13.4100);
+    let n6 = b.add_node(6, 52.5240, 13.4000);
+    b.add_two_way(10, 11, n1, n2, 100, 100, 50);
+    b.add_two_way(20, 21, n2, n3, 100, 100, 50);
+    b.add_two_way(30, 31, n3, n4, 100, 100, 50);
+    b.add_two_way(40, 41, n4, n6, 100, 100, 50);
+    b.add_two_way(50, 51, n1, n5, 101, 400, 50);
+    b.add_two_way(60, 61, n5, n6, 101, 400, 50);
+    for edge in &mut b.edges {
+        if matches!(edge.key, 20 | 21 | 30 | 31) {
+            edge.flags = flags;
+        }
+    }
+    Graph::build(b.build_records()).expect("not-thru graph")
+}
+
+fn route_between_fixture_edges(graph: &Graph, start_key: u64, goal_key: u64) -> Vec<u64> {
+    let start = graph
+        .edges
+        .iter()
+        .position(|edge| edge.key == start_key)
+        .unwrap() as u32;
+    let goal = graph
+        .edges
+        .iter()
+        .position(|edge| edge.key == goal_key)
+        .unwrap() as u32;
+    let start_edge = &graph.edges[start as usize];
+    let goal_edge = &graph.edges[goal as usize];
+    let starts = vec![SnapCandidate {
+        edge_idx: start,
+        fraction: 0.0,
+        distance_m: 0.0,
+        snap_lat: graph.nodes[start_edge.from as usize].lat(),
+        snap_lon: graph.nodes[start_edge.from as usize].lon(),
+        snap_heading: start_edge.start_heading as f64,
+    }];
+    let goals = vec![SnapCandidate {
+        edge_idx: goal,
+        fraction: 1.0,
+        distance_m: 0.0,
+        snap_lat: graph.nodes[goal_edge.to as usize].lat(),
+        snap_lon: graph.nodes[goal_edge.to as usize].lon(),
+        snap_heading: goal_edge.end_heading as f64,
+    }];
+    let costing = CostModel::new(CostingOptions::default());
+    search::find_route(graph, &costing, &starts, &goals)
+        .expect("route")
+        .steps
+        .iter()
+        .map(|step| graph.edges[step.edge_idx as usize].way_id)
+        .collect()
+}
+
+#[test]
+fn not_thru_pruning_selects_through_alternate_in_both_search_directions() {
+    let plain = not_thru_route_fixture(0);
+    assert_eq!(
+        route_between_fixture_edges(&plain, 10, 40),
+        [10, 20, 30, 40]
+    );
+
+    let pruned = not_thru_route_fixture(edge_flags::NOT_THRU);
+    let path = route_between_fixture_edges(&pruned, 10, 40);
+    assert!(!path.contains(&20) && !path.contains(&30), "{path:?}");
+    assert!(path.contains(&50) && path.contains(&60), "{path:?}");
+}
+
+#[test]
+fn not_thru_edge_can_settle_to_connect_search_trees() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Crossing Road");
+    let n1 = b.add_node(1, 52.5200, 13.4000);
+    let n2 = b.add_node(2, 52.5210, 13.4000);
+    let n3 = b.add_node(3, 52.5220, 13.4000);
+    let n4 = b.add_node(4, 52.5230, 13.4000);
+    b.add_two_way(10, 11, n1, n2, 100, 100, 50);
+    b.add_two_way(20, 21, n2, n3, 100, 100, 50);
+    b.add_two_way(30, 31, n3, n4, 100, 100, 50);
+    for edge in &mut b.edges {
+        if matches!(edge.key, 20 | 21) {
+            edge.flags = edge_flags::NOT_THRU;
+        }
+    }
+    let graph = Graph::build(b.build_records()).expect("crossing graph");
+    assert_eq!(route_between_fixture_edges(&graph, 10, 30), [10, 20, 30]);
+}
+
+#[test]
+fn shortcut_contraction_uses_initial_restriction_anchors() {
+    fn shortcut_count(flag_for: impl Fn(u64) -> u32) -> usize {
+        let mut b = PackBuilder::new();
+        b.add_name(100, "Arterial");
+        let n1 = b.add_node(1, 52.5200, 13.4000);
+        let n2 = b.add_node(2, 52.5210, 13.4000);
+        let n3 = b.add_node(3, 52.5220, 13.4000);
+        b.add_two_way(10, 11, n1, n2, 100, 100, 50);
+        b.add_two_way(20, 21, n2, n3, 100, 100, 50);
+        for edge in &mut b.edges {
+            edge.road_class = road_class::SECONDARY;
+            edge.flags = flag_for(edge.key);
+        }
+        let graph = Graph::build(b.build_records()).expect("shortcut graph");
+        graph.edges.len() - graph.base_edge_count
+    }
+
+    let valid = edge_flags::INITIAL_RESTRICTIONS_VALID;
+    // Way 1419698916 has initial end_res=truck and complex=1, although
+    // GraphValidator later clears the final end anchor.
+    assert_eq!(
+        shortcut_count(|key| {
+            valid
+                | if key == 20 {
+                    edge_flags::INITIAL_END_RESTRICTION | edge_flags::COMPLEX_RESTRICTION
+                } else {
+                    0
+                }
+        }),
+        0
+    );
+    // A via-only complex edge has no initial start/end anchor and must contract.
+    assert!(shortcut_count(|_| valid | edge_flags::COMPLEX_RESTRICTION) > 0);
+    // Final routing anchors do not replace an authoritative initial zero.
+    assert!(
+        shortcut_count(|key| {
+            valid
+                | if key == 20 {
+                    edge_flags::END_RESTRICTION
+                } else {
+                    0
+                }
+        }) > 0
+    );
+    // Initial anchors on opposing edges are not EdgesMatch inputs.
+    assert!(
+        shortcut_count(|key| {
+            valid
+                | if key == 21 {
+                    edge_flags::INITIAL_END_RESTRICTION
+                } else {
+                    0
+                }
+        }) > 0
+    );
+    // Old packs have no validity bit and retain their final-flag behavior.
+    assert_eq!(
+        shortcut_count(|key| {
+            if key == 20 {
+                edge_flags::END_RESTRICTION
+            } else {
+                0
+            }
+        }),
+        0
+    );
+}
+
+#[test]
+fn shortcut_not_thru_comes_only_from_its_first_directed_edge() {
+    fn shortcut_flags(first_not_thru: bool, last_not_thru: bool) -> Vec<u32> {
+        let mut b = PackBuilder::new();
+        b.add_name(100, "Arterial");
+        let n1 = b.add_node(1, 52.5200, 13.4000);
+        let n2 = b.add_node(2, 52.5210, 13.4000);
+        let n3 = b.add_node(3, 52.5220, 13.4000);
+        b.add_two_way(10, 11, n1, n2, 100, 100, 50);
+        b.add_two_way(20, 21, n2, n3, 100, 100, 50);
+        for edge in &mut b.edges {
+            edge.road_class = road_class::SECONDARY;
+            if (edge.key == 10 && first_not_thru) || (edge.key == 20 && last_not_thru) {
+                edge.flags = edge_flags::NOT_THRU;
+            }
+        }
+        let graph = Graph::build(b.build_records()).expect("shortcut graph");
+        graph.edges[graph.base_edge_count..]
+            .iter()
+            .map(|edge| edge.flags & edge_flags::NOT_THRU)
+            .collect()
+    }
+
+    let first = shortcut_flags(true, false);
+    assert_eq!(
+        first
+            .iter()
+            .filter(|&&flag| flag & edge_flags::NOT_THRU != 0)
+            .count(),
+        1
+    );
+    assert!(shortcut_flags(false, true)
+        .iter()
+        .all(|&flag| flag & edge_flags::NOT_THRU == 0));
+}
+
+#[test]
+fn loop_intersection_is_not_a_synthetic_split() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Loop Road");
+    let a = b.add_node(1, 52.5200, 13.4000);
+    let bn = b.add_node(2, 52.5210, 13.4000);
+    let c = b.add_node(3, 52.5200, 13.4010);
+    b.add_two_way(10, 11, a, bn, 100, 100, 50);
+    b.add_two_way(20, 21, bn, c, 100, 100, 50);
+    b.add_two_way(30, 31, c, a, 100, 100, 50);
+    for edge in &mut b.edges {
+        edge.way_id = 500;
+    }
+    b.set_turn(
+        bn,
+        10,
+        20,
+        TurnCell {
+            turn_type: turn_type::RIGHT,
+            stop_impact: 3,
+            edge_to_right: false,
+            edge_to_left: false,
+            forbidden: false,
+        },
+    );
+
+    let graph = Graph::build(b.build_records()).expect("graph");
+    let node_idx = graph.nodes.iter().position(|node| node.key == bn).unwrap() as u32;
+    assert!(!graph.nodes[node_idx as usize].synthetic_split);
+    let incoming = graph.edges.iter().position(|edge| edge.key == 10).unwrap() as u32;
+    let outgoing = graph.edges.iter().position(|edge| edge.key == 20).unwrap() as u32;
+    let node = &graph.nodes[node_idx as usize];
+    let cell = node.turn_cell(
+        graph.edges[incoming as usize].to_in_idx as usize,
+        graph.edges[outgoing as usize].from_out_idx as usize,
+    );
+    let costing = CostModel::new(CostingOptions::default());
+    let transition = costing.transition_cost(&graph, incoming, outgoing, node_idx, cell);
+    assert!(transition.cost > 0.0, "{transition:?}");
+}
+
+#[test]
+fn local_order_uses_llindex_and_opposing_access_without_reindexing_turns() {
+    let mut b = PackBuilder::new();
+    b.add_name(100, "Main Street");
+    let center = b.add_node(1, 52.5200, 13.4000);
+    let a = b.add_node(2, 52.5210, 13.4000);
+    let c = b.add_node(3, 52.5200, 13.4010);
+    let d = b.add_node(4, 52.5190, 13.4000);
+    b.add_two_way(10, 11, center, a, 100, 100, 50);
+    b.add_two_way(20, 21, center, c, 100, 100, 50);
+    b.add_two_way(30, 31, center, d, 100, 100, 50);
+    for edge in &mut b.edges {
+        edge.llindex = match edge.key {
+            10 | 11 => 30,
+            20 | 21 => 10,
+            30 | 31 => 20,
+            _ => unreachable!(),
+        };
+        if matches!(edge.key, 20 | 21) {
+            if edge.key == 20 {
+                edge.access_forward = 0;
+            } else {
+                edge.access_reverse = 0;
+            }
+        }
+    }
+    let graph = Graph::build(b.build_records()).expect("graph");
+    let center_idx = graph
+        .nodes
+        .iter()
+        .position(|node| node.key == center)
+        .unwrap() as u32;
+    let keys = |indices: &[u32]| {
+        indices
+            .iter()
+            .map(|&idx| graph.edges[idx as usize].key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(&graph.nodes[center_idx as usize].outgoing),
+        [10, 20, 30]
+    );
+    assert_eq!(keys(graph.ordered_outgoing(center_idx)), [30, 10, 20]);
+    assert_eq!(keys(graph.ordered_incoming(center_idx)), [31, 11, 21]);
+    let edge30 = graph.edges.iter().find(|edge| edge.key == 30).unwrap();
+    assert_eq!(edge30.from_out_idx, 2);
 }
 
 #[allow(dead_code)]

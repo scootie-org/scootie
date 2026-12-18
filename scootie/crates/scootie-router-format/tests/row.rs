@@ -44,8 +44,12 @@ fn sample_records() -> Vec<RawRecord> {
         from: 1001,
         to: 1002,
         way_id: 100,
+        llindex: 37,
         name_key,
         ref_key: NONE_KEY,
+        names: Vec::new(),
+        lane_count: 0,
+        name_consistency: 0,
         geom_key,
         speed_kph: 30,
         speed_limit_kph: 30,
@@ -65,8 +69,12 @@ fn sample_records() -> Vec<RawRecord> {
         from: 1002,
         to: 1001,
         way_id: 100,
+        llindex: 37,
         name_key,
         ref_key: NONE_KEY,
+        names: Vec::new(),
+        lane_count: 0,
+        name_consistency: 0,
         geom_key,
         speed_kph: 30,
         speed_limit_kph: 30,
@@ -281,7 +289,11 @@ fn row_pack_malformed_inputs_rejected() {
     let mut bad_row = good_row.clone();
     bad_row.push(0);
     assert!(decode_row(&bad_row).is_err());
-    let mut bad_row = good_row.clone();
+    let name_record = records
+        .iter()
+        .find(|record| record.kind == RecordKind::Name)
+        .unwrap();
+    let mut bad_row = encode_row(name_record).unwrap();
     bad_row[0] |= 0xc0;
     assert!(decode_row(&bad_row).is_err());
     let mut bad_row = good_row.clone();
@@ -617,6 +629,58 @@ fn full_patch_tiles_geocoder_and_metadata_verification() {
 }
 
 #[test]
+fn edge_sign_records_roundtrip_through_row_pack_and_patch() {
+    let signs = vec![
+        EdgeSign {
+            sign_type: sign_type::EXIT_NUMBER,
+            is_route_number: false,
+            tagged: false,
+            text: "12".to_string(),
+        },
+        EdgeSign {
+            sign_type: sign_type::GUIDE_TOWARD,
+            is_route_number: false,
+            tagged: true,
+            text: "Grünheide; Süd".to_string(),
+        },
+    ];
+    let sign_record = EdgeSignRecord {
+        edge_key: 10,
+        signs: signs.clone(),
+    };
+    let raw = sign_record.raw();
+    assert_eq!(raw.kind, RecordKind::Name);
+    assert_eq!(
+        EdgeSignRecord::decode(&raw.payload).unwrap(),
+        Some(sign_record)
+    );
+    // Older readers still see a valid UTF-8 NameRecord.
+    let name = NameRecord::decode(&raw.payload).unwrap();
+    assert_eq!(
+        EdgeSignRecord::decode_text(&name.text).unwrap(),
+        Some(EdgeSignRecord {
+            edge_key: 10,
+            signs,
+        })
+    );
+    assert_eq!(EdgeSignRecord::decode_text("Hauptstraße").unwrap(), None);
+
+    let mut old = sample_records();
+    let mut new = old.clone();
+    new.push(raw);
+    sort_records(&mut old);
+    sort_records(&mut new);
+    let old_pack = encode_row_pack(&old).unwrap();
+    let new_pack = encode_row_pack(&new).unwrap();
+    let (decoded, _) = decode_row_pack(&new_pack).unwrap();
+    assert_eq!(decoded, new);
+    let patch = diff_patch(&old, &new, "bb", "v2").unwrap();
+    let applied = apply_patch_to_row_pack(&old_pack, &patch).unwrap();
+    let (applied_records, _) = decode_row_pack(&applied).unwrap();
+    assert_eq!(applied_records, new);
+}
+
+#[test]
 fn compact_patch_roundtrip_with_context_and_base() {
     let old = sample_records();
     let mut new = old.clone();
@@ -665,4 +729,48 @@ fn compact_patch_roundtrip_with_context_and_base() {
 
     let bytes = diff_patch_bytes(&old, &new, "bb", "v2").unwrap();
     assert_eq!(bytes, compact);
+}
+
+#[test]
+fn edge_metadata_fields_roundtrip_row_pack() {
+    let mut records = sample_records();
+    let name_token = NameRecord {
+        text: "St. Marien-Straße".to_string(),
+    };
+    let token_key = content_key(b"name", name_token.text.as_bytes());
+    records.push(name_token.raw(token_key));
+    let edge_index = records
+        .iter()
+        .position(|r| r.kind == RecordKind::Edge && r.key == 10)
+        .unwrap();
+    let mut edge =
+        EdgeRecord::decode(records[edge_index].key, &records[edge_index].payload).unwrap();
+    edge.lane_count = 2;
+    edge.name_consistency = 0b0101_0101;
+    edge.names = vec![
+        EdgeNameRef {
+            key: edge.name_key,
+            is_route_number: false,
+        },
+        EdgeNameRef {
+            key: token_key,
+            is_route_number: false,
+        },
+    ];
+    records[edge_index] = edge.raw();
+    sort_records(&mut records);
+
+    for record in &records {
+        let row = encode_row(record).unwrap();
+        assert_eq!(decode_row(&row).unwrap(), *record);
+    }
+    let ctx = RowRefContext::from_records(&records);
+    for record in &records {
+        let row = encode_row_with_context(record, &ctx).unwrap();
+        assert_eq!(decode_row_with_context(&row, &ctx).unwrap(), *record);
+    }
+    let pack = encode_row_pack(&records).unwrap();
+    let (decoded, summary) = decode_row_pack(&pack).unwrap();
+    assert_eq!(decoded, records);
+    assert_eq!(summary.root_hash, root_hash(&records).unwrap());
 }

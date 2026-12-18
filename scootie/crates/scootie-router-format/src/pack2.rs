@@ -20,7 +20,8 @@ use crate::FormatError;
 
 pub const BASE_MAGIC_V2: &[u8; 8] = b"SCRPACK2";
 
-const PACK_VERSION_V2: u32 = 3;
+const PACK_VERSION_V2: u32 = 4;
+const PACK_VERSION_V2_PRE_LLINDEX: u32 = 3;
 const SECTION_COUNT: usize = 6;
 const SECTION_ENTRY_LEN: usize = 36;
 const HEADER_LEN: usize = 24 + SECTION_COUNT * SECTION_ENTRY_LEN;
@@ -34,7 +35,9 @@ const NO_IDX: u32 = u32::MAX;
 // Section buffer column counts.
 const NAME_COLS: usize = 5;
 const NODE_COLS: usize = 9;
-const EDGE_COLS: usize = 30;
+const EDGE_LEGACY_COLS: usize = 30;
+const EDGE_PRE_LLINDEX_COLS: usize = 33;
+const EDGE_COLS: usize = 34;
 const GEOM_COLS: usize = 7;
 const VIA_COLS: usize = 4;
 const SPATIAL_COLS: usize = 3;
@@ -312,6 +315,10 @@ impl<'a> Cursor<'a> {
 
     pub(crate) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
+    }
+
+    pub(crate) fn peek_u8(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
     }
 
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], FormatError> {
@@ -842,6 +849,18 @@ fn parse_columns(data: &[u8], expected: usize) -> Result<Vec<&[u8]>, FormatError
     Ok(cols)
 }
 
+fn parse_edge_columns(data: &[u8]) -> Result<(Vec<&[u8]>, bool, bool), FormatError> {
+    let mut cursor = Cursor::new(data);
+    let count = u32::from_le_bytes(cursor.take(4)?.try_into().unwrap()) as usize;
+    if count == EDGE_LEGACY_COLS - 1 || count == EDGE_LEGACY_COLS {
+        Ok((parse_columns(data, EDGE_LEGACY_COLS)?, true, false))
+    } else if count == EDGE_PRE_LLINDEX_COLS - 1 || count == EDGE_PRE_LLINDEX_COLS {
+        Ok((parse_columns(data, EDGE_PRE_LLINDEX_COLS)?, false, false))
+    } else {
+        Ok((parse_columns(data, EDGE_COLS)?, false, true))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encoder
 
@@ -936,6 +955,12 @@ const EDGE_FLAGS: usize = 25;
 const EDGE_ACCESS_FORWARD: usize = 26;
 const EDGE_ACCESS_REVERSE: usize = 27;
 const EDGE_REVERSED: usize = 28;
+const EDGE_LANE_COUNT: usize = 29;
+const EDGE_NAME_CONSISTENCY: usize = 30;
+const EDGE_NAMES: usize = 31;
+const EDGE_LLINDEX: usize = 32;
+const EDGE_FALLBACK: usize = 33;
+const EDGE_PRE_LLINDEX_FALLBACK: usize = 32;
 
 pub fn encode_pack(sorted: &[&RawRecord]) -> Result<Vec<u8>, FormatError> {
     let total = sorted.len();
@@ -1067,6 +1092,10 @@ pub fn encode_pack(sorted: &[&RawRecord]) -> Result<Vec<u8>, FormatError> {
     let mut flags_col = Vec::new();
     let mut access_forward_col = Vec::new();
     let mut access_reverse_col = Vec::new();
+    let mut lane_col = Vec::with_capacity(edge_count);
+    let mut name_consistency_col = Vec::with_capacity(edge_count);
+    let mut names_col = Vec::new();
+    let mut llindex_col = Vec::new();
     let mut rev_bits = vec![0u8; bitset_len(edge_count)];
     let mut edge_from_idx = vec![NO_IDX; edge_count];
     let mut edge_to_idx = vec![NO_IDX; edge_count];
@@ -1102,6 +1131,10 @@ pub fn encode_pack(sorted: &[&RawRecord]) -> Result<Vec<u8>, FormatError> {
                     varint(&mut flags_col, 0);
                     varint(&mut access_forward_col, 0);
                     varint(&mut access_reverse_col, 0);
+                    lane_col.push(0);
+                    name_consistency_col.push(0);
+                    varint(&mut names_col, 0);
+                    varint(&mut llindex_col, 0);
                     continue;
                 }
             };
@@ -1160,6 +1193,19 @@ pub fn encode_pack(sorted: &[&RawRecord]) -> Result<Vec<u8>, FormatError> {
             varint(&mut flags_col, edge.flags as u64);
             varint(&mut access_forward_col, edge.access_forward as u64);
             varint(&mut access_reverse_col, edge.access_reverse as u64);
+            lane_col.push(edge.lane_count);
+            name_consistency_col.push(edge.name_consistency);
+            varint(&mut names_col, edge.names.len() as u64);
+            for name in &edge.names {
+                let route = u64::from(name.is_route_number);
+                if let Some(&idx) = name_map.get(&name.key) {
+                    varint(&mut names_col, ((idx as u64 + 1) << 1) | route);
+                } else {
+                    varint(&mut names_col, route);
+                    varint(&mut names_col, name.key);
+                }
+            }
+            varint(&mut llindex_col, edge.llindex as u64);
             if rev {
                 set_bit(&mut rev_bits, i);
             }
@@ -1199,41 +1245,43 @@ pub fn encode_pack(sorted: &[&RawRecord]) -> Result<Vec<u8>, FormatError> {
     let (geom_mask, geom_values, geom_escapes) = geom_enc.finish();
     let (name_mask, name_values, name_escapes) = name_enc.finish();
     let (ref_mask, ref_values, ref_escapes) = ref_enc.finish();
-    let edge_cols = with_raw_fallback(
-        vec![
-            edge_key_bits,
-            edge_key_exc,
-            from_bw.finish(),
-            from_esc,
-            to_bw.finish(),
-            to_esc,
-            geom_mask,
-            geom_values,
-            geom_escapes,
-            name_mask,
-            name_values,
-            name_escapes,
-            ref_mask,
-            ref_values,
-            ref_escapes,
-            way_dict_col,
-            way_idx_col,
-            speed_col,
-            limit_col,
-            length_col,
-            grade_col,
-            class_col,
-            use_col,
-            surface_col,
-            density_col,
-            flags_col,
-            access_forward_col,
-            access_reverse_col,
-            rev_bits,
-        ],
-        edge_fallback.finish(),
-    );
-    debug_assert!(edge_cols.len() <= EDGE_COLS);
+    let mut edge_cols = vec![
+        edge_key_bits,
+        edge_key_exc,
+        from_bw.finish(),
+        from_esc,
+        to_bw.finish(),
+        to_esc,
+        geom_mask,
+        geom_values,
+        geom_escapes,
+        name_mask,
+        name_values,
+        name_escapes,
+        ref_mask,
+        ref_values,
+        ref_escapes,
+        way_dict_col,
+        way_idx_col,
+        speed_col,
+        limit_col,
+        length_col,
+        grade_col,
+        class_col,
+        use_col,
+        surface_col,
+        density_col,
+        flags_col,
+        access_forward_col,
+        access_reverse_col,
+        rev_bits,
+        lane_col,
+        name_consistency_col,
+        names_col,
+        llindex_col,
+    ];
+    edge_cols.push(edge_fallback.finish());
+    debug_assert_eq!(edge_cols.len(), EDGE_COLS);
     let edge_section = edge_cols;
 
     // CSR for node derivation and node fallback encoding.
@@ -1516,7 +1564,7 @@ pub fn decode_pack(data: &[u8]) -> Result<(Vec<RawRecord>, PackSummary), FormatE
         return Err(FormatError::new("base pack is too short"));
     }
     let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if version != PACK_VERSION_V2 {
+    if version != PACK_VERSION_V2 && version != PACK_VERSION_V2_PRE_LLINDEX {
         return Err(FormatError::new(format!(
             "unsupported base pack version {version}"
         )));
@@ -1605,7 +1653,7 @@ pub fn decode_pack(data: &[u8]) -> Result<(Vec<RawRecord>, PackSummary), FormatE
     }
     let name_cols = parse_columns(&sections[0], NAME_COLS)?;
     let node_cols = parse_columns(&sections[1], NODE_COLS)?;
-    let edge_cols = parse_columns(&sections[2], EDGE_COLS)?;
+    let (edge_cols, legacy_edge_cols, has_llindex) = parse_edge_columns(&sections[2])?;
     let geom_cols = parse_columns(&sections[3], GEOM_COLS)?;
     let via_cols = parse_columns(&sections[4], VIA_COLS)?;
     let spatial_cols = parse_columns(&sections[5], SPATIAL_COLS)?;
@@ -2114,9 +2162,41 @@ pub fn decode_pack(data: &[u8]) -> Result<(Vec<RawRecord>, PackSummary), FormatE
         let mut speed_cur = Cursor::new(edge_cols[EDGE_SPEED]);
         let mut length_cur = Cursor::new(edge_cols[EDGE_LENGTH]);
         let mut flags_cur = Cursor::new(edge_cols[EDGE_FLAGS]);
+        let lane_col = if legacy_edge_cols {
+            &[][..]
+        } else {
+            edge_cols[EDGE_LANE_COUNT]
+        };
+        let name_consistency_col = if legacy_edge_cols {
+            &[][..]
+        } else {
+            edge_cols[EDGE_NAME_CONSISTENCY]
+        };
+        if !legacy_edge_cols
+            && (lane_col.len() != edge_count || name_consistency_col.len() != edge_count)
+        {
+            return Err(FormatError::new("edge metadata column length mismatch"));
+        }
+        let mut names_cur = Cursor::new(if legacy_edge_cols {
+            &[][..]
+        } else {
+            edge_cols[EDGE_NAMES]
+        });
+        let fallback_col = if legacy_edge_cols {
+            edge_cols[EDGE_LEGACY_COLS - 1]
+        } else if has_llindex {
+            edge_cols[EDGE_FALLBACK]
+        } else {
+            edge_cols[EDGE_PRE_LLINDEX_FALLBACK]
+        };
+        let mut llindex_cur = Cursor::new(if has_llindex {
+            edge_cols[EDGE_LLINDEX]
+        } else {
+            &[]
+        });
         let mut access_forward_cur = Cursor::new(edge_cols[EDGE_ACCESS_FORWARD]);
         let mut access_reverse_cur = Cursor::new(edge_cols[EDGE_ACCESS_REVERSE]);
-        let mut raw_fallback = RawFallbackReader::new(edge_cols[EDGE_COLS - 1], edge_count)?;
+        let mut raw_fallback = RawFallbackReader::new(fallback_col, edge_count)?;
         for i in 0..edge_count {
             let raw_fb = raw_fallback.is_fallback(i);
             let from_key = edge_from_keys[i];
@@ -2143,13 +2223,58 @@ pub fn decode_pack(data: &[u8]) -> Result<(Vec<RawRecord>, PackSummary), FormatE
                 .map_err(|_| FormatError::new("edge access_forward out of range"))?;
             let access_reverse = u16::try_from(access_reverse_cur.var_u64()?)
                 .map_err(|_| FormatError::new("edge access_reverse out of range"))?;
+            let llindex = if has_llindex {
+                u32::try_from(llindex_cur.var_u64()?)
+                    .map_err(|_| FormatError::new("edge llindex out of range"))?
+            } else {
+                0
+            };
+            let lane_count = if legacy_edge_cols { 0 } else { lane_col[i] };
+            let name_consistency = if legacy_edge_cols {
+                0
+            } else {
+                name_consistency_col[i]
+            };
+            let names = if legacy_edge_cols {
+                Vec::new()
+            } else {
+                let len_u64 = names_cur.var_u64()?;
+                let len = usize::try_from(len_u64)
+                    .map_err(|_| FormatError::new("edge name list too long"))?;
+                if len > names_cur.remaining() {
+                    return Err(FormatError::new("edge name list exceeds column"));
+                }
+                let mut names = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    let code = names_cur.var_u64()?;
+                    let is_route_number = code & 1 != 0;
+                    let key = if code < 2 {
+                        names_cur.var_u64()?
+                    } else {
+                        let idx = usize::try_from((code >> 1) - 1)
+                            .map_err(|_| FormatError::new("edge name index out of range"))?;
+                        *name_keys
+                            .get(idx)
+                            .ok_or_else(|| FormatError::new("edge name index out of range"))?
+                    };
+                    names.push(EdgeNameRef {
+                        key,
+                        is_route_number,
+                    });
+                }
+                names
+            };
             let edge = EdgeRecord {
                 key: edge_keys[i],
                 from: from_key,
                 to: to_key,
                 way_id: edge_way_ids[i],
+                llindex,
                 name_key,
                 ref_key,
+                names,
+                lane_count,
+                name_consistency,
                 geom_key,
                 speed_kph,
                 speed_limit_kph: edge_cols[EDGE_LIMIT][i],
@@ -2173,6 +2298,12 @@ pub fn decode_pack(data: &[u8]) -> Result<(Vec<RawRecord>, PackSummary), FormatE
             records.push(RawRecord::new(RecordKind::Edge, key, payload));
         }
         raw_fallback.finish()?;
+        if !legacy_edge_cols {
+            names_cur.finish()?;
+        }
+        if has_llindex {
+            llindex_cur.finish()?;
+        }
         geom_reader.finish()?;
         name_reader.finish()?;
         ref_reader.finish()?;

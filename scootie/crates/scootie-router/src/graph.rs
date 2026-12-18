@@ -1,6 +1,7 @@
 //! In-memory routing graph built from shared-format records, plus spatial snapping.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use scootie_router_format as fmt;
 
@@ -49,6 +50,14 @@ impl Node {
         self.flags & fmt::node_flags::DRIVE_ON_RIGHT != 0
     }
 
+    pub fn is_motorway_junction(&self) -> bool {
+        self.flags & fmt::node_flags::MOTORWAY_JUNCTION != 0
+    }
+
+    pub fn has_traffic_signal(&self) -> bool {
+        self.flags & fmt::node_flags::TRAFFIC_SIGNAL != 0
+    }
+
     pub fn turn_cell(&self, in_pos: usize, out_pos: usize) -> fmt::TurnCell {
         let out_count = self.outgoing.len();
         if in_pos >= self.incoming.len() || out_pos >= out_count || out_count == 0 {
@@ -76,8 +85,15 @@ pub struct Edge {
     pub from: u32,
     pub to: u32,
     pub way_id: u64,
+    pub llindex: u32,
     pub name_key: u64,
     pub ref_key: u64,
+    /// Ordered Valhalla `EdgeInfo::GetNames(false)` tokens.
+    pub names: Vec<fmt::EdgeNameRef>,
+    /// Valhalla `DirectedEdge::lanecount()`.
+    pub lane_count: u8,
+    /// Valhalla `DirectedEdge::name_consistency()` local-edge mask.
+    pub name_consistency: u8,
     pub geom_key: u64,
     pub speed_kph: u16,
     pub speed_limit_kph: u8,
@@ -121,7 +137,13 @@ impl Edge {
     }
 
     pub fn is_destination_only(&self) -> bool {
+        // Valhalla pbfgraphparser forces destination_only for these uses even
+        // when the OSM way has no destination access tag.
         self.flags & fmt::edge_flags::DESTINATION_ONLY != 0
+            || matches!(
+                self.use_type,
+                fmt::use_type::DRIVEWAY | fmt::use_type::PARKING_AISLE | fmt::use_type::DRIVE_THRU
+            )
     }
 
     pub fn is_internal(&self) -> bool {
@@ -132,8 +154,32 @@ impl Edge {
         self.flags & fmt::edge_flags::BARRIER != 0
     }
 
+    /// Valhalla `DirectedEdge::traffic_signal()` from an edge shape node.
+    pub fn is_traffic_signal(&self) -> bool {
+        self.flags & fmt::edge_flags::TRAFFIC_SIGNAL != 0
+    }
+
+    /// Valhalla `DirectedEdge::stop_sign()`.
+    pub fn is_stop_sign(&self) -> bool {
+        self.flags & fmt::edge_flags::STOP_SIGN != 0
+    }
+
+    /// Valhalla `DirectedEdge::yield_sign()`.
+    pub fn is_yield_sign(&self) -> bool {
+        self.flags & fmt::edge_flags::YIELD_SIGN != 0
+    }
+
+    /// Valhalla `DirectedEdge::not_thru()`.
+    pub fn is_not_thru(&self) -> bool {
+        self.flags & fmt::edge_flags::NOT_THRU != 0
+    }
+
     pub fn has_name(&self) -> bool {
-        self.name_key != NONE_KEY || self.ref_key != NONE_KEY
+        self.name_key != NONE_KEY || self.ref_key != NONE_KEY || !self.names.is_empty()
+    }
+
+    pub fn name_consistency_with(&self, local_edge_index: usize) -> bool {
+        local_edge_index < 8 && self.name_consistency & (1u8 << local_edge_index) != 0
     }
 }
 
@@ -169,6 +215,8 @@ pub struct ShortcutMeta {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    local_outgoing: Vec<Vec<u32>>,
+    local_incoming: Vec<Vec<u32>>,
     /// Number of base edges from the pack; edges beyond this are runtime shortcuts.
     pub base_edge_count: usize,
     pub shortcuts: Vec<ShortcutMeta>,
@@ -180,6 +228,12 @@ pub struct Graph {
     pub fwd_supersede_bit: Vec<u32>,
     pub rev_supersede_bit: Vec<u32>,
     pub names: HashMap<u64, String>,
+    /// Valhalla-compatible sign lists per base edge index.
+    pub edge_signs: Vec<Vec<fmt::EdgeSign>>,
+    /// Valhalla `DirectedEdge::access_restriction()` mode masks per base edge index.
+    pub edge_access_restriction_modes: Vec<u16>,
+    /// Valhalla access restriction lists per base edge index.
+    pub edge_access_restrictions: Vec<Vec<fmt::EdgeAccessRestriction>>,
     /// Shared edge geometry records in traversal order (forward geometry).
     pub geometries: Vec<Vec<fmt::Point>>,
     pub restrictions: Vec<Restriction>,
@@ -201,6 +255,151 @@ pub struct Graph {
     pub heuristic_scale: f64,
 }
 
+pub(crate) fn edge_has_names(edge: &Edge) -> bool {
+    edge.name_key != NONE_KEY || edge.ref_key != NONE_KEY || !edge.names.is_empty()
+}
+
+pub(crate) fn compare_local_edge_order(edges: &[Edge], a: u32, b: u32, reverse: bool) -> Ordering {
+    let a = &edges[a as usize];
+    let b = &edges[b as usize];
+    let a_access = if reverse {
+        a.access_reverse
+    } else {
+        a.access_forward
+    };
+    let b_access = if reverse {
+        b.access_reverse
+    } else {
+        b.access_forward
+    };
+    (b_access & 1 != 0)
+        .cmp(&(a_access & 1 != 0))
+        .then_with(|| a.road_class.cmp(&b.road_class))
+        .then_with(|| edge_has_names(b).cmp(&edge_has_names(a)))
+        .then_with(|| a.llindex.cmp(&b.llindex))
+}
+
+#[derive(Clone, Copy)]
+struct PhysicalEdge {
+    way_id: u64,
+    from: u32,
+    to: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DfsFrame {
+    node: u32,
+    parent_edge: usize,
+    next_neighbor: usize,
+}
+
+/// Nodes on a same-way cycle are real loop intersections, not synthetic splits.
+/// An undirected edge is on a cycle exactly when it is not a bridge.
+fn loop_intersection_nodes(edges: &[Edge], node_count: usize) -> Vec<bool> {
+    let mut physical = Vec::new();
+    let mut seen = HashSet::new();
+    for edge in edges {
+        if edge.way_id == 0 {
+            continue;
+        }
+        let from = edge.from.min(edge.to);
+        let to = edge.from.max(edge.to);
+        if seen.insert((edge.way_id, edge.geom_key, from, to)) {
+            physical.push(PhysicalEdge {
+                way_id: edge.way_id,
+                from: edge.from,
+                to: edge.to,
+            });
+        }
+    }
+    let mut by_way: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (idx, edge) in physical.iter().enumerate() {
+        by_way.entry(edge.way_id).or_default().push(idx);
+    }
+
+    let mut result = vec![false; node_count];
+    let mut discovery = vec![0u32; node_count];
+    let mut low = vec![0u32; node_count];
+    let mut bridge = vec![false; physical.len()];
+    for (_, ids) in by_way {
+        if ids.len() == 1 {
+            let edge = physical[ids[0]];
+            if edge.from == edge.to {
+                result[edge.from as usize] = true;
+            }
+            continue;
+        }
+        let mut adjacency: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+        for &idx in &ids {
+            bridge[idx] = false;
+            let edge = physical[idx];
+            adjacency.entry(edge.from).or_default().push((edge.to, idx));
+            adjacency.entry(edge.to).or_default().push((edge.from, idx));
+        }
+        for &node in adjacency.keys() {
+            discovery[node as usize] = 0;
+            low[node as usize] = 0;
+        }
+
+        let mut time = 1u32;
+        for &start in adjacency.keys() {
+            if discovery[start as usize] != 0 {
+                continue;
+            }
+            discovery[start as usize] = time;
+            low[start as usize] = time;
+            time += 1;
+            let mut stack = vec![DfsFrame {
+                node: start,
+                parent_edge: usize::MAX,
+                next_neighbor: 0,
+            }];
+            while !stack.is_empty() {
+                let frame = *stack.last().unwrap();
+                let node = frame.node as usize;
+                let neighbors = &adjacency[&frame.node];
+                if frame.next_neighbor < neighbors.len() {
+                    stack.last_mut().unwrap().next_neighbor += 1;
+                    let (to, edge_idx) = neighbors[frame.next_neighbor];
+                    if edge_idx == frame.parent_edge {
+                        continue;
+                    }
+                    if discovery[to as usize] == 0 {
+                        discovery[to as usize] = time;
+                        low[to as usize] = time;
+                        time += 1;
+                        stack.push(DfsFrame {
+                            node: to,
+                            parent_edge: edge_idx,
+                            next_neighbor: 0,
+                        });
+                    } else {
+                        low[node] = low[node].min(discovery[to as usize]);
+                    }
+                } else {
+                    let finished = stack.pop().unwrap();
+                    if let Some(parent) = stack.last_mut() {
+                        let parent_idx = parent.node as usize;
+                        let finished_idx = finished.node as usize;
+                        low[parent_idx] = low[parent_idx].min(low[finished_idx]);
+                        if low[finished_idx] > discovery[parent_idx] {
+                            bridge[finished.parent_edge] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for &idx in &ids {
+            if !bridge[idx] {
+                let edge = physical[idx];
+                result[edge.from as usize] = true;
+                result[edge.to as usize] = true;
+            }
+        }
+    }
+    result
+}
+
 fn record_decode_context(kind: &str, key: u64, err: fmt::FormatError) -> String {
     format!("malformed {kind} record {key:#x}: {err}")
 }
@@ -208,6 +407,9 @@ fn record_decode_context(kind: &str, key: u64, err: fmt::FormatError) -> String 
 impl Graph {
     pub fn build(records: Vec<fmt::RawRecord>) -> Result<Self, String> {
         let mut names: HashMap<u64, String> = HashMap::new();
+        let mut sign_records: HashMap<u64, Vec<fmt::EdgeSign>> = HashMap::new();
+        let mut access_restriction_records: HashMap<u64, fmt::EdgeAccessRestrictionRecord> =
+            HashMap::new();
         let mut raw_nodes: Vec<fmt::NodeRecord> = Vec::new();
         let mut raw_edges: Vec<fmt::EdgeRecord> = Vec::new();
         let mut geoms: HashMap<u64, Vec<fmt::Point>> = HashMap::new();
@@ -226,7 +428,45 @@ impl Graph {
                 fmt::RecordKind::Name => {
                     let name = fmt::NameRecord::decode(&record.payload)
                         .map_err(|e| record_decode_context("name", record.key, e))?;
-                    if names.insert(record.key, name.text).is_some() {
+                    if let Some(sign_record) = fmt::EdgeSignRecord::decode_text(&name.text)
+                        .map_err(|e| record_decode_context("sign", record.key, e))?
+                    {
+                        if sign_record.edge_key == NONE_KEY {
+                            return Err(format!(
+                                "sign record {:#x} references zero edge key",
+                                record.key
+                            ));
+                        }
+                        if sign_records
+                            .insert(sign_record.edge_key, sign_record.signs)
+                            .is_some()
+                        {
+                            return Err(format!(
+                                "duplicate sign record for edge {:#x}",
+                                sign_record.edge_key
+                            ));
+                        }
+                    } else if let Some(ar_record) =
+                        fmt::EdgeAccessRestrictionRecord::decode_text(&name.text).map_err(|e| {
+                            record_decode_context("access restriction", record.key, e)
+                        })?
+                    {
+                        if ar_record.edge_key == NONE_KEY {
+                            return Err(format!(
+                                "access restriction record {:#x} references zero edge key",
+                                record.key
+                            ));
+                        }
+                        let edge_key = ar_record.edge_key;
+                        if access_restriction_records
+                            .insert(edge_key, ar_record)
+                            .is_some()
+                        {
+                            return Err(format!(
+                                "duplicate access restriction record for edge {edge_key:#x}"
+                            ));
+                        }
+                    } else if names.insert(record.key, name.text).is_some() {
                         return Err(format!("duplicate name record {:#x}", record.key));
                     }
                 }
@@ -396,6 +636,12 @@ impl Graph {
                     raw.key, raw.density
                 ));
             }
+            if raw.lane_count > 15 {
+                return Err(format!(
+                    "edge {:#x} lane_count {} out of range",
+                    raw.key, raw.lane_count
+                ));
+            }
             if raw.name_key != NONE_KEY && !names.contains_key(&raw.name_key) {
                 return Err(format!(
                     "edge {:#x} references missing name {:#x}",
@@ -408,6 +654,14 @@ impl Graph {
                     raw.key, raw.ref_key
                 ));
             }
+            for name in &raw.names {
+                if name.key == NONE_KEY || !names.contains_key(&name.key) {
+                    return Err(format!(
+                        "edge {:#x} references missing ordered name {:#x}",
+                        raw.key, name.key
+                    ));
+                }
+            }
             // Valhalla steadies edge headings over a road-class dependent
             // distance from the node (GetOffsetForHeading), not the immediate
             // geometry segment. Turn types and instructions depend on it.
@@ -419,8 +673,12 @@ impl Graph {
                 from,
                 to,
                 way_id: raw.way_id,
+                llindex: raw.llindex,
                 name_key: raw.name_key,
                 ref_key: raw.ref_key,
+                names: raw.names.clone(),
+                lane_count: raw.lane_count,
+                name_consistency: raw.name_consistency,
                 geom_key: raw.geom_key,
                 speed_kph: raw.speed_kph,
                 speed_limit_kph: raw.speed_limit_kph,
@@ -444,6 +702,7 @@ impl Graph {
         drop(raw_edges);
         drop(geometry_by_key);
 
+        let loop_nodes = loop_intersection_nodes(&edges, raw_nodes.len());
         let mut nodes: Vec<Node> = Vec::with_capacity(raw_nodes.len());
         for raw in raw_nodes {
             let node_idx = *node_by_key.get(&raw.key).unwrap();
@@ -537,7 +796,7 @@ impl Graph {
                         neighbor_count += 1;
                     }
                 }
-                synthetic_split = same_way && neighbor_count == 2;
+                synthetic_split = same_way && neighbor_count == 2 && !loop_nodes[node_idx as usize];
             }
             nodes.push(Node {
                 key: raw.key,
@@ -667,6 +926,22 @@ impl Graph {
             }
         }
 
+        let mut edge_signs = vec![Vec::new(); edges.len()];
+        for (edge_key, signs) in sign_records {
+            let idx = *edge_by_key
+                .get(&edge_key)
+                .ok_or_else(|| format!("sign record references missing edge {edge_key:#x}"))?;
+            edge_signs[idx as usize] = signs;
+        }
+        let mut edge_access_restriction_modes = vec![0u16; edges.len()];
+        let mut edge_access_restrictions = vec![Vec::new(); edges.len()];
+        for (edge_key, ar_record) in access_restriction_records {
+            let idx = *edge_by_key.get(&edge_key).ok_or_else(|| {
+                format!("access restriction record references missing edge {edge_key:#x}")
+            })?;
+            edge_access_restriction_modes[idx as usize] = ar_record.modes;
+            edge_access_restrictions[idx as usize] = ar_record.restrictions;
+        }
         drop(edge_by_key);
         // Only rasterize geometry into the fallback grid for edges not listed
         // in SpatialRecords; real packs cover all edges via spatial records.
@@ -746,9 +1021,21 @@ impl Graph {
         heuristic_scale = heuristic_scale.clamp(0.0, 1.0);
 
         let base_edge_count = edges.len();
+        let mut local_outgoing: Vec<Vec<u32>> =
+            nodes.iter().map(|node| node.outgoing.clone()).collect();
+        let mut local_incoming: Vec<Vec<u32>> =
+            nodes.iter().map(|node| node.incoming.clone()).collect();
+        for list in &mut local_outgoing {
+            list.sort_by(|&a, &b| compare_local_edge_order(&edges, a, b, false));
+        }
+        for list in &mut local_incoming {
+            list.sort_by(|&a, &b| compare_local_edge_order(&edges, a, b, true));
+        }
         let mut graph = Self {
             nodes,
             edges,
+            local_outgoing,
+            local_incoming,
             base_edge_count,
             shortcuts: Vec::new(),
             shortcut_chain: Vec::new(),
@@ -759,6 +1046,9 @@ impl Graph {
             fwd_supersede_bit: vec![0; base_edge_count],
             rev_supersede_bit: vec![0; base_edge_count],
             names,
+            edge_signs,
+            edge_access_restriction_modes,
+            edge_access_restrictions,
             geometries,
             restrictions,
             restriction_prefixes,
@@ -814,6 +1104,14 @@ impl Graph {
         let m = &self.shortcuts[edge_idx as usize - self.base_edge_count];
         let start = m.chain_start as usize;
         &self.shortcut_chain[start..start + m.chain_len as usize]
+    }
+
+    pub fn ordered_outgoing(&self, node_idx: u32) -> &[u32] {
+        &self.local_outgoing[node_idx as usize]
+    }
+
+    pub fn ordered_incoming(&self, node_idx: u32) -> &[u32] {
+        &self.local_incoming[node_idx as usize]
     }
 
     pub fn shortcuts_out(&self, node_idx: u32) -> &[u32] {
@@ -922,33 +1220,31 @@ impl Graph {
                     continue;
                 }
                 let pts = geo::points_f64(&points);
-                let cum = geo::cumulative_lengths(&pts);
-                let total = cum.last().copied().unwrap_or(0.0);
-                let mut best: Option<(f64, f64, f64, f64, usize)> = None; // dist, frac, slat, slon, seg
+                let mut best: Option<(f64, f64, f64, usize)> = None; // dist, slat, slon, seg
                 if pts.len() == 1 {
                     let d = geo::haversine_m(lat, lon, pts[0].0, pts[0].1);
                     if d <= max_distance {
-                        best = Some((d, 0.0, pts[0].0, pts[0].1, 0));
+                        best = Some((d, pts[0].0, pts[0].1, 0));
                     }
                 } else {
                     for (seg, pair) in pts.windows(2).enumerate() {
-                        let (t, slat, slon, d) = geo::project_segment(
+                        let (_, slat, slon, d) = geo::project_segment(
                             lat, lon, pair[0].0, pair[0].1, pair[1].0, pair[1].1,
                         );
-                        let seg_len = cum[seg + 1] - cum[seg];
-                        let frac = if total > 0.0 {
-                            ((cum[seg] + t * seg_len) / total).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
                         if best.is_none_or(|b| d < b.0) {
-                            best = Some((d, frac, slat, slon, seg));
+                            best = Some((d, slat, slon, seg));
                         }
                     }
                 }
-                let Some((distance_m, fraction, snap_lat, snap_lon, seg)) = best else {
+                let Some((distance_m, snap_lat, snap_lon, seg)) = best else {
                     continue;
                 };
+                let fraction = geo::valhalla_edge_fraction(
+                    &self.geometries[edge.geom_idx as usize],
+                    edge.length_m,
+                    (lat, lon),
+                    edge.geom_reversed,
+                );
                 if distance_m > max_distance {
                     continue;
                 }
@@ -1008,8 +1304,25 @@ impl Graph {
         }
     }
 
+    pub fn signs_for_edge(&self, edge_idx: u32) -> &[fmt::EdgeSign] {
+        self.edge_signs
+            .get(edge_idx as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn edge_names(&self, edge_idx: u32) -> Vec<String> {
         let edge = &self.edges[edge_idx as usize];
+        if !edge.names.is_empty() {
+            return edge
+                .names
+                .iter()
+                .filter_map(|name| self.names.get(&name.key))
+                .map(|text| text.trim())
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         let mut out = Vec::new();
         if edge.name_key != NONE_KEY {
             if let Some(text) = self.names.get(&edge.name_key) {
@@ -1052,35 +1365,9 @@ fn push_grid(grid: &mut HashMap<(i32, i32), Vec<u32>>, cell: (i32, i32), eidx: u
     grid.entry(cell).or_default().push(eidx);
 }
 
-/// Valhalla `GetOffsetForHeading`: metres along a polyline used to steady the
-/// heading against short segments and vertex jitter.
-fn heading_distance_m(a: fmt::Point, b: fmt::Point) -> f64 {
-    if a == b {
-        return 0.0;
-    }
-    const K_RAD_EARTH_METERS: f64 = 6_378_160.187;
-    let phi1 = a.lat().to_radians();
-    let phi2 = b.lat().to_radians();
-    let dphi = phi2 - phi1;
-    let dlambda = (b.lon() - a.lon()).to_radians();
-    let sdphi2 = (dphi / 2.0).sin();
-    let sdlmb2 = (dlambda / 2.0).sin();
-    let h = (sdphi2 * sdphi2 + phi1.cos() * phi2.cos() * sdlmb2 * sdlmb2).clamp(0.0, 1.0);
-    K_RAD_EARTH_METERS * 2.0 * h.sqrt().asin()
-}
-
-fn offset_for_heading(road_class: u8, _use_type: u8) -> f64 {
-    let mut offset = 15.0_f64;
-    if road_class < 2 {
-        offset *= 1.6;
-    } else if road_class < 5 {
-        offset *= 1.4;
-    }
-    offset
-}
-
 /// Heading of an edge's shape oriented outward from `node_key`, matching
-/// Valhalla's node-local `node_heading`.
+/// Valhalla's node-local `node_heading` (`PointLL::HeadingAlongPolyline` with
+/// `GetOffsetForHeading` over the edge shape).
 fn node_heading(edge: &fmt::EdgeRecord, geom: &[fmt::Point], node_key: u64) -> u16 {
     let n = geom.len();
     if n < 2 {
@@ -1091,44 +1378,19 @@ fn node_heading(edge: &fmt::EdgeRecord, geom: &[fmt::Point], node_key: u64) -> u
     } else {
         !edge.geom_reversed
     };
-    let at = |k: usize| -> fmt::Point {
-        if rev {
-            geom[n - 1 - k]
-        } else {
-            geom[k]
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(n);
+    if rev {
+        for p in geom.iter().rev() {
+            pts.push(geo::quantized_point(*p));
         }
-    };
-    let dist = offset_for_heading(edge.road_class, edge.use_type);
-    if n > 2 {
-        let mut d = 0.0_f64;
-        let mut i = 0usize;
-        let mut j = 1usize;
-        while d < dist && j < n {
-            let a = at(i);
-            let b = at(j);
-            let seg_len = heading_distance_m(a, b);
-            if d + seg_len > dist {
-                let pct = (dist - d) / seg_len;
-                let p0 = at(0);
-                let ll_lat_e7 = ((a.lat() + (b.lat() - a.lat()) * pct) * 1e7).round() as i32;
-                let ll_lon_e7 = ((a.lon() + (b.lon() - a.lon()) * pct) * 1e7).round() as i32;
-                let heading = geo::bearing_deg(
-                    p0.lat(),
-                    p0.lon(),
-                    ll_lat_e7 as f64 * 1e-7,
-                    ll_lon_e7 as f64 * 1e-7,
-                );
-                return (heading.round() as i64 % 360) as u16;
-            }
-            d += seg_len;
-            i += 1;
-            j += 1;
+    } else {
+        for p in geom {
+            pts.push(geo::quantized_point(*p));
         }
     }
-    let first = at(0);
-    let last = at(n - 1);
-    let heading = geo::bearing_deg(first.lat(), first.lon(), last.lat(), last.lon());
-    (heading.round() as i64 % 360) as u16
+    let dist = geo::heading_offset_m(edge.road_class, edge.use_type);
+    let heading = geo::heading_along_polyline(&pts, dist, 0, n - 1);
+    geo::quantize_node_heading(heading)
 }
 
 fn validate_turn_matrix(node: &fmt::NodeRecord) -> Result<(), String> {

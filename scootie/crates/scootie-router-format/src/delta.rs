@@ -204,6 +204,19 @@ fn encode_edge_payload(edge: &EdgeRecord, refs: &EncRefs, out: &mut Vec<u8>) {
     );
     varint(out, edge.access_forward as u64);
     varint(out, edge.access_reverse as u64);
+    if edge.llindex != 0 {
+        out.push(0xff);
+        varint(out, edge.llindex as u64);
+    }
+    if edge.lane_count != 0 || edge.name_consistency != 0 || !edge.names.is_empty() {
+        varint(out, edge.lane_count as u64);
+        varint(out, edge.name_consistency as u64);
+        varint(out, edge.names.len() as u64);
+        for name in &edge.names {
+            varint(out, name.key);
+            varint(out, u64::from(name.is_route_number));
+        }
+    }
 }
 
 fn decode_edge_payload(
@@ -232,14 +245,48 @@ fn decode_edge_payload(
         .map_err(|_| FormatError::new("compact delta edge flags out of range"))?;
     let access_forward = read_u16(&mut cursor, "edge access forward")?;
     let access_reverse = read_u16(&mut cursor, "edge access reverse")?;
+    let llindex = if cursor.peek_u8() == Some(0xff) {
+        cursor.take(1)?;
+        read_u32(&mut cursor, "edge llindex")?
+    } else {
+        0
+    };
+    let (lane_count, name_consistency, names) = if cursor.remaining() == 0 {
+        (0, 0, Vec::new())
+    } else {
+        let lane_count = read_u8(&mut cursor, "edge lane count")?;
+        let name_consistency = read_u8(&mut cursor, "edge name consistency")?;
+        let len_u64 = cursor.var_u64()?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| FormatError::new("compact delta edge name list too long"))?;
+        if len > cursor.remaining() {
+            return Err(FormatError::new(
+                "compact delta edge name list exceeds payload",
+            ));
+        }
+        let mut names = Vec::with_capacity(len);
+        for _ in 0..len {
+            let key = cursor.var_u64()?;
+            let route = read_u8(&mut cursor, "edge name route flag")? != 0;
+            names.push(EdgeNameRef {
+                key,
+                is_route_number: route,
+            });
+        }
+        (lane_count, name_consistency, names)
+    };
     cursor.finish()?;
     Ok(EdgeRecord {
         key: 0,
         from,
         to,
         way_id,
+        llindex,
         name_key,
         ref_key,
+        names,
+        lane_count,
+        name_consistency,
         geom_key,
         speed_kph,
         speed_limit_kph,

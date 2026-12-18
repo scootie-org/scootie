@@ -4,10 +4,12 @@
 //! highway tiles and replaces them at search time with shortcut edges whose cost/speed includes
 //! embedded OSRM turn durations. We build equivalent edges in RAM from the base graph.
 
+use std::cmp::Ordering;
+
 use scootie_router_format as fmt;
 
 use crate::costing::osrm_turn_duration_raw;
-use crate::graph::{Edge, Graph, ShortcutMeta, NONE_KEY};
+use crate::graph::{compare_local_edge_order, edge_has_names, Edge, Graph, ShortcutMeta, NONE_KEY};
 
 const K_KPH_TO_MPS: f64 = 1000.0 / 3600.0;
 const K_METERS_PER_SEC_TO_KPH: f64 = 3600.0 / 1000.0;
@@ -40,6 +42,28 @@ struct ContractPair {
     e2_out: u32,
 }
 
+fn compare_vedge_order(a: &VEdge, b: &VEdge, base: &[Edge]) -> Ordering {
+    let a_edge = &base[a.flat as usize];
+    let b_edge = &base[b.flat as usize];
+    let a_access = if a.forward {
+        a_edge.access_forward
+    } else {
+        a_edge.access_reverse
+    };
+    let b_access = if b.forward {
+        b_edge.access_forward
+    } else {
+        b_edge.access_reverse
+    };
+    (b_access & 1 != 0)
+        .cmp(&(a_access & 1 != 0))
+        .then_with(|| a_edge.road_class.cmp(&b_edge.road_class))
+        .then_with(|| edge_has_names(b_edge).cmp(&edge_has_names(a_edge)))
+        .then_with(|| a_edge.llindex.cmp(&b_edge.llindex))
+        .then_with(|| a.flat.cmp(&b.flat))
+        .then_with(|| a.forward.cmp(&b.forward))
+}
+
 struct PendingShortcut {
     from: u32,
     first_ve: u32,
@@ -70,13 +94,22 @@ struct QPoint {
     lon: f64,
 }
 
+/// Quantize a pack point through Valhalla OSMNode::latlng() and 1e-6 shape
+/// encoding. OSMNode stores whole 1e-7 degree offsets from (-180,-90) as
+/// doubles and reconstructs lat/lng by multiplying by 1e-7 and subtracting
+/// the offset; the rounding error at exact half-1e-6 boundaries is observable.
+fn qpoint_coord_e7(v_e7: i32, offset_deg: f64) -> f64 {
+    let units = (v_e7 as i64 + (offset_deg * 1e7) as i64) as f64;
+    let ll = units * 1e-7 - offset_deg;
+    let e6 = (ll * 1e6).round();
+    e6 * 1e-6
+}
+
 /// Quantize a pack point to Valhalla's 1e-6 tile shape precision.
 fn qpoint(p: fmt::Point) -> QPoint {
-    let lat_e6 = ((p.lat_e7 as f64) / 10.0).round() as i32;
-    let lon_e6 = ((p.lon_e7 as f64) / 10.0).round() as i32;
     QPoint {
-        lat: lat_e6 as f64 * 1e-6,
-        lon: lon_e6 as f64 * 1e-6,
+        lat: qpoint_coord_e7(p.lat_e7, 90.0),
+        lon: qpoint_coord_e7(p.lon_e7, 180.0),
     }
 }
 
@@ -226,11 +259,52 @@ fn vedge_flags(v: &VEdge, base: &[Edge]) -> u32 {
     base[v.flat as usize].flags
 }
 
+fn contraction_restriction_flags(flags: u32) -> u32 {
+    if flags & fmt::edge_flags::INITIAL_RESTRICTIONS_VALID != 0 {
+        flags
+            & (fmt::edge_flags::INITIAL_START_RESTRICTION
+                | fmt::edge_flags::INITIAL_END_RESTRICTION)
+    } else {
+        // Packs written before initial anchors were stored only have final flags.
+        flags & (fmt::edge_flags::START_RESTRICTION | fmt::edge_flags::END_RESTRICTION)
+    }
+}
+
+fn conditional_restrictions_match(
+    a: &[fmt::EdgeAccessRestriction],
+    b: &[fmt::EdgeAccessRestriction],
+) -> bool {
+    let is_conditional = |r: &fmt::EdgeAccessRestriction| -> bool {
+        matches!(
+            r.restriction_type,
+            fmt::access_type::TIMED_ALLOWED
+                | fmt::access_type::TIMED_DENIED
+                | fmt::access_type::DESTINATION_ALLOWED
+        ) && (r.modes & fmt::access_mode::VEHICULAR) != 0
+    };
+    let mut ai = a.iter().filter(|r| is_conditional(r));
+    let mut bi = b.iter().filter(|r| is_conditional(r));
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x.restriction_type != y.restriction_type
+                    || x.modes != y.modes
+                    || x.value != y.value
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn edges_match(
     ves: &[VEdge],
     base: &[Edge],
-    _reverse_edge: &[Option<u32>],
-    restriction_edges: &[bool],
+    ar_modes: &[u16],
+    ar_lists: &[Vec<fmt::EdgeAccessRestriction>],
     v1_id: u32,
     v2_id: u32,
 ) -> bool {
@@ -249,15 +323,20 @@ fn edges_match(
     if e1.is_roundabout() || e2.is_roundabout() {
         return false;
     }
-    if restriction_edges[v1.flat as usize] || restriction_edges[v2.flat as usize] {
-        return false;
-    }
-    let sign_or_restriction = fmt::edge_flags::HAS_SIGN
-        | fmt::edge_flags::START_RESTRICTION
-        | fmt::edge_flags::END_RESTRICTION;
     let fl1 = vedge_flags(v1, base);
     let fl2 = vedge_flags(v2, base);
-    if fl1 & sign_or_restriction != 0 || fl2 & sign_or_restriction != 0 {
+    if fl1 & fmt::edge_flags::HAS_SIGN != 0
+        || fl2 & fmt::edge_flags::HAS_SIGN != 0
+        || contraction_restriction_flags(fl1) != 0
+        || contraction_restriction_flags(fl2) != 0
+    {
+        return false;
+    }
+    let flat1 = v1.flat as usize;
+    let flat2 = v2.flat as usize;
+    if (ar_modes[flat1] != 0 || ar_modes[flat2] != 0)
+        && !conditional_restrictions_match(&ar_lists[flat1], &ar_lists[flat2])
+    {
         return false;
     }
     let unpaved1 = e1.surface >= fmt::surface::COMPACTED;
@@ -301,8 +380,8 @@ fn can_contract_node(
     base: &[Edge],
     nodes: &[crate::graph::Node],
     ves: &[VEdge],
-    reverse_edge: &[Option<u32>],
-    restriction_edges: &[bool],
+    ar_modes: &[u16],
+    ar_lists: &[Vec<fmt::EdgeAccessRestriction>],
     node_level_mask: &[u8],
     node_local_counts: &[usize],
     node_ves: &[Vec<u32>],
@@ -333,7 +412,7 @@ fn can_contract_node(
     }
     let v1 = list[0];
     let v2 = list[1];
-    if !edges_match(ves, base, reverse_edge, restriction_edges, v1, v2) {
+    if !edges_match(ves, base, ar_modes, ar_lists, v1, v2) {
         return None;
     }
     let e1 = &base[ves[v1 as usize].flat as usize];
@@ -364,8 +443,21 @@ fn can_contract_node(
     }
     let opp1 = ves[v1 as usize].opp;
     let opp2 = ves[v2 as usize].opp;
+    let sign_or_restriction = fmt::edge_flags::HAS_SIGN
+        | fmt::edge_flags::START_RESTRICTION
+        | fmt::edge_flags::END_RESTRICTION;
     if vedge_flags(&ves[opp1 as usize], base) & fmt::edge_flags::HAS_SIGN != 0
         || vedge_flags(&ves[opp2 as usize], base) & fmt::edge_flags::HAS_SIGN != 0
+    {
+        return None;
+    }
+    // Valhalla's EdgesMatch rejects restriction-split edges at shortcut build time;
+    // same-way splits are false intersections that still contract.
+    let bidirectional_way_split =
+        e1.way_id == e2.way_id && (e1.flags | e2.flags) & fmt::edge_flags::ONEWAY == 0;
+    if !bidirectional_way_split
+        && (vedge_flags(&ves[opp1 as usize], base) & sign_or_restriction != 0
+            || vedge_flags(&ves[opp2 as usize], base) & sign_or_restriction != 0)
     {
         return None;
     }
@@ -469,16 +561,10 @@ pub fn build_shortcuts(graph: &mut Graph) {
         // A malformed segment; disable emulation to preserve base behaviour.
         return;
     }
-    let node_local_counts: Vec<usize> = node_ves.iter().map(|l| l.len()).collect();
-
-    let mut restriction_edges = vec![false; base_count];
-    for r in &restrictions {
-        for &e in r.pattern.iter().chain(r.to.iter()) {
-            if (e as usize) < base_count {
-                restriction_edges[e as usize] = true;
-            }
-        }
+    for list in &mut node_ves {
+        list.sort_by(|&a, &b| compare_vedge_order(&ves[a as usize], &ves[b as usize], &base));
     }
+    let node_local_counts: Vec<usize> = node_ves.iter().map(|l| l.len()).collect();
 
     let mut node_level_mask = vec![0u8; nodes.len()];
     for e in &base {
@@ -520,8 +606,8 @@ pub fn build_shortcuts(graph: &mut Graph) {
                 &base,
                 &nodes,
                 &ves,
-                &reverse_edge,
-                &restriction_edges,
+                &graph.edge_access_restriction_modes,
+                &graph.edge_access_restrictions,
                 &node_level_mask,
                 &node_local_counts,
                 &node_ves,
@@ -673,6 +759,8 @@ pub fn build_shortcuts(graph: &mut Graph) {
                     0
                 };
                 let density = ((avg_density / (length_m as f32)) as u32).min(15) as u8;
+                // ShortcutBuilder copies the first DirectedEdge; ConnectEdges does not
+                // merge not_thru from later edges in the contracted chain.
                 let mut flags = first_flags;
                 flags &= !fmt::edge_flags::INTERNAL;
                 flags &= !(fmt::edge_flags::BRIDGE | fmt::edge_flags::TUNNEL);
@@ -740,8 +828,12 @@ pub fn build_shortcuts(graph: &mut Graph) {
                 from: ps.from,
                 to: last_v.to,
                 way_id: 0,
+                llindex: first_edge.llindex,
                 name_key: NONE_KEY,
                 ref_key: NONE_KEY,
+                names: Vec::new(),
+                lane_count: 0,
+                name_consistency: 0,
                 geom_key: 0,
                 speed_kph: ps.speed_kph,
                 speed_limit_kph: first_edge.speed_limit_kph,
@@ -814,6 +906,16 @@ pub fn build_shortcuts(graph: &mut Graph) {
             let t = e.to as usize;
             in_edges[in_fill[t] as usize] = idx as u32;
             in_fill[t] += 1;
+        }
+        for node_idx in 0..node_count {
+            let out_start = out_off[node_idx] as usize;
+            let out_end = out_off[node_idx + 1] as usize;
+            out_edges[out_start..out_end]
+                .sort_by(|&a, &b| compare_local_edge_order(&graph.edges, a, b, false));
+            let in_start = in_off[node_idx] as usize;
+            let in_end = in_off[node_idx + 1] as usize;
+            in_edges[in_start..in_end]
+                .sort_by(|&a, &b| compare_local_edge_order(&graph.edges, a, b, true));
         }
         graph.shortcut_out_off = out_off;
         graph.shortcut_out_edges = out_edges;
