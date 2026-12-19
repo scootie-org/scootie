@@ -424,7 +424,7 @@ id = 0x0402
 key = "cb-battery"
 field = "cell-voltage"
 type = "int"
-unit = "mV"
+unit = "µV"
 default_hz = 1
 max_hz = 2
 
