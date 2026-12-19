@@ -745,6 +745,7 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     let missing = rig.text(&["status"]);
     assert_table_layout(&missing);
     assert!(missing.contains("── Vehicle"), "{missing}");
+    assert!(missing.contains("── Map"), "{missing}");
     assert!(missing.contains("── Batteries"), "{missing}");
     assert!(missing.contains("── Connectivity"), "{missing}");
     assert!(missing.contains("── Faults"), "{missing}");
@@ -783,6 +784,18 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
         .unwrap();
     rig.client
         .state_push(
+            StateKey::System,
+            &[
+                (
+                    "map-version".into(),
+                    Val::Text("maps-20261216T180500Z".into()),
+                ),
+                ("map-region".into(), Val::Text("niedersachsen".into())),
+            ],
+        )
+        .unwrap();
+    rig.client
+        .state_push(
             StateKey::Battery0,
             &[
                 ("present".into(), Val::Bool(true)),
@@ -798,6 +811,8 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     let output = rig.text(&["status"]);
     assert_table_layout(&output);
     assert_eq!(field(&output, "State"), "● parked");
+    assert_eq!(field(&output, "Map version"), "maps-20261216T180500Z");
+    assert_eq!(field(&output, "Map region"), "niedersachsen");
     assert_eq!(field(&output, "Speed"), "12.00 km/h");
     assert_eq!(field(&output, "Odometer"), "12.50 km");
     assert!(field(&output, "Battery 0").contains("[███████░░░] 72%"));
@@ -811,6 +826,8 @@ fn consolidated_status_shows_unknowns_live_metrics_and_reported_faults() {
     let status_json = rig.json(&["status"]);
     assert_eq!(status_json["vehicle"]["state"], "parked");
     assert_eq!(status_json["vehicle"]["odometer_km"], 12.5);
+    assert_eq!(status_json["map"]["version"], "maps-20261216T180500Z");
+    assert_eq!(status_json["map"]["region"], "niedersachsen");
     assert_eq!(status_json["batteries"]["0"]["charge_percent"], 72.0);
     assert_eq!(status_json["faults"][0]["group"], "vehicle");
     assert_eq!(status_json["faults"][0]["code"], "20");

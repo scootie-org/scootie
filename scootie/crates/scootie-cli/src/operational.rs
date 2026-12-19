@@ -1144,13 +1144,14 @@ fn pad_visible(s: &str, target_width: usize) -> String {
 }
 
 pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
-    let mut ops = Vec::with_capacity(9 + FAULT_GROUPS.len());
+    let mut ops = Vec::with_capacity(10 + FAULT_GROUPS.len());
     for key in [
         StateKey::Vehicle,
         StateKey::EngineEcu,
         StateKey::Internet,
         StateKey::Modem,
         StateKey::Gps,
+        StateKey::System,
         StateKey::Battery0,
         StateKey::Battery1,
         StateKey::AuxBattery,
@@ -1171,6 +1172,7 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     let internet = next_state();
     let modem = next_state();
     let gps = next_state();
+    let system = next_state();
     let bat_hashes = [
         ("0", "Battery 0", next_state()),
         ("1", "Battery 1", next_state()),
@@ -1218,6 +1220,10 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
                 "steering": raw_value(&vehicle, "handlebar:lock-sensor"),
                 "speed_kmh": scaled_num(&ecu, "speed", 1.0),
                 "odometer_km": scaled_num(&ecu, "odometer", 1000.0),
+            },
+            "map": {
+                "version": raw_value(&system, "map-version"),
+                "region": raw_value(&system, "map-region"),
             },
             "batteries": bats,
             "connectivity": {
@@ -1333,6 +1339,18 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
     };
 
     let conn_rows = [("Cellular", cellular_summary), ("GPS", gps_summary)];
+    let map_rows = [
+        (
+            "Map version",
+            raw_value(&system, "map-version")
+                .map(|v| style.bold(&v))
+                .unwrap_or_else(|| style.missing()),
+        ),
+        (
+            "Map region",
+            raw_value(&system, "map-region").unwrap_or_else(|| style.missing()),
+        ),
+    ];
 
     let fault_section = if active_faults.is_empty() {
         table::section(style, "Faults", None, &[("Active", style.badge_ok("none"))])
@@ -1346,6 +1364,7 @@ pub fn status(c: &mut Client, ctx: RenderCtx) -> Result<String, CliError> {
 
     let sections = [
         table::section(style, "Vehicle", None, &vehicle_rows),
+        table::section(style, "Map", None, &map_rows),
         table::section(style, "Batteries", None, &battery_rows),
         table::section(style, "Connectivity", None, &conn_rows),
         fault_section,

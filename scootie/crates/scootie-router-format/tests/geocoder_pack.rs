@@ -263,6 +263,19 @@ fn sample_smgc_roundtrip() {
         semantic_smgc_hash(&materialize_smgc_v1(&pack).unwrap()),
         semantic_smgc_hash(&smgc)
     );
+    let dir = std::env::temp_dir().join(format!("geocoder-fast-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pack_path = dir.join("geocoder.pack");
+    let verified_path = dir.join("verified.bin");
+    let fast_path = dir.join("fast.bin");
+    std::fs::write(&pack_path, &pack).unwrap();
+    materialize_smgc_v1_pack_file_to_file(&pack_path, &verified_path).unwrap();
+    materialize_smgc_v1_pack_file_to_file_fast(&pack_path, &fast_path).unwrap();
+    assert_eq!(
+        std::fs::read(&verified_path).unwrap(),
+        std::fs::read(&fast_path).unwrap()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
     let (records, decoded_summary) = decode_geocoder_row_pack(&pack).unwrap();
     assert_eq!(decoded_summary, summary);
     assert_eq!(records.len(), 4);

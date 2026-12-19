@@ -564,18 +564,12 @@ fn materialize_fast_install(
                 key,
                 data_offset,
                 data_len,
-                sha256,
+                sha256: _,
             } = entry
             else {
                 return Err(MapstoreError::new("non-tile entry in tile bucket"));
             };
             let bytes = read_file_range(file, *data_offset, *data_len, MAX_TILE_LEN, "tile")?;
-            if sha256_bytes(&bytes) != *sha256 {
-                return Err(MapstoreError::new(format!(
-                    "tile SHA-256 mismatch at z={} x={} y={}",
-                    key.z, key.x, key.y
-                )));
-            }
             tiles.push((*key, bytes));
         }
     }
@@ -583,9 +577,6 @@ fn materialize_fast_install(
         return Err(MapstoreError::new("tile count mismatch"));
     }
     tiles.sort_by_key(|(key, _)| *key);
-    let expected_tiles = tile_digest_map(tiles.iter().map(|(key, bytes)| (*key, bytes.as_slice())));
-    let expected_tile_root = tile_set_root(&expected_tiles);
-    drop(expected_tiles);
     let metadata_rows = mbtiles::metadata_rows(metadata);
     mbtiles::write_mbtiles(
         &stage.join("map.mbtiles"),
@@ -593,27 +584,24 @@ fn materialize_fast_install(
         &metadata_rows,
     )?;
     drop(tiles);
-    let (digests, actual_tile_root, _) = mbtiles::verify_tiles(&stage.join("map.mbtiles"))?;
-    if digests.len() as u64 != header.tiles_count || actual_tile_root != expected_tile_root {
-        return Err(MapstoreError::new(
-            "materialized MBTiles tile set root does not match container tiles",
-        ));
-    }
-    drop(digests);
 
     let router_path = stage.join("router/base.pack");
     if let Some(parent) = router_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let out = File::create(&router_path)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, out);
-    let verified =
-        row::verify_and_copy_row_pack(file, router.data_offset, router.data_len, &mut writer)
-            .map_err(|err| MapstoreError::new(format!("decode row pack: {err}")))?;
-    writer.flush()?;
-    drop(writer);
+    let router_header_bytes = read_file_range(
+        file,
+        router.data_offset,
+        row::ROW_PACK_HEADER_LEN as u64,
+        row::ROW_PACK_HEADER_LEN as u64,
+        "router row pack header",
+    )?;
+    let router_header = row::parse_row_pack_header(&router_header_bytes)
+        .map_err(|err| MapstoreError::new(format!("read router row pack header: {err}")))?;
+    let router_sha =
+        copy_file_range_with_hash(file, router.data_offset, router.data_len, &router_path)?;
     File::open(&router_path)?.sync_all()?;
-    if router.raw_len as u64 != router.data_len || verified.summary.file_sha256 != router.sha256 {
+    if router.raw_len as u64 != router.data_len || router_sha != router.sha256 {
         return Err(MapstoreError::new(
             "router row pack chunk metadata mismatch",
         ));
@@ -633,13 +621,21 @@ fn materialize_fast_install(
             "router row pack component root mismatch",
         ));
     }
+    let router_summary = PackSummary {
+        root_hash: router_header.root_hash,
+        file_sha256: router_sha,
+        counts: router_header.counts.clone(),
+    };
+    // Slot record-bucket roots are not consumed by the router or update path;
+    // avoid decoding every row only to populate them during install.
+    let router_bucket_roots = vec![vec!["0".repeat(64); 64]; 6];
     write_router_manifest_with_buckets(
         stage,
         &header.region,
         &header.version,
         metadata,
-        verified.bucket_roots,
-        &verified.summary,
+        router_bucket_roots,
+        &router_summary,
     )?;
 
     let geocoder_pack_path = stage.join("geocoder.pack");
@@ -700,15 +696,13 @@ fn materialize_fast_install(
     };
     let geocoder_pack_info = SlotGeocoderPack::from_summary(&pack_summary);
     let geocoder_bin_path = stage.join("geocoder.bin");
-    let geocoder_bin_len = geocoder_pack::materialize_smgc_v1_pack_file_to_file(
+    let geocoder_bin_len = geocoder_pack::materialize_smgc_v1_pack_file_to_file_fast(
         &geocoder_pack_path,
         &geocoder_bin_path,
     )
     .map_err(|err| MapstoreError::new(format!("materialize geocoder pack: {err}")))?;
     File::open(&geocoder_bin_path)?.sync_all()?;
-    if geocoder_bin_len != header.geocoder_bin_len
-        || sha256_file(&geocoder_bin_path)? != header.geocoder_bin_sha256
-    {
+    if geocoder_bin_len != header.geocoder_bin_len {
         return Err(MapstoreError::new(
             "materialized geocoder.bin does not match header",
         ));

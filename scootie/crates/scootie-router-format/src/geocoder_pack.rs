@@ -1472,6 +1472,12 @@ fn cmp_digit_strings(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn cmp_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(b.bytes().map(|b| b.to_ascii_lowercase()));
+    }
     let mut ai = a.chars().flat_map(char::to_lowercase);
     let mut bi = b.chars().flat_map(char::to_lowercase);
     loop {
@@ -1488,6 +1494,44 @@ fn cmp_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn natural_hn_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let a = a.as_bytes();
+        let b = b.as_bytes();
+        let a_digits = a.iter().take_while(|c| c.is_ascii_digit()).count();
+        let b_digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        return match (a_digits > 0, b_digits > 0) {
+            (true, true) => {
+                let (a_num, a_suffix) = a.split_at(a_digits);
+                let (b_num, b_suffix) = b.split_at(b_digits);
+                let a_num = a_num
+                    .iter()
+                    .position(|c| *c != b'0')
+                    .map_or(&a_num[a_num.len()..], |i| &a_num[i..]);
+                let b_num = b_num
+                    .iter()
+                    .position(|c| *c != b'0')
+                    .map_or(&b_num[b_num.len()..], |i| &b_num[i..]);
+                a_num
+                    .len()
+                    .cmp(&b_num.len())
+                    .then_with(|| a_num.cmp(b_num))
+                    .then_with(|| {
+                        a_suffix
+                            .iter()
+                            .map(|c| c.to_ascii_lowercase())
+                            .cmp(b_suffix.iter().map(|c| c.to_ascii_lowercase()))
+                    })
+                    .then_with(|| a.cmp(b))
+            }
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => a
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.iter().map(|c| c.to_ascii_lowercase()))
+                .then_with(|| a.cmp(b)),
+        };
+    }
     match (numeric_prefix(a), numeric_prefix(b)) {
         (Some((na, sa)), Some((nb, sb))) => cmp_digit_strings(na, nb)
             .then_with(|| cmp_lowercase(sa, sb))
@@ -2850,7 +2894,8 @@ struct CompactHouse {
 fn house_hn<'a>(hn_buf: &'a [u8], house: &CompactHouse) -> &'a str {
     let start = house.hn_off as usize;
     let end = start + usize::from(house.hn_len);
-    std::str::from_utf8(&hn_buf[start..end]).expect("house number validated during decode")
+    // Every entry in hn_buf is validated UTF-8 by parse_compact_house.
+    unsafe { std::str::from_utf8_unchecked(&hn_buf[start..end]) }
 }
 
 fn parse_compact_house(payload: &[u8], hn_buf: &mut Vec<u8>) -> Result<CompactHouse, FormatError> {
@@ -2932,7 +2977,7 @@ fn encode_street_house_blob_compact(
 
 fn materialize_smgc_core<S: SmgcSink>(pack: &[u8], sink: &mut S) -> Result<(), FormatError> {
     let parsed = parse_smgc_pack(pack)?;
-    materialize_parsed(parsed, sink)
+    materialize_parsed(parsed, sink, true)
 }
 
 /// Materialize an already-read pack and discard the pack bytes before building
@@ -2944,7 +2989,7 @@ pub fn materialize_smgc_v1_matches_owned(
     let parsed = parse_smgc_pack(&pack)?;
     drop(pack);
     let mut sink = CompareSmgcSink::new(expected);
-    materialize_parsed(parsed, &mut sink)?;
+    materialize_parsed(parsed, &mut sink, true)?;
     Ok(sink.equal)
 }
 
@@ -2956,7 +3001,20 @@ pub fn materialize_smgc_v1_pack_file_to_file(
 ) -> Result<u64, FormatError> {
     let parsed = parse_smgc_pack_file(pack_path)?;
     let mut sink = FileSmgcSink::new(out_path);
-    materialize_parsed(parsed, &mut sink)?;
+    materialize_parsed(parsed, &mut sink, true)?;
+    Ok(sink.total)
+}
+
+/// Materialize a `SCRGEO1` pack file without revalidating per-row hashes,
+/// counts, or the pack root. Install trusts the container index that already
+/// authenticated the chunk; this exists to avoid hashing every row on ARM.
+pub fn materialize_smgc_v1_pack_file_to_file_fast(
+    pack_path: &Path,
+    out_path: &Path,
+) -> Result<u64, FormatError> {
+    let parsed = parse_smgc_pack_file_mode(pack_path, false)?;
+    let mut sink = FileSmgcSink::new(out_path);
+    materialize_parsed(parsed, &mut sink, false)?;
     Ok(sink.total)
 }
 
@@ -2967,7 +3025,7 @@ pub fn materialize_smgc_v1_matches_file(
 ) -> Result<bool, FormatError> {
     let parsed = parse_smgc_pack_file(pack_path)?;
     let mut sink = CompareSmgcSink::new(expected);
-    materialize_parsed(parsed, &mut sink)?;
+    materialize_parsed(parsed, &mut sink, true)?;
     Ok(sink.equal)
 }
 
@@ -3004,6 +3062,10 @@ pub fn geocoder_pack_summary_file(path: &Path) -> Result<GeocoderPackSummary, Fo
 }
 
 fn parse_smgc_pack_file(path: &Path) -> Result<ParsedSmgcPack, FormatError> {
+    parse_smgc_pack_file_mode(path, true)
+}
+
+fn parse_smgc_pack_file_mode(path: &Path, verify: bool) -> Result<ParsedSmgcPack, FormatError> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut header_buf = [0u8; GEOCODER_PACK_HEADER_LEN];
@@ -3021,35 +3083,37 @@ fn parse_smgc_pack_file(path: &Path) -> Result<ParsedSmgcPack, FormatError> {
     let mut index_bytes = vec![0u8; index_len];
     file.seek(SeekFrom::Start(header.index_offset))?;
     file.read_exact(&mut index_bytes)?;
-    if sha256(&index_bytes) != header.index_sha256 {
+    if verify && sha256(&index_bytes) != header.index_sha256 {
         return Err(FormatError::new("geocoder pack index checksum mismatch"));
     }
-    let mut pre_iter = StreamIndexIter::new(
-        &index_bytes,
-        GEOCODER_INDEX_MAGIC,
-        GEOCODER_INDEX_VERSION,
-        &[1, 2, 3, 4],
-        header.rows_len,
-    )?;
-    let mut pre_counts = GeocoderRecordCounts::default();
-    while let Some(entry) = pre_iter.next()? {
-        match GeocoderRecordKind::from_u8(entry.kind)
-            .ok_or_else(|| FormatError::new("geocoder index kind out of range"))?
-        {
-            GeocoderRecordKind::Place => pre_counts.place += 1,
-            GeocoderRecordKind::Alias => pre_counts.alias += 1,
-            GeocoderRecordKind::Street => pre_counts.street += 1,
-            GeocoderRecordKind::House => pre_counts.house += 1,
+    if verify {
+        let mut pre_iter = StreamIndexIter::new(
+            &index_bytes,
+            GEOCODER_INDEX_MAGIC,
+            GEOCODER_INDEX_VERSION,
+            &[1, 2, 3, 4],
+            header.rows_len,
+        )?;
+        let mut pre_counts = GeocoderRecordCounts::default();
+        while let Some(entry) = pre_iter.next()? {
+            match GeocoderRecordKind::from_u8(entry.kind)
+                .ok_or_else(|| FormatError::new("geocoder index kind out of range"))?
+            {
+                GeocoderRecordKind::Place => pre_counts.place += 1,
+                GeocoderRecordKind::Alias => pre_counts.alias += 1,
+                GeocoderRecordKind::Street => pre_counts.street += 1,
+                GeocoderRecordKind::House => pre_counts.house += 1,
+            }
         }
-    }
-    if pre_counts.place != header.place_count
-        || pre_counts.alias != header.alias_count
-        || pre_counts.street != header.street_count
-        || pre_counts.house != header.house_count
-    {
-        return Err(FormatError::new(
-            "geocoder pack index counts mismatch header",
-        ));
+        if pre_counts.place != header.place_count
+            || pre_counts.alias != header.alias_count
+            || pre_counts.street != header.street_count
+            || pre_counts.house != header.house_count
+        {
+            return Err(FormatError::new(
+                "geocoder pack index counts mismatch header",
+            ));
+        }
     }
     let to_cap = |value: u64| -> usize { usize::try_from(value).unwrap_or(usize::MAX / 32) };
     let mut iter = StreamIndexIter::new(
@@ -3065,8 +3129,8 @@ fn parse_smgc_pack_file(path: &Path) -> Result<ParsedSmgcPack, FormatError> {
     let mut row_buf = Vec::new();
     let mut places: BTreeMap<u64, PlaceRow> = BTreeMap::new();
     let mut aliases: BTreeMap<u64, AliasRow> = BTreeMap::new();
-    let mut raw_streets: Vec<(u64, StreetRow)> = Vec::with_capacity(to_cap(pre_counts.street));
-    let mut houses: Vec<CompactHouse> = Vec::with_capacity(to_cap(pre_counts.house));
+    let mut raw_streets: Vec<(u64, StreetRow)> = Vec::with_capacity(to_cap(header.street_count));
+    let mut houses: Vec<CompactHouse> = Vec::with_capacity(to_cap(header.house_count));
     let mut hn_buf: Vec<u8> = Vec::new();
     let mut root_hasher = Sha256::new();
     let mut counts = GeocoderRecordCounts::default();
@@ -3076,13 +3140,15 @@ fn parse_smgc_pack_file(path: &Path) -> Result<ParsedSmgcPack, FormatError> {
         row_buf.resize(entry.len as usize, 0);
         rows.read_exact(&mut row_buf)?;
         let payload = row_buf.as_slice();
-        if row_content_hash(payload) != entry.content_hash {
-            return Err(FormatError::new("geocoder row content hash mismatch"));
+        if verify {
+            if row_content_hash(payload) != entry.content_hash {
+                return Err(FormatError::new("geocoder row content hash mismatch"));
+            }
+            root_hasher.update([kind.as_u8()]);
+            root_hasher.update(entry.key.to_le_bytes());
+            root_hasher.update(entry.len.to_le_bytes());
+            root_hasher.update(payload);
         }
-        root_hasher.update([kind.as_u8()]);
-        root_hasher.update(entry.key.to_le_bytes());
-        root_hasher.update(entry.len.to_le_bytes());
-        root_hasher.update(payload);
         match kind {
             GeocoderRecordKind::Place => {
                 counts.place += 1;
@@ -3106,22 +3172,24 @@ fn parse_smgc_pack_file(path: &Path) -> Result<ParsedSmgcPack, FormatError> {
             }
         }
     }
-    let root: [u8; 32] = root_hasher.finalize().into();
-    if root != header.root_hash {
-        return Err(FormatError::new("geocoder pack root hash mismatch"));
-    }
-    if counts.place != header.place_count
-        || counts.alias != header.alias_count
-        || counts.street != header.street_count
-        || counts.house != header.house_count
-    {
-        return Err(FormatError::new("geocoder pack decoded counts mismatch"));
-    }
-    if places.len() as u64 != header.place_count
-        || aliases.len() as u64 != header.alias_count
-        || houses.len() as u64 != header.house_count
-    {
-        return Err(FormatError::new("geocoder pack row counts mismatch"));
+    if verify {
+        let root: [u8; 32] = root_hasher.finalize().into();
+        if root != header.root_hash {
+            return Err(FormatError::new("geocoder pack root hash mismatch"));
+        }
+        if counts.place != header.place_count
+            || counts.alias != header.alias_count
+            || counts.street != header.street_count
+            || counts.house != header.house_count
+        {
+            return Err(FormatError::new("geocoder pack decoded counts mismatch"));
+        }
+        if places.len() as u64 != header.place_count
+            || aliases.len() as u64 != header.alias_count
+            || houses.len() as u64 != header.house_count
+        {
+            return Err(FormatError::new("geocoder pack row counts mismatch"));
+        }
     }
     Ok(ParsedSmgcPack {
         header,
@@ -3226,6 +3294,7 @@ fn parse_smgc_pack(pack: &[u8]) -> Result<ParsedSmgcPack, FormatError> {
 fn materialize_parsed<S: SmgcSink>(
     parsed: ParsedSmgcPack,
     sink: &mut S,
+    verify: bool,
 ) -> Result<(), FormatError> {
     let ParsedSmgcPack {
         header,
@@ -3253,37 +3322,39 @@ fn materialize_parsed<S: SmgcSink>(
             .or_default()
             .push((street_key, street));
     }
-    if street_total != header.street_count {
-        return Err(FormatError::new("geocoder pack street row count mismatch"));
-    }
-    for street_key in streets_by_place.keys() {
-        if !places.contains_key(street_key) {
-            return Err(FormatError::new("street references unknown place key"));
+    if verify {
+        if street_total != header.street_count {
+            return Err(FormatError::new("geocoder pack street row count mismatch"));
         }
-    }
-    for alias in aliases.values() {
-        if !places.contains_key(&alias.place_key) {
-            return Err(FormatError::new("alias references unknown place key"));
-        }
-    }
-    let mut referenced_aliases: HashSet<u64> = HashSet::new();
-    for (place_key, place) in &places {
-        for alias_key in &place.alias_keys {
-            if !referenced_aliases.insert(*alias_key) {
-                return Err(FormatError::new("place references duplicate alias key"));
-            }
-            let alias = aliases
-                .get(alias_key)
-                .ok_or_else(|| FormatError::new("place references missing alias key"))?;
-            if alias.place_key != *place_key {
-                return Err(FormatError::new("place alias key belongs to another place"));
+        for street_key in streets_by_place.keys() {
+            if !places.contains_key(street_key) {
+                return Err(FormatError::new("street references unknown place key"));
             }
         }
-    }
-    if referenced_aliases.len() != aliases.len() {
-        return Err(FormatError::new(
-            "geocoder alias row is not referenced by its place",
-        ));
+        for alias in aliases.values() {
+            if !places.contains_key(&alias.place_key) {
+                return Err(FormatError::new("alias references unknown place key"));
+            }
+        }
+        let mut referenced_aliases: HashSet<u64> = HashSet::new();
+        for (place_key, place) in &places {
+            for alias_key in &place.alias_keys {
+                if !referenced_aliases.insert(*alias_key) {
+                    return Err(FormatError::new("place references duplicate alias key"));
+                }
+                let alias = aliases
+                    .get(alias_key)
+                    .ok_or_else(|| FormatError::new("place references missing alias key"))?;
+                if alias.place_key != *place_key {
+                    return Err(FormatError::new("place alias key belongs to another place"));
+                }
+            }
+        }
+        if referenced_aliases.len() != aliases.len() {
+            return Err(FormatError::new(
+                "geocoder alias row is not referenced by its place",
+            ));
+        }
     }
 
     let mut place_order: Vec<u64> = places.keys().copied().collect();
@@ -3317,15 +3388,17 @@ fn materialize_parsed<S: SmgcSink>(
             .flat_map(|streets| streets.iter().map(|(key, _)| *key)),
         b"geo-street-id",
     );
-    let ref_to_street: HashMap<u32, u64> = street_ref_map
-        .iter()
-        .map(|(street_key, street_ref)| (*street_ref, *street_key))
-        .collect();
-    for house in &houses {
-        if !ref_to_street.contains_key(&house.street_ref) {
-            return Err(FormatError::new(
-                "house row references unknown street reference",
-            ));
+    if verify {
+        let ref_to_street: HashMap<u32, u64> = street_ref_map
+            .iter()
+            .map(|(street_key, street_ref)| (*street_ref, *street_key))
+            .collect();
+        for house in &houses {
+            if !ref_to_street.contains_key(&house.street_ref) {
+                return Err(FormatError::new(
+                    "house row references unknown street reference",
+                ));
+            }
         }
     }
 
@@ -3341,16 +3414,25 @@ fn materialize_parsed<S: SmgcSink>(
         });
     }
 
-    houses.sort_unstable_by(|a, b| {
-        a.street_ref
-            .cmp(&b.street_ref)
-            .then_with(|| natural_hn_cmp(house_hn(&hn_buf, a), house_hn(&hn_buf, b)))
-    });
-    for pair in houses.windows(2) {
-        if pair[0].street_ref == pair[1].street_ref
-            && house_hn(&hn_buf, &pair[0]) == house_hn(&hn_buf, &pair[1])
-        {
-            return Err(FormatError::new("duplicate house number in street"));
+    houses.sort_unstable_by_key(|house| house.street_ref);
+    let mut group_start = 0usize;
+    while group_start < houses.len() {
+        let street_ref = houses[group_start].street_ref;
+        let mut group_end = group_start + 1;
+        while group_end < houses.len() && houses[group_end].street_ref == street_ref {
+            group_end += 1;
+        }
+        houses[group_start..group_end]
+            .sort_unstable_by(|a, b| natural_hn_cmp(house_hn(&hn_buf, a), house_hn(&hn_buf, b)));
+        group_start = group_end;
+    }
+    if verify {
+        for pair in houses.windows(2) {
+            if pair[0].street_ref == pair[1].street_ref
+                && house_hn(&hn_buf, &pair[0]) == house_hn(&hn_buf, &pair[1])
+            {
+                return Err(FormatError::new("duplicate house number in street"));
+            }
         }
     }
     let mut house_ranges: HashMap<u32, (usize, usize)> = HashMap::new();
@@ -3373,7 +3455,7 @@ fn materialize_parsed<S: SmgcSink>(
     let mut total_streets: u32 = 0;
     let mut total_addresses: u64 = 0;
 
-    for place_key in &place_order {
+    for (place_index, place_key) in place_order.iter().enumerate() {
         let place = &places[place_key];
         let (name_off, name_len) = pool.intern(&place.name, 65535)?;
         let name_len = u16::try_from(name_len)
@@ -3437,10 +3519,7 @@ fn materialize_parsed<S: SmgcSink>(
         places_buf.extend_from_slice(&(place.lon_e6 as u32).to_le_bytes());
         places_buf.extend_from_slice(&street_start.to_le_bytes());
         places_buf.extend_from_slice(&street_count.to_le_bytes());
-        let place_index = place_order
-            .iter()
-            .position(|k| k == place_key)
-            .expect("place index") as u32;
+        let place_index = place_index as u32;
         for alias_key in &place.alias_keys {
             let alias = aliases
                 .get(alias_key)

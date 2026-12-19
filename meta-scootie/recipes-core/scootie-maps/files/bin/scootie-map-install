@@ -18,6 +18,7 @@ MAPSTORE="${SCOOTIE_MAPSTORE:-/usr/bin/scootie-mapstore}"
 MOUNT_SCRIPT="${SCOOTIE_MAPS_MOUNT:-/usr/bin/scootie-maps-mount}"
 ROUTER_SVC="/run/service/scootie-router"
 UI_SVC="/run/service/scootie-ui"
+MAPSTORE_SVC="/run/service/scootie-mapstore"
 
 if [ ! -f "$SRC" ] || [ ! -s "$SRC" ]; then
     echo "scootie-map-install: missing or empty bundle: $SRC" >&2
@@ -35,6 +36,9 @@ if [ -x "$MOUNT_SCRIPT" ]; then
 fi
 
 if command -v s6-svc >/dev/null 2>&1; then
+    if [ -d "$MAPSTORE_SVC" ]; then
+        s6-svc -t "$MAPSTORE_SVC" 2>/dev/null || true
+    fi
     if [ -d "$ROUTER_SVC" ]; then
         s6-svc -d "$ROUTER_SVC" 2>/dev/null || true
         s6-svc -u "$ROUTER_SVC" 2>/dev/null || true
