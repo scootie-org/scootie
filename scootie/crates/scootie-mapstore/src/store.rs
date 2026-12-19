@@ -42,7 +42,7 @@ const MAX_TILE_LEN: u64 = 512 * 1024 * 1024;
 const MAX_CHUNK_STORED_LEN: u64 = 512 * 1024 * 1024;
 const MAX_BUCKET_TABLE_LEN: u64 = 32 * 1024 * 1024;
 const MAX_PATCH_LEN: u64 = 1024 * 1024 * 1024;
-const PATCH_READ_STEP: u64 = 1024 * 1024;
+const PATCH_READ_STEP: u64 = 256 * 1024;
 const SLOT_SUMMARY_MAGIC: &[u8; 8] = b"SCSLOT01";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2244,7 +2244,7 @@ impl Store {
         expected_sha256: Option<[u8; 32]>,
         progress: &mut dyn FnMut(&UpdateProgress),
     ) -> Result<UpdateStats> {
-        let local_meta = self.validate_slot_full(active_slot)?;
+        let local_meta = validate_slot(&self.root, active_slot)?;
         let total_len = reader.len();
         if total_len > MAX_PATCH_LEN {
             return Err(MapstoreError::new(format!(
