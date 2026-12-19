@@ -774,3 +774,25 @@ fn edge_metadata_fields_roundtrip_row_pack() {
     assert_eq!(decoded, records);
     assert_eq!(summary.root_hash, root_hash(&records).unwrap());
 }
+
+#[test]
+fn streaming_row_pack_copy_matches_decode_and_bucket_roots() {
+    let records = sample_records();
+    let pack = encode_row_pack(&records).unwrap();
+    let (decoded, summary) = decode_row_pack(&pack).unwrap();
+
+    let mut input = std::io::Cursor::new(&pack);
+    let mut copied = Vec::new();
+    let verified = verify_and_copy_row_pack(&mut input, 0, pack.len() as u64, &mut copied).unwrap();
+    assert_eq!(copied, pack);
+    assert_eq!(verified.summary.root_hash, summary.root_hash);
+    assert_eq!(verified.summary.file_sha256, summary.file_sha256);
+    assert_eq!(verified.summary.counts, summary.counts);
+    assert_eq!(verified.bucket_roots, bucket_roots(&decoded));
+
+    let mut truncated = pack.clone();
+    truncated.pop();
+    let mut input = std::io::Cursor::new(&truncated);
+    let mut copied = Vec::new();
+    assert!(verify_and_copy_row_pack(&mut input, 0, truncated.len() as u64, &mut copied).is_err());
+}

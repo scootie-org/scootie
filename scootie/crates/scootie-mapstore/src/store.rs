@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -334,6 +334,53 @@ fn decode_router_pack_bytes(bytes: &[u8]) -> Result<(Vec<RawRecord>, PackSummary
     Ok((records, summary))
 }
 
+fn read_file_range(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    max_len: u64,
+    what: &str,
+) -> Result<Vec<u8>> {
+    if len > max_len {
+        return Err(MapstoreError::new(format!("{what} exceeds size limit")));
+    }
+    let len = usize::try_from(len)
+        .map_err(|_| MapstoreError::new(format!("{what} length exceeds usize")))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)
+        .map_err(|err| MapstoreError::new(format!("read {what}: {err}")))?;
+    Ok(bytes)
+}
+
+fn copy_file_range_with_hash(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    dest: &Path,
+) -> Result<[u8; 32]> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let dst = File::create(dest)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, dst);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap();
+        file.read_exact(&mut buf[..want])
+            .map_err(|err| MapstoreError::new(format!("read container range: {err}")))?;
+        writer.write_all(&buf[..want])?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    writer.flush()?;
+    drop(writer);
+    Ok(hasher.finalize().into())
+}
+
 fn write_file_synced(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -421,6 +468,269 @@ fn write_slot_manifest(
     }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))? + "\n";
     write_file_synced(&slot_dir.join("manifest.json"), text.as_bytes())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContainerChunk {
+    id: u64,
+    section: u8,
+    ordinal: u32,
+    data_offset: u64,
+    data_len: u64,
+    raw_len: u32,
+    codec: u8,
+    sha256: [u8; 32],
+}
+
+fn single_container_chunk(
+    index: &ImageIndex,
+    component: ComponentKind,
+) -> Result<Option<ContainerChunk>> {
+    let mut found: Option<ContainerChunk> = None;
+    for table in &index.buckets[component.index()] {
+        for entry in &table.entries {
+            let IndexEntry::Chunk {
+                id,
+                section,
+                ordinal,
+                data_offset,
+                data_len,
+                raw_len,
+                codec,
+                sha256,
+            } = entry
+            else {
+                return Ok(None);
+            };
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(ContainerChunk {
+                id: *id,
+                section: *section,
+                ordinal: *ordinal,
+                data_offset: *data_offset,
+                data_len: *data_len,
+                raw_len: *raw_len,
+                codec: *codec,
+                sha256: *sha256,
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn fast_raw_chunks(
+    file: &mut File,
+    index: &ImageIndex,
+    header: &ImageHeader,
+) -> Result<Option<(ContainerChunk, ContainerChunk)>> {
+    if header.router_chunks_count != 1 || header.geocoder_chunks_count != 1 {
+        return Ok(None);
+    }
+    let Some(router) = single_container_chunk(index, ComponentKind::Router)? else {
+        return Ok(None);
+    };
+    let Some(geocoder) = single_container_chunk(index, ComponentKind::Geocoder)? else {
+        return Ok(None);
+    };
+    if router.codec != CODEC_RAW || geocoder.codec != CODEC_RAW {
+        return Ok(None);
+    }
+    let router_magic = read_file_range(file, router.data_offset, 8, 8, "router magic")?;
+    if router_magic != *row::ROW_PACK_MAGIC {
+        return Ok(None);
+    }
+    let geocoder_magic = read_file_range(file, geocoder.data_offset, 8, 8, "geocoder magic")?;
+    if geocoder_magic != *geocoder_pack::GEOCODER_PACK_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some((router, geocoder)))
+}
+
+fn materialize_fast_install(
+    file: &mut File,
+    index: &ImageIndex,
+    header: &ImageHeader,
+    metadata: &[u8],
+    stage: &Path,
+    router: ContainerChunk,
+    geocoder: ContainerChunk,
+) -> Result<()> {
+    let mut tiles = Vec::with_capacity(header.tiles_count as usize);
+    for table in &index.buckets[ComponentKind::Tiles.index()] {
+        for entry in &table.entries {
+            let IndexEntry::Tile {
+                key,
+                data_offset,
+                data_len,
+                sha256,
+            } = entry
+            else {
+                return Err(MapstoreError::new("non-tile entry in tile bucket"));
+            };
+            let bytes = read_file_range(file, *data_offset, *data_len, MAX_TILE_LEN, "tile")?;
+            if sha256_bytes(&bytes) != *sha256 {
+                return Err(MapstoreError::new(format!(
+                    "tile SHA-256 mismatch at z={} x={} y={}",
+                    key.z, key.x, key.y
+                )));
+            }
+            tiles.push((*key, bytes));
+        }
+    }
+    if tiles.len() as u64 != header.tiles_count {
+        return Err(MapstoreError::new("tile count mismatch"));
+    }
+    tiles.sort_by_key(|(key, _)| *key);
+    let expected_tiles = tile_digest_map(tiles.iter().map(|(key, bytes)| (*key, bytes.as_slice())));
+    let expected_tile_root = tile_set_root(&expected_tiles);
+    drop(expected_tiles);
+    let metadata_rows = mbtiles::metadata_rows(metadata);
+    mbtiles::write_mbtiles(
+        &stage.join("map.mbtiles"),
+        tiles.iter().map(|(key, bytes)| (*key, bytes.as_slice())),
+        &metadata_rows,
+    )?;
+    drop(tiles);
+    let (digests, actual_tile_root, _) = mbtiles::verify_tiles(&stage.join("map.mbtiles"))?;
+    if digests.len() as u64 != header.tiles_count || actual_tile_root != expected_tile_root {
+        return Err(MapstoreError::new(
+            "materialized MBTiles tile set root does not match container tiles",
+        ));
+    }
+    drop(digests);
+
+    let router_path = stage.join("router/base.pack");
+    if let Some(parent) = router_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let out = File::create(&router_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out);
+    let verified =
+        row::verify_and_copy_row_pack(file, router.data_offset, router.data_len, &mut writer)
+            .map_err(|err| MapstoreError::new(format!("decode row pack: {err}")))?;
+    writer.flush()?;
+    drop(writer);
+    File::open(&router_path)?.sync_all()?;
+    if router.raw_len as u64 != router.data_len || verified.summary.file_sha256 != router.sha256 {
+        return Err(MapstoreError::new(
+            "router row pack chunk metadata mismatch",
+        ));
+    }
+    let router_component_root = compute_chunk_component_root_single(
+        ComponentKind::Router,
+        router.id,
+        router.data_len,
+        router.raw_len,
+        router.codec,
+        router.section,
+        router.ordinal,
+        router.sha256,
+    )?;
+    if router_component_root != header.router_root {
+        return Err(MapstoreError::new(
+            "router row pack component root mismatch",
+        ));
+    }
+    write_router_manifest_with_buckets(
+        stage,
+        &header.region,
+        &header.version,
+        metadata,
+        verified.bucket_roots,
+        &verified.summary,
+    )?;
+
+    let geocoder_pack_path = stage.join("geocoder.pack");
+    let geocoder_pack_sha = copy_file_range_with_hash(
+        file,
+        geocoder.data_offset,
+        geocoder.data_len,
+        &geocoder_pack_path,
+    )?;
+    File::open(&geocoder_pack_path)?.sync_all()?;
+    if geocoder.raw_len as u64 != geocoder.data_len || geocoder_pack_sha != geocoder.sha256 {
+        return Err(MapstoreError::new("geocoder pack chunk metadata mismatch"));
+    }
+    let geocoder_component_root = compute_chunk_component_root_single(
+        ComponentKind::Geocoder,
+        geocoder.id,
+        geocoder.data_len,
+        geocoder.raw_len,
+        geocoder.codec,
+        geocoder.section,
+        geocoder.ordinal,
+        geocoder.sha256,
+    )?;
+    if geocoder_component_root != header.geocoder_root {
+        return Err(MapstoreError::new("geocoder pack component root mismatch"));
+    }
+    let pack_header_bytes = read_file_range(
+        file,
+        geocoder.data_offset,
+        geocoder_pack::GEOCODER_PACK_HEADER_LEN as u64,
+        geocoder_pack::GEOCODER_PACK_HEADER_LEN as u64,
+        "geocoder pack header",
+    )?;
+    let pack_header = geocoder_pack::parse_geocoder_pack_header(&pack_header_bytes)
+        .map_err(|err| MapstoreError::new(format!("read geocoder pack header: {err}")))?;
+    let pack_len = pack_header
+        .rows_offset
+        .checked_add(pack_header.rows_len)
+        .ok_or_else(|| MapstoreError::new("geocoder pack length overflow"))?;
+    if pack_len != geocoder.data_len {
+        return Err(MapstoreError::new(
+            "container geocoder pack length mismatch",
+        ));
+    }
+    let pack_summary = geocoder_pack::GeocoderPackSummary {
+        file_len: pack_len,
+        root_hash: pack_header.root_hash,
+        file_sha256: geocoder_pack_sha,
+        index_sha256: pack_header.index_sha256,
+        counts: geocoder_pack::GeocoderRecordCounts {
+            place: pack_header.place_count,
+            alias: pack_header.alias_count,
+            street: pack_header.street_count,
+            house: pack_header.house_count,
+        },
+        smgc_flags: pack_header.smgc_flags,
+        smgc_reserved: pack_header.smgc_reserved,
+    };
+    let geocoder_pack_info = SlotGeocoderPack::from_summary(&pack_summary);
+    let geocoder_bin_path = stage.join("geocoder.bin");
+    let geocoder_bin_len = geocoder_pack::materialize_smgc_v1_pack_file_to_file(
+        &geocoder_pack_path,
+        &geocoder_bin_path,
+    )
+    .map_err(|err| MapstoreError::new(format!("materialize geocoder pack: {err}")))?;
+    File::open(&geocoder_bin_path)?.sync_all()?;
+    if geocoder_bin_len != header.geocoder_bin_len
+        || sha256_file(&geocoder_bin_path)? != header.geocoder_bin_sha256
+    {
+        return Err(MapstoreError::new(
+            "materialized geocoder.bin does not match header",
+        ));
+    }
+    if !metadata.is_empty() {
+        write_file_synced(&stage.join("metadata.bin"), metadata)?;
+    }
+    write_slot_manifest(
+        stage,
+        &header.region,
+        &header.version,
+        &header.index_root,
+        &header.tile_root,
+        &header.router_root,
+        &header.geocoder_root,
+        metadata,
+        Some(&geocoder_pack_info),
+    )?;
+    write_index_file(&stage.join("index.bin"), index)
+        .map_err(|err| MapstoreError::new(format!("write index.bin: {err}")))?;
+    File::open(stage.join("index.bin"))?.sync_all()?;
+    Ok(())
 }
 
 fn canonical_records_root(records: &[RawRecord]) -> Result<[u8; 32]> {
@@ -1082,34 +1392,21 @@ impl Store {
 
     pub fn install(&self, container: &Path) -> Result<InstallOutcome> {
         log::info!("installing {}", container.display());
-        let decoded = read_scootiemap(container)
-            .map_err(|err| MapstoreError::new(format!("read {}: {err}", container.display())))?;
         let index = read_index_from_file(container).map_err(|err| {
             MapstoreError::new(format!("read index {}: {err}", container.display()))
         })?;
         let header = index.header.clone();
-        let summary = decoded.summary.clone();
-        if header.index_root != summary.root
-            || header.tile_root != summary.tile_root
-            || header.router_root != summary.router_root
-            || header.geocoder_root != summary.geocoder_root
-        {
-            return Err(MapstoreError::new(
-                "container summary roots do not match its index header",
-            ));
-        }
-        let root_hex = hex(&summary.root);
-
+        let root_hex = hex(&header.index_root);
         if let Some(slot) = current_slot(&self.root) {
             if let Ok(meta) = validate_slot(&self.root, &slot) {
                 if meta.root == root_hex
-                    && meta.version == decoded.version
-                    && meta.region == decoded.region
+                    && meta.version == header.version
+                    && meta.region == header.region
                 {
                     return Ok(InstallOutcome {
                         up_to_date: true,
-                        region: decoded.region,
-                        version: decoded.version,
+                        region: header.region,
+                        version: header.version,
                         root_hex,
                         slot,
                         previous: previous_slot(&self.root),
@@ -1118,33 +1415,63 @@ impl Store {
             }
         }
 
-        let scootiemap::DecodedImage {
-            region,
-            version,
-            tiles,
-            router_chunks,
-            geocoder_bin,
-            geocoder_pack,
-            metadata,
-            summary: _,
-        } = decoded;
-        let geocoder_pack_info = match geocoder_pack {
-            Some(pack) => {
-                let summary = geocoder_pack::geocoder_pack_summary(&pack).map_err(|err| {
-                    MapstoreError::new(format!("read container geocoder pack: {err}"))
-                })?;
-                if summary.file_len != pack.len() as u64 {
-                    return Err(MapstoreError::new(
-                        "container geocoder pack length mismatch",
-                    ));
-                }
-                (Some(pack), Some(SlotGeocoderPack::from_summary(&summary)))
-            }
-            None => (None, None),
-        };
-        let (geocoder_pack, geocoder_pack_info) = geocoder_pack_info;
+        let mut file = File::open(container)?;
+        let metadata = read_file_range(
+            &mut file,
+            header.metadata_offset,
+            header.metadata_len,
+            MAX_METADATA_LEN,
+            "metadata",
+        )?;
+        if sha256_bytes(&metadata) != header.metadata_sha256 {
+            return Err(MapstoreError::new("metadata SHA-256 mismatch"));
+        }
         let stage = create_stage_dir(&self.root)?;
         let result = (|| -> Result<()> {
+            if let Some((router, geocoder)) = fast_raw_chunks(&mut file, &index, &header)? {
+                return materialize_fast_install(
+                    &mut file, &index, &header, &metadata, &stage, router, geocoder,
+                );
+            }
+
+            let decoded = read_scootiemap(container).map_err(|err| {
+                MapstoreError::new(format!("read {}: {err}", container.display()))
+            })?;
+            let summary = decoded.summary.clone();
+            if header.index_root != summary.root
+                || header.tile_root != summary.tile_root
+                || header.router_root != summary.router_root
+                || header.geocoder_root != summary.geocoder_root
+            {
+                return Err(MapstoreError::new(
+                    "container summary roots do not match its index header",
+                ));
+            }
+            let scootiemap::DecodedImage {
+                region: _,
+                version: _,
+                tiles,
+                router_chunks,
+                geocoder_bin,
+                geocoder_pack,
+                metadata,
+                summary: _,
+            } = decoded;
+            let geocoder_pack_info = match geocoder_pack {
+                Some(pack) => {
+                    let summary = geocoder_pack::geocoder_pack_summary(&pack).map_err(|err| {
+                        MapstoreError::new(format!("read container geocoder pack: {err}"))
+                    })?;
+                    if summary.file_len != pack.len() as u64 {
+                        return Err(MapstoreError::new(
+                            "container geocoder pack length mismatch",
+                        ));
+                    }
+                    (Some(pack), Some(SlotGeocoderPack::from_summary(&summary)))
+                }
+                None => (None, None),
+            };
+            let (geocoder_pack, geocoder_pack_info) = geocoder_pack_info;
             let metadata_rows = mbtiles::metadata_rows(&metadata);
             mbtiles::write_mbtiles(
                 &stage.join("map.mbtiles"),
@@ -1279,8 +1606,8 @@ impl Store {
         }
         Ok(InstallOutcome {
             up_to_date: false,
-            region,
-            version,
+            region: header.region,
+            version: header.version,
             root_hex,
             slot,
             previous,

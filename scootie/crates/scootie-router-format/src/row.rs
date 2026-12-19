@@ -27,7 +27,7 @@
 //! payload fallback. Rows never reference ranks or dense record indices.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -1848,6 +1848,144 @@ fn feed_root_hasher(hasher: &mut Sha256, record: &RawRecord) -> Result<(), Forma
     hasher.update(len.to_le_bytes());
     hasher.update(&record.payload);
     Ok(())
+}
+
+/// Result of streaming verification (and optional copy) of a row pack.
+#[derive(Clone, Debug)]
+pub struct VerifiedRowPack {
+    pub header: RowPackHeader,
+    pub summary: PackSummary,
+    pub bucket_roots: Vec<Vec<String>>,
+}
+
+/// Stream a row pack from `reader` into `writer`, verifying every row without
+/// materializing the complete record set. Returns the canonical summary and
+/// bucket roots needed for the installed router manifest.
+pub fn verify_and_copy_row_pack<R: Read + Seek, W: Write>(
+    reader: &mut R,
+    start: u64,
+    expected_len: u64,
+    writer: &mut W,
+) -> Result<VerifiedRowPack, FormatError> {
+    reader.seek(SeekFrom::Start(start))?;
+    let mut header_buf = [0u8; ROW_PACK_HEADER_LEN];
+    reader.read_exact(&mut header_buf)?;
+    let header = parse_row_pack_header(&header_buf)?;
+    let expected_end = header
+        .rows_offset
+        .checked_add(header.rows_len)
+        .ok_or_else(|| FormatError::new("row pack length overflow"))?;
+    if expected_end != expected_len {
+        return Err(FormatError::new("row pack length mismatch"));
+    }
+    let index_len = usize::try_from(header.index_len)
+        .map_err(|_| FormatError::new("row pack index too large"))?;
+    let mut index_bytes = vec![0u8; index_len];
+    reader.read_exact(&mut index_bytes)?;
+    if sha256(&index_bytes) != header.index_sha256 {
+        return Err(FormatError::new("row pack index checksum mismatch"));
+    }
+
+    let mut file_hasher = Sha256::new();
+    file_hasher.update(header_buf);
+    writer.write_all(&header_buf)?;
+    file_hasher.update(&index_bytes);
+    writer.write_all(&index_bytes)?;
+
+    let mut pre_iter = StreamIndexIter::new(
+        &index_bytes,
+        RECORD_INDEX_MAGIC,
+        RECORD_INDEX_VERSION,
+        &[1, 2, 3, 4, 5, 6],
+        header.rows_len,
+    )?;
+    let mut ctx = RowRefContext::new();
+    while let Some(entry) = pre_iter.next()? {
+        let kind = RecordKind::from_u8(entry.kind)
+            .ok_or_else(|| FormatError::new("row index kind out of range"))?;
+        ctx.insert(kind, entry.key);
+    }
+
+    reader.seek(SeekFrom::Start(
+        start
+            .checked_add(header.rows_offset)
+            .ok_or_else(|| FormatError::new("row pack offset overflow"))?,
+    ))?;
+    let mut iter = StreamIndexIter::new(
+        &index_bytes,
+        RECORD_INDEX_MAGIC,
+        RECORD_INDEX_VERSION,
+        &[1, 2, 3, 4, 5, 6],
+        header.rows_len,
+    )?;
+    let mut row_buf = Vec::new();
+    let mut root_hasher = Sha256::new();
+    let mut bucket_hashers: Box<[[Sha256; 64]; 6]> = Box::new(std::array::from_fn(|_| {
+        std::array::from_fn(|_| Sha256::new())
+    }));
+    let mut counts = RecordCounts::default();
+    let mut previous: Option<(u8, u64)> = None;
+    while let Some(entry) = iter.next()? {
+        let kind = RecordKind::from_u8(entry.kind)
+            .ok_or_else(|| FormatError::new("row index kind out of range"))?;
+        let order = (entry.kind, entry.key);
+        if let Some(prev) = previous {
+            if order <= prev {
+                return Err(FormatError::new("row order is not strictly sorted"));
+            }
+        }
+        previous = Some(order);
+        row_buf.resize(entry.len as usize, 0);
+        reader.read_exact(&mut row_buf)?;
+        writer.write_all(&row_buf)?;
+        file_hasher.update(&row_buf);
+        if row_content_hash(&row_buf) != entry.content_hash {
+            return Err(FormatError::new("row content hash mismatch"));
+        }
+        let record = decode_row_with_context(&row_buf, &ctx)?;
+        if record.kind != kind || record.key != entry.key {
+            return Err(FormatError::new("row kind/key mismatch index"));
+        }
+        feed_root_hasher(&mut root_hasher, &record)?;
+        match kind {
+            RecordKind::Name => counts.name += 1,
+            RecordKind::Node => counts.node += 1,
+            RecordKind::Edge => counts.edge += 1,
+            RecordKind::Geometry => counts.geometry += 1,
+            RecordKind::ViaRestriction => counts.via_restriction += 1,
+            RecordKind::Spatial => counts.spatial += 1,
+        }
+        let bucket = (record.key % 64) as usize;
+        let hasher = &mut bucket_hashers[kind.index()][bucket];
+        hasher.update(record.key.to_le_bytes());
+        hasher.update(sha256(&record.payload));
+    }
+    let root_hash: [u8; 32] = root_hasher.finalize().into();
+    if root_hash != header.root_hash {
+        return Err(FormatError::new("row pack root hash mismatch"));
+    }
+    if counts != header.counts {
+        return Err(FormatError::new("row pack decoded counts mismatch"));
+    }
+    let bucket_roots = bucket_hashers
+        .iter_mut()
+        .map(|kind_hashers| {
+            kind_hashers
+                .iter_mut()
+                .map(|hasher| hex(&std::mem::replace(hasher, Sha256::new()).finalize()))
+                .collect()
+        })
+        .collect();
+    let file_sha256: [u8; 32] = file_hasher.finalize().into();
+    Ok(VerifiedRowPack {
+        header: header.clone(),
+        summary: PackSummary {
+            root_hash,
+            file_sha256,
+            counts,
+        },
+        bucket_roots,
+    })
 }
 
 /// Stream-verify a row pack and return its summary without materializing rows.
