@@ -109,10 +109,12 @@ impl<'a> ProgressReporter<'a> {
     fn on_progress(&mut self, event: &UpdateProgress) {
         let phase = match event.stage {
             UpdateStage::Downloading => "downloading",
+            UpdateStage::Applying => "applying",
             UpdateStage::Verifying => "verifying",
             UpdateStage::Installing => "installing",
         };
         let pct = match event.stage {
+            UpdateStage::Applying => 99u8,
             UpdateStage::Verifying => 99u8,
             UpdateStage::Installing => 100u8,
             UpdateStage::Downloading => event

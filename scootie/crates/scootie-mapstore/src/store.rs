@@ -42,7 +42,7 @@ const MAX_TILE_LEN: u64 = 512 * 1024 * 1024;
 const MAX_CHUNK_STORED_LEN: u64 = 512 * 1024 * 1024;
 const MAX_BUCKET_TABLE_LEN: u64 = 32 * 1024 * 1024;
 const MAX_PATCH_LEN: u64 = 1024 * 1024 * 1024;
-const PATCH_READ_STEP: u64 = 256 * 1024;
+const PATCH_READ_STEP: u64 = 16 * 1024;
 const SLOT_SUMMARY_MAGIC: &[u8; 8] = b"SCSLOT01";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub struct InstallOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateStage {
     Downloading,
+    Applying,
     Verifying,
     Installing,
 }
@@ -2282,6 +2283,11 @@ impl Store {
                 ));
             }
         }
+        progress(&UpdateProgress {
+            stage: UpdateStage::Applying,
+            fetched_bytes: total_len,
+            total_bytes: total_len,
+        });
 
         let base_pack_bytes = fs::read(active_dir.join("router/base.pack"))?;
         let base_file_sha256 = sha256_bytes(&base_pack_bytes);

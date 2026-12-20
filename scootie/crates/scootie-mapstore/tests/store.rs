@@ -3452,9 +3452,7 @@ fn ble_service_applies_v4_patch_with_retries_and_out_of_order_frames() {
         && *len <= scootie_mapstore::ble::REQUEST_CHUNK_LEN
         && offset + u64::from(*len) <= patch_bytes.len() as u64));
     assert!(requests.len() >= 3);
-    assert!(requests
-        .iter()
-        .any(|(_, len)| *len == scootie_mapstore::ble::REQUEST_CHUNK_LEN));
+    assert!(requests.iter().any(|(_, len)| *len >= 16 * 1024));
     assert!(requests
         .iter()
         .skip(1)
