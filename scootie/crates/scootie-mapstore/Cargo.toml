@@ -14,6 +14,7 @@ name = "scootie-mapstore"
 path = "src/bin/scootie-mapstore.rs"
 
 [dependencies]
+memmap2 = "0.9.11"
 log = { workspace = true }
 scootie-log = { workspace = true }
 scootie-router-format = { workspace = true }

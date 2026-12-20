@@ -2289,7 +2289,8 @@ impl Store {
             total_bytes: total_len,
         });
 
-        let base_pack_bytes = fs::read(active_dir.join("router/base.pack"))?;
+        let base_pack_file = File::open(active_dir.join("router/base.pack"))?;
+        let base_pack_bytes = unsafe { memmap2::MmapOptions::new().map(&base_pack_file)? };
         let base_file_sha256 = sha256_bytes(&base_pack_bytes);
         let mut legacy_base_records: Option<Vec<RawRecord>> = None;
         let (patch, base_ctx, target_ctx, base_root) = if is_row_pack(&base_pack_bytes) {
