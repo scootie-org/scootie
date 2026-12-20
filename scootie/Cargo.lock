@@ -4447,6 +4447,7 @@ name = "scootie-mapstore"
 version = "0.1.0"
 dependencies = [
  "log",
+ "memmap2",
  "rusqlite",
  "scootie-bus",
  "scootie-log",
