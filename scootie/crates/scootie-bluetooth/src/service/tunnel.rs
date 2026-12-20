@@ -22,6 +22,24 @@ use super::Service;
 /// Poll cadence for `scooter:ota:<component>:req` while a BLE range session is open.
 pub(super) const OTA_RANGE_POLL_INTERVAL_MS: u64 = 20;
 
+/// Cadence for re-claiming the DBC lifecycle while a map range session is open.
+const MAP_DBC_HEARTBEAT_MS: u64 = 5 * 60 * 1_000;
+const DBC_UPDATE_QUEUE: &str = "scooter:update";
+const CMD_START_DBC: &[u8] = b"start-dbc";
+const CMD_COMPLETE_DBC: &[u8] = b"complete-dbc";
+
+/// MDB-side DBC orchestration state for an open map range session. The DBC
+/// may be powered off in stand-by when the phone opens the session; `start-dbc`
+/// wakes and holds the dashboard rail and arms the DBC update watchdog.
+#[derive(Default)]
+pub(super) struct MapDbcHold {
+    active: bool,
+    /// Whether this session claimed `start-dbc`, so it must release it with
+    /// `complete-dbc`; a concurrently running DBC install keeps its own lock.
+    owned: bool,
+    next_heartbeat_ms: u64,
+}
+
 /// A serialized keycard command awaiting the driver's state change.
 pub(super) struct KeycardWait {
     req_id: u32,
@@ -111,7 +129,59 @@ impl Service {
         self.poll_ota_install_fields(bus);
         self.poll_ota_map_fields(bus);
         self.poll_ota_range_requests(bus);
+        self.sync_map_dbc_hold(bus);
         self.flush_outbound(link);
+    }
+
+    /// Keep the DBC powered while a BLE map range session is open. The mapstore
+    /// lives on the DBC, so the MDB must wake/hold the dashboard rail and arm
+    /// the DBC watchdog exactly like a firmware update would.
+    pub(super) fn sync_map_dbc_hold(&mut self, bus: &mut Client) {
+        let map_open = self
+            .update
+            .ota_tunnel
+            .receiver
+            .range_session()
+            .is_some_and(|session| session.component == ota::Component::Map);
+        let now = self.lifecycle.now_ms;
+        if map_open {
+            if !self.update.map_dbc_hold.active {
+                let already_updating = self
+                    .read_state(bus, StateKey::Vehicle)
+                    .ok()
+                    .and_then(|h| h.get("dbc-updating").map(|v| v.to_string()))
+                    .is_some_and(|v| v == "true");
+                let owned = !already_updating;
+                if owned {
+                    if let Err(e) = bus.queue_send(DBC_UPDATE_QUEUE, CMD_START_DBC) {
+                        log::warn!("OTA: failed to wake DBC for map range session: {e}");
+                    } else {
+                        log::info!("OTA: claimed DBC update lifecycle for map range session");
+                    }
+                }
+                self.update.map_dbc_hold = MapDbcHold {
+                    active: true,
+                    owned,
+                    next_heartbeat_ms: now.saturating_add(MAP_DBC_HEARTBEAT_MS),
+                };
+            } else if now >= self.update.map_dbc_hold.next_heartbeat_ms {
+                if let Err(e) = bus.queue_send(DBC_UPDATE_QUEUE, CMD_START_DBC) {
+                    log::warn!("OTA: DBC map-update heartbeat failed: {e}");
+                }
+                self.update.map_dbc_hold.next_heartbeat_ms =
+                    now.saturating_add(MAP_DBC_HEARTBEAT_MS);
+            }
+        } else if self.update.map_dbc_hold.active {
+            let owned = self.update.map_dbc_hold.owned;
+            self.update.map_dbc_hold = MapDbcHold::default();
+            if owned {
+                if let Err(e) = bus.queue_send(DBC_UPDATE_QUEUE, CMD_COMPLETE_DBC) {
+                    log::warn!("OTA: failed to release DBC map-update lifecycle: {e}");
+                } else {
+                    log::info!("OTA: released DBC update lifecycle after map range session");
+                }
+            }
+        }
     }
 
     /// Stream pending `files.open_read` chunks over `CH_BULK`, keeping at most
@@ -424,6 +494,7 @@ impl Service {
             self.phone.bulk_inhibited = false;
         }
         clear_owned_inhibitors(bus, self.state_mirror());
+        self.sync_map_dbc_hold(bus);
     }
 
     /// `0xB8`: connection, TX, MTU, security and drop events.
@@ -1173,6 +1244,7 @@ impl Service {
             let _ = bus.set_remove("power:inhibits", "ble-files");
             self.phone.bulk_inhibited = false;
         }
+        self.sync_map_dbc_hold(bus);
         let _ = link;
     }
 

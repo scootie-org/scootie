@@ -374,6 +374,8 @@ pub const OTA_HEARTBEAT_DBC: &str = "heartbeat:dbc";
 /// The suffix every `ota` field the DBC owns carries; the watchdog resets on any
 /// of their changes.
 pub const OTA_DBC_SUFFIX: &str = ":dbc";
+/// Map updates run on the DBC too; their `ota` fields keep the DBC watchdog alive.
+pub const OTA_MAP_SUFFIX: &str = ":map";
 /// The DBC install statuses that mean an update was in flight at boot.
 pub const OTA_STATUS_IN_FLIGHT: &[&str] = &["downloading", "preparing", "installing"];
 

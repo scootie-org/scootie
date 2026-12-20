@@ -320,7 +320,7 @@ impl Service {
             if let Ok(h) = bus.state_get(StateKey::Ota) {
                 let mut changed: Vec<String> = Vec::new();
                 for f in h.keys() {
-                    if !f.ends_with(OTA_DBC_SUFFIX) {
+                    if !f.ends_with(OTA_DBC_SUFFIX) && !f.ends_with(OTA_MAP_SUFFIX) {
                         continue;
                     }
                     if let Some(v) = field_text(&h, f) {

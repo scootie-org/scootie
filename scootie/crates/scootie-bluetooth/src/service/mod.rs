@@ -218,6 +218,8 @@ struct UpdateState {
     ota_tunnel: Ota,
     /// The DBC bundle handoff: lock claim, heartbeat and transfer worker.
     dbc_handoff: Handoff,
+    /// MDB-side DBC power/lifecycle hold for an open BLE map range session.
+    map_dbc_hold: tunnel::MapDbcHold,
     /// Last `ota` install field relayed, so only changes reach the phone.
     ota_seen: BTreeMap<String, String>,
     /// The nRF DFU updater and its process/clock seams.
@@ -357,6 +359,7 @@ impl Service {
                 plan: None,
                 ota_tunnel,
                 dbc_handoff: Handoff::new(),
+                map_dbc_hold: tunnel::MapDbcHold::default(),
                 ota_seen: BTreeMap::new(),
                 firmware,
                 fw_runner: Box::new(ProcessRunner),

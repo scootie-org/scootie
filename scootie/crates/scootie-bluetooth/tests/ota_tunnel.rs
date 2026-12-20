@@ -666,6 +666,12 @@ fn ota_range_map_routes_queues_progress_and_clears_map_fields() {
     svc.advance_to(100, &mut bus.client, &mut link);
     peer_ack(&mut svc, &mut bus.client, &mut link);
     svc.pump(&mut bus.client, &mut link).unwrap();
+    let start_dbc = bus
+        .client
+        .queue_receive("scooter:update", 500)
+        .unwrap()
+        .expect("map range open must claim the DBC lifecycle");
+    assert_eq!(std::str::from_utf8(&start_dbc).unwrap(), "start-dbc");
     let progress_events = |link: &WireLink| -> Vec<scootie_bluetooth::ble_cbor::Value> {
         ctrl_responses(link)
             .into_iter()
@@ -765,6 +771,15 @@ fn ota_range_map_routes_queues_progress_and_clears_map_fields() {
     let p = end.get("p").unwrap();
     assert_eq!(p.u64_field("fetched"), Some(4096));
     assert_eq!(p.u64_field("reused"), Some(8192));
+    svc.advance_to(180, &mut bus.client, &mut link);
+    peer_ack(&mut svc, &mut bus.client, &mut link);
+    svc.pump(&mut bus.client, &mut link).unwrap();
+    let complete_dbc = bus
+        .client
+        .queue_receive("scooter:update", 500)
+        .unwrap()
+        .expect("map range end must release the DBC lifecycle");
+    assert_eq!(std::str::from_utf8(&complete_dbc).unwrap(), "complete-dbc");
     let ota_hash = bus.client.state_get(StateKey::Ota).unwrap();
     for field in [
         "range-session:map",
@@ -785,6 +800,64 @@ fn ota_range_map_routes_queues_progress_and_clears_map_fields() {
         .unwrap()
         .expect("mapstore end request");
     assert_eq!(String::from_utf8(end_cmd).unwrap(), "range-session:end");
+}
+
+#[test]
+fn map_range_session_preserves_an_existing_dbc_update_lifecycle() {
+    use scootie_bluetooth::ble_cbor::Value;
+    use scootie_bus::broker::Val;
+    use scootie_bus::state_keys_capnp::StateKey;
+
+    let (mut bus, mut svc, mut link) = start_service("ota-range-map-existing-dbc");
+    hello_owner(&mut svc, &mut bus.client, &mut link);
+    bus.client
+        .state_push(
+            StateKey::Vehicle,
+            &[("dbc-updating".to_string(), Val::Text("true".into()))],
+        )
+        .unwrap();
+    let open = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_OPEN,
+        2,
+        scootie_bluetooth::ble_cbor::map([
+            ("component", Value::Text("map".into())),
+            ("tag", Value::Text("map-existing".into())),
+            ("size", Value::U64(1 << 20)),
+            ("sha256", Value::Bytes(vec![0xAB; 32])),
+        ]),
+    );
+    assert_eq!(open.bool_field("o"), Some(true), "map range_open: {open:?}");
+    svc.advance_to(10, &mut bus.client, &mut link);
+    assert!(
+        bus.client
+            .queue_receive("scooter:update", 50)
+            .unwrap()
+            .is_none(),
+        "an existing DBC lifecycle must not be re-claimed"
+    );
+    let session = open.get("p").and_then(|p| p.u32_field("session")).unwrap();
+    let end = rpc(
+        &mut svc,
+        &mut bus.client,
+        &mut link,
+        PATH_OWNER,
+        M_OTA_RANGE_END,
+        3,
+        scootie_bluetooth::ble_cbor::map([("session", Value::U64(u64::from(session)))]),
+    );
+    assert_eq!(end.bool_field("o"), Some(true), "map range_end: {end:?}");
+    svc.advance_to(20, &mut bus.client, &mut link);
+    assert!(
+        bus.client
+            .queue_receive("scooter:update", 50)
+            .unwrap()
+            .is_none(),
+        "a map session that did not claim DBC must not release it"
+    );
 }
 
 #[test]
