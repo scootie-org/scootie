@@ -1124,6 +1124,14 @@ fn load_active_index(active_dir: &Path, meta: &SlotMeta) -> Result<ActiveIndex> 
     }
 }
 
+fn report_apply_progress(progress: &mut dyn FnMut(&UpdateProgress), pct: u64) {
+    progress(&UpdateProgress {
+        stage: UpdateStage::Applying,
+        fetched_bytes: pct.min(99),
+        total_bytes: 100,
+    });
+}
+
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -2283,25 +2291,37 @@ impl Store {
                 ));
             }
         }
-        progress(&UpdateProgress {
-            stage: UpdateStage::Applying,
-            fetched_bytes: total_len,
-            total_bytes: total_len,
-        });
+        report_apply_progress(progress, 1);
 
         let base_pack_file = File::open(active_dir.join("router/base.pack"))?;
         let base_pack_bytes = unsafe { memmap2::MmapOptions::new().map(&base_pack_file)? };
+        report_apply_progress(progress, 4);
         let base_file_sha256 = sha256_bytes(&base_pack_bytes);
+        report_apply_progress(progress, 6);
         let mut legacy_base_records: Option<Vec<RawRecord>> = None;
         let (patch, base_ctx, target_ctx, base_root) = if is_row_pack(&base_pack_bytes) {
-            patch::decode_patch_with_base_row_pack(&patch_bytes, &base_pack_bytes)
-                .map_err(|err| MapstoreError::new(format!("decode patch: {err}")))?
+            let mut decode_last = 6u64;
+            let decoded = patch::decode_patch_with_base_row_pack_with_progress(
+                &patch_bytes,
+                &base_pack_bytes,
+                &mut |done, total| {
+                    let pct = 6 + (done * 28).checked_div(total).unwrap_or(28);
+                    if pct > decode_last {
+                        decode_last = pct;
+                        report_apply_progress(progress, pct);
+                    }
+                },
+            )
+            .map_err(|err| MapstoreError::new(format!("decode patch: {err}")))?;
+            report_apply_progress(progress, 34);
+            decoded
         } else {
             let (records, base_summary) = decode_router_pack_bytes(&base_pack_bytes)?;
             let patch = patch::decode_patch_with_base(&patch_bytes, &records)
                 .map_err(|err| MapstoreError::new(format!("decode patch: {err}")))?;
             let base_root = base_summary.root_hash;
             legacy_base_records = Some(records);
+            report_apply_progress(progress, 34);
             (
                 patch,
                 row::RowRefContext::new(),
@@ -2335,6 +2355,7 @@ impl Store {
         let stage = create_stage_dir(&self.root)?;
         let router_path = stage.join("router/base.pack");
         let router_result = if let Some(base_records) = legacy_base_records.take() {
+            report_apply_progress(progress, 36);
             (|| -> Result<row::RowPackApplyResult> {
                 let target_records = patch::apply_patch(&base_records, &patch)
                     .map_err(|err| MapstoreError::new(format!("apply router patch: {err}")))?;
@@ -2380,15 +2401,43 @@ impl Store {
                 })
             })()
         } else {
-            patch::apply_patch_to_row_pack_file(
+            let mut apply_last = 35u64;
+            report_apply_progress(progress, 35);
+            let fast = patch::apply_patch_to_row_pack_file_fast_with_progress(
                 &base_pack_bytes,
                 &patch,
-                &base_ctx,
                 &target_ctx,
                 &router_path,
-            )
-            .map_err(|err| MapstoreError::new(format!("apply router patch: {err}")))
+                &mut |done, total| {
+                    let pct = 35 + (done * 38).checked_div(total).unwrap_or(38);
+                    if pct > apply_last {
+                        apply_last = pct;
+                        report_apply_progress(progress, pct);
+                    }
+                },
+            );
+            let applied = match fast {
+                Ok(applied) => applied,
+                Err(_) => patch::apply_patch_to_row_pack_file_with_progress(
+                    &base_pack_bytes,
+                    &patch,
+                    &base_ctx,
+                    &target_ctx,
+                    &router_path,
+                    &mut |done, total| {
+                        let pct = 35 + (done * 38).checked_div(total).unwrap_or(38);
+                        if pct > apply_last {
+                            apply_last = pct;
+                            report_apply_progress(progress, pct);
+                        }
+                    },
+                )
+                .map_err(|err| MapstoreError::new(format!("apply router patch: {err}")))?,
+            };
+            report_apply_progress(progress, 74);
+            Ok(applied)
         };
+        report_apply_progress(progress, 75);
         let router_out = match router_result {
             Ok(out) => out,
             Err(err) => {
@@ -2406,6 +2455,7 @@ impl Store {
             let old_mbtiles = active_dir.join("map.mbtiles");
             let (old_tile_digests, _, _) = mbtiles::verify_tiles(&old_mbtiles)?;
 
+            report_apply_progress(progress, 78);
             let mut legacy_geocoder_bin: Option<Vec<u8>> = None;
             let (geocoder_reused, geocoder_fetched) = if patch_uses_geocoder_pack(&patch) {
                 let pack_path = stage.join("geocoder.pack");
@@ -2419,11 +2469,29 @@ impl Store {
                     }
                     Err(err) => return Err(err.into()),
                 };
-                let pack_summary =
-                    patch::apply_patch_to_geocoder_pack_file(&old_pack, &patch, &pack_path)
-                        .map_err(|err| {
-                            MapstoreError::new(format!("apply geocoder patch: {err}"))
-                        })?;
+                let mut geo_last = 78u64;
+                let fast = patch::apply_patch_to_geocoder_pack_file_fast(
+                    &old_pack,
+                    &patch,
+                    &pack_path,
+                    &mut |done, total| {
+                        let pct = 78 + (done * 6).checked_div(total).unwrap_or(6);
+                        if pct > geo_last {
+                            geo_last = pct;
+                            report_apply_progress(progress, pct);
+                        }
+                    },
+                );
+                let pack_summary = match fast {
+                    Ok(summary) => summary,
+                    Err(_) => {
+                        patch::apply_patch_to_geocoder_pack_file(&old_pack, &patch, &pack_path)
+                            .map_err(|err| {
+                                MapstoreError::new(format!("apply geocoder patch: {err}"))
+                            })?
+                    }
+                };
+                report_apply_progress(progress, 84);
                 let old_meta =
                     geocoder_pack_chunk_meta(old_pack.len() as u64, sha256_bytes(&old_pack))?;
                 let new_meta =
@@ -2448,7 +2516,8 @@ impl Store {
                         && old_meta.codec == new_meta.codec;
                     let reused = u64::from(old_reused);
                     let fetched = 1 - reused;
-                    let bin_len = geocoder_pack::materialize_smgc_v1_pack_file_to_file(
+                    report_apply_progress(progress, 86);
+                    let bin_len = geocoder_pack::materialize_smgc_v1_pack_file_to_file_fast(
                         &pack_path,
                         &stage.join("geocoder.bin"),
                     )
@@ -2466,6 +2535,7 @@ impl Store {
                             "patch target geocoder.bin length/SHA-256 mismatch",
                         ));
                     }
+                    report_apply_progress(progress, 89);
                     (reused, fetched)
                 } else {
                     let pack_bytes = fs::read(&pack_path)?;
@@ -2519,18 +2589,15 @@ impl Store {
             if let Some(bin) = &legacy_geocoder_bin {
                 write_file_synced(&stage.join("geocoder.bin"), bin)?;
             }
+            report_apply_progress(progress, 89);
             drop(legacy_geocoder_bin);
             let slot_geocoder_pack = slot_geocoder_pack_from_patch(&patch);
 
-            progress(&UpdateProgress {
-                stage: UpdateStage::Verifying,
-                fetched_bytes: total_len,
-                total_bytes: total_len,
-            });
-
+            report_apply_progress(progress, 90);
             let stage_mbtiles = stage.join("map.mbtiles");
             mbtiles::copy_mbtiles(&old_mbtiles, &stage_mbtiles)?;
             apply_patch_to_mbtiles(&stage_mbtiles, &patch)?;
+            report_apply_progress(progress, 94);
             let (actual_digests, _, _) = mbtiles::verify_tiles(&stage_mbtiles)?;
             if actual_digests.len() as u64 != patch.tiles_count {
                 return Err(MapstoreError::new(
@@ -2546,6 +2613,12 @@ impl Store {
                     "updated MBTiles tile root does not match patch target",
                 ));
             }
+            report_apply_progress(progress, 97);
+            progress(&UpdateProgress {
+                stage: UpdateStage::Verifying,
+                fetched_bytes: total_len,
+                total_bytes: total_len,
+            });
             let mut tiles_changed = 0u64;
             let mut tiles_added = 0u64;
             let mut tiles_removed = 0u64;

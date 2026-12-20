@@ -114,7 +114,7 @@ impl<'a> ProgressReporter<'a> {
             UpdateStage::Installing => "installing",
         };
         let pct = match event.stage {
-            UpdateStage::Applying => 99u8,
+            UpdateStage::Applying => event.fetched_bytes.min(99) as u8,
             UpdateStage::Verifying => 99u8,
             UpdateStage::Installing => 100u8,
             UpdateStage::Downloading => event

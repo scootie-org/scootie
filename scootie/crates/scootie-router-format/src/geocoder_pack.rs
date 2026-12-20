@@ -2481,6 +2481,286 @@ fn geocoder_temp_companion(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Fast geocoder pack apply: unchanged rows reuse the base index content hash
+/// and are copied raw; only changed/inserted rows hash their new payload. The
+/// target root/counts come from the patch and the final pack SHA-256 proves the
+/// file byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_geocoder_row_ops_to_pack_file_fast(
+    base_pack: &[u8],
+    deletes: &[(GeocoderRecordKind, u64)],
+    row_patches: &[GeocoderRowPatch],
+    plain_puts: &[GeocoderRecord],
+    target_root: [u8; 32],
+    target_counts: &GeocoderRecordCounts,
+    out_path: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<GeocoderPackSummary, FormatError> {
+    if !row_patches.is_empty() && !plain_puts.is_empty() {
+        return Err(FormatError::new(
+            "patch cannot contain both geocoder puts and row patches",
+        ));
+    }
+    for pair in deletes.windows(2) {
+        if (pair[0].0.as_u8(), pair[0].1) >= (pair[1].0.as_u8(), pair[1].1) {
+            return Err(FormatError::new("geocoder deletes are not sorted"));
+        }
+    }
+    for pair in row_patches.windows(2) {
+        if (pair[0].kind.as_u8(), pair[0].key) >= (pair[1].kind.as_u8(), pair[1].key) {
+            return Err(FormatError::new("geocoder row patches are not sorted"));
+        }
+    }
+    for pair in plain_puts.windows(2) {
+        if (pair[0].kind.as_u8(), pair[0].key) >= (pair[1].kind.as_u8(), pair[1].key) {
+            return Err(FormatError::new("geocoder puts are not sorted"));
+        }
+    }
+    let puts: Vec<GeocoderPutSource<'_>> = if !row_patches.is_empty() {
+        row_patches.iter().map(GeocoderPutSource::Row).collect()
+    } else {
+        plain_puts.iter().map(GeocoderPutSource::Plain).collect()
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let rows_tmp = geocoder_temp_companion(out_path, ".rows.tmp");
+    let idx_tmp = geocoder_temp_companion(out_path, ".idx.tmp");
+    let result = (|| -> Result<GeocoderPackSummary, FormatError> {
+        let mut base_iter = GeocoderPackRowIter::new(base_pack)?;
+        let header = base_iter.header.clone();
+        let rows_file = File::create(&rows_tmp)?;
+        let idx_file = File::create(&idx_tmp)?;
+        let mut rows = BufWriter::with_capacity(256 * 1024, rows_file);
+        let mut idx = IndexFileWriter::new(
+            BufWriter::with_capacity(256 * 1024, idx_file),
+            GEOCODER_INDEX_MAGIC,
+            GEOCODER_INDEX_VERSION,
+            4,
+        )?;
+        let mut rows_len = 0u64;
+        let mut counts = GeocoderRecordCounts::default();
+        let mut base_pending = base_iter.next()?;
+        let base_total =
+            header.place_count + header.alias_count + header.street_count + header.house_count;
+        let mut last_reported = 0u64;
+        progress(0, base_total);
+        let mut put_idx = 0usize;
+        let mut del_idx = 0usize;
+        let put_key = |i: usize| puts.get(i).map(|p| p.key());
+        let del_key = |i: usize| deletes.get(i).map(|(kind, key)| (kind.as_u8(), *key));
+        loop {
+            if let (Some(pk), Some(dk)) = (put_key(put_idx), del_key(del_idx)) {
+                if pk == dk {
+                    return Err(FormatError::new("geocoder row key is both put and deleted"));
+                }
+            }
+            let base_key = base_pending
+                .as_ref()
+                .map(|(entry, _)| (entry.kind.as_u8(), entry.key));
+            match base_key {
+                Some(bk) => {
+                    let dk = del_key(del_idx);
+                    let pk = put_key(put_idx);
+                    if let Some(dk) = dk {
+                        if dk < bk {
+                            return Err(FormatError::new(format!(
+                                "patch deletes missing geocoder row kind={} key={}",
+                                dk.0, dk.1
+                            )));
+                        }
+                    }
+                    if pk.is_some_and(|pk| pk < bk) {
+                        let source = &puts[put_idx];
+                        let payload = source.payload(None)?;
+                        let (kind, key) = source.kind_key();
+                        emit_geocoder_row(
+                            &mut rows,
+                            &mut idx,
+                            &mut rows_len,
+                            &mut counts,
+                            kind,
+                            key,
+                            row_content_hash(payload.as_slice()),
+                            payload.as_slice(),
+                        )?;
+                        put_idx += 1;
+                    } else {
+                        let (entry, payload) = base_pending.take().unwrap();
+                        let next_base = base_iter.next()?;
+                        let deleted = dk == Some(bk);
+                        let replaced = pk == Some(bk);
+                        if deleted {
+                            if replaced {
+                                return Err(FormatError::new(
+                                    "geocoder row key is both put and deleted",
+                                ));
+                            }
+                            del_idx += 1;
+                        } else if replaced {
+                            let source = &puts[put_idx];
+                            let new_payload = source.payload(Some(payload))?;
+                            let (kind, key) = source.kind_key();
+                            emit_geocoder_row(
+                                &mut rows,
+                                &mut idx,
+                                &mut rows_len,
+                                &mut counts,
+                                kind,
+                                key,
+                                row_content_hash(new_payload.as_slice()),
+                                new_payload.as_slice(),
+                            )?;
+                            put_idx += 1;
+                        } else {
+                            emit_geocoder_row(
+                                &mut rows,
+                                &mut idx,
+                                &mut rows_len,
+                                &mut counts,
+                                entry.kind,
+                                entry.key,
+                                entry.content_hash,
+                                payload,
+                            )?;
+                        }
+                        base_pending = next_base;
+                    }
+                }
+                None => {
+                    if del_idx < deletes.len() {
+                        let (kind, key) = deletes[del_idx];
+                        return Err(FormatError::new(format!(
+                            "patch deletes missing geocoder row kind={} key={}",
+                            kind.as_u8(),
+                            key
+                        )));
+                    }
+                    if put_idx < puts.len() {
+                        let source = &puts[put_idx];
+                        let payload = source.payload(None)?;
+                        let (kind, key) = source.kind_key();
+                        emit_geocoder_row(
+                            &mut rows,
+                            &mut idx,
+                            &mut rows_len,
+                            &mut counts,
+                            kind,
+                            key,
+                            row_content_hash(payload.as_slice()),
+                            payload.as_slice(),
+                        )?;
+                        put_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let seen = base_total.min(base_iter.seen);
+            if seen.saturating_sub(last_reported) >= 4096 || seen >= base_total {
+                last_reported = seen;
+                progress(seen, base_total);
+            }
+        }
+        progress(base_total, base_total);
+        if counts != *target_counts {
+            return Err(FormatError::new(
+                "patch target geocoder pack counts mismatch",
+            ));
+        }
+        rows.flush()?;
+        drop(rows);
+        idx.finish()?;
+        let index_len = std::fs::metadata(&idx_tmp)?.len();
+        let index_sha256 = sha256_file(&idx_tmp)?;
+        let rows_offset = (GEOCODER_PACK_HEADER_LEN as u64)
+            .checked_add(index_len)
+            .ok_or_else(|| FormatError::new("geocoder pack index extent overflow"))?;
+        let new_header = GeocoderPackHeader {
+            place_count: counts.place,
+            alias_count: counts.alias,
+            street_count: counts.street,
+            house_count: counts.house,
+            index_offset: GEOCODER_PACK_HEADER_LEN as u64,
+            index_len,
+            rows_offset,
+            rows_len,
+            root_hash: target_root,
+            index_sha256,
+            smgc_flags: header.smgc_flags,
+            smgc_reserved: header.smgc_reserved,
+        };
+        let header_bytes = encode_header(&new_header);
+        let out_file = File::create(out_path)?;
+        let mut out = BufWriter::with_capacity(256 * 1024, out_file);
+        let mut file_hasher = Sha256::new();
+        out.write_all(&header_bytes)?;
+        file_hasher.update(header_bytes);
+        let mut copy_buf = vec![0u8; 256 * 1024];
+        for tmp in [&idx_tmp, &rows_tmp] {
+            let mut file = File::open(tmp)?;
+            loop {
+                let n = file.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&copy_buf[..n])?;
+                file_hasher.update(&copy_buf[..n]);
+            }
+        }
+        out.flush()?;
+        drop(out);
+        let file_len = (GEOCODER_PACK_HEADER_LEN as u64)
+            .checked_add(index_len)
+            .and_then(|v| v.checked_add(rows_len))
+            .ok_or_else(|| FormatError::new("geocoder pack length overflow"))?;
+        let file_sha256: [u8; 32] = file_hasher.finalize().into();
+        Ok(GeocoderPackSummary {
+            file_len,
+            root_hash: target_root,
+            file_sha256,
+            index_sha256,
+            counts,
+            smgc_flags: header.smgc_flags,
+            smgc_reserved: header.smgc_reserved,
+        })
+    })();
+    let _ = std::fs::remove_file(&rows_tmp);
+    let _ = std::fs::remove_file(&idx_tmp);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_geocoder_row(
+    rows: &mut BufWriter<File>,
+    idx: &mut IndexFileWriter,
+    rows_len: &mut u64,
+    counts: &mut GeocoderRecordCounts,
+    kind: GeocoderRecordKind,
+    key: u64,
+    content_hash: u64,
+    payload: &[u8],
+) -> Result<(), FormatError> {
+    if payload.is_empty() || payload.len() > MAX_ROW_LEN {
+        return Err(FormatError::new("geocoder row length out of range"));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| FormatError::new("geocoder row length too long"))?;
+    let offset = *rows_len;
+    idx.push(kind.as_u8(), key, content_hash, offset, len)?;
+    rows.write_all(payload)?;
+    *rows_len = rows_len
+        .checked_add(u64::from(len))
+        .ok_or_else(|| FormatError::new("geocoder pack rows extent overflow"))?;
+    match kind {
+        GeocoderRecordKind::Place => counts.place += 1,
+        GeocoderRecordKind::Alias => counts.alias += 1,
+        GeocoderRecordKind::Street => counts.street += 1,
+        GeocoderRecordKind::House => counts.house += 1,
+    }
+    Ok(())
+}
+
 /// Stream-apply sorted geocoder row operations onto a base pack and write the
 /// exact target pack to `out_path`.
 pub fn apply_geocoder_row_ops_to_pack_file(

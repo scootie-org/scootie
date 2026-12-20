@@ -83,17 +83,19 @@ use sha2::{Digest, Sha256};
 use crate::codec::RawRecord;
 use crate::flate::{raw_deflate, raw_inflate};
 use crate::geocoder_pack::{
-    apply_geocoder_row_ops_to_pack_file, decode_geocoder_row_pack, diff_geocoder_packs,
-    encode_geocoder_row_pack, geocoder_pack_summary, GeocoderPackConfig, GeocoderPackSummary,
-    GeocoderRecord, GeocoderRecordCounts, GeocoderRecordKind,
+    apply_geocoder_row_ops_to_pack_file, apply_geocoder_row_ops_to_pack_file_fast,
+    decode_geocoder_row_pack, diff_geocoder_packs, encode_geocoder_row_pack, geocoder_pack_summary,
+    GeocoderPackConfig, GeocoderPackSummary, GeocoderRecord, GeocoderRecordCounts,
+    GeocoderRecordKind,
 };
 use crate::model::*;
 use crate::pack::{root_hash, sort_records, RecordCounts};
 use crate::row::{
-    apply_row_ops_to_row_pack_file, decode_row_key, decode_row_pack, decode_row_with_context,
-    encode_row, encode_row_pack, encode_row_with_context, parse_row_pack_header, row_content_hash,
-    row_kind, row_pack_index, row_pack_row_bytes, row_pack_summary, row_uses_full_refs,
-    RowPackApplyResult, RowPackRowIter, RowRefContext,
+    apply_row_ops_to_row_pack_file_fast, apply_row_ops_to_row_pack_file_with_progress,
+    decode_row_key, decode_row_pack, decode_row_with_context, encode_row, encode_row_pack,
+    encode_row_with_context, parse_row_pack_header, row_content_hash, row_kind, row_pack_index,
+    row_pack_row_bytes, row_pack_summary, row_uses_full_refs, RowPackApplyResult, RowPackRowIter,
+    RowRefContext,
 };
 use crate::scootiemap::{
     compute_chunk_component_root, compute_chunk_component_root_single,
@@ -1676,6 +1678,16 @@ pub fn decode_patch_with_base_row_pack(
     data: &[u8],
     base_pack: &[u8],
 ) -> Result<(Patch, RowRefContext, RowRefContext, [u8; 32]), FormatError> {
+    decode_patch_with_base_row_pack_with_progress(data, base_pack, &mut |_, _| {})
+}
+
+/// Decode a compact/XOR row patch against a base row pack, reporting
+/// `(processed_base_rows, total_base_rows)` while scanning the base pack.
+pub fn decode_patch_with_base_row_pack_with_progress(
+    data: &[u8],
+    base_pack: &[u8],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(Patch, RowRefContext, RowRefContext, [u8; 32]), FormatError> {
     let wire = decode_patch_wire(data)?;
     let WirePatch {
         mut patch,
@@ -1704,6 +1716,9 @@ pub fn decode_patch_with_base_row_pack(
     let base_counts = base_iter.header().counts.clone();
     base_ctx.reserve_for_counts(&base_counts);
     target_ctx.reserve_for_counts(&base_counts);
+    let base_total = base_iter.header().record_count;
+    progress(0, base_total);
+    let mut last_reported = 0u64;
     while let Some((entry, row)) = base_iter.next()? {
         base_ctx.insert(entry.kind, entry.key);
         if delete_keys
@@ -1719,7 +1734,12 @@ pub fn decode_patch_with_base_row_pack(
             }
             old_rows.insert(key, row.to_vec());
         }
+        if base_iter.seen.saturating_sub(last_reported) >= 4096 || base_iter.seen >= base_total {
+            last_reported = base_iter.seen;
+            progress(base_iter.seen, base_total);
+        }
     }
+    progress(base_total, base_total);
     let resolved = resolve_router_put_rows(
         &router_puts,
         body.as_slice(),
@@ -1765,8 +1785,76 @@ pub fn apply_patch_to_row_pack_file(
     target_ctx: &RowRefContext,
     out_path: &std::path::Path,
 ) -> Result<RowPackApplyResult, FormatError> {
+    apply_patch_to_row_pack_file_with_progress(
+        base_pack,
+        patch,
+        base_ctx,
+        target_ctx,
+        out_path,
+        &mut |_, _| {},
+    )
+}
+
+/// Fast router-patch apply that copies unchanged base rows raw and encodes only
+/// changed rows; verifies the resulting pack digest/root/counts against the patch.
+pub fn apply_patch_to_row_pack_file_fast_with_progress(
+    base_pack: &[u8],
+    patch: &Patch,
+    target_ctx: &RowRefContext,
+    out_path: &std::path::Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<RowPackApplyResult, FormatError> {
     patch.validate()?;
-    let result = apply_row_ops_to_row_pack_file(
+    let result = apply_row_ops_to_row_pack_file_fast(
+        base_pack,
+        target_ctx,
+        &patch.puts,
+        &patch.deletes,
+        patch.router_records_root,
+        &patch.target_counts,
+        out_path,
+        progress,
+    )?;
+    if result.summary.root_hash != patch.router_records_root {
+        return Err(FormatError::new("patch target row pack root mismatch"));
+    }
+    if result.summary.counts != patch.target_counts {
+        return Err(FormatError::new("patch target row pack counts mismatch"));
+    }
+    if result.summary.file_sha256 != patch.router_pack_sha256 {
+        return Err(FormatError::new("patch target row pack sha256 mismatch"));
+    }
+    let raw_len = u32::try_from(result.file_len)
+        .map_err(|_| FormatError::new("target row pack too large"))?;
+    let root = compute_chunk_component_root_single(
+        ComponentKind::Router,
+        patch.router_chunk_id,
+        result.file_len,
+        raw_len,
+        patch.router_chunk_codec,
+        patch.router_chunk_section,
+        patch.router_chunk_ordinal,
+        result.summary.file_sha256,
+    )?;
+    if root != patch.router_root {
+        return Err(FormatError::new(
+            "patch target router component root mismatch",
+        ));
+    }
+    Ok(result)
+}
+
+/// Streaming router-patch apply with `(processed_base_rows, total_base_rows)` progress.
+pub fn apply_patch_to_row_pack_file_with_progress(
+    base_pack: &[u8],
+    patch: &Patch,
+    base_ctx: &RowRefContext,
+    target_ctx: &RowRefContext,
+    out_path: &std::path::Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<RowPackApplyResult, FormatError> {
+    patch.validate()?;
+    let result = apply_row_ops_to_row_pack_file_with_progress(
         base_pack,
         base_ctx,
         target_ctx,
@@ -1774,6 +1862,7 @@ pub fn apply_patch_to_row_pack_file(
         &patch.deletes,
         patch.source_records_root,
         out_path,
+        progress,
     )?;
     if result.summary.root_hash != patch.router_records_root {
         return Err(FormatError::new("patch target row pack root mismatch"));
@@ -2866,6 +2955,50 @@ pub fn apply_patch_to_geocoder_pack(
 }
 
 /// Stream-apply a geocoder row patch onto a base `SCRGEO1` pack file.
+/// Fast geocoder pack patch apply (raw-copy unchanged rows; verify target SHA).
+pub fn apply_patch_to_geocoder_pack_file_fast(
+    old_pack: &[u8],
+    patch: &Patch,
+    out_path: &std::path::Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<GeocoderPackSummary, FormatError> {
+    patch.validate()?;
+    let summary = apply_geocoder_row_ops_to_pack_file_fast(
+        old_pack,
+        &patch.geocoder_deletes,
+        &patch.geocoder_row_patches,
+        &patch.geocoder_puts,
+        patch.geocoder_pack_root,
+        &patch.geocoder_pack_counts,
+        out_path,
+        progress,
+    )?;
+    if summary.counts != patch.geocoder_pack_counts {
+        return Err(FormatError::new(
+            "patch target geocoder pack counts mismatch",
+        ));
+    }
+    if summary.file_len != patch.geocoder_pack_len {
+        return Err(FormatError::new(
+            "patch target geocoder pack length mismatch",
+        ));
+    }
+    if summary.root_hash != patch.geocoder_pack_root {
+        return Err(FormatError::new("patch target geocoder pack root mismatch"));
+    }
+    if summary.file_sha256 != patch.geocoder_pack_sha256 {
+        return Err(FormatError::new(
+            "patch target geocoder pack sha256 mismatch",
+        ));
+    }
+    if summary.index_sha256 != patch.geocoder_pack_index_sha256 {
+        return Err(FormatError::new(
+            "patch target geocoder pack index sha256 mismatch",
+        ));
+    }
+    Ok(summary)
+}
+
 pub fn apply_patch_to_geocoder_pack_file(
     old_pack: &[u8],
     patch: &Patch,
