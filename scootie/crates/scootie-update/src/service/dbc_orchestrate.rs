@@ -7,15 +7,15 @@ use scootie_bus::state_keys_capnp::StateKey;
 use super::helpers::{is_version_newer, validate_release_tag};
 use super::Service;
 use crate::bus::{
-    field, update_queue, Bus, CMD_DASHBOARD_OFF, CMD_DASHBOARD_ON, F_STATE_ORIGIN, F_STATUS,
-    F_UPDATE_VERSION, Q_HARDWARE,
+    field, update_queue, Bus, CMD_DASHBOARD_OFF, CMD_DASHBOARD_ON, F_INSTALLED_VERSION,
+    F_STATE_ORIGIN, F_STATUS, F_UPDATE_VERSION, Q_HARDWARE,
 };
 use crate::config::{infer_channel_from_version, Channel, Component};
 use crate::dbcstate::{self, DbcSnapshot};
 use crate::device::{ReleaseIndex, UpdateTransport};
 use crate::status::{
-    Reporter, DBC_PREFLIGHT_AVAILABLE, DBC_PREFLIGHT_NO_RELEASE, DBC_PREFLIGHT_UNKNOWN,
-    DBC_PREFLIGHT_UP_TO_DATE, STATE_ORIGIN_CACHED,
+    Reporter, DBC_PREFLIGHT_AVAILABLE, DBC_PREFLIGHT_NO_RELEASE, DBC_PREFLIGHT_PENDING_REBOOT,
+    DBC_PREFLIGHT_UNKNOWN, DBC_PREFLIGHT_UP_TO_DATE, STATE_ORIGIN_CACHED,
 };
 
 /// Maximum wait after waking the DBC for it to begin an update before powering
@@ -69,6 +69,22 @@ fn dbc_status_stale_on_poweroff(status: &str) -> bool {
 /// True when a DBC OTA status is stable enough to cache across MDB reboots.
 fn dbc_status_cacheable(status: &str) -> bool {
     matches!(status, "idle" | "pending-reboot" | "error" | "staged-noop")
+}
+
+/// The DBC's pending installed version and OTA status. `installed-version:dbc`
+/// is authoritative; an older DBC image that only publishes
+/// `update-version:dbc` is trusted only while `pending-reboot`.
+fn dbc_installed_version(ota: &Hash) -> (String, String) {
+    let status = text_field(ota, &field(F_STATUS, Component::Dbc));
+    let mut installed = text_field(ota, &field(F_INSTALLED_VERSION, Component::Dbc))
+        .trim()
+        .to_string();
+    if installed.is_empty() && status == "pending-reboot" {
+        installed = text_field(ota, &field(F_UPDATE_VERSION, Component::Dbc))
+            .trim()
+            .to_string();
+    }
+    (installed, status)
 }
 
 impl Service {
@@ -193,8 +209,16 @@ impl Service {
             ),
             Err(_) => (String::new(), String::new()),
         };
+        let ota = bus.state_get(StateKey::Ota).ok().unwrap_or_default();
+        let (installed_version, dbc_status) = dbc_installed_version(&ota);
+        let pending_installed = dbc_status == "pending-reboot" && !installed_version.is_empty();
+        let effective_version = if pending_installed {
+            installed_version
+        } else {
+            dbc_version
+        };
 
-        let Some(dbc_channel) = self.resolve_dbc_channel(&dbc_version) else {
+        let Some(dbc_channel) = self.resolve_dbc_channel(&effective_version) else {
             return DbcPreflight {
                 result: DBC_PREFLIGHT_UNKNOWN,
                 version: String::new(),
@@ -229,7 +253,7 @@ impl Service {
             };
         }
 
-        if dbc_version.is_empty() {
+        if effective_version.is_empty() {
             log::info!(
                 "OTA mdb: DBC version unknown; release {} exists on {}",
                 release.tag,
@@ -242,7 +266,14 @@ impl Service {
             };
         }
 
-        if !is_version_newer(&release.tag, &dbc_version, dbc_channel) {
+        if !is_version_newer(&release.tag, &effective_version, dbc_channel) {
+            if pending_installed {
+                return DbcPreflight {
+                    result: DBC_PREFLIGHT_PENDING_REBOOT,
+                    version: effective_version,
+                    wake: false,
+                };
+            }
             return DbcPreflight {
                 result: DBC_PREFLIGHT_UP_TO_DATE,
                 version: release.tag.clone(),
@@ -374,23 +405,45 @@ impl Service {
         let running = text_field(&ver, "version_id").trim().to_string();
         let variant = text_field(&ver, "variant_id").trim().to_string();
         let ota = bus.state_get(StateKey::Ota).ok().unwrap_or_default();
-        let status = text_field(&ota, &field(F_STATUS, Component::Dbc));
-        let target = text_field(&ota, &field(F_UPDATE_VERSION, Component::Dbc));
-        let origin = text_field(&ota, &field(F_STATE_ORIGIN, Component::Dbc));
+        let (mut installed, mut status) = dbc_installed_version(&ota);
 
         if running.is_empty() {
-            self.restore_dbc_state_cache(bus);
+            if let Some(snapshot) = self.load_cached_dbc_snapshot() {
+                if self.restore_dbc_state_cache(bus, &snapshot) {
+                    return;
+                }
+            }
             return;
         }
-        if origin == STATE_ORIGIN_CACHED || !dbc_status_cacheable(&status) {
-            return;
+        // The DBC's version publisher may reconnect before this service starts
+        // after an MDB reboot, filling `version:dbc` while `ota` was lost. If
+        // the cached snapshot names the same running version and the live OTA
+        // facts are absent, restore the cached install state too.
+        if !self.dbc_cache_restore_checked {
+            if let Some(snapshot) = self.load_cached_dbc_snapshot() {
+                let same_running = snapshot.running_version.trim() == running
+                    && (status.is_empty() || (status == "pending-reboot" && installed.is_empty()));
+                if same_running {
+                    self.push_cached_dbc_ota(bus, &snapshot, true);
+                    self.last_persisted_dbc = Some(snapshot.clone());
+                    if !snapshot.status.is_empty() {
+                        status = snapshot.status.clone();
+                    }
+                    if !snapshot.installed_version.is_empty() {
+                        installed = snapshot.installed_version.clone();
+                    }
+                }
+            }
         }
-
         let snapshot = DbcSnapshot {
             running_version: running,
             variant_id: variant,
-            target_version: target,
-            status,
+            installed_version: installed,
+            status: if dbc_status_cacheable(&status) {
+                status
+            } else {
+                String::new()
+            },
         };
         if self.last_persisted_dbc.as_ref() == Some(&snapshot) {
             return;
@@ -417,22 +470,56 @@ impl Service {
         }
     }
 
-    fn restore_dbc_state_cache(&mut self, bus: &mut dyn Bus) {
+    /// Load the cached snapshot once per process. `None` after the first call,
+    /// or when no valid snapshot exists.
+    fn load_cached_dbc_snapshot(&mut self) -> Option<DbcSnapshot> {
         if self.dbc_cache_restore_checked {
-            return;
+            return None;
         }
         self.dbc_cache_restore_checked = true;
-        let snapshot = match dbcstate::load_snapshot(&self.dbc_state_cache_path) {
-            Ok(Some(s)) => s,
-            Ok(None) => return,
+        match dbcstate::load_snapshot(&self.dbc_state_cache_path) {
+            Ok(Some(snapshot)) => Some(snapshot),
+            Ok(None) => None,
             Err(e) => {
                 log::warn!(
                     "OTA mdb: cannot read DBC state cache {}: {e}",
                     self.dbc_state_cache_path.display()
                 );
-                return;
+                None
             }
-        };
+        }
+    }
+
+    fn push_cached_dbc_ota(&self, bus: &mut dyn Bus, snapshot: &DbcSnapshot, mark_cached: bool) {
+        let mut ota_fields = Vec::new();
+        if mark_cached {
+            ota_fields.push((
+                field(F_STATE_ORIGIN, Component::Dbc),
+                Val::Text(STATE_ORIGIN_CACHED.to_string()),
+            ));
+        }
+        if !snapshot.status.is_empty() {
+            ota_fields.push((
+                field(F_STATUS, Component::Dbc),
+                Val::Text(snapshot.status.clone()),
+            ));
+        }
+        if !snapshot.installed_version.is_empty() {
+            ota_fields.push((
+                field(F_INSTALLED_VERSION, Component::Dbc),
+                Val::Text(snapshot.installed_version.clone()),
+            ));
+            ota_fields.push((
+                field(F_UPDATE_VERSION, Component::Dbc),
+                Val::Text(snapshot.installed_version.clone()),
+            ));
+        }
+        if !ota_fields.is_empty() {
+            let _ = bus.state_push(StateKey::Ota, &ota_fields);
+        }
+    }
+
+    fn restore_dbc_state_cache(&mut self, bus: &mut dyn Bus, snapshot: &DbcSnapshot) -> bool {
         let mut ver_fields = vec![(
             "version_id".to_string(),
             Val::Text(snapshot.running_version.clone()),
@@ -444,31 +531,16 @@ impl Service {
             ));
         }
         if bus.state_push(StateKey::VersionDbc, &ver_fields).is_err() {
-            return;
+            return false;
         }
-        let mut ota_fields = vec![(
-            field(F_STATE_ORIGIN, Component::Dbc),
-            Val::Text(STATE_ORIGIN_CACHED.to_string()),
-        )];
-        if !snapshot.status.is_empty() {
-            ota_fields.push((
-                field(F_STATUS, Component::Dbc),
-                Val::Text(snapshot.status.clone()),
-            ));
-        }
-        if !snapshot.target_version.is_empty() {
-            ota_fields.push((
-                field(F_UPDATE_VERSION, Component::Dbc),
-                Val::Text(snapshot.target_version.clone()),
-            ));
-        }
-        let _ = bus.state_push(StateKey::Ota, &ota_fields);
+        self.push_cached_dbc_ota(bus, snapshot, true);
         self.last_persisted_dbc = Some(snapshot.clone());
         log::info!(
             "OTA mdb: restored cached DBC state (running={} status={})",
             snapshot.running_version,
             snapshot.status
         );
+        true
     }
 
     pub(super) fn read_dbc_ota_status(&self, bus: &mut dyn Bus) -> String {

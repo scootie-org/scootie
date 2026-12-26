@@ -777,10 +777,16 @@ fn version(ctx: &mut RpcCtx) -> Result<Value, u16> {
         E_UNAVAILABLE
     })?;
     let dbc = field(&dbc_hash, "version_id");
+    let ota_hash = ctx.bus.state_get(StateKey::Ota).map_err(|e| {
+        log::warn!("reading ota state from bus failed: {e}");
+        E_UNAVAILABLE
+    })?;
+    let dbc_installed = field(&ota_hash, "installed-version:dbc");
     Ok(crate::ble_cbor::map([
         ("nrf", Value::Text(field(&system, "nrf-fw-version"))),
         ("mdb", Value::Text(mdb)),
         ("dbc", Value::Text(dbc)),
+        ("dbcInstalled", Value::Text(dbc_installed)),
         ("mapVersion", Value::Text(field(&system, "map-version"))),
         ("mapRegion", Value::Text(field(&system, "map-region"))),
         ("mapRoot", Value::Text(field(&system, "map-root"))),
@@ -1140,6 +1146,7 @@ mod tests {
         assert_eq!(missing.text_field("mapVersion"), Some(""));
         assert_eq!(missing.text_field("mapRegion"), Some(""));
         assert_eq!(missing.text_field("mapRoot"), Some(""));
+        assert_eq!(missing.text_field("dbcInstalled"), Some(""));
 
         bus.state_push(
             StateKey::System,
@@ -1150,10 +1157,19 @@ mod tests {
             ],
         )
         .unwrap();
+        bus.state_push(
+            StateKey::Ota,
+            &[(
+                "installed-version:dbc".to_string(),
+                Val::Text("v1.4.0".into()),
+            )],
+        )
+        .unwrap();
         let present = call(&mut bus).unwrap();
         assert_eq!(present.text_field("mapVersion"), Some("2026.12.01"));
         assert_eq!(present.text_field("mapRegion"), Some("bb"));
         assert_eq!(present.text_field("mapRoot"), Some("abc123"));
+        assert_eq!(present.text_field("dbcInstalled"), Some("v1.4.0"));
 
         stop.stop();
         let _ = srv_handle.join();

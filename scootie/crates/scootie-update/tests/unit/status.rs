@@ -73,7 +73,7 @@ fn the_status_shape_has_no_chain_or_hop_accounting() {
 fn a_terminal_transition_clears_the_transfer_accounting() {
     let reporter = Reporter::new(Component::Dbc);
     let cleared = reporter.cleared_fields();
-    for field in [F_REUSED, F_FETCHED, F_TOTAL, F_SOURCE] {
+    for field in [F_INSTALLED_VERSION, F_REUSED, F_FETCHED, F_TOTAL, F_SOURCE] {
         assert!(
             cleared
                 .iter()

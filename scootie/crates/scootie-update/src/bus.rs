@@ -4,8 +4,8 @@
 //! ## State keys
 //!
 //! `ota` — the service's own hash: `status:<c>`, `update-version:<c>`,
-//! `update-method:<c>`, `download-*:<c>`, `install-progress:<c>`,
-//! `error:<c>`, `error-message:<c>`, `heartbeat:<c>`.
+//! `installed-version:<c>`, `update-method:<c>`, `download-*:<c>`,
+//! `install-progress:<c>`, `error:<c>`, `error-message:<c>`, `heartbeat:<c>`.
 //!
 //! `version:mdb` — the installed MDB version (`version_id`, `variant_id`).
 //!
@@ -88,6 +88,7 @@ pub const CMD_DBC_POWEROFF: &str = "poweroff";
 
 pub const F_STATUS: &str = "status";
 pub const F_UPDATE_VERSION: &str = "update-version";
+pub const F_INSTALLED_VERSION: &str = "installed-version";
 pub const F_UPDATE_METHOD: &str = "update-method";
 pub const F_DOWNLOAD_PROGRESS: &str = "download-progress";
 pub const F_DOWNLOAD_BYTES: &str = "download-bytes";

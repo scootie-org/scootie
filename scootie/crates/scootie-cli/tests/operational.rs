@@ -324,6 +324,14 @@ fn version_uses_published_board_versions_and_component_firmware() {
                 ("status:mdb".into(), Val::Text("idle".into())),
                 ("status:dbc".into(), Val::Text("failed".into())),
                 ("update-version:dbc".into(), Val::Text("next-dbc".into())),
+                (
+                    "installed-version:dbc".into(),
+                    Val::Text("pending-dbc".into()),
+                ),
+                (
+                    "preflight-result:dbc".into(),
+                    Val::Text("pending-reboot".into()),
+                ),
                 ("error:dbc".into(), Val::Text("download".into())),
                 (
                     "error-message:dbc".into(),
@@ -343,6 +351,8 @@ fn version_uses_published_board_versions_and_component_firmware() {
     assert_eq!(field(&output, "OTA (MDB)"), "● idle");
     assert_eq!(field(&output, "OTA (DBC)"), "● failed");
     assert_eq!(field(&output, "Update version"), "next-dbc");
+    assert_eq!(field(&output, "Installed version"), "pending-dbc");
+    assert_eq!(field(&output, "MDB preflight"), "pending-reboot");
     assert_eq!(field(&output, "Error"), "download");
     assert_eq!(field(&output, "Error detail"), "network unavailable");
     assert!(!output.contains("status=idle"));
@@ -354,6 +364,12 @@ fn version_uses_published_board_versions_and_component_firmware() {
     assert_eq!(j["dbc"]["version"], "dbc-id");
     assert_eq!(j["nrf"], "nrf-3");
     assert_eq!(j["ota"]["dbc"]["status"], "failed");
+    assert_eq!(j["ota"]["dbc"]["installed_version"], "pending-dbc");
+    assert_eq!(j["ota"]["dbc"]["preflight_result"], "pending-reboot");
+    assert_eq!(
+        j["ota"]["mdb"]["installed_version"],
+        serde_json::Value::Null
+    );
     assert_eq!(j["ota"]["dbc"]["error_message"], "network unavailable");
 }
 

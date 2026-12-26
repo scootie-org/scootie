@@ -123,6 +123,21 @@ impl Service {
             .map_err(|e| self.recovery_failed(bus, &e))
     }
 
+    /// Publish the committed/running version as the component's installed
+    /// version and track it locally. The caller decides when a publish is owed;
+    /// this one place owns the bus key and the local mirror.
+    fn publish_installed_version(&mut self, bus: &mut dyn Bus, version: &str) {
+        let key = match self.cfg.component {
+            Component::Mdb => StateKey::VersionMdb,
+            Component::Dbc => StateKey::VersionDbc,
+        };
+        let _ = bus.state_push(
+            key,
+            &[("version_id".to_string(), Val::Text(version.to_string()))],
+        );
+        self.installed = version.to_string();
+    }
+
     /// Reconcile a settled rootfs whose committed version differs from the
     /// published `version_id`: adopt the committed version and republish it,
     /// then idle. This is the post-update boot where the publishing link has
@@ -158,11 +173,7 @@ impl Service {
         if crate::device::same_version(&published, committed) {
             return;
         }
-        let _ = bus.state_push(
-            key,
-            &[("version_id".to_string(), Val::Text(committed.to_string()))],
-        );
-        self.installed = committed.to_string();
+        self.publish_installed_version(bus, committed);
         let _ = self.reporter.set_idle(bus);
     }
 
@@ -260,6 +271,7 @@ impl Service {
                 &format!("clear MDB activation attempt after rollback: {e}"),
             )
         })?;
+        self.publish_installed_version(bus, &state.running_version);
         self.reporter.set_idle(bus).map_err(|e| {
             self.recovery_failed(bus, &format!("publish rolled-back MDB activation: {e}"))
         })?;
@@ -373,6 +385,7 @@ impl Service {
                 &format!("clear DBC activation attempt after rollback: {e}"),
             )
         })?;
+        self.publish_installed_version(bus, &state.running_version);
         self.reporter.set_idle(bus).map_err(|e| {
             self.recovery_failed(bus, &format!("publish rolled-back DBC activation: {e}"))
         })?;
@@ -463,6 +476,7 @@ impl Service {
             self.recovery_failed(bus, &format!("verify the committed install record: {e}"))
         })?;
         self.require_commit_landed(bus, &verified, &state.observation.pending_artifact)?;
+        self.publish_installed_version(bus, &state.observation.pending_version);
         log::info!(
             "OTA {} commit verified against running artifact",
             self.cfg.component.wire()

@@ -484,7 +484,19 @@ impl Service {
                 }
                 let _ = self.reporter.set_transfer_stats(bus, &stats);
                 self.release_hold(bus, "install");
-                let _ = self.reporter.set_pending_reboot(bus, target.as_deref());
+                // The installed version is the target if the install named
+                // one, otherwise the version the installer recorded for the
+                // pending slot. A pending reboot must publish that identity,
+                // not leave a stale or empty claim.
+                let installed_version = target.filter(|v| !v.is_empty()).or_else(|| {
+                    dev.update_state()
+                        .ok()
+                        .map(|state| state.observation.pending_version)
+                        .filter(|v| !v.is_empty())
+                });
+                let _ = self
+                    .reporter
+                    .set_pending_reboot(bus, installed_version.as_deref());
                 self.phase = Phase::PendingReboot;
                 self.reboot_pushed = false;
                 self.reboot_manual = Some(manual);

@@ -150,3 +150,51 @@ fn activation_attempt_atomic_replace() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn dbc_snapshot_round_trip_and_legacy_target_alias() {
+    let dir = TestDir::new("snapshot");
+    let path = dir.0.join("dbc-state.json");
+    assert_eq!(
+        default_cache_path(),
+        PathBuf::from("/data/ota/dbc-state.json")
+    );
+    let snapshot = DbcSnapshot {
+        running_version: "1.0.0".into(),
+        variant_id: "dbc".into(),
+        installed_version: "1.1.0".into(),
+        status: "pending-reboot".into(),
+    };
+    save_snapshot(&path, &snapshot).unwrap();
+    assert_eq!(load_snapshot(&path).unwrap(), Some(snapshot));
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["installed_version"], Value::String("1.1.0".into()));
+    assert!(raw.get("target_version").is_none());
+
+    // Empty optional fields are omitted from the document.
+    let empty = DbcSnapshot {
+        running_version: "1.0.0".into(),
+        variant_id: String::new(),
+        installed_version: String::new(),
+        status: "idle".into(),
+    };
+    save_snapshot(&path, &empty).unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(raw.get("variant_id").is_none());
+    assert!(raw.get("installed_version").is_none());
+
+    // Files written before the rename carry `target_version`.
+    fs::write(
+        &path,
+        br#"{"running_version":"1.0.0","variant_id":"dbc","target_version":"1.1.0","status":"pending-reboot"}"#,
+    )
+    .unwrap();
+    let legacy = load_snapshot(&path).unwrap().unwrap();
+    assert_eq!(legacy.installed_version, "1.1.0");
+    assert_eq!(legacy.status, "pending-reboot");
+
+    assert!(matches!(
+        save_snapshot(&path, &DbcSnapshot::default()),
+        Err(Error::RefusedIncomplete)
+    ));
+}

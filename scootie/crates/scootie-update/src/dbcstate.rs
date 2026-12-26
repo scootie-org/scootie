@@ -143,8 +143,12 @@ pub struct DbcSnapshot {
     pub running_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub variant_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub target_version: String,
+    #[serde(
+        default,
+        alias = "target_version",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub installed_version: String,
     pub status: String,
 }
 

@@ -202,7 +202,7 @@ impl Version {
                 // oneshot. Exiting non-zero here fails the s6 `default` bundle
                 // and stops later oneshots on an otherwise healthy boot.
                 //
-                // The publication is not lost: `manage` runs `publish_if_absent`
+                // The publication is not lost: `manage` runs `publish_if_changed`
                 // at the start of every bus session (`src/link.rs`), so the map
                 // lands as soon as the peer/broker is reachable. `Permanent`
                 // stays fatal — an unreadable `/etc/os-release` or a policy
@@ -215,18 +215,20 @@ impl Version {
         }
     }
 
-    /// Publish the board's version map only when the key is absent or
+    /// Publish the board's version map only when the key needs it: absent or
     /// incomplete — missing/empty `version_id`, `kernel_release`, or
-    /// `kernel_check` (see `REQUIRED_FIELDS`). A complete key is never
-    /// overwritten; an intentionally empty `kernel_check_detail` and
-    /// legitimately absent serial fields are not treated as absence. Called at
-    /// the start of every `manage` bus session.
-    pub fn publish_if_absent(&self, client: &mut Client) -> Result<bool, String> {
+    /// `kernel_check` (see `REQUIRED_FIELDS`) — or any fresh field is missing
+    /// from the key or differs from the fresh value. A key that already
+    /// matches every fresh field is left untouched; an intentionally empty
+    /// `kernel_check_detail` and legitimately absent serial fields are not
+    /// treated as absence on their own. Called at the start of every `manage`
+    /// bus session.
+    pub fn publish_if_changed(&self, client: &mut Client) -> Result<bool, String> {
         let existing = client.state_get(self.key())?;
-        if !needs_publish(&existing) {
+        let fields = field_map(&self.paths)?;
+        if !needs_publish(&existing, &fields) {
             return Ok(false);
         }
-        let fields = field_map(&self.paths)?;
         client.state_push(self.key(), &fields)?;
         Ok(true)
     }
@@ -238,17 +240,19 @@ impl Version {
 /// fields are likewise omitted because OTP may legitimately be unavailable.
 const REQUIRED_FIELDS: [&str; 3] = ["version_id", "kernel_release", "kernel_check"];
 
-/// Whether the board's key is absent or half-written and therefore needs a
-/// publish. A key missing `version_id` (or carrying it empty) or missing any
-/// other required identity/kernel field is repaired; a complete key is never
-/// overwritten.
-fn needs_publish(existing: &Hash) -> bool {
+/// Whether the board's key needs a publish: any required field is absent or
+/// empty, or any fresh field is missing from the key or differs from its
+/// current value. A stale complete key (e.g. from a previous release) is thus
+/// refreshed, while an identical one is left untouched.
+fn needs_publish(existing: &Hash, fresh: &[(String, Val)]) -> bool {
     REQUIRED_FIELDS.iter().any(|name| {
         existing
             .get(*name)
             .map(|v| v.to_string().trim().is_empty())
             .unwrap_or(true)
-    })
+    }) || fresh
+        .iter()
+        .any(|(name, value)| existing.get(name) != Some(value))
 }
 
 /// Build the full published version map. Returns `Err` when `/etc/os-release`

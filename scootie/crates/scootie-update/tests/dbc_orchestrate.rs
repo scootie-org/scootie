@@ -201,6 +201,56 @@ impl Rig {
     }
 }
 
+fn fresh_mdb_on_cache(
+    cache_path: PathBuf,
+    index: ReleaseIndex,
+    seed: impl FnOnce(&mut scootie_bus::client::Client),
+) -> (BrokerProc, scootie_bus::client::Client, Service, Scripted) {
+    let bin = broker_binary(None).expect("scootie-broker not built");
+    let dir = unique_run_dir(&default_base_dir());
+    let mut broker = BrokerProc::start(&bin, &dir, "").expect("start broker");
+    let mut client = broker
+        .connect(Duration::from_secs(10))
+        .expect("connect broker");
+    client
+        .state_push(
+            StateKey::VersionMdb,
+            &[
+                ("version_id".into(), Val::Text(MDB_RUNNING.into())),
+                ("variant_id".into(), Val::Text("mdb".into())),
+            ],
+        )
+        .unwrap();
+    client
+        .state_push(
+            StateKey::Vehicle,
+            &[
+                ("state".into(), Val::Text("stand-by".into())),
+                ("dashboard:power".into(), Val::Text("off".into())),
+            ],
+        )
+        .unwrap();
+    seed(&mut client);
+    let mut cfg = ServiceConfig::new(Component::Mdb);
+    cfg.check_interval_ms = 0;
+    cfg.commit_gate = Some(false);
+    let mut svc = Service::new(cfg);
+    svc.dbc_state_cache_path = cache_path;
+    svc.activation_attempt_path = dir.join("mdb-activation-attempt");
+    svc.gate_store = scootie_update::commitgate::Store::at(
+        dir.join("commit-gate.json"),
+        dir.join("quarantine.json"),
+    );
+    let model = Rc::new(RefCell::new(Model {
+        index,
+        running: MDB_RUNNING.into(),
+        ..Model::default()
+    }));
+    let mut dev = Scripted { model };
+    svc.start(&mut client, &mut dev);
+    (broker, client, svc, dev)
+}
+
 #[test]
 fn up_to_date_dbc_publishes_preflight_without_waking_dashboard() {
     let mut index = ReleaseIndex::default();
@@ -385,6 +435,84 @@ fn failed_dbc_download_after_orchestrated_wake_powers_dashboard_off() {
 }
 
 #[test]
+fn pending_reboot_dbc_preflight_reports_installed_version_without_wake() {
+    let mut index = ReleaseIndex::default();
+    index.latest.push(release("nightly", MDB_RUNNING, "mdb"));
+    index.peer_latest.push(release("nightly", NEW_TAG, "dbc"));
+
+    let mut rig = Rig::new_with(index, |c| {
+        c.state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(DBC_RUNNING.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+        c.state_push(
+            StateKey::Ota,
+            &[
+                ("status:dbc".into(), Val::Text("pending-reboot".into())),
+                ("installed-version:dbc".into(), Val::Text(NEW_TAG.into())),
+            ],
+        )
+        .unwrap();
+    });
+
+    rig.check_now(1_000);
+    assert_eq!(
+        rig.ota_field("preflight-result:dbc").as_deref(),
+        Some("pending-reboot")
+    );
+    assert_eq!(
+        rig.ota_field("preflight-version:dbc").as_deref(),
+        Some(NEW_TAG)
+    );
+    assert!(rig.drain(Q_HARDWARE).is_empty());
+    assert!(rig.drain(&update_queue(Component::Dbc)).is_empty());
+    assert!(!rig.svc.is_dbc_orchestrating());
+}
+
+#[test]
+fn legacy_pending_reboot_dbc_preflight_uses_update_version() {
+    let mut index = ReleaseIndex::default();
+    index.latest.push(release("nightly", MDB_RUNNING, "mdb"));
+    index.peer_latest.push(release("nightly", NEW_TAG, "dbc"));
+
+    let mut rig = Rig::new_with(index, |c| {
+        c.state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(DBC_RUNNING.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+        c.state_push(
+            StateKey::Ota,
+            &[
+                ("status:dbc".into(), Val::Text("pending-reboot".into())),
+                ("update-version:dbc".into(), Val::Text(NEW_TAG.into())),
+            ],
+        )
+        .unwrap();
+    });
+
+    rig.check_now(1_000);
+    assert_eq!(
+        rig.ota_field("preflight-result:dbc").as_deref(),
+        Some("pending-reboot")
+    );
+    assert_eq!(
+        rig.ota_field("preflight-version:dbc").as_deref(),
+        Some(NEW_TAG)
+    );
+    assert!(rig.drain(Q_HARDWARE).is_empty());
+    assert!(rig.drain(&update_queue(Component::Dbc)).is_empty());
+    assert!(!rig.svc.is_dbc_orchestrating());
+}
+
+#[test]
 fn parked_with_dashboard_on_forwards_check_without_hardware_commands() {
     let mut index = ReleaseIndex::default();
     index.latest.push(release("nightly", MDB_RUNNING, "mdb"));
@@ -519,7 +647,7 @@ fn dbc_state_cache_persists_live_facts_and_restores_across_restart() {
         DbcSnapshot {
             running_version: NEW_TAG.into(),
             variant_id: "dbc".into(),
-            target_version: String::new(),
+            installed_version: String::new(),
             status: "idle".into(),
         }
     );
@@ -579,6 +707,202 @@ fn dbc_state_cache_persists_live_facts_and_restores_across_restart() {
     assert_eq!(
         ota.get("preflight-result:dbc"),
         Some(&Val::Text("up-to-date".into()))
+    );
+    assert!(client2.queue_receive(Q_HARDWARE, 1).unwrap().is_none());
+}
+
+#[test]
+fn dbc_state_cache_persists_and_restores_pending_install_across_restart() {
+    let mut index = ReleaseIndex::default();
+    index.latest.push(release("nightly", MDB_RUNNING, "mdb"));
+    index.peer_latest.push(release("nightly", NEW_TAG, "dbc"));
+
+    let mut rig = Rig::new_with(index.clone(), |c| {
+        c.state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(DBC_RUNNING.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+    });
+    rig.client
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("status:dbc".into(), Val::Text("pending-reboot".into())),
+                ("installed-version:dbc".into(), Val::Text(NEW_TAG.into())),
+                ("update-version:dbc".into(), Val::Text(NEW_TAG.into())),
+                ("state-origin:dbc".into(), Val::Text("live".into())),
+            ],
+        )
+        .unwrap();
+    rig.advance(1_000);
+
+    let saved = dbcstate::load_snapshot(&rig.svc.dbc_state_cache_path)
+        .expect("read snapshot")
+        .expect("snapshot persisted");
+    assert_eq!(
+        saved,
+        DbcSnapshot {
+            running_version: DBC_RUNNING.into(),
+            variant_id: "dbc".into(),
+            installed_version: NEW_TAG.into(),
+            status: "pending-reboot".into(),
+        }
+    );
+
+    let cache_path = rig.dir.join("dbc-state.json");
+    let (_broker2, mut client2, mut svc2, mut dev2) =
+        fresh_mdb_on_cache(cache_path.clone(), index, |_| {});
+
+    let ver = client2.state_get(StateKey::VersionDbc).unwrap();
+    assert_eq!(ver.get("version_id"), Some(&Val::Text(DBC_RUNNING.into())));
+    assert_eq!(ver.get("variant_id"), Some(&Val::Text("dbc".into())));
+    let ota = client2.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota.get("state-origin:dbc"),
+        Some(&Val::Text("cached".into()))
+    );
+    assert_eq!(
+        ota.get("status:dbc"),
+        Some(&Val::Text("pending-reboot".into()))
+    );
+    assert_eq!(
+        ota.get("installed-version:dbc"),
+        Some(&Val::Text(NEW_TAG.into()))
+    );
+    assert_eq!(
+        ota.get("update-version:dbc"),
+        Some(&Val::Text(NEW_TAG.into()))
+    );
+
+    client2
+        .queue_send(&update_queue(Component::Mdb), b"check-now")
+        .unwrap();
+    svc2.advance_to(1_000, &mut client2, &mut dev2);
+    let ota = client2.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota.get("preflight-result:dbc"),
+        Some(&Val::Text("pending-reboot".into()))
+    );
+    assert_eq!(
+        ota.get("preflight-version:dbc"),
+        Some(&Val::Text(NEW_TAG.into()))
+    );
+    assert!(client2.queue_receive(Q_HARDWARE, 1).unwrap().is_none());
+    assert!(client2
+        .queue_receive(&update_queue(Component::Dbc), 1)
+        .unwrap()
+        .is_none());
+
+    // Live DBC facts change while `state-origin:dbc` remains `cached`: the
+    // snapshot must follow them instead of freezing on the restored origin.
+    let newer = "nightly-20261215-ccc";
+    client2
+        .state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(NEW_TAG.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+    client2
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("status:dbc".into(), Val::Text("pending-reboot".into())),
+                ("installed-version:dbc".into(), Val::Text(newer.into())),
+            ],
+        )
+        .unwrap();
+    svc2.advance_to(2_000, &mut client2, &mut dev2);
+    let ota = client2.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota.get("state-origin:dbc"),
+        Some(&Val::Text("cached".into()))
+    );
+    let saved = dbcstate::load_snapshot(&cache_path)
+        .expect("read updated snapshot")
+        .expect("updated snapshot persisted");
+    assert_eq!(
+        saved,
+        DbcSnapshot {
+            running_version: NEW_TAG.into(),
+            variant_id: "dbc".into(),
+            installed_version: newer.into(),
+            status: "pending-reboot".into(),
+        }
+    );
+}
+
+#[test]
+fn live_dbc_version_before_service_start_still_restores_cached_pending_install() {
+    let mut index = ReleaseIndex::default();
+    index.latest.push(release("nightly", MDB_RUNNING, "mdb"));
+    index.peer_latest.push(release("nightly", NEW_TAG, "dbc"));
+
+    let mut rig = Rig::new_with(index.clone(), |c| {
+        c.state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(DBC_RUNNING.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+    });
+    rig.client
+        .state_push(
+            StateKey::Ota,
+            &[
+                ("status:dbc".into(), Val::Text("pending-reboot".into())),
+                ("installed-version:dbc".into(), Val::Text(NEW_TAG.into())),
+                ("update-version:dbc".into(), Val::Text(NEW_TAG.into())),
+                ("state-origin:dbc".into(), Val::Text("live".into())),
+            ],
+        )
+        .unwrap();
+    rig.advance(1_000);
+    let cache_path = rig.dir.join("dbc-state.json");
+
+    // A fresh MDB broker already has the live version key (the DBC link
+    // reconnected before update-service started) but no OTA state.
+    let (_broker2, mut client2, mut svc2, mut dev2) = fresh_mdb_on_cache(cache_path, index, |c| {
+        c.state_push(
+            StateKey::VersionDbc,
+            &[
+                ("version_id".into(), Val::Text(DBC_RUNNING.into())),
+                ("variant_id".into(), Val::Text("dbc".into())),
+            ],
+        )
+        .unwrap();
+    });
+
+    let ota = client2.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota.get("status:dbc"),
+        Some(&Val::Text("pending-reboot".into()))
+    );
+    assert_eq!(
+        ota.get("installed-version:dbc"),
+        Some(&Val::Text(NEW_TAG.into()))
+    );
+    assert_eq!(
+        ota.get("update-version:dbc"),
+        Some(&Val::Text(NEW_TAG.into()))
+    );
+
+    client2
+        .queue_send(&update_queue(Component::Mdb), b"check-now")
+        .unwrap();
+    svc2.advance_to(1_000, &mut client2, &mut dev2);
+    let ota = client2.state_get(StateKey::Ota).unwrap();
+    assert_eq!(
+        ota.get("preflight-result:dbc"),
+        Some(&Val::Text("pending-reboot".into()))
     );
     assert!(client2.queue_receive(Q_HARDWARE, 1).unwrap().is_none());
 }

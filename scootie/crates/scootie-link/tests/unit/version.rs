@@ -384,67 +384,115 @@ fn an_offline_bus_defers_the_publish_but_a_bad_os_release_still_fails() {
     );
 }
 
-// ---------------------------------------------------- publish_if_absent
+// ---------------------------------------------------- publish_if_changed
 
-#[test]
-fn only_an_absent_or_incomplete_key_needs_publishing() {
-    let hash = |pairs: &[(&str, &str)]| -> scootie_bus::broker::Hash {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), Val::Text(v.to_string())))
-            .collect()
-    };
-    // A key with an empty `kernel_check_detail` and no serial fields (both
-    // legitimate) is complete as long as the three required fields are
-    // there.
-    let complete = hash(&[
+fn complete_fields() -> Vec<(String, Val)> {
+    [
         ("id", "scootie"),
         ("version_id", "2026.10"),
         ("kernel_release", "6.6.1-scootie"),
         ("kernel_modules", "ok"),
         ("kernel_check", "ok"),
+        // Intentionally empty when the check is `ok`.
         ("kernel_check_detail", ""),
-    ]);
-    assert!(!needs_publish(&complete), "complete key");
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), Val::Text(v.to_string())))
+    .collect()
+}
 
-    assert!(needs_publish(&hash(&[])), "absent key");
+fn hash_of(fields: &[(String, Val)]) -> scootie_bus::broker::Hash {
+    fields.iter().cloned().collect()
+}
+
+fn text_hash(pairs: &[(&str, &str)]) -> scootie_bus::broker::Hash {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), Val::Text(v.to_string())))
+        .collect()
+}
+
+#[test]
+fn an_absent_or_incomplete_key_needs_publishing() {
+    let fresh = complete_fields();
+
+    assert!(needs_publish(&hash_of(&[]), &fresh), "absent key");
     assert!(
-        needs_publish(&hash(&[("id", "scootie")])),
+        needs_publish(&text_hash(&[("id", "scootie")]), &fresh),
         "no version_id at all"
     );
     assert!(
-        needs_publish(&hash(&[("version_id", "")])),
+        needs_publish(&text_hash(&[("version_id", "")]), &fresh),
         "empty version_id"
     );
     assert!(
-        needs_publish(&hash(&[
-            ("version_id", "2026.10"),
-            ("kernel_check", "ok"),
-            ("kernel_check_detail", ""),
-        ])),
+        needs_publish(
+            &text_hash(&[
+                ("version_id", "2026.10"),
+                ("kernel_check", "ok"),
+                ("kernel_check_detail", ""),
+            ]),
+            &fresh
+        ),
         "a version_id without kernel_release is incomplete"
     );
     assert!(
-        needs_publish(&hash(&[
-            ("version_id", "2026.10"),
-            ("kernel_release", ""),
-            ("kernel_check", "ok"),
-        ])),
+        needs_publish(
+            &text_hash(&[
+                ("version_id", "2026.10"),
+                ("kernel_release", ""),
+                ("kernel_check", "ok"),
+            ]),
+            &fresh
+        ),
         "an empty kernel_release is incomplete"
     );
     assert!(
-        needs_publish(&hash(&[
-            ("version_id", "2026.10"),
-            ("kernel_release", "6.6.1-scootie"),
-        ])),
+        needs_publish(
+            &text_hash(&[
+                ("version_id", "2026.10"),
+                ("kernel_release", "6.6.1-scootie"),
+            ]),
+            &fresh
+        ),
         "a version_id + kernel_release without kernel_check is incomplete"
     );
     assert!(
-        needs_publish(&hash(&[
-            ("version_id", "2026.10"),
-            ("kernel_release", "6.6.1-scootie"),
-            ("kernel_check", ""),
-        ])),
+        needs_publish(
+            &text_hash(&[
+                ("version_id", "2026.10"),
+                ("kernel_release", "6.6.1-scootie"),
+                ("kernel_check", ""),
+            ]),
+            &fresh
+        ),
         "an empty kernel_check is incomplete"
+    );
+}
+
+#[test]
+fn a_complete_key_with_a_different_version_id_needs_publishing() {
+    let fresh = complete_fields();
+    assert!(
+        !needs_publish(&hash_of(&fresh), &fresh),
+        "identical complete key"
+    );
+
+    let mut old = complete_fields();
+    for (name, value) in &mut old {
+        if name == "version_id" {
+            *value = Val::Text("2026.09".into());
+        }
+    }
+    assert!(
+        needs_publish(&hash_of(&old), &fresh),
+        "complete key from an older release"
+    );
+
+    let mut missing_field = complete_fields();
+    missing_field.retain(|(name, _)| name != "kernel_check_detail");
+    assert!(
+        needs_publish(&hash_of(&missing_field), &fresh),
+        "fresh field missing from the key"
     );
 }

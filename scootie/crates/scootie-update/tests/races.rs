@@ -538,6 +538,107 @@ fn reverted_activation_finalises_rollback_not_reboot() {
     );
 }
 
+/// A DBC commit publishes the pending version as `version:dbc.version_id`
+/// before idle, and the terminal idle clears the pending install claim.
+#[test]
+fn dbc_commit_publishes_pending_version_and_idle_clears_installed_version() {
+    let mut rig = Rig::new();
+    rig.push(
+        StateKey::VersionDbc,
+        &[("version_id", "1.2.3"), ("variant_id", "dbc")],
+    );
+    rig.push(
+        StateKey::Ota,
+        &[
+            ("status:dbc", "pending-reboot"),
+            ("installed-version:dbc", "1.2.4"),
+        ],
+    );
+    let model = Model {
+        observation: pending_commit(UpdatePhase::NeedsCommit),
+        running: "1.2.4".to_string(),
+        boot_id: BOOT.to_string(),
+        ..Default::default()
+    };
+    let mut dev = Scripted::new(model);
+    let mut svc = service(&rig, Component::Dbc);
+    let sub = Subscriber::attach(&rig.socket);
+    svc.start(&mut rig.client, &mut dev);
+
+    assert_eq!(dev.borrow().commits, vec!["1.2.4".to_string()]);
+    let ver = rig.client.state_get(StateKey::VersionDbc).unwrap();
+    assert_eq!(
+        ver.get("version_id").map(text),
+        Some("1.2.4".to_string()),
+        "commit did not publish the pending version as running"
+    );
+    assert_eq!(
+        rig.ota(Component::Dbc, "installed-version").as_deref(),
+        Some("")
+    );
+    assert_eq!(rig.ota(Component::Dbc, "status").as_deref(), Some("idle"));
+
+    let deltas = sub.deltas();
+    assert!(
+        deltas
+            .iter()
+            .any(|d| field_of(d, "installed-version:dbc").as_deref() == Some("1.2.4")),
+        "pending install did not publish installed-version:dbc: {deltas:?}"
+    );
+    assert_eq!(
+        deltas
+            .iter()
+            .rev()
+            .find_map(|d| field_of(d, "installed-version:dbc"))
+            .as_deref(),
+        Some(""),
+        "idle did not clear installed-version:dbc: {deltas:?}"
+    );
+}
+
+/// A finalized DBC rollback keeps the old running version published and clears
+/// the pending install claim so the rejected slot is not reported as installed.
+#[test]
+fn dbc_rollback_publishes_running_version_and_clears_installed_version() {
+    let mut rig = Rig::new();
+    let path = attempt_path(&rig, Component::Dbc);
+    dbcstate::save(&path, &ActivationAttempt::new(PENDING, "boot-old")).unwrap();
+    rig.push(
+        StateKey::VersionDbc,
+        &[("version_id", "0.9.0"), ("variant_id", "dbc")],
+    );
+    rig.push(
+        StateKey::Ota,
+        &[
+            ("status:dbc", "pending-reboot"),
+            ("installed-version:dbc", "1.2.4"),
+        ],
+    );
+    let model = Model {
+        observation: pending_commit(UpdatePhase::NeedsCommit),
+        running: "1.2.3".to_string(),
+        boot_id: BOOT.to_string(),
+        ..Default::default()
+    };
+    let mut dev = Scripted::new(model);
+    let mut svc = service(&rig, Component::Dbc);
+    svc.activation_attempt_path = path.clone();
+    svc.start(&mut rig.client, &mut dev);
+
+    assert_eq!(dev.borrow().rollbacks, 1);
+    let ver = rig.client.state_get(StateKey::VersionDbc).unwrap();
+    assert_eq!(
+        ver.get("version_id").map(text),
+        Some("1.2.3".to_string()),
+        "rollback did not publish the running version"
+    );
+    assert_eq!(
+        rig.ota(Component::Dbc, "installed-version").as_deref(),
+        Some("")
+    );
+    assert_eq!(rig.ota(Component::Dbc, "status").as_deref(), Some("idle"));
+}
+
 /// Same boot ID: the reboot never happened. Clear the unperformed record and
 /// retry exactly once; a second observation in the same boot must not loop.
 #[test]
@@ -1025,6 +1126,10 @@ fn update_from_file_and_url_commands_install_through_the_tail() {
         rig.ota(Component::Mdb, "status").as_deref(),
         Some("pending-reboot")
     );
+    assert_eq!(
+        rig.ota(Component::Mdb, "installed-version").as_deref(),
+        Some("v1.2.5")
+    );
 
     let url = "https://idx/scootie-mdb-v1.2.6.swu";
     let dest = "/data/ota/mdb/scootie-mdb-v1.2.6.swu";
@@ -1043,6 +1148,10 @@ fn update_from_file_and_url_commands_install_through_the_tail() {
     assert_eq!(
         rig.ota(Component::Mdb, "status").as_deref(),
         Some("pending-reboot")
+    );
+    assert_eq!(
+        rig.ota(Component::Mdb, "installed-version").as_deref(),
+        Some("v1.2.6")
     );
 }
 

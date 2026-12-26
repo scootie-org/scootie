@@ -98,6 +98,7 @@ pub const PREVIEW_ERROR: &str = "error";
 /// MDB-side DBC preflight assessment values (`preflight-result:dbc`).
 pub const DBC_PREFLIGHT_AVAILABLE: &str = "available";
 pub const DBC_PREFLIGHT_UP_TO_DATE: &str = "up-to-date";
+pub const DBC_PREFLIGHT_PENDING_REBOOT: &str = "pending-reboot";
 pub const DBC_PREFLIGHT_NO_RELEASE: &str = "no-release";
 pub const DBC_PREFLIGHT_UNKNOWN: &str = "unknown";
 
@@ -205,6 +206,7 @@ impl Reporter {
             (self.field(F_STATUS), t("")),
             (self.field(F_UPDATE_VERSION), t("")),
             (self.field(F_UPDATE_METHOD), t("")),
+            (self.field(F_INSTALLED_VERSION), t("")),
             (self.field(F_DOWNLOAD_PROGRESS), t("")),
             (self.field(F_DOWNLOAD_BYTES), t("")),
             (self.field(F_DOWNLOAD_TOTAL), t("")),
@@ -262,6 +264,7 @@ impl Reporter {
             (self.field(F_DOWNLOAD_BYTES), t("0")),
             (self.field(F_DOWNLOAD_TOTAL), t("0")),
             (self.field(F_INSTALL_PROGRESS), t("0")),
+            (self.field(F_INSTALLED_VERSION), t("")),
             (self.field(F_ERROR), t("")),
             (self.field(F_ERROR_MESSAGE), t("")),
         ];
@@ -317,6 +320,7 @@ impl Reporter {
         ];
         if let Some(v) = target {
             fields.push((self.field(F_UPDATE_VERSION), t(v)));
+            fields.push((self.field(F_INSTALLED_VERSION), t(v)));
         }
         if self.component == Component::Dbc {
             fields.push((self.field(F_STATE_ORIGIN), t(STATE_ORIGIN_LIVE)));
@@ -463,6 +467,7 @@ impl Reporter {
             (self.field(F_STATUS), t(Status::Error.wire())),
             (self.field(F_ERROR), t(code)),
             (self.field(F_ERROR_MESSAGE), t(message)),
+            (self.field(F_INSTALLED_VERSION), t("")),
             (self.field(F_DOWNLOAD_PROGRESS), t("")),
             (self.field(F_DOWNLOAD_BYTES), t("")),
             (self.field(F_DOWNLOAD_TOTAL), t("")),

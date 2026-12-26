@@ -1,9 +1,9 @@
 //! Version republish: `manage` publishes `version:<board>` on
-//! every bus session start when the key is absent or any required field
-//! (`version_id`, `kernel_release`, `kernel_check`) is missing/empty, and never
-//! overwrites a complete key. A bus restart that loses the state — or leaves a
-//! half-written key — is therefore repaired by the running link, not by the
-//! next boot.
+//! every bus session start when the key is absent, any required field
+//! (`version_id`, `kernel_release`, `kernel_check`) is missing/empty, or any
+//! fresh field differs from the stored key. A bus restart that loses the state
+//! — or leaves a half-written or stale key — is therefore repaired by the
+//! running link, not by the next boot.
 //!
 //! The broker is real (`scootie_bus::settings::Schema` + `broker::serve`); the
 //! test fronts it with a small in-process relay so it can replace the broker —
@@ -232,8 +232,9 @@ fn manage_publishes_an_absent_key_and_repairs_an_empty_broker() {
         version_id(&bus1)
     );
 
-    // 2. A populated key is not overwritten: change the release and force a
-    //    reconnect. The established key wins.
+    // 2. A complete key carrying an older release is refreshed: change the
+    //    release and force a reconnect. The fresh map updates `version_id`
+    //    while the rest of the key stays intact.
     std::fs::write(&os_release, "ID=scootie\nVERSION_ID=\"2026.10-next\"\n").unwrap();
     let before = relay.accepts();
     relay.reconnect();
@@ -241,15 +242,17 @@ fn manage_publishes_an_absent_key_and_repairs_an_empty_broker() {
         wait_until(|| relay.accepts() > before, Duration::from_secs(10)),
         "manage did not reconnect after the bus went away"
     );
-    std::thread::sleep(Duration::from_millis(400));
-    let populated = read_key(&bus1);
-    assert_eq!(
-        populated.get("version_id").map(String::as_str),
-        Some("2026.10"),
-        "a populated version:mdb was overwritten"
+    assert!(
+        wait_until(
+            || version_id(&bus1).as_deref() == Some("2026.10-next"),
+            Duration::from_secs(10)
+        ),
+        "a stale version:mdb was not refreshed: {:?}",
+        version_id(&bus1)
     );
-    // The key is complete: required fields present, `kernel_check_detail`
-    // intentionally empty. Republish must leave all of it untouched.
+    let populated = read_key(&bus1);
+    // The refreshed key is complete: required fields present,
+    // `kernel_check_detail` intentionally empty.
     assert_eq!(
         populated.get("kernel_release").map(String::as_str),
         Some("6.6.1-scootie")

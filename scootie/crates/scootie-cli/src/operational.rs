@@ -405,6 +405,10 @@ pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String
                 json!(raw_value(&ota, &format!("update-version:{comp}"))),
             );
             obj.insert(
+                "installed_version".into(),
+                json!(raw_value(&ota, &format!("installed-version:{comp}"))),
+            );
+            obj.insert(
                 "error".into(),
                 json!(raw_value(&ota, &format!("error:{comp}"))),
             );
@@ -499,6 +503,11 @@ pub fn version(c: &mut Client, args: &[String], ctx: RenderCtx) -> Result<String
         ota_rows.push((label, status));
         if let Some(ver) = raw_value(&ota, &format!("update-version:{comp}")) {
             ota_rows.push(("  Update version", style.bold(&ver)));
+        }
+        if let Some(ver) = raw_value(&ota, &format!("installed-version:{comp}")) {
+            if !ver.is_empty() {
+                ota_rows.push(("  Installed version", style.bold(&ver)));
+            }
         }
         if let Some(err) = raw_value(&ota, &format!("error:{comp}")) {
             ota_rows.push(("  Error", style.red_bold(&err)));

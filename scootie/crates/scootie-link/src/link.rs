@@ -186,23 +186,25 @@ impl Manage {
                 reason: format!("subscribing to {FIELD_DASHBOARD_POWER}: {e}"),
             })?;
 
-        // Republish the version key at every session start (initial connect and
-        // every reconnect), so a bus restart that lost the state is repaired by
-        // the running link rather than waiting for the next boot. A failure
-        // here is logged and retried on the next reconnect.
+        // Publish or refresh the version key at every session start (initial
+        // connect and every reconnect), so a bus restart that lost the state,
+        // or a stale key from a previous release, is repaired by the running
+        // link rather than waiting for the next boot. An identical key is not
+        // rewritten. A failure here is logged and retried on the next
+        // reconnect.
         let version = Version {
             role: self.role,
             socket: self.socket.clone(),
             paths: Paths::new(self.paths.tools.clone(), self.paths.sysroot.clone()),
         };
-        match version.publish_if_absent(&mut client) {
+        match version.publish_if_changed(&mut client) {
             Ok(true) => log::warn!(
-                "scootie-link: republished {} on session start",
+                "scootie-link: published {} on session start",
                 scootie_bus::state_key_wire(version.key())
             ),
             Ok(false) => {}
             Err(e) => log::warn!(
-                "scootie-link: version republish for {} skipped: {e}",
+                "scootie-link: version publish for {} skipped: {e}",
                 scootie_bus::state_key_wire(version.key())
             ),
         }
