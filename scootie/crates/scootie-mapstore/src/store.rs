@@ -382,14 +382,68 @@ fn copy_file_range_with_hash(
     Ok(hasher.finalize().into())
 }
 
-fn write_file_synced(path: &Path, data: &[u8]) -> Result<()> {
+fn write_file(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut file = File::create(path)?;
     file.write_all(data)?;
-    file.sync_all()?;
     Ok(())
+}
+
+fn write_file_synced(path: &Path, data: &[u8]) -> Result<()> {
+    write_file(path, data)?;
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+struct BackgroundSync {
+    handles: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl BackgroundSync {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn start(&mut self, path: &Path) {
+        let path = path.to_path_buf();
+        self.handles
+            .push(std::thread::spawn(move || File::open(path)?.sync_all()));
+    }
+
+    fn join(&mut self) -> Result<()> {
+        let mut first_err = None;
+        for handle in self.handles.drain(..) {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(MapstoreError::new("map sync thread panicked"));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for BackgroundSync {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn metadata_field<'a>(metadata: &'a serde_json::Value, names: &[&str]) -> Option<&'a str> {
@@ -2254,6 +2308,9 @@ impl Store {
         progress: &mut dyn FnMut(&UpdateProgress),
     ) -> Result<UpdateStats> {
         let local_meta = validate_slot(&self.root, active_slot)?;
+        let old_router_sha = read_manifest(&active_dir.join("router/manifest.json"))
+            .map_err(|err| MapstoreError::new(format!("read active router manifest: {err}")))?
+            .base_sha256;
         let total_len = reader.len();
         if total_len > MAX_PATCH_LEN {
             return Err(MapstoreError::new(format!(
@@ -2296,8 +2353,6 @@ impl Store {
         let base_pack_file = File::open(active_dir.join("router/base.pack"))?;
         let base_pack_bytes = unsafe { memmap2::MmapOptions::new().map(&base_pack_file)? };
         report_apply_progress(progress, 4);
-        let base_file_sha256 = sha256_bytes(&base_pack_bytes);
-        report_apply_progress(progress, 6);
         let mut legacy_base_records: Option<Vec<RawRecord>> = None;
         let (patch, base_ctx, target_ctx, base_root) = if is_row_pack(&base_pack_bytes) {
             let mut decode_last = 6u64;
@@ -2353,6 +2408,7 @@ impl Store {
         }
 
         let stage = create_stage_dir(&self.root)?;
+        let mut syncs = BackgroundSync::new();
         let router_path = stage.join("router/base.pack");
         let router_result = if let Some(base_records) = legacy_base_records.take() {
             report_apply_progress(progress, 36);
@@ -2391,7 +2447,7 @@ impl Store {
                         "patch target router component root mismatch",
                     ));
                 }
-                write_file_synced(&router_path, &new_router_pack)?;
+                write_file(&router_path, &new_router_pack)?;
                 let file_len = new_router_pack.len() as u64;
                 let bucket_roots = compute_bucket_roots(&target_records);
                 Ok(row::RowPackApplyResult {
@@ -2445,33 +2501,49 @@ impl Store {
                 return Err(err);
             }
         };
+        syncs.start(&router_path);
         drop(base_ctx);
         drop(target_ctx);
+        let router_reused = if old_router_sha.is_empty() {
+            u64::from(router_out.summary.file_sha256 == sha256_bytes(&base_pack_bytes))
+        } else {
+            u64::from(old_router_sha == hex(&router_out.summary.file_sha256))
+        };
         drop(base_pack_bytes);
-        let router_reused = u64::from(router_out.summary.file_sha256 == base_file_sha256);
         let router_fetched = 1 - router_reused;
 
         let result = (|| -> Result<UpdateStats> {
             let old_mbtiles = active_dir.join("map.mbtiles");
-            let (old_tile_digests, _, _) = mbtiles::verify_tiles(&old_mbtiles)?;
 
             report_apply_progress(progress, 78);
             let mut legacy_geocoder_bin: Option<Vec<u8>> = None;
+            let old_pack_meta = read_manifest_geocoder_pack(active_dir)?;
             let (geocoder_reused, geocoder_fetched) = if patch_uses_geocoder_pack(&patch) {
                 let pack_path = stage.join("geocoder.pack");
-                let old_pack = match fs::read(active_dir.join("geocoder.pack")) {
-                    Ok(pack) => pack,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        let old_bin = fs::read(active_dir.join("geocoder.bin"))?;
-                        geocoder_pack::package_geocoder(&old_bin).map_err(|err| {
-                            MapstoreError::new(format!("package local geocoder.bin: {err}"))
-                        })?
-                    }
-                    Err(err) => return Err(err.into()),
-                };
+                let (old_pack_mmap, old_pack_owned): (Option<memmap2::Mmap>, Option<Vec<u8>>) =
+                    match File::open(active_dir.join("geocoder.pack")) {
+                        Ok(file) => (
+                            Some(unsafe { memmap2::MmapOptions::new().map(&file)? }),
+                            None,
+                        ),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            let old_bin = fs::read(active_dir.join("geocoder.bin"))?;
+                            (
+                                None,
+                                Some(geocoder_pack::package_geocoder(&old_bin).map_err(|err| {
+                                    MapstoreError::new(format!("package local geocoder.bin: {err}"))
+                                })?),
+                            )
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                let old_pack = old_pack_mmap
+                    .as_deref()
+                    .or(old_pack_owned.as_deref())
+                    .expect("old geocoder pack loaded");
                 let mut geo_last = 78u64;
                 let fast = patch::apply_patch_to_geocoder_pack_file_fast(
-                    &old_pack,
+                    old_pack,
                     &patch,
                     &pack_path,
                     &mut |done, total| {
@@ -2485,15 +2557,14 @@ impl Store {
                 let pack_summary = match fast {
                     Ok(summary) => summary,
                     Err(_) => {
-                        patch::apply_patch_to_geocoder_pack_file(&old_pack, &patch, &pack_path)
+                        patch::apply_patch_to_geocoder_pack_file(old_pack, &patch, &pack_path)
                             .map_err(|err| {
                                 MapstoreError::new(format!("apply geocoder patch: {err}"))
                             })?
                     }
                 };
+                syncs.start(&pack_path);
                 report_apply_progress(progress, 84);
-                let old_meta =
-                    geocoder_pack_chunk_meta(old_pack.len() as u64, sha256_bytes(&old_pack))?;
                 let new_meta =
                     geocoder_pack_chunk_meta(pack_summary.file_len, pack_summary.file_sha256)?;
                 let pack_root = compute_chunk_component_root_single(
@@ -2508,12 +2579,26 @@ impl Store {
                 )?;
                 let pack_matches =
                     patch.geocoder_chunks_count == 1 && pack_root == patch.geocoder_root;
-                drop(old_pack);
+                let old_reused = match old_pack_meta.as_ref() {
+                    Some(meta) => {
+                        meta.len == pack_summary.file_len
+                            && meta.sha256 == hex(&pack_summary.file_sha256)
+                            && meta.index_sha256 == hex(&pack_summary.index_sha256)
+                    }
+                    None => {
+                        let old_meta = geocoder_pack_chunk_meta(
+                            old_pack.len() as u64,
+                            sha256_bytes(old_pack),
+                        )?;
+                        old_meta.id == new_meta.id
+                            && old_meta.sha256 == new_meta.sha256
+                            && old_meta.raw_len == new_meta.raw_len
+                            && old_meta.codec == new_meta.codec
+                    }
+                };
+                drop(old_pack_mmap);
+                drop(old_pack_owned);
                 if pack_matches {
-                    let old_reused = old_meta.id == new_meta.id
-                        && old_meta.sha256 == new_meta.sha256
-                        && old_meta.raw_len == new_meta.raw_len
-                        && old_meta.codec == new_meta.codec;
                     let reused = u64::from(old_reused);
                     let fetched = 1 - reused;
                     report_apply_progress(progress, 86);
@@ -2587,8 +2672,9 @@ impl Store {
                 (reused, fetched)
             };
             if let Some(bin) = &legacy_geocoder_bin {
-                write_file_synced(&stage.join("geocoder.bin"), bin)?;
+                write_file(&stage.join("geocoder.bin"), bin)?;
             }
+            syncs.start(&stage.join("geocoder.bin"));
             report_apply_progress(progress, 89);
             drop(legacy_geocoder_bin);
             let slot_geocoder_pack = slot_geocoder_pack_from_patch(&patch);
@@ -2619,27 +2705,28 @@ impl Store {
                 fetched_bytes: total_len,
                 total_bytes: total_len,
             });
+            let put_keys: Vec<TileKey> = if !patch.tile_patches.is_empty() {
+                patch.tile_patches.iter().map(|tile| tile.key).collect()
+            } else {
+                patch.tile_puts.iter().map(|(key, _)| *key).collect()
+            };
+            let old_put_digests = mbtiles::tile_digests_for_keys(&old_mbtiles, &put_keys)?;
             let mut tiles_changed = 0u64;
             let mut tiles_added = 0u64;
-            let mut tiles_removed = 0u64;
-            let mut tiles_unchanged = 0u64;
-            for (key, old_digest) in &old_tile_digests {
-                match actual_digests.get(key) {
-                    Some(new_digest) if new_digest == old_digest => tiles_unchanged += 1,
-                    Some(_) => tiles_changed += 1,
-                    None => tiles_removed += 1,
+            for key in &put_keys {
+                match old_put_digests.get(key) {
+                    Some(old_digest) if actual_digests.get(key) != Some(old_digest) => {
+                        tiles_changed += 1;
+                    }
+                    Some(_) => {}
+                    None => tiles_added += 1,
                 }
             }
-            for key in actual_digests.keys() {
-                if !old_tile_digests.contains_key(key) {
-                    tiles_added += 1;
-                }
-            }
-            File::open(&router_path)?.sync_all()?;
-            if patch_uses_geocoder_pack(&patch) {
-                File::open(stage.join("geocoder.pack"))?.sync_all()?;
-            }
-            File::open(stage.join("geocoder.bin"))?.sync_all()?;
+            let tiles_removed = patch.tile_deletes.len() as u64;
+            let tiles_unchanged = patch
+                .tiles_count
+                .saturating_sub(tiles_changed + tiles_added);
+            syncs.join()?;
             if !patch.metadata.is_empty() {
                 write_file_synced(&stage.join("metadata.bin"), &patch.metadata)?;
             }
@@ -2684,6 +2771,7 @@ impl Store {
         let mut stats = match result {
             Ok(stats) => stats,
             Err(err) => {
+                drop(syncs);
                 cleanup_stage(&stage);
                 return Err(err);
             }

@@ -280,6 +280,7 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 
 pub(crate) struct IndexFileWriter {
     file: BufWriter<File>,
+    index_offset: u64,
     magic: [u8; 8],
     version: u32,
     total: u64,
@@ -304,8 +305,20 @@ impl IndexFileWriter {
         version: u32,
         total_kinds: u8,
     ) -> Result<Self, FormatError> {
+        Self::new_at(file, 0, magic, version, total_kinds)
+    }
+
+    pub(crate) fn new_at(
+        mut file: BufWriter<File>,
+        index_offset: u64,
+        magic: &[u8; 8],
+        version: u32,
+        total_kinds: u8,
+    ) -> Result<Self, FormatError> {
+        file.seek(SeekFrom::Start(index_offset))?;
         let mut writer = Self {
             file,
+            index_offset,
             magic: *magic,
             version,
             total: 0,
@@ -415,7 +428,7 @@ impl IndexFileWriter {
         }
         self.file.flush()?;
         let file = self.file.get_mut();
-        file.seek(SeekFrom::Start(0))?;
+        file.seek(SeekFrom::Start(self.index_offset))?;
         file.write_all(&self.magic)?;
         file.write_all(&self.version.to_le_bytes())?;
         file.write_all(&0u32.to_le_bytes())?;

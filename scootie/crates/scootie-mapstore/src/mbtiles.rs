@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use scootie_router_format::tiles::{tile_digest_map, tile_set_root, TileDigestMap, TileKey};
 
 use crate::error::{MapstoreError, Result};
@@ -229,6 +229,28 @@ pub fn verify_tiles(path: &Path) -> Result<(TileDigestMap, [u8; 32], u64)> {
     }
     let root = tile_set_root(&digests);
     Ok((digests, root, bytes_total))
+}
+
+/// Read digests for only the requested tile keys from an MBTiles file.
+/// Missing keys are omitted from the returned map.
+pub fn tile_digests_for_keys(path: &Path, keys: &[TileKey]) -> Result<BTreeMap<TileKey, [u8; 32]>> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT tile_data FROM tiles WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
+    )?;
+    let mut digests = BTreeMap::new();
+    for key in keys {
+        let data: Option<Vec<u8>> = stmt
+            .query_row(
+                params![i64::from(key.z), i64::from(key.x), i64::from(key.y)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(data) = data {
+            digests.insert(*key, scootie_router_format::tiles::tile_digest(&data));
+        }
+    }
+    Ok(digests)
 }
 
 /// Read all tiles from an MBTiles file into a sorted vector.

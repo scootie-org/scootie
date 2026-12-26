@@ -2405,232 +2405,249 @@ pub fn apply_row_ops_to_row_pack_file_fast(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let rows_tmp = temp_companion(out_path, ".rows.tmp");
-    let idx_tmp = temp_companion(out_path, ".idx.tmp");
-    let result = (|| -> Result<RowPackApplyResult, FormatError> {
-        let mut base_iter = RowPackRowIter::new(base_pack)?;
-        let base_header = base_iter.header.clone();
-        let rows_file = File::create(&rows_tmp)?;
-        let idx_file = File::create(&idx_tmp)?;
-        let mut rows = BufWriter::with_capacity(256 * 1024, rows_file);
-        let mut idx = IndexFileWriter::new(
-            BufWriter::with_capacity(256 * 1024, idx_file),
+    {
+        let mut out = File::create(out_path)?;
+        out.write_all(&[0u8; ROW_PACK_HEADER_LEN])?;
+    }
+    let mut rows_len = 0u64;
+    let mut counts = RecordCounts::default();
+    {
+        let out_file = File::options().write(true).open(out_path)?;
+        let mut idx = IndexFileWriter::new_at(
+            BufWriter::with_capacity(256 * 1024, out_file),
+            ROW_PACK_HEADER_LEN as u64,
             RECORD_INDEX_MAGIC,
             RECORD_INDEX_VERSION,
             6,
         )?;
-        let mut rows_len = 0u64;
-        let mut counts = RecordCounts::default();
-        let mut base_pending = base_iter.next()?;
-        let base_total = base_header.record_count;
-        let mut last_reported = 0u64;
-        progress(0, base_total);
-        let mut put_idx = 0usize;
-        let mut del_idx = 0usize;
-        let put_key = |i: usize| puts.get(i).map(|r| (r.kind as u8, r.key));
-        let del_key = |i: usize| deletes.get(i).map(|(k, key)| (*k as u8, *key));
-        loop {
-            if let (Some(pk), Some(dk)) = (put_key(put_idx), del_key(del_idx)) {
-                if pk == dk {
-                    return Err(FormatError::new("patch key is both put and deleted"));
+        walk_fast_target_rows(
+            base_pack,
+            target_ctx,
+            puts,
+            deletes,
+            &mut |_, _| {},
+            |kind, key, content_hash, bytes| {
+                let len =
+                    u32::try_from(bytes.len()).map_err(|_| FormatError::new("row too long"))?;
+                let offset = rows_len;
+                idx.push(kind as u8, key, content_hash, offset, len)?;
+                rows_len = rows_len
+                    .checked_add(u64::from(len))
+                    .ok_or_else(|| FormatError::new("row pack rows extent overflow"))?;
+                match kind {
+                    RecordKind::Name => counts.name += 1,
+                    RecordKind::Node => counts.node += 1,
+                    RecordKind::Edge => counts.edge += 1,
+                    RecordKind::Geometry => counts.geometry += 1,
+                    RecordKind::ViaRestriction => counts.via_restriction += 1,
+                    RecordKind::Spatial => counts.spatial += 1,
                 }
-            }
-            let base_key = base_pending.as_ref().map(|(e, _)| (e.kind as u8, e.key));
-            match base_key {
-                Some(bk) => {
-                    let dk = del_key(del_idx);
-                    let pk = put_key(put_idx);
-                    if let Some(dk) = dk {
-                        if dk < bk {
-                            return Err(FormatError::new(format!(
-                                "patch deletes missing record kind={} key={}",
-                                dk.0, dk.1
-                            )));
-                        }
-                    }
-                    if pk.is_some_and(|pk| pk < bk) {
-                        let record = &puts[put_idx];
-                        let bytes = encode_row_with_context(record, target_ctx)?;
-                        let hash = row_content_hash(&bytes);
-                        emit_raw_row(
-                            &mut rows,
-                            &mut idx,
-                            &mut rows_len,
-                            &mut counts,
-                            record.kind,
-                            record.key,
-                            hash,
-                            &bytes,
-                        )?;
-                        put_idx += 1;
-                    } else {
-                        let (entry, raw) = base_pending.take().unwrap();
-                        base_pending = base_iter.next()?;
-                        let deleted = dk == Some(bk);
-                        let replaced = pk == Some(bk);
-                        if deleted {
-                            if replaced {
-                                return Err(FormatError::new("patch key is both put and deleted"));
-                            }
-                            del_idx += 1;
-                        } else if replaced {
-                            let record = &puts[put_idx];
-                            let bytes = encode_row_with_context(record, target_ctx)?;
-                            let hash = row_content_hash(&bytes);
-                            emit_raw_row(
-                                &mut rows,
-                                &mut idx,
-                                &mut rows_len,
-                                &mut counts,
-                                record.kind,
-                                record.key,
-                                hash,
-                                &bytes,
-                            )?;
-                            put_idx += 1;
-                        } else {
-                            emit_raw_row(
-                                &mut rows,
-                                &mut idx,
-                                &mut rows_len,
-                                &mut counts,
-                                entry.kind,
-                                entry.key,
-                                entry.content_hash,
-                                raw,
-                            )?;
-                        }
-                    }
-                }
-                None => {
-                    if del_idx < deletes.len() {
-                        let (kind, key) = deletes[del_idx];
-                        return Err(FormatError::new(format!(
-                            "patch deletes missing record kind={} key={}",
-                            kind as u8, key
-                        )));
-                    }
-                    if put_idx < puts.len() {
-                        let record = &puts[put_idx];
-                        let bytes = encode_row_with_context(record, target_ctx)?;
-                        let hash = row_content_hash(&bytes);
-                        emit_raw_row(
-                            &mut rows,
-                            &mut idx,
-                            &mut rows_len,
-                            &mut counts,
-                            record.kind,
-                            record.key,
-                            hash,
-                            &bytes,
-                        )?;
-                        put_idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let seen = base_total.min(base_iter.seen);
-            if seen.saturating_sub(last_reported) >= 4096 || seen >= base_total {
-                last_reported = seen;
-                progress(seen, base_total);
-            }
-        }
-        progress(base_total, base_total);
-        rows.flush()?;
-        drop(rows);
-        idx.finish()?;
-        if counts != *target_counts {
-            return Err(FormatError::new("patch target row pack counts mismatch"));
-        }
-        let index_len = std::fs::metadata(&idx_tmp)?.len();
-        let index_sha256 = sha256_file(&idx_tmp)?;
-        let rows_offset = (ROW_PACK_HEADER_LEN as u64)
-            .checked_add(index_len)
-            .ok_or_else(|| FormatError::new("row pack index extent overflow"))?;
-        let header = RowPackHeader {
-            record_count: counts.name
-                + counts.node
-                + counts.edge
-                + counts.geometry
-                + counts.via_restriction
-                + counts.spatial,
-            index_offset: ROW_PACK_HEADER_LEN as u64,
-            index_len,
-            rows_offset,
-            rows_len,
-            root_hash: target_root,
-            index_sha256,
-            counts: counts.clone(),
-        };
-        let header_bytes = header.encode();
-        let out_file = File::create(out_path)?;
-        let mut out = BufWriter::with_capacity(256 * 1024, out_file);
-        let mut file_hasher = Sha256::new();
-        out.write_all(&header_bytes)?;
-        file_hasher.update(header_bytes);
-        let mut copy_buf = vec![0u8; 256 * 1024];
-        for tmp in [&idx_tmp, &rows_tmp] {
-            let mut file = File::open(tmp)?;
-            loop {
-                let n = file.read(&mut copy_buf)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&copy_buf[..n])?;
-                file_hasher.update(&copy_buf[..n]);
-            }
-        }
-        out.flush()?;
-        drop(out);
-        let file_sha256: [u8; 32] = file_hasher.finalize().into();
-        let file_len = (ROW_PACK_HEADER_LEN as u64)
-            .checked_add(index_len)
-            .and_then(|v| v.checked_add(rows_len))
-            .ok_or_else(|| FormatError::new("row pack length overflow"))?;
-        Ok(RowPackApplyResult {
-            summary: PackSummary {
-                root_hash: target_root,
-                file_sha256,
-                counts,
+                Ok(())
             },
-            file_len,
-            bucket_roots: vec![vec!["0".repeat(64); 64]; 6],
-        })
-    })();
-    let _ = std::fs::remove_file(&rows_tmp);
-    let _ = std::fs::remove_file(&idx_tmp);
-    result
+        )?;
+        idx.finish()?;
+    }
+    if counts != *target_counts {
+        return Err(FormatError::new("patch target row pack counts mismatch"));
+    }
+    let index_len = out_path
+        .metadata()?
+        .len()
+        .checked_sub(ROW_PACK_HEADER_LEN as u64)
+        .ok_or_else(|| FormatError::new("row pack index extent overflow"))?;
+    let mut file = File::options().read(true).write(true).open(out_path)?;
+    let mut index_hasher = Sha256::new();
+    update_hasher_with_region(
+        &mut file,
+        ROW_PACK_HEADER_LEN as u64,
+        index_len,
+        &mut index_hasher,
+    )?;
+    let index_sha256: [u8; 32] = index_hasher.finalize().into();
+    let rows_offset = (ROW_PACK_HEADER_LEN as u64)
+        .checked_add(index_len)
+        .ok_or_else(|| FormatError::new("row pack index extent overflow"))?;
+    let header = RowPackHeader {
+        record_count: counts.name
+            + counts.node
+            + counts.edge
+            + counts.geometry
+            + counts.via_restriction
+            + counts.spatial,
+        index_offset: ROW_PACK_HEADER_LEN as u64,
+        index_len,
+        rows_offset,
+        rows_len,
+        root_hash: target_root,
+        index_sha256,
+        counts: counts.clone(),
+    };
+    let header_bytes = header.encode();
+    let mut file_hasher = Sha256::new();
+    file_hasher.update(&header_bytes);
+    update_hasher_with_region(
+        &mut file,
+        ROW_PACK_HEADER_LEN as u64,
+        index_len,
+        &mut file_hasher,
+    )?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header_bytes)?;
+    file.seek(SeekFrom::Start(rows_offset))?;
+    let mut out = BufWriter::with_capacity(256 * 1024, file);
+    let mut rows_written = 0u64;
+    walk_fast_target_rows(
+        base_pack,
+        target_ctx,
+        puts,
+        deletes,
+        progress,
+        |_kind, _key, _content_hash, bytes| {
+            out.write_all(bytes)?;
+            file_hasher.update(bytes);
+            rows_written = rows_written
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| FormatError::new("row pack rows extent overflow"))?;
+            Ok(())
+        },
+    )?;
+    if rows_written != rows_len {
+        return Err(FormatError::new("row pack rows length mismatch"));
+    }
+    out.flush()?;
+    let file_len = (ROW_PACK_HEADER_LEN as u64)
+        .checked_add(index_len)
+        .and_then(|v| v.checked_add(rows_len))
+        .ok_or_else(|| FormatError::new("row pack length overflow"))?;
+    out.get_ref().set_len(file_len)?;
+    drop(out);
+    let file_sha256: [u8; 32] = file_hasher.finalize().into();
+    Ok(RowPackApplyResult {
+        summary: PackSummary {
+            root_hash: target_root,
+            file_sha256,
+            counts,
+        },
+        file_len,
+        bucket_roots: vec![vec!["0".repeat(64); 64]; 6],
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_raw_row(
-    rows: &mut BufWriter<File>,
-    idx: &mut IndexFileWriter,
-    rows_len: &mut u64,
-    counts: &mut RecordCounts,
-    kind: RecordKind,
-    key: u64,
-    content_hash: u64,
-    bytes: &[u8],
+fn walk_fast_target_rows(
+    base_pack: &[u8],
+    target_ctx: &RowRefContext,
+    puts: &[RawRecord],
+    deletes: &[(RecordKind, u64)],
+    progress: &mut dyn FnMut(u64, u64),
+    mut on_row: impl FnMut(RecordKind, u64, u64, &[u8]) -> Result<(), FormatError>,
 ) -> Result<(), FormatError> {
-    if bytes.is_empty() || bytes.len() > MAX_RECORD_LEN {
-        return Err(FormatError::new("row exceeds maximum record length"));
+    let mut base_iter = RowPackRowIter::new(base_pack)?;
+    let base_header = base_iter.header.clone();
+    let base_total = base_header.record_count;
+    let mut base_pending = base_iter.next()?;
+    let mut last_reported = 0u64;
+    progress(0, base_total);
+    let mut put_idx = 0usize;
+    let mut del_idx = 0usize;
+    let put_key = |i: usize| puts.get(i).map(|r| (r.kind as u8, r.key));
+    let del_key = |i: usize| deletes.get(i).map(|(k, key)| (*k as u8, *key));
+    let encode_put = |record: &RawRecord| -> Result<(u64, Vec<u8>), FormatError> {
+        let bytes = encode_row_with_context(record, target_ctx)?;
+        if bytes.is_empty() || bytes.len() > MAX_RECORD_LEN {
+            return Err(FormatError::new("row exceeds maximum record length"));
+        }
+        let hash = row_content_hash(&bytes);
+        Ok((hash, bytes))
+    };
+    loop {
+        if let (Some(pk), Some(dk)) = (put_key(put_idx), del_key(del_idx)) {
+            if pk == dk {
+                return Err(FormatError::new("patch key is both put and deleted"));
+            }
+        }
+        let base_key = base_pending.as_ref().map(|(e, _)| (e.kind as u8, e.key));
+        match base_key {
+            Some(bk) => {
+                let dk = del_key(del_idx);
+                let pk = put_key(put_idx);
+                if let Some(dk) = dk {
+                    if dk < bk {
+                        return Err(FormatError::new(format!(
+                            "patch deletes missing record kind={} key={}",
+                            dk.0, dk.1
+                        )));
+                    }
+                }
+                if pk.is_some_and(|pk| pk < bk) {
+                    let record = &puts[put_idx];
+                    let (hash, bytes) = encode_put(record)?;
+                    on_row(record.kind, record.key, hash, &bytes)?;
+                    put_idx += 1;
+                } else {
+                    let (entry, raw) = base_pending.take().unwrap();
+                    base_pending = base_iter.next()?;
+                    let deleted = dk == Some(bk);
+                    let replaced = pk == Some(bk);
+                    if deleted {
+                        if replaced {
+                            return Err(FormatError::new("patch key is both put and deleted"));
+                        }
+                        del_idx += 1;
+                    } else if replaced {
+                        let record = &puts[put_idx];
+                        let (hash, bytes) = encode_put(record)?;
+                        on_row(record.kind, record.key, hash, &bytes)?;
+                        put_idx += 1;
+                    } else {
+                        if raw.is_empty() || raw.len() > MAX_RECORD_LEN {
+                            return Err(FormatError::new("row exceeds maximum record length"));
+                        }
+                        on_row(entry.kind, entry.key, entry.content_hash, raw)?;
+                    }
+                }
+            }
+            None => {
+                if del_idx < deletes.len() {
+                    let (kind, key) = deletes[del_idx];
+                    return Err(FormatError::new(format!(
+                        "patch deletes missing record kind={} key={}",
+                        kind as u8, key
+                    )));
+                }
+                if put_idx < puts.len() {
+                    let record = &puts[put_idx];
+                    let (hash, bytes) = encode_put(record)?;
+                    on_row(record.kind, record.key, hash, &bytes)?;
+                    put_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let seen = base_total.min(base_iter.seen);
+        if seen.saturating_sub(last_reported) >= 4096 || seen >= base_total {
+            last_reported = seen;
+            progress(seen, base_total);
+        }
     }
-    let len = u32::try_from(bytes.len()).map_err(|_| FormatError::new("row too long"))?;
-    let offset = *rows_len;
-    idx.push(kind as u8, key, content_hash, offset, len)?;
-    rows.write_all(bytes)?;
-    *rows_len = rows_len
-        .checked_add(u64::from(len))
-        .ok_or_else(|| FormatError::new("row pack rows extent overflow"))?;
-    match kind {
-        RecordKind::Name => counts.name += 1,
-        RecordKind::Node => counts.node += 1,
-        RecordKind::Edge => counts.edge += 1,
-        RecordKind::Geometry => counts.geometry += 1,
-        RecordKind::ViaRestriction => counts.via_restriction += 1,
-        RecordKind::Spatial => counts.spatial += 1,
+    progress(base_total, base_total);
+    Ok(())
+}
+
+fn update_hasher_with_region(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    hasher: &mut Sha256,
+) -> Result<(), FormatError> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        remaining -= take as u64;
     }
     Ok(())
 }
