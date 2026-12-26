@@ -2723,7 +2723,7 @@ pub fn apply_geocoder_row_ops_to_pack_file_fast(
     let header_bytes = encode_header(&new_header);
     let mut file = OpenOptions::new().read(true).write(true).open(out_path)?;
     let mut file_hasher = Sha256::new();
-    file_hasher.update(&header_bytes);
+    file_hasher.update(header_bytes);
     update_hasher_from_file(
         &mut file,
         GEOCODER_PACK_HEADER_LEN as u64,

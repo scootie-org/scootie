@@ -2484,7 +2484,7 @@ pub fn apply_row_ops_to_row_pack_file_fast(
     };
     let header_bytes = header.encode();
     let mut file_hasher = Sha256::new();
-    file_hasher.update(&header_bytes);
+    file_hasher.update(header_bytes);
     update_hasher_with_region(
         &mut file,
         ROW_PACK_HEADER_LEN as u64,
